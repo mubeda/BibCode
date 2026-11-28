@@ -14523,17 +14523,33 @@ mod index_lock_free_status_tests {
     }
 
     impl IndexWatch {
-        fn start(fixture: &StatDirtyWorktree) -> Self {
+        async fn start(fixture: &StatDirtyWorktree) -> Self {
             let locks_seen = Arc::new(Mutex::new(Vec::new()));
+            let start_seen = CancellationToken::new();
+            let ready_seen = CancellationToken::new();
             let sentinel_seen = CancellationToken::new();
-            let (recorded, sentinel) = (locks_seen.clone(), sentinel_seen.clone());
+            let recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (recorded, start_token, ready_token, sentinel, recording_flag) = (
+                locks_seen.clone(),
+                start_seen.clone(),
+                ready_seen.clone(),
+                sentinel_seen.clone(),
+                recording.clone(),
+            );
             let mut watcher =
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                     if let Ok(event) = event {
                         for path in event.paths {
                             match path.file_name().and_then(|name| name.to_str()) {
                                 Some("index.lock") => {
-                                    recorded.lock().expect("lock events").push(event.kind);
+                                    if recording_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                        recorded.lock().expect("lock events").push(event.kind);
+                                    }
+                                }
+                                Some("reads-start") => start_token.cancel(),
+                                Some("reads-ready") => {
+                                    recording_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    ready_token.cancel();
                                 }
                                 Some("reads-done") => sentinel.cancel(),
                                 _ => {}
@@ -14545,6 +14561,21 @@ mod index_lock_free_status_tests {
             watcher
                 .watch(&fixture.git_dir, notify::RecursiveMode::NonRecursive)
                 .expect("watch the Git directory");
+            // Flush any queued setup events (such as macOS FSEvents coalescing `git add`'s
+            // `index.lock` from just before `watch()` started) with a two-step barrier so
+            // recording begins only after a fresh post-setup batch arrives.
+            let start_path = fixture.git_dir.join("reads-start");
+            fs::write(&start_path, "").expect("start sentinel file");
+            tokio::time::timeout(Duration::from_secs(10), start_seen.cancelled())
+                .await
+                .expect("the watcher reports the start sentinel file");
+            fs::remove_file(&start_path).expect("remove start sentinel file");
+            let ready_path = fixture.git_dir.join("reads-ready");
+            fs::write(&ready_path, "").expect("ready sentinel file");
+            tokio::time::timeout(Duration::from_secs(10), ready_seen.cancelled())
+                .await
+                .expect("the watcher reports the ready sentinel file");
+            fs::remove_file(&ready_path).expect("remove ready sentinel file");
             Self {
                 index: fixture.index(),
                 git_dir: fixture.git_dir.clone(),
@@ -14592,7 +14623,7 @@ mod index_lock_free_status_tests {
     async fn polling_alone_leaves_the_index_untouched(linked: bool) {
         let fixture = stat_dirty_worktree(linked);
         let repository = fixture.repository();
-        let watch = IndexWatch::start(&fixture);
+        let watch = IndexWatch::start(&fixture).await;
 
         for round in 0..50 {
             if round > 0 {
@@ -14824,7 +14855,7 @@ mod index_lock_free_status_tests {
         fixture.make_stable_stat_dirty();
         let repository = fixture.repository();
         let cancellation = CancellationToken::new();
-        let watch = IndexWatch::start(&fixture);
+        let watch = IndexWatch::start(&fixture).await;
 
         let states = repository
             .git_manager_conflict_states(&fixture.worktree, &cancellation)
@@ -14878,7 +14909,7 @@ mod index_lock_free_status_tests {
             .find(|record| fs::canonicalize(&record.path).ok().as_ref() == Some(&linked))
             .cloned()
             .expect("linked worktree record");
-        let watch = IndexWatch::start(&fixture);
+        let watch = IndexWatch::start(&fixture).await;
 
         let inspection = repository
             .inspect_worktree_removal(&anchor, &record, &cancellation)
@@ -14899,7 +14930,7 @@ mod index_lock_free_status_tests {
         let fixture = stat_dirty_worktree(false);
         fixture.checked_git(&["add", "edited.txt"]);
         fixture.make_stable_stat_dirty();
-        let watch = IndexWatch::start(&fixture);
+        let watch = IndexWatch::start(&fixture).await;
 
         let context = fixture
             .repository()
@@ -14924,7 +14955,7 @@ mod index_lock_free_status_tests {
     #[tokio::test]
     async fn background_status_commit_context_leaves_the_index_untouched() {
         let fixture = stat_dirty_worktree(false);
-        let watch = IndexWatch::start(&fixture);
+        let watch = IndexWatch::start(&fixture).await;
 
         let context = fixture
             .repository()
