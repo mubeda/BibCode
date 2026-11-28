@@ -39481,17 +39481,33 @@ done
             .expect("Claude interaction mode should update");
         assert!(claude.set_model("other".to_owned()).await.is_err());
         assert!(claude.rollback(1, "rewind-key".to_owned()).await.is_err());
-        assert_eq!(
-            match deadline.observe(claude.next_event()).await {
-                Ok(event) => event.expect("Claude stderr event"),
+        let mut saw_user_input_resolved = false;
+        let mut saw_stderr = false;
+        while !(saw_user_input_resolved && saw_stderr) {
+            let event = match deadline.observe(claude.next_event()).await {
+                Ok(event) => event.expect("Claude driver event"),
                 Err(error) => {
-                    provider_fixture_deadline_failure(&claude, "native Claude stderr event", error)
-                        .await
+                    provider_fixture_deadline_failure(
+                        &claude,
+                        "native Claude user-input.resolved and session.stderr events",
+                        error,
+                    )
+                    .await
+                }
+            };
+            match event.event_type.as_str() {
+                "user-input.resolved" => {
+                    assert_eq!(event.request_id.as_deref(), Some("question-1"));
+                    saw_user_input_resolved = true;
+                }
+                "session.stderr" => {
+                    saw_stderr = true;
+                }
+                other => {
+                    panic!("unexpected Claude event while awaiting resolved/stderr: {other}")
                 }
             }
-            .event_type,
-            "session.stderr",
-        );
+        }
         claude.shutdown().await.expect("Claude should shut down");
 
         let mut fresh_claude_request = native_launch(&temp, "claudeAgent");
