@@ -1,6 +1,6 @@
 [package]
 name = "bibcode-desktop"
-version = "0.18.1"
+version = "0.19.0"
 description = "BiBCode Tauri desktop shell"
 authors = ["BiBCode"]
 edition.workspace = true

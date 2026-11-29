@@ -1,6 +1,6 @@
 {
   "name": "bibcode",
-  "version": "0.18.1",
+  "version": "0.19.0",
   "private": true,
   "scripts": {
     "build": "node ../../scripts/run-msvc.mjs cargo build -p bibcode-server",

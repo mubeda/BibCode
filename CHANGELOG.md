@@ -1,5 +1,37 @@
 # Changelog
 
+## [v0.19.0] - 2026-11-28
+
+BiBCode v0.19.0 adds interactive clarifying-questions cards across Claude, Codex, Cursor, and Antigravity chats, a fixed right-panel icon bar with lazy singletons and embedded project views, inline slash-skill chips and a workspace context strip in the composer, non-cancelling Antigravity turn steering and in-chat quota notices, atomic bracketed terminal pastes, pinned Settings navigation, and cleaner PR lookup and deleted-thread recovery. This release includes PR #436 since v0.18.1.
+
+### Chat, clarifying questions, and composer
+
+- Added an interactive clarifying-questions card and disposition protocol across Claude, Codex, Cursor, and Antigravity chats, supporting multi-question navigation, option selection or custom answers, skip/submit/dismiss dispositions, and safe turn-admission guards for asynchronous answers. (#430, #442)
+- Slash-invoked composer skills render as darkened inline chips in both the composer and sent message bubbles across providers, including Antigravity `/` slash skills. (#427)
+- Added a muted context strip beneath the composer showing the active host, folder, checkout kind, and branch, inset cleanly to the bottom-left curve of the composer card. (#428)
+
+### Workspace and navigation
+
+- Replaced the right panel's mixed header with a fixed top icon bar (`Files`, `Source Control`, `Diff`, `Pull Request`, `Git Manager`, `Pipelines`, `Device`, `Browser`, `Terminal`), lazy-mounted panel singletons, embedded project views, and a separate dynamic tab strip for open files. (#426)
+- Pinned the **Back** button at the top of the Settings sidebar with a clear divider so it stays reachable while scrolling. (#425)
+
+### Providers and Antigravity
+
+- Gated Antigravity concurrent turn steering on `agy >= 1.5.0`, implemented non-cancelling concurrent `session/prompt` steering (including early steer while a turn is starting), and fenced approval steer acceptance against the previous prompt. (#434)
+- Removed Antigravity usage-meter polling and surfaced quota updates as in-chat ACP quota notices. (#429)
+- Logged sanitized Antigravity ACP transport error reasons and automatically recycled broken ACP sessions on retry. (#433)
+- Claude AI Terminals keep status hooks on Claude Code up to 2.1.332 (verified with the live `PreToolUse` guard proof on build 2.1.332).
+
+### Terminals, Source Control, and reliability
+
+- Terminal bracketed pastes are assembled atomically, `\x1b[?2004h` bracketed-paste mode is preserved across replay and `terminal.clear`, long unfinished control sequences survive replay intact, and Antigravity terminal pastes are guarded. (#431)
+- Classified open-PR/MR lookup errors, fixed `glab mr list` flags, preserved `prLookupError` across same-branch local status updates, and deduplicated persistent warning log spam. (#432)
+- Projected `thread.deleted` in the messages projector and skipped and cleared leftover streaming assistant messages for deleted threads on startup. (#435)
+
+### CI and tests
+
+- Stabilized native process adapter test event ordering when `user-input.resolved` and `session.stderr` arrive concurrently, and flushed macOS FSEvents setup events in `IndexWatch::start` before recording `index.lock` observations.
+
 ## [v0.18.1] - 2026-11-26
 
 BiBCode v0.18.1 promotes Antigravity to general availability with native `/` slash skills, runs code reviews autonomously across all active providers without blocking on interactive prompts, simplifies provider authentication display in Settings, and streamlines GitHub Releases to desktop assets only. This release includes PR #424 since v0.18.0.
