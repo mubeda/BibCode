@@ -13,10 +13,12 @@ use crate::provider::RequestScope;
 
 use super::acp::{
     AcpJsonRpcConnection, AcpProtocolError, IncomingEvent, JsonRpcErrorShape, acp_error_class,
-    acp_turn_state,
+    acp_error_reason, acp_turn_state,
 };
 
 const PROVIDER: &str = "grok";
+const OVERSIZED_UPDATE_SKIPPED_WARNING: &str = "Skipped an oversized update; the turn continued.";
+const LINE_TOO_LONG_FAILURE_MESSAGE: &str = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
 const FIXED_EVENT_TIME: &str = "2026-07-10T00:00:00.000Z";
 
 #[derive(Clone, Debug)]
@@ -275,6 +277,12 @@ impl GrokSessionRuntime {
                 }
                 Err(error) => {
                     let class = acp_error_class(&error);
+                    let error_reason = acp_error_reason(&error);
+                    let error_message = if error.is_line_too_long() {
+                        LINE_TOO_LONG_FAILURE_MESSAGE.to_owned()
+                    } else {
+                        error.to_string()
+                    };
                     runtime
                         .emit(
                             "turn.completed",
@@ -283,8 +291,9 @@ impl GrokSessionRuntime {
                             json!({
                                 "state": "failed",
                                 "stopReason": "error",
-                                "errorMessage": error.to_string(),
+                                "errorMessage": error_message,
                                 "errorClass": class,
+                                "errorReason": error_reason,
                             }),
                         )
                         .await;
@@ -599,10 +608,57 @@ impl GrokSessionRuntime {
                 self.emit("runtime.warning", None, None, json!({ "message": message }))
                     .await;
             }
-            IncomingEvent::SkippedOversizedNotification { .. } => {}
-            IncomingEvent::Closed { reason, .. } => {
-                self.emit("session.exited", None, None, json!({ "reason": reason }))
+            IncomingEvent::SkippedOversizedNotification {
+                session_id,
+                session_update: _,
+                tool_call_id,
+                bytes_seen: _,
+            } => {
+                let Some(current_session_id) = self.inner.provider_session_id.lock().await.clone()
+                else {
+                    return;
+                };
+                if let Some(ref event_session_id) = session_id
+                    && event_session_id != &current_session_id
+                {
+                    return;
+                }
+                let Some(active_turn_id) = self.inner.active_turn_id.lock().await.clone() else {
+                    return;
+                };
+                if self.inner.ignore_turn_output.lock().await.as_deref()
+                    == Some(active_turn_id.as_str())
+                {
+                    return;
+                }
+                let mut payload = json!({ "message": OVERSIZED_UPDATE_SKIPPED_WARNING });
+                if let Some(tc_id) = tool_call_id {
+                    payload["toolCallId"] = json!(tc_id);
+                }
+                self.emit("runtime.warning", Some(active_turn_id), None, payload)
                     .await;
+            }
+            IncomingEvent::Closed { reason, cause } => {
+                let error = AcpProtocolError::Closed {
+                    reason: reason.clone(),
+                    cause,
+                };
+                let error_reason = acp_error_reason(&error);
+                let exit_reason = if error.is_line_too_long() {
+                    LINE_TOO_LONG_FAILURE_MESSAGE.to_owned()
+                } else {
+                    reason
+                };
+                self.emit(
+                    "session.exited",
+                    None,
+                    None,
+                    json!({
+                        "reason": exit_reason,
+                        "errorReason": error_reason,
+                    }),
+                )
+                .await;
             }
             IncomingEvent::Barrier(reached) => {
                 let _ = reached.send(());
@@ -947,5 +1003,269 @@ mod tests {
             Some("mode-option")
         );
         assert_eq!(find_option_id(options, "missing"), None);
+    }
+
+    #[tokio::test]
+    async fn grok_large_update_under_8mib_and_oversized_skip_continue_cleanly() {
+        // 1. >2 MiB tool_call_update completes normally on default 8 MiB ceiling.
+        {
+            let (stdout, mut responses) = duplex(1 << 16);
+            let (stdin_peer, stdin) = duplex(1 << 16);
+            let (stderr, _stderr_peer) = duplex(4096);
+            let (connection, incoming) =
+                AcpJsonRpcConnection::spawn(stdout, stdin, stderr, AcpConnectionConfig::default());
+            let runtime = GrokSessionRuntime::new(
+                GrokSessionOptions {
+                    thread_id: "grok-big".to_owned(),
+                    cwd: "/workspace".to_owned(),
+                    mcp_servers: Vec::new(),
+                    runtime_mode: "full-access".to_owned(),
+                    interaction_mode: "default".to_owned(),
+                },
+                connection,
+                incoming,
+            );
+            runtime
+                .inner
+                .provider_session_id
+                .try_lock()
+                .expect("session lock")
+                .replace("grok-big-sess".to_owned());
+            let mut requests = BufReader::new(stdin_peer).lines();
+            let _turn_id = runtime
+                .send_turn(Some("big update"), Vec::new())
+                .await
+                .expect("turn");
+            let req: Value =
+                serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            let big_args = "G".repeat(2 * 1024 * 1024 + 64 * 1024);
+            let payload = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"grok-big-sess\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g-1\",\"args\":{{\"content\":\"{big_args}\"}}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"grok-big-sess\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Grok ok\"}}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+                req["id"]
+            );
+            let writer = tokio::spawn(async move {
+                responses.write_all(payload.as_bytes()).await.unwrap();
+                responses
+            });
+            let events = timeout(Duration::from_secs(5), runtime.collect_events(3))
+                .await
+                .expect("3 events");
+            let _responses = writer.await.unwrap();
+            assert_eq!(events[1].event_type, "content.delta");
+            assert_eq!(events[1].payload["delta"], "Grok ok");
+            assert_eq!(events[2].event_type, "turn.completed");
+            assert_eq!(events[2].payload["state"], "completed");
+        }
+
+        // 2. Oversized session/update emits runtime.warning (with optional toolCallId) and ignores foreign sessions.
+        {
+            let (stdout, mut responses) = duplex(1 << 16);
+            let (stdin_peer, stdin) = duplex(1 << 16);
+            let (stderr, _stderr_peer) = duplex(4096);
+            let (connection, incoming) = AcpJsonRpcConnection::spawn(
+                stdout,
+                stdin,
+                stderr,
+                AcpConnectionConfig {
+                    max_stdout_line_bytes: 2048,
+                    max_stderr_line_bytes: 4096,
+                    ..AcpConnectionConfig::default()
+                },
+            );
+            let runtime = GrokSessionRuntime::new(
+                GrokSessionOptions {
+                    thread_id: "grok-skip".to_owned(),
+                    cwd: "/workspace".to_owned(),
+                    mcp_servers: Vec::new(),
+                    runtime_mode: "full-access".to_owned(),
+                    interaction_mode: "default".to_owned(),
+                },
+                connection,
+                incoming,
+            );
+            runtime
+                .inner
+                .provider_session_id
+                .try_lock()
+                .expect("session lock")
+                .replace("grok-skip-sess".to_owned());
+            let mut requests = BufReader::new(stdin_peer).lines();
+            let _turn_id = runtime
+                .send_turn(Some("skip"), Vec::new())
+                .await
+                .expect("turn");
+            let req: Value =
+                serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+            let foreign = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"foreign-grok\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g-foreign\",\"args\":\"{}\"}}}}}}\n",
+                "x".repeat(3000)
+            );
+            let matching = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"grok-skip-sess\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"g-tool-1\",\"args\":\"{}\"}}}}}}\n",
+                "y".repeat(3000)
+            );
+            let reply = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+                req["id"]
+            );
+            responses
+                .write_all(format!("{foreign}{matching}{reply}").as_bytes())
+                .await
+                .unwrap();
+            let events = timeout(Duration::from_secs(2), runtime.collect_events(3))
+                .await
+                .expect("turn.started + runtime.warning + turn.completed");
+            assert_eq!(events[1].event_type, "runtime.warning");
+            assert_eq!(
+                events[1].payload["message"],
+                "Skipped an oversized update; the turn continued."
+            );
+            assert_eq!(events[1].payload["toolCallId"], "g-tool-1");
+            assert_eq!(events[2].event_type, "turn.completed");
+            assert_eq!(events[2].payload["state"], "completed");
+        }
+    }
+
+    #[tokio::test]
+    async fn grok_fatal_line_too_long_emits_typed_reason_and_retains_session_load() {
+        let (stdout, mut responses) = duplex(1 << 16);
+        let (stdin_peer, stdin) = duplex(1 << 16);
+        let (stderr, _stderr_peer) = duplex(4096);
+        let (connection, incoming) = AcpJsonRpcConnection::spawn(
+            stdout,
+            stdin,
+            stderr,
+            AcpConnectionConfig {
+                max_stdout_line_bytes: 2048,
+                max_stderr_line_bytes: 4096,
+                ..AcpConnectionConfig::default()
+            },
+        );
+        let runtime = GrokSessionRuntime::new(
+            GrokSessionOptions {
+                thread_id: "grok-fatal".to_owned(),
+                cwd: "/workspace".to_owned(),
+                mcp_servers: Vec::new(),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+            },
+            connection,
+            incoming,
+        );
+        runtime
+            .inner
+            .provider_session_id
+            .try_lock()
+            .expect("session lock")
+            .replace("grok-fatal-sess".to_owned());
+        let mut requests = BufReader::new(stdin_peer).lines();
+        let _turn = runtime.send_turn(Some("fatal"), Vec::new()).await.unwrap();
+        let req: Value =
+            serde_json::from_str(&requests.next_line().await.unwrap().unwrap()).unwrap();
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"blob\":\"{}\"}}}}\n",
+            req["id"],
+            "z".repeat(4096)
+        );
+        responses.write_all(oversized.as_bytes()).await.unwrap();
+
+        let mut completed = None;
+        let mut exited = None;
+        while completed.is_none() || exited.is_none() {
+            let ev = timeout(Duration::from_secs(2), runtime.next_event())
+                .await
+                .expect("ev")
+                .expect("some");
+            match ev.event_type.as_str() {
+                "turn.completed" => completed = Some(ev.payload),
+                "session.exited" => exited = Some(ev.payload),
+                _ => {}
+            }
+        }
+        let expected_body = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+        let completed = completed.unwrap();
+        let exited = exited.unwrap();
+        assert_eq!(completed["errorReason"], "line_too_long");
+        assert_eq!(completed["errorClass"], "transport_error");
+        assert_eq!(completed["errorMessage"], expected_body);
+        assert!(
+            !completed["errorMessage"]
+                .as_str()
+                .unwrap()
+                .contains("lost its connection")
+        );
+        assert_eq!(exited["errorReason"], "line_too_long");
+        assert_eq!(exited["reason"], expected_body);
+        assert!(
+            !exited["reason"]
+                .as_str()
+                .unwrap()
+                .contains("lost its connection")
+        );
+
+        // Characterization: Grok retains `session/load` on resume.
+        let (stdout2, mut responses2) = duplex(1 << 16);
+        let (stdin_peer2, stdin2) = duplex(1 << 16);
+        let (stderr2, _stderr_peer2) = duplex(4096);
+        let (conn2, inc2) =
+            AcpJsonRpcConnection::spawn(stdout2, stdin2, stderr2, AcpConnectionConfig::default());
+        let resumed = GrokSessionRuntime::new_with_auth_and_resume(
+            GrokSessionOptions {
+                thread_id: "grok-fatal".to_owned(),
+                cwd: "/workspace".to_owned(),
+                mcp_servers: Vec::new(),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+            },
+            conn2,
+            inc2,
+            "cached_token".to_owned(),
+            Some("grok-fatal-sess".to_owned()),
+        );
+        let mut reqs2 = BufReader::new(stdin_peer2).lines();
+        let start = tokio::spawn(async move { resumed.start().await });
+        let init: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["method"], "initialize");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true}}}}}}\n",
+                    init["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let auth: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(auth["method"], "authenticate");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                    auth["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let load: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(load["params"]["sessionId"], "grok-fatal-sess");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"sessionId\":\"grok-fatal-sess\"}}}}\n",
+                    load["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resumed_id = timeout(Duration::from_secs(2), start)
+            .await
+            .expect("start completes")
+            .unwrap()
+            .expect("grok session/load start");
+        assert_eq!(resumed_id, "grok-fatal-sess");
     }
 }
