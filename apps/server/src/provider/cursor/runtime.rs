@@ -25,8 +25,8 @@ use crate::provider::{
 
 use super::{
     acp::{
-        AcpJsonRpcConnection, AcpProtocolError, AcpRequestWriteFailure, IncomingEvent,
-        JsonRpcErrorShape, acp_error_class, acp_turn_state,
+        AcpCloseCause, AcpJsonRpcConnection, AcpProtocolError, AcpRequestWriteFailure,
+        IncomingEvent, JsonRpcErrorShape, acp_error_class, acp_turn_state,
     },
     model::{
         CLEARED_OPTIONS_KEPT_NOTE, acp_config_option_current_value, acp_model_descriptor,
@@ -141,6 +141,7 @@ impl CursorPromptReceipt {
         self.completion.await.unwrap_or_else(|_| {
             Err(CursorRuntimeError::Protocol(AcpProtocolError::Closed {
                 reason: "Cursor prompt receipt task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }))
         })
     }
@@ -297,7 +298,7 @@ impl CursorSessionRuntime {
     pub fn new(
         options: CursorSessionOptions,
         connection: AcpJsonRpcConnection,
-        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        incoming: mpsc::Receiver<IncomingEvent>,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let runtime_mode = options.runtime_mode.clone();
@@ -891,6 +892,7 @@ impl CursorSessionRuntime {
                         turn_id,
                         Err(AcpProtocolError::Closed {
                             reason: NOT_TAKEN.to_owned(),
+                            cause: AcpCloseCause::ConnectionClosed,
                         }
                         .into()),
                         false,
@@ -1030,6 +1032,7 @@ impl CursorSessionRuntime {
         if self.inner.abandoned.load(Ordering::SeqCst) {
             return Err(AcpProtocolError::Closed {
                 reason: "Cursor stopped responding and its process was stopped".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into());
         }
@@ -1126,6 +1129,7 @@ impl CursorSessionRuntime {
         self.inner.abandoned.store(true, Ordering::SeqCst);
         let unanswered = AcpProtocolError::Closed {
             reason: "Cursor did not answer the stop".to_owned(),
+            cause: AcpCloseCause::ConnectionClosed,
         };
         self.emit_turn_end(turn_id, stopped, &unanswered).await;
         self.inner.abandon.notify_one();
@@ -1451,7 +1455,7 @@ impl CursorSessionRuntime {
     fn attach_incoming(
         &self,
         connection: AcpJsonRpcConnection,
-        mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        mut incoming: mpsc::Receiver<IncomingEvent>,
     ) {
         let runtime = self.clone();
         let request_scope = RequestScope::new();
@@ -1540,7 +1544,8 @@ impl CursorSessionRuntime {
                 self.emit("runtime.warning", None, None, json!({ "message": message }))
                     .await;
             }
-            IncomingEvent::Closed { reason } => {
+            IncomingEvent::SkippedOversizedNotification { .. } => {}
+            IncomingEvent::Closed { reason, .. } => {
                 self.emit("session.exited", None, None, json!({ "reason": reason }))
                     .await;
             }

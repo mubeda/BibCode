@@ -2482,6 +2482,7 @@ mod delivery_failure_tests {
             } else {
                 AcpProtocolError::Closed {
                     reason: detail.clone(),
+                    cause: crate::provider::cursor::acp::AcpCloseCause::LineTooLong,
                 }
                 .to_string()
             };
@@ -43185,6 +43186,7 @@ done
             (
                 AcpProtocolError::Closed {
                     reason: format!("stdout ended {MARKER}"),
+                    cause: crate::provider::cursor::acp::AcpCloseCause::ConnectionClosed,
                 },
                 "connection_closed",
                 false,
@@ -43232,6 +43234,7 @@ done
         for (protocol_error, expected_reason, is_line_too_long) in variants {
             let wrapped = AcpProtocolError::Closed {
                 reason: protocol_error.to_string(),
+                cause: crate::provider::cursor::acp::AcpCloseCause::from_error(&protocol_error),
             };
             for candidate in [protocol_error, wrapped] {
                 let mapped = super::antigravity_error(Error::Protocol(candidate));

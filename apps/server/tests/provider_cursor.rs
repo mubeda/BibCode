@@ -2375,7 +2375,7 @@ fn fixture_directory() -> PathBuf {
 
 fn scripted_peer() -> (
     AcpJsonRpcConnection,
-    mpsc::UnboundedReceiver<cursor::IncomingEvent>,
+    mpsc::Receiver<cursor::IncomingEvent>,
     ScriptedPeer,
 ) {
     let (runtime_stdout, peer_stdout) = duplex(16 * 1024);

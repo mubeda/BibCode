@@ -2306,6 +2306,7 @@ async fn transport_errors_log_sanitized_reason_variants_and_retire_runtime() {
             AcpConnectionConfig {
                 max_stdout_line_bytes: 2048,
                 max_stderr_line_bytes: 4096,
+                ..AcpConnectionConfig::default()
             },
         );
         let runtime = AntigravitySessionRuntime::new(options("full-access"), connection, incoming);

@@ -720,7 +720,7 @@ fn fixture_directory() -> PathBuf {
 
 fn scripted_peer() -> (
     AcpJsonRpcConnection,
-    mpsc::UnboundedReceiver<grok::IncomingEvent>,
+    mpsc::Receiver<grok::IncomingEvent>,
     ScriptedPeer,
 ) {
     let (runtime_stdout, peer_stdout) = duplex(16 * 1024);

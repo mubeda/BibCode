@@ -25,8 +25,8 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use uuid::Uuid;
 
 use super::acp::{
-    AcpJsonRpcConnection, AcpProtocolError, IncomingEvent, JsonRpcErrorShape, acp_error_class,
-    acp_error_reason, acp_turn_state,
+    AcpCloseCause, AcpJsonRpcConnection, AcpProtocolError, IncomingEvent, JsonRpcErrorShape,
+    acp_error_class, acp_error_reason, acp_turn_state,
 };
 use crate::provider::{
     ANTIGRAVITY_MIN_STEER_VERSION, OptionRefusal, RefusedOption, model_unavailable_refusal,
@@ -254,6 +254,7 @@ impl AntigravityPromptReceipt {
         self.accepted.await.unwrap_or_else(|_| {
             Err(AcpProtocolError::Closed {
                 reason: "Antigravity prompt acceptance task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into())
         })
@@ -264,6 +265,7 @@ impl AntigravityPromptReceipt {
         self.completion.await.unwrap_or_else(|_| {
             Err(AcpProtocolError::Closed {
                 reason: "Antigravity prompt receipt task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into())
         })
@@ -536,7 +538,7 @@ impl AntigravitySessionRuntime {
     pub fn new(
         options: AntigravitySessionOptions,
         connection: AcpJsonRpcConnection,
-        mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        mut incoming: mpsc::Receiver<IncomingEvent>,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let gate = Gate {
@@ -1066,6 +1068,7 @@ impl AntigravitySessionRuntime {
             return Err(AntigravityRuntimeError::Protocol(
                 AcpProtocolError::Closed {
                     reason: "Antigravity session retired".to_owned(),
+                    cause: AcpCloseCause::ConnectionClosed,
                 },
             ));
         }
@@ -1856,6 +1859,7 @@ impl AntigravitySessionRuntime {
                 gate.resolve_pending_accept(Err(AntigravityRuntimeError::Protocol(
                     AcpProtocolError::Closed {
                         reason: "Antigravity did not end the cancelled turn".to_owned(),
+                        cause: AcpCloseCause::ConnectionClosed,
                     },
                 )));
                 runtime
@@ -2072,8 +2076,9 @@ impl AntigravitySessionRuntime {
                     "dropped a provider stderr line"
                 );
             }
-            IncomingEvent::Closed { reason } => {
-                let error_reason = acp_error_reason(&AcpProtocolError::Closed { reason });
+            IncomingEvent::SkippedOversizedNotification { .. } => {}
+            IncomingEvent::Closed { reason, cause } => {
+                let error_reason = acp_error_reason(&AcpProtocolError::Closed { reason, cause });
                 self.emit(
                     "session.exited",
                     None,

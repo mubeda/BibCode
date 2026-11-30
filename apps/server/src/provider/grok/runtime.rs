@@ -122,7 +122,7 @@ impl GrokSessionRuntime {
     pub fn new(
         options: GrokSessionOptions,
         connection: AcpJsonRpcConnection,
-        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        incoming: mpsc::Receiver<IncomingEvent>,
     ) -> Self {
         Self::new_with_auth_method(options, connection, incoming, "cached_token".to_owned())
     }
@@ -130,7 +130,7 @@ impl GrokSessionRuntime {
     pub fn new_with_auth_method(
         options: GrokSessionOptions,
         connection: AcpJsonRpcConnection,
-        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        incoming: mpsc::Receiver<IncomingEvent>,
         auth_method_id: String,
     ) -> Self {
         Self::new_with_auth_and_resume(options, connection, incoming, auth_method_id, None)
@@ -139,7 +139,7 @@ impl GrokSessionRuntime {
     pub fn new_with_auth_and_resume(
         options: GrokSessionOptions,
         connection: AcpJsonRpcConnection,
-        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        incoming: mpsc::Receiver<IncomingEvent>,
         auth_method_id: String,
         resume_session_id: Option<String>,
     ) -> Self {
@@ -538,7 +538,7 @@ impl GrokSessionRuntime {
     fn attach_incoming(
         &self,
         connection: AcpJsonRpcConnection,
-        mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        mut incoming: mpsc::Receiver<IncomingEvent>,
     ) {
         let runtime = self.clone();
         let request_scope = RequestScope::new();
@@ -599,7 +599,8 @@ impl GrokSessionRuntime {
                 self.emit("runtime.warning", None, None, json!({ "message": message }))
                     .await;
             }
-            IncomingEvent::Closed { reason } => {
+            IncomingEvent::SkippedOversizedNotification { .. } => {}
+            IncomingEvent::Closed { reason, .. } => {
                 self.emit("session.exited", None, None, json!({ "reason": reason }))
                     .await;
             }
