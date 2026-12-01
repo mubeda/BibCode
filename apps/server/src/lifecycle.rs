@@ -83,7 +83,7 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
         "conversationOnlyRewind": true,
         "threadDeleteOnlyIfUnused": true,
         "sessionRenewal": true,
-        "usageAccess": false,
+        "usageAccess": true,
     });
     serde_json::json!({
         "environmentId": config.environment_id,
@@ -1459,7 +1459,7 @@ mod tests {
         // `agentSessions.listForThread` and `agentSessions.openInPanel` (#141).
         assert_eq!(descriptor["capabilities"]["cliSessionHistory"], true);
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
-        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], true);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({
@@ -1666,7 +1666,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
-        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], true);
         let token = client
             .post(format!("http://{}/oauth/token", production.local_addr()))
             .form(&[

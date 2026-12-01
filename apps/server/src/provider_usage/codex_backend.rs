@@ -218,9 +218,32 @@ pub(super) async fn consume_codex_rate_limit_reset_credit(
     timeout: Duration,
     request_id: &str,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_auth_reader(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        production_auth_reader(),
+    )
+    .await
+}
+
+pub(super) async fn consume_codex_rate_limit_reset_credit_with_auth_reader(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    auth_reader: AuthReader,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
     match tokio::time::timeout(
         timeout,
-        consume_codex_rate_limit_reset_credit_operation(codex_home, endpoints, timeout, request_id),
+        consume_codex_rate_limit_reset_credit_operation(
+            codex_home,
+            endpoints,
+            timeout,
+            request_id,
+            auth_reader,
+        ),
     )
     .await
     {
@@ -236,10 +259,13 @@ async fn consume_codex_rate_limit_reset_credit_operation(
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     request_id: &str,
+    auth_reader: AuthReader,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
-    let auth = read_auth(codex_home).await.ok_or_else(|| {
-        ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
-    })?;
+    let auth = read_auth_with_reader(codex_home, auth_reader)
+        .await
+        .ok_or_else(|| {
+            ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
+        })?;
     let client = Client::builder()
         .timeout(timeout)
         .build()
@@ -405,6 +431,7 @@ fn fallback(kind: CodexBackendFallbackKind, message: &'static str) -> CodexBacke
     CodexBackendFetch::Fallback(CodexBackendFallback::new(kind, message))
 }
 
+#[cfg(test)]
 async fn read_auth(codex_home: &Path) -> Option<CodexBackendAuth> {
     read_auth_with_reader(codex_home, production_auth_reader()).await
 }
@@ -1421,5 +1448,68 @@ mod tests {
             .expect_err("stalled credential reset");
         assert_eq!(error.message, "Codex reset request timed out.");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_consent_gate_prevents_reading_codex_auth_json_when_ask_or_deny() {
+        let temporary = tempfile::tempdir().expect("temporary Codex home");
+        std::fs::write(
+            temporary.path().join("auth.json"),
+            br#"{"tokens":{"access_token":"secret-token"}}"#,
+        )
+        .expect("write auth.json");
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_reader: AuthReader = Arc::new({
+            let auth_calls = auth_calls.clone();
+            move |_| {
+                auth_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(br#"{"tokens":{"access_token":"secret-token"}}"#.to_vec()) })
+            }
+        });
+        let endpoints = CodexBackendEndpoints::for_base("http://127.0.0.1:9");
+
+        for consent in [
+            crate::server_settings::ProviderUsageAccess::Ask,
+            crate::server_settings::ProviderUsageAccess::Deny,
+        ] {
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                Vec::new(),
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Ask,
+                    codex: consent,
+                },
+            )
+            .with_codex_rate_limit_reset_consumer({
+                let codex_home = temporary.path().to_path_buf();
+                let endpoints = endpoints.clone();
+                let auth_reader = auth_reader.clone();
+                move |request_id| {
+                    let codex_home = codex_home.clone();
+                    let endpoints = endpoints.clone();
+                    let auth_reader = auth_reader.clone();
+                    async move {
+                        consume_codex_rate_limit_reset_credit_with_auth_reader(
+                            &codex_home,
+                            &endpoints,
+                            Duration::from_millis(50),
+                            &request_id,
+                            auth_reader,
+                        )
+                        .await
+                    }
+                }
+            });
+
+            let err = service
+                .consume_codex_rate_limit_reset("req-unconsented")
+                .await
+                .expect_err("unconsented reset must be rejected");
+            assert_eq!(
+                err.code,
+                Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+            );
+            assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+        }
     }
 }

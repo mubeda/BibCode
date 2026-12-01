@@ -777,7 +777,7 @@ impl Default for EnvironmentCapabilities {
             preview_tunnels: true,
             conversation_only_rewind: true,
             session_renewal: true,
-            usage_access: false,
+            usage_access: true,
         }
     }
 }
@@ -1799,7 +1799,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_descriptor_advertises_session_renewal_and_keeps_usage_access_off() {
+    fn environment_descriptor_advertises_session_renewal_and_usage_access() {
         let mut config = ServerConfig::new("unused-descriptor-root");
         config.storage_instance_id = Some(crate::persistence::StorageInstanceId::from_uuid(
             uuid::Uuid::nil(),
@@ -1821,6 +1821,6 @@ mod tests {
         })
         .expect("serialize descriptor");
         assert_eq!(json["capabilities"]["sessionRenewal"], true);
-        assert_eq!(json["capabilities"]["usageAccess"], false);
+        assert_eq!(json["capabilities"]["usageAccess"], true);
     }
 }

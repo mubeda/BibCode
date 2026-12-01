@@ -3507,56 +3507,13 @@ async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profi
 #[tokio::test]
 async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
     let now = time::OffsetDateTime::UNIX_EPOCH;
-    let usage = provider_usage::ProviderUsageService::new(
-        vec![
-            provider_usage::ProviderUsageFetcher {
-                provider: provider_usage::ProviderUsageProvider::Claude,
-                fetch: Arc::new(move || {
-                    Box::pin(async move {
-                        Ok(provider_usage::ProviderUsageSnapshot {
-                            provider: provider_usage::ProviderUsageProvider::Claude,
-                            status: provider_usage::ProviderUsageStatus::Unavailable,
-                            session: None,
-                            weekly: None,
-                            fable_weekly: None,
-                            window_groups: Vec::new(),
-                            plan_type: None,
-                            rate_limit_reset_credits: None,
-                            updated_at: now,
-                            error: Some("Usage access has not been allowed.".to_owned()),
-                            metadata: BTreeMap::new(),
-                            usage_access: Some(
-                                bibcode_server::server_settings::ProviderUsageAccess::Ask,
-                            ),
-                        })
-                    })
-                }),
-            },
-            provider_usage::ProviderUsageFetcher {
-                provider: provider_usage::ProviderUsageProvider::Codex,
-                fetch: Arc::new(move || {
-                    Box::pin(async move {
-                        Ok(provider_usage::ProviderUsageSnapshot {
-                            provider: provider_usage::ProviderUsageProvider::Codex,
-                            status: provider_usage::ProviderUsageStatus::Unavailable,
-                            session: None,
-                            weekly: None,
-                            fable_weekly: None,
-                            window_groups: Vec::new(),
-                            plan_type: None,
-                            rate_limit_reset_credits: None,
-                            updated_at: now,
-                            error: Some("Usage access is denied.".to_owned()),
-                            metadata: BTreeMap::new(),
-                            usage_access: Some(
-                                bibcode_server::server_settings::ProviderUsageAccess::Deny,
-                            ),
-                        })
-                    })
-                }),
-            },
-        ],
+    let usage = provider_usage::ProviderUsageService::with_usage_access_consent(
+        Vec::new(),
         Arc::new(move || now),
+        bibcode_server::server_settings::UsageAccessSettings {
+            claude: bibcode_server::server_settings::ProviderUsageAccess::Ask,
+            codex: bibcode_server::server_settings::ProviderUsageAccess::Deny,
+        },
     );
     let temp = TempDir::new().expect("temporary directory");
     let mut registry = RpcRegistry::empty();
@@ -3581,6 +3538,270 @@ async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
     .await;
 
     close_socket(&mut socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn server_update_settings_revokes_in_flight_provider_usage_and_guards_reset_over_rpc() {
+    let temp = TempDir::new().expect("temporary directory");
+    let config = test_config(&temp);
+    hermetic_providers::write_hermetic_settings(
+        &config.state_dir(),
+        json!({
+            "usageAccess": {
+                "claude": "allow",
+                "codex": "allow"
+            }
+        }),
+    );
+    let control = bibcode_server::production::control::NativeServerControl::new(
+        config.clone(),
+        json!({ "policy": "test" }),
+    )
+    .await;
+
+    let now = time::OffsetDateTime::now_utc();
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let (claude_entered_tx, claude_entered_rx) = tokio::sync::oneshot::channel();
+    let (claude_release_tx, claude_release_rx) = tokio::sync::oneshot::channel();
+    let claude_entered_tx = Arc::new(std::sync::Mutex::new(Some(claude_entered_tx)));
+    let claude_release_rx = Arc::new(std::sync::Mutex::new(Some(claude_release_rx)));
+
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let (codex_entered_tx, codex_entered_rx) = tokio::sync::oneshot::channel();
+    let (codex_release_tx, codex_release_rx) = tokio::sync::oneshot::channel();
+    let codex_entered_tx = Arc::new(std::sync::Mutex::new(Some(codex_entered_tx)));
+    let codex_release_rx = Arc::new(std::sync::Mutex::new(Some(codex_release_rx)));
+
+    let usage = provider_usage::ProviderUsageService::with_usage_access_consent(
+        vec![
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Claude,
+                fetch: Arc::new({
+                    let claude_calls = claude_calls.clone();
+                    let claude_entered_tx = claude_entered_tx.clone();
+                    let claude_release_rx = claude_release_rx.clone();
+                    move || {
+                        let call = claude_calls.fetch_add(1, Ordering::SeqCst);
+                        let claude_entered_tx = claude_entered_tx.clone();
+                        let claude_release_rx = claude_release_rx.clone();
+                        Box::pin(async move {
+                            if call > 0 {
+                                let tx = claude_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = claude_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                            Ok(provider_usage::ProviderUsageSnapshot {
+                                provider: provider_usage::ProviderUsageProvider::Claude,
+                                status: provider_usage::ProviderUsageStatus::Ok,
+                                session: Some(provider_usage::ProviderUsageWindow {
+                                    used_percent: if call == 0 { 20 } else { 88 },
+                                    window_minutes: 300,
+                                    resets_at: None,
+                                    reset_description: None,
+                                }),
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: None,
+                            })
+                        })
+                    }
+                }),
+            },
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Codex,
+                fetch: Arc::new({
+                    let codex_calls = codex_calls.clone();
+                    let codex_entered_tx = codex_entered_tx.clone();
+                    let codex_release_rx = codex_release_rx.clone();
+                    move || {
+                        let call = codex_calls.fetch_add(1, Ordering::SeqCst);
+                        let codex_entered_tx = codex_entered_tx.clone();
+                        let codex_release_rx = codex_release_rx.clone();
+                        Box::pin(async move {
+                            if call > 0 {
+                                let tx = codex_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = codex_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                            Ok(provider_usage::ProviderUsageSnapshot {
+                                provider: provider_usage::ProviderUsageProvider::Codex,
+                                status: provider_usage::ProviderUsageStatus::Ok,
+                                session: Some(provider_usage::ProviderUsageWindow {
+                                    used_percent: if call == 0 { 10 } else { 55 },
+                                    window_minutes: 300,
+                                    resets_at: None,
+                                    reset_description: None,
+                                }),
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: None,
+                            })
+                        })
+                    }
+                }),
+            },
+        ],
+        Arc::new(move || now),
+        control.usage_access_settings().await,
+    );
+    control.attach_provider_usage(usage.clone()).await;
+
+    let terminal = terminal::TerminalManager::new(
+        Arc::new(terminal::PortablePtyBackend),
+        terminal::TerminalManagerOptions {
+            subprocess_poll_interval: Duration::from_millis(100),
+            ..terminal::TerminalManagerOptions::default()
+        },
+    );
+    let sampler = Arc::new(diagnostics::NativeProcessSampler::default());
+    let resource_sampler = Arc::new(diagnostics::NativeResourceSampler::new(
+        sampler.clone(),
+        diagnostics::ProcessAttributionRegistry::new(),
+        Arc::new(diagnostics::NotApplicableUiProcessObserver),
+    ));
+    let monitor = Arc::new(diagnostics::DiagnosticsMonitor::new(
+        resource_sampler.clone(),
+        Duration::from_secs(60),
+    ));
+    let relay = cloud::RelayClientService::new(
+        || async {
+            cloud::RelayClientStatus::Missing {
+                version: "1.0.0".into(),
+            }
+        },
+        |_report| async move {
+            Ok(cloud::RelayClientStatus::Missing {
+                version: "1.0.0".into(),
+            })
+        },
+    );
+    let services = ServerTerminalServices::new(
+        terminal,
+        sampler,
+        resource_sampler,
+        monitor,
+        usage.clone(),
+        relay,
+        Arc::new(control),
+    );
+    let mut registry = RpcRegistry::empty();
+    register_server_terminal_rpc(&mut registry, services);
+    let handle = ServerRuntime::start_with_registry(config, registry)
+        .await
+        .expect("Rust server starts");
+    let mut socket = Some(open_socket(handle.local_addr()).await);
+    let mut second_socket = Some(open_socket(handle.local_addr()).await);
+
+    let result = AssertUnwindSafe(async {
+        let socket = socket.as_mut().expect("socket");
+        let second_socket = second_socket.as_mut().expect("second socket");
+
+        let initial =
+            success_value(request(socket, "1", "server.refreshProviderUsage", json!({})).await);
+        assert_eq!(initial["providers"][0]["status"], "ok");
+        assert_eq!(initial["providers"][1]["status"], "ok");
+
+        send_request(
+            socket,
+            "2",
+            "server.refreshProviderUsage",
+            json!({ "providers": ["claude", "codex"], "force": true }),
+        )
+        .await;
+        claude_entered_rx.await.expect("claude entered");
+        codex_entered_rx.await.expect("codex entered");
+
+        let updated = success_value(
+            request(
+                second_socket,
+                "3",
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "claude": "deny" } } }),
+            )
+            .await,
+        );
+        assert_eq!(
+            updated["usageAccess"],
+            json!({ "claude": "deny", "codex": "allow" })
+        );
+
+        let immediate =
+            success_value(request(second_socket, "4", "server.getProviderUsage", json!({})).await);
+        assert_eq!(immediate["providers"][0]["status"], "unavailable");
+        assert_eq!(immediate["providers"][0]["usageAccess"], "deny");
+        assert_eq!(immediate["providers"][0]["session"], Value::Null);
+        assert_eq!(immediate["providers"][1]["usageAccess"], "allow");
+
+        let _ = claude_release_tx.send(());
+        let _ = codex_release_tx.send(());
+        let in_flight_done = success_value(next_message(socket).await);
+        assert_eq!(in_flight_done["providers"][0]["status"], "unavailable");
+        assert_eq!(in_flight_done["providers"][0]["usageAccess"], "deny");
+        assert_eq!(in_flight_done["providers"][1]["status"], "ok");
+        assert_eq!(in_flight_done["providers"][1]["session"]["usedPercent"], 55);
+
+        success_value(
+            request(
+                second_socket,
+                "5",
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "codex": "deny" } } }),
+            )
+            .await,
+        );
+        let reset = request(
+            second_socket,
+            "6",
+            "server.consumeCodexRateLimitReset",
+            json!({ "requestId": "req-1" }),
+        )
+        .await;
+        match reset {
+            ServerMessage::Exit {
+                exit: RpcExit::Failure { cause: ref items },
+                ..
+            } => {
+                let [CauseItem::Fail { error }] = items.as_slice() else {
+                    panic!("expected single failure cause, got {items:?}");
+                };
+                assert_eq!(error["_tag"], "ServerProviderUsageResetError");
+                assert_eq!(error["code"], "usage_access_denied");
+            }
+            other => panic!("expected typed usage_access_denied error, got {other:?}"),
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    close_socket(&mut socket).await;
+    close_socket(&mut second_socket).await;
     handle.shutdown();
     handle.join().await.expect("server joins");
     if let Err(panic) = result {

@@ -694,9 +694,10 @@ impl ProductionRuntime {
                 started_at_ms: OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000,
             },
         ));
-        let provider_usage = ProviderUsageService::new(
+        let provider_usage = ProviderUsageService::with_usage_access_consent(
             production_fetchers(provider_settings.clone(), Some(process_attribution.clone())),
             Arc::new(OffsetDateTime::now_utc),
+            control.usage_access_settings().await,
         );
         let relay = relay_client_service(config.state_dir());
         let agent_activity = Arc::new(ProductionAgentActivity::new(
@@ -708,6 +709,7 @@ impl ProductionRuntime {
         ));
         agent_activity.record_startup(0).await;
         control.attach_agent_activity_handler(agent_activity).await;
+        control.attach_provider_usage(provider_usage.clone()).await;
         let mcp_terminals = terminal_manager.clone();
         let terminal_live: Arc<dyn crate::agent_messaging::terminal_credential::LiveGenerations> =
             Arc::new(terminal_manager.clone());

@@ -241,10 +241,13 @@ pub struct ProviderUsageFetcher {
 
 #[derive(Default)]
 struct ProviderUsageState {
+    usage_access: crate::server_settings::UsageAccessSettings,
     snapshots: BTreeMap<ProviderUsageProvider, ProviderUsageSnapshot>,
     active_refreshes: usize,
     next_refresh_generation: u128,
     provider_refresh_generations: BTreeMap<ProviderUsageProvider, u128>,
+    provider_worker_abort_handles:
+        BTreeMap<ProviderUsageProvider, (u128, tokio::task::AbortHandle)>,
     refresh_started_at_ms: BTreeMap<u128, i64>,
 }
 
@@ -269,6 +272,19 @@ impl ProviderUsageService {
         fetchers: Vec<ProviderUsageFetcher>,
         now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     ) -> Self {
+        Self::with_usage_access_consent(
+            fetchers,
+            now,
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        )
+    }
+
+    #[must_use]
+    pub fn with_usage_access_consent(
+        fetchers: Vec<ProviderUsageFetcher>,
+        now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+        initial_consent: crate::server_settings::UsageAccessSettings,
+    ) -> Self {
         Self {
             fetchers: Arc::new(
                 fetchers
@@ -277,9 +293,29 @@ impl ProviderUsageService {
                     .collect(),
             ),
             now,
-            state: Arc::new(Mutex::new(ProviderUsageState::default())),
+            state: Arc::new(Mutex::new(ProviderUsageState {
+                usage_access: initial_consent,
+                ..ProviderUsageState::default()
+            })),
             consume_codex_reset: production_codex_rate_limit_reset_consumer(),
             codex_reset_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub async fn on_usage_access_changed(&self, next: crate::server_settings::UsageAccessSettings) {
+        let mut state = self.state.lock().await;
+        state.usage_access = next;
+        for (provider, access) in [
+            (ProviderUsageProvider::Claude, next.claude),
+            (ProviderUsageProvider::Codex, next.codex),
+        ] {
+            if access != crate::server_settings::ProviderUsageAccess::Allow {
+                state.snapshots.remove(&provider);
+                state.provider_refresh_generations.remove(&provider);
+                if let Some((_, handle)) = state.provider_worker_abort_handles.remove(&provider) {
+                    handle.abort();
+                }
+            }
         }
     }
 
@@ -314,15 +350,36 @@ impl ProviderUsageService {
             providers: response_providers(selected)
                 .into_iter()
                 .map(|provider| {
-                    let snapshot = state.snapshots.get(&provider).cloned().unwrap_or_else(|| {
-                        let message = if provider == ProviderUsageProvider::Antigravity {
-                            antigravity::MESSAGE_UNAVAILABLE
-                        } else {
-                            "Provider usage has not been fetched yet."
-                        };
-                        unavailable_snapshot(provider, read_at, message)
-                    });
-                    apply_staleness(snapshot, read_at)
+                    let consent = usage_access_for_provider(state.usage_access, provider);
+                    let mut snapshot = match consent {
+                        Some(crate::server_settings::ProviderUsageAccess::Ask) => {
+                            unavailable_snapshot(
+                                provider,
+                                read_at,
+                                "Provider usage access has not been allowed.",
+                            )
+                        }
+                        Some(crate::server_settings::ProviderUsageAccess::Deny) => {
+                            unavailable_snapshot(
+                                provider,
+                                read_at,
+                                "Provider usage access is denied.",
+                            )
+                        }
+                        Some(crate::server_settings::ProviderUsageAccess::Allow) | None => {
+                            state.snapshots.get(&provider).cloned().unwrap_or_else(|| {
+                                let message = if provider == ProviderUsageProvider::Antigravity {
+                                    antigravity::MESSAGE_UNAVAILABLE
+                                } else {
+                                    "Provider usage has not been fetched yet."
+                                };
+                                unavailable_snapshot(provider, read_at, message)
+                            })
+                        }
+                    };
+                    snapshot = apply_staleness(snapshot, read_at);
+                    snapshot.usage_access = consent;
+                    snapshot
                 })
                 .collect(),
         }
@@ -354,7 +411,23 @@ impl ProviderUsageService {
                 "Codex reset request ID is required.",
             ));
         }
+        {
+            let state = self.state.lock().await;
+            if state.usage_access.codex != crate::server_settings::ProviderUsageAccess::Allow {
+                return Err(ProviderUsageCommandError::usage_access_denied(
+                    "Codex usage access is not allowed.",
+                ));
+            }
+        }
         let _redemption = self.codex_reset_lock.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.usage_access.codex != crate::server_settings::ProviderUsageAccess::Allow {
+                return Err(ProviderUsageCommandError::usage_access_denied(
+                    "Codex usage access is not allowed.",
+                ));
+            }
+        }
         let outcome = (self.consume_codex_reset)(request_id.to_owned()).await?;
         let usage = self
             .refresh_with_policy(
@@ -385,10 +458,11 @@ impl ProviderUsageService {
             if pollable.is_empty() {
                 return self.read_selected(Some(&named)).await;
             }
-            self.refresh_legacy(Some(pollable), policy).await;
-            return self.read_selected(Some(&named)).await;
+            return self
+                .refresh_legacy(Some(pollable), Some(named), policy)
+                .await;
         }
-        self.refresh_legacy(None, policy).await
+        self.refresh_legacy(None, None, policy).await
     }
 
     /// Runtime shutdown hook kept for teardown sequencing before process ownership freezes.
@@ -396,14 +470,20 @@ impl ProviderUsageService {
 
     async fn refresh_legacy(
         &self,
-        selected_providers: Option<Vec<ProviderUsageProvider>>,
+        pollable_providers: Option<Vec<ProviderUsageProvider>>,
+        requested_providers: Option<Vec<ProviderUsageProvider>>,
         policy: RefreshPolicy,
     ) -> ProviderUsageResult {
         let (caller_lifetime, caller_dropped) = tokio::sync::oneshot::channel();
         let service = self.clone();
         let operation = tokio::spawn(async move {
             service
-                .run_refresh_operation(selected_providers, policy, caller_dropped)
+                .run_refresh_operation(
+                    pollable_providers,
+                    requested_providers,
+                    policy,
+                    caller_dropped,
+                )
                 .await
         });
         let result = operation
@@ -415,102 +495,158 @@ impl ProviderUsageService {
 
     async fn run_refresh_operation(
         &self,
-        selected_providers: Option<Vec<ProviderUsageProvider>>,
+        pollable_providers: Option<Vec<ProviderUsageProvider>>,
+        requested_providers: Option<Vec<ProviderUsageProvider>>,
         policy: RefreshPolicy,
         mut caller_dropped: tokio::sync::oneshot::Receiver<()>,
     ) -> ProviderUsageResult {
         let read_at = (self.now)();
         let now_ms = unix_timestamp_ms(read_at);
-        let selected = selected_providers.unwrap_or_else(providers);
-        let refresh_generation = {
+        let candidates = pollable_providers.unwrap_or_else(providers);
+        let (refresh_generation, allowed, workers) = {
             let mut state = self.state.lock().await;
+            let mut allowed = Vec::with_capacity(candidates.len());
+            for provider in candidates {
+                if !allowed.contains(&provider)
+                    && usage_access_for_provider(state.usage_access, provider)
+                        == Some(crate::server_settings::ProviderUsageAccess::Allow)
+                {
+                    allowed.push(provider);
+                }
+            }
+            if allowed.is_empty() {
+                return drop_and_read_selected(state, self, requested_providers.as_deref()).await;
+            }
             state.refresh_started_at_ms.retain(|_, started_at_ms| {
                 now_ms.saturating_sub(*started_at_ms) < MIN_MANUAL_REFRESH_MS
             });
             if matches!(policy, RefreshPolicy::Throttled)
                 && state.refresh_started_at_ms.last_key_value().is_some()
             {
-                return drop_and_read(state, self).await;
+                return drop_and_read_selected(state, self, requested_providers.as_deref()).await;
             }
             state.active_refreshes = state.active_refreshes.saturating_add(1);
             state.next_refresh_generation = state.next_refresh_generation.saturating_add(1);
             let refresh_generation = state.next_refresh_generation;
-            for provider in &selected {
-                state
-                    .provider_refresh_generations
-                    .insert(*provider, refresh_generation);
-            }
             state
                 .refresh_started_at_ms
                 .insert(refresh_generation, now_ms);
-            refresh_generation
+            let mut workers = Vec::with_capacity(allowed.len());
+            for &provider in &allowed {
+                state
+                    .provider_refresh_generations
+                    .insert(provider, refresh_generation);
+                let service = self.clone();
+                let worker = tokio::spawn(async move {
+                    service
+                        .fetch_single_provider_snapshot(provider, read_at)
+                        .await
+                });
+                state
+                    .provider_worker_abort_handles
+                    .insert(provider, (refresh_generation, worker.abort_handle()));
+                workers.push(worker);
+            }
+            (refresh_generation, allowed, workers)
         };
 
-        let mut worker = tokio::spawn({
-            let service = self.clone();
-            let selected = selected.clone();
-            async move { service.fetch_refresh_snapshots(&selected, read_at).await }
-        });
+        let abort_handles: Vec<_> = workers
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        let all_workers = futures_util::future::join_all(workers);
+        tokio::pin!(all_workers);
         tokio::select! {
             biased;
             _ = &mut caller_dropped => {
-                worker.abort();
-                let _ = worker.await;
-                self.cancel_refresh(refresh_generation, &selected).await
+                for handle in &abort_handles {
+                    handle.abort();
+                }
+                let _ = all_workers.await;
+                self.cancel_refresh(refresh_generation, &allowed, requested_providers.as_deref()).await
             }
-            worker_result = &mut worker => {
-                match worker_result {
-                    Ok(next_snapshots) => {
-                        self.commit_refresh(refresh_generation, next_snapshots).await
-                    }
-                    Err(error) => {
-                        self.cancel_refresh(refresh_generation, &selected).await;
-                        panic!("provider usage refresh worker failed: {error}");
+            worker_results = &mut all_workers => {
+                let mut next_snapshots = Vec::with_capacity(worker_results.len());
+                for worker_result in worker_results {
+                    match worker_result {
+                        Ok(pair) => next_snapshots.push(pair),
+                        Err(error) if error.is_cancelled() => {}
+                        Err(error) => {
+                            self.cancel_refresh(
+                                refresh_generation,
+                                &allowed,
+                                requested_providers.as_deref(),
+                            )
+                            .await;
+                            panic!("provider usage refresh worker failed: {error}");
+                        }
                     }
                 }
+                if next_snapshots.is_empty() {
+                    return self
+                        .cancel_refresh(
+                            refresh_generation,
+                            &allowed,
+                            requested_providers.as_deref(),
+                        )
+                        .await;
+                }
+                self.commit_refresh(
+                    refresh_generation,
+                    &allowed,
+                    next_snapshots,
+                    requested_providers.as_deref(),
+                )
+                .await
             }
         }
     }
 
-    async fn fetch_refresh_snapshots(
+    async fn fetch_single_provider_snapshot(
         &self,
-        selected: &[ProviderUsageProvider],
+        provider: ProviderUsageProvider,
         read_at: OffsetDateTime,
-    ) -> Vec<(ProviderUsageProvider, ProviderUsageSnapshot)> {
-        let mut next_snapshots = Vec::with_capacity(selected.len());
-        for &provider in selected {
-            let snapshot = match self.fetchers.get(&provider) {
-                Some(fetcher) => match tokio::time::timeout(USAGE_TIMEOUT, (fetcher.fetch)()).await
-                {
-                    Ok(Ok(snapshot)) => snapshot,
-                    Ok(Err(error)) => error_snapshot(provider, read_at, error.message),
-                    Err(_) => error_snapshot(
-                        provider,
-                        read_at,
-                        "Provider usage request timed out.".to_owned(),
-                    ),
-                },
-                None => unavailable_snapshot(
+    ) -> (ProviderUsageProvider, ProviderUsageSnapshot) {
+        let snapshot = match self.fetchers.get(&provider) {
+            Some(fetcher) => match tokio::time::timeout(USAGE_TIMEOUT, (fetcher.fetch)()).await {
+                Ok(Ok(snapshot)) => snapshot,
+                Ok(Err(error)) => error_snapshot(provider, read_at, error.message),
+                Err(_) => error_snapshot(
                     provider,
                     read_at,
-                    "Provider usage fetcher is unavailable.",
+                    "Provider usage request timed out.".to_owned(),
                 ),
-            };
-            next_snapshots.push((provider, snapshot));
-        }
-        next_snapshots
+            },
+            None => {
+                unavailable_snapshot(provider, read_at, "Provider usage fetcher is unavailable.")
+            }
+        };
+        (provider, snapshot)
     }
 
     async fn commit_refresh(
         &self,
         refresh_generation: u128,
+        allowed: &[ProviderUsageProvider],
         next_snapshots: Vec<(ProviderUsageProvider, ProviderUsageSnapshot)>,
+        requested_providers: Option<&[ProviderUsageProvider]>,
     ) -> ProviderUsageResult {
         let mut state = self.state.lock().await;
+        for provider in allowed {
+            if state
+                .provider_worker_abort_handles
+                .get(provider)
+                .is_some_and(|(owner_generation, _)| *owner_generation == refresh_generation)
+            {
+                state.provider_worker_abort_handles.remove(provider);
+            }
+        }
         for (requested_provider, snapshot) in next_snapshots {
             if snapshot.provider != requested_provider
                 || state.provider_refresh_generations.get(&requested_provider)
                     != Some(&refresh_generation)
+                || usage_access_for_provider(state.usage_access, requested_provider)
+                    != Some(crate::server_settings::ProviderUsageAccess::Allow)
             {
                 continue;
             }
@@ -519,13 +655,14 @@ impl ProviderUsageService {
             state.snapshots.insert(requested_provider, snapshot);
         }
         state.active_refreshes = state.active_refreshes.saturating_sub(1);
-        drop_and_read(state, self).await
+        drop_and_read_selected(state, self, requested_providers).await
     }
 
     async fn cancel_refresh(
         &self,
         refresh_generation: u128,
         selected: &[ProviderUsageProvider],
+        requested_providers: Option<&[ProviderUsageProvider]>,
     ) -> ProviderUsageResult {
         let mut state = self.state.lock().await;
         state.active_refreshes = state.active_refreshes.saturating_sub(1);
@@ -534,8 +671,15 @@ impl ProviderUsageService {
             if state.provider_refresh_generations.get(provider) == Some(&refresh_generation) {
                 state.provider_refresh_generations.remove(provider);
             }
+            if state
+                .provider_worker_abort_handles
+                .get(provider)
+                .is_some_and(|(owner_generation, _)| *owner_generation == refresh_generation)
+            {
+                state.provider_worker_abort_handles.remove(provider);
+            }
         }
-        drop_and_read(state, self).await
+        drop_and_read_selected(state, self, requested_providers).await
     }
 }
 
@@ -1196,12 +1340,24 @@ fn parse_reset(value: &Value) -> Option<OffsetDateTime> {
     OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
 }
 
-async fn drop_and_read(
+const fn usage_access_for_provider(
+    settings: crate::server_settings::UsageAccessSettings,
+    provider: ProviderUsageProvider,
+) -> Option<crate::server_settings::ProviderUsageAccess> {
+    match provider {
+        ProviderUsageProvider::Claude => Some(settings.claude),
+        ProviderUsageProvider::Codex => Some(settings.codex),
+        ProviderUsageProvider::Antigravity => None,
+    }
+}
+
+async fn drop_and_read_selected(
     state: tokio::sync::MutexGuard<'_, ProviderUsageState>,
     service: &ProviderUsageService,
+    selected: Option<&[ProviderUsageProvider]>,
 ) -> ProviderUsageResult {
     drop(state);
-    service.read().await
+    service.read_selected(selected).await
 }
 
 fn providers() -> Vec<ProviderUsageProvider> {
@@ -2935,5 +3091,318 @@ done"#,
             denied.code,
             Some(ProviderUsageResetErrorCode::UsageAccessDenied)
         );
+    }
+
+    #[tokio::test]
+    async fn consent_gate_blocks_ask_and_deny_without_touching_fetchers_or_throttle_slot() {
+        let now_value = Arc::new(std::sync::Mutex::new(
+            OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp"),
+        ));
+        let claude_calls = Arc::new(AtomicUsize::new(0));
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let service = ProviderUsageService::with_usage_access_consent(
+            vec![
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Claude,
+                    fetch: Arc::new({
+                        let claude_calls = claude_calls.clone();
+                        let now_value = now_value.clone();
+                        move || {
+                            claude_calls.fetch_add(1, Ordering::SeqCst);
+                            let now = *now_value.lock().expect("now");
+                            Box::pin(async move {
+                                Ok(snapshot_with_session(
+                                    ProviderUsageProvider::Claude,
+                                    now,
+                                    30,
+                                ))
+                            })
+                        }
+                    }),
+                },
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Codex,
+                    fetch: Arc::new({
+                        let codex_calls = codex_calls.clone();
+                        let now_value = now_value.clone();
+                        move || {
+                            codex_calls.fetch_add(1, Ordering::SeqCst);
+                            let now = *now_value.lock().expect("now");
+                            Box::pin(async move { Ok(codex_snapshot_with_credits(now, 2)) })
+                        }
+                    }),
+                },
+            ],
+            Arc::new({
+                let now_value = now_value.clone();
+                move || *now_value.lock().expect("now")
+            }),
+            crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Deny,
+            },
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let reset_calls = reset_calls.clone();
+            move |_| {
+                reset_calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(CodexRateLimitResetOutcome::Reset) }
+            }
+        });
+
+        for result in [
+            service.read().await,
+            service.refresh(None).await,
+            service
+                .refresh(Some(vec![ProviderUsageProvider::Claude]))
+                .await,
+            service
+                .refresh(Some(vec![ProviderUsageProvider::Codex]))
+                .await,
+            service.refresh_forced(None).await,
+            service
+                .refresh_forced(Some(vec![
+                    ProviderUsageProvider::Claude,
+                    ProviderUsageProvider::Codex,
+                ]))
+                .await,
+        ] {
+            assert_eq!(result.providers[0].status, ProviderUsageStatus::Unavailable);
+            assert_eq!(
+                result.providers[0].usage_access,
+                Some(crate::server_settings::ProviderUsageAccess::Ask)
+            );
+            assert_eq!(result.providers[1].status, ProviderUsageStatus::Unavailable);
+            assert_eq!(
+                result.providers[1].usage_access,
+                Some(crate::server_settings::ProviderUsageAccess::Deny)
+            );
+        }
+        assert_eq!(claude_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
+
+        let reset_err = service
+            .consume_codex_rate_limit_reset("req-1")
+            .await
+            .expect_err("denied codex reset must fail");
+        assert_eq!(
+            reset_err.code,
+            Some(ProviderUsageResetErrorCode::UsageAccessDenied)
+        );
+        assert_eq!(reset_calls.load(Ordering::SeqCst), 0);
+
+        // Switching Claude ask -> allow without waiting 30s runs immediately with force: true
+        // and leaves Codex (deny) untouched, even if a denied call happened 5s earlier.
+        *now_value.lock().expect("now") += time::Duration::seconds(5);
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Allow,
+                codex: crate::server_settings::ProviderUsageAccess::Deny,
+            })
+            .await;
+
+        let allowed_throttled = service.refresh(None).await;
+        assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            allowed_throttled.providers[0].status,
+            ProviderUsageStatus::Ok
+        );
+        assert_eq!(
+            allowed_throttled.providers[0].usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Allow)
+        );
+        assert_eq!(
+            allowed_throttled.providers[1].status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(
+            allowed_throttled.providers[1].usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Deny)
+        );
+
+        // 5 seconds later (within the 30s throttle), a post-Allow forced refresh bypasses throttle.
+        *now_value.lock().expect("now") += time::Duration::seconds(5);
+        let forced = service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Claude]))
+            .await;
+        assert_eq!(claude_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(codex_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(forced.providers[0].status, ProviderUsageStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn revoking_claude_mid_mixed_refresh_aborts_only_claude_purges_cache_and_prevents_repopulation()
+     {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let claude_calls = Arc::new(AtomicUsize::new(0));
+        let claude_active = Arc::new(AtomicUsize::new(0));
+        let (claude_entered_tx, claude_entered_rx) = tokio::sync::oneshot::channel();
+        let (_claude_release_tx, claude_release_rx) = tokio::sync::oneshot::channel::<()>();
+        let claude_entered_tx = Arc::new(std::sync::Mutex::new(Some(claude_entered_tx)));
+        let claude_release_rx = Arc::new(std::sync::Mutex::new(Some(claude_release_rx)));
+
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+        let (codex_entered_tx, codex_entered_rx) = tokio::sync::oneshot::channel();
+        let (codex_release_tx, codex_release_rx) = tokio::sync::oneshot::channel();
+        let codex_entered_tx = Arc::new(std::sync::Mutex::new(Some(codex_entered_tx)));
+        let codex_release_rx = Arc::new(std::sync::Mutex::new(Some(codex_release_rx)));
+
+        let service = ProviderUsageService::with_usage_access_consent(
+            vec![
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Claude,
+                    fetch: Arc::new({
+                        let claude_calls = claude_calls.clone();
+                        let claude_active = claude_active.clone();
+                        let claude_entered_tx = claude_entered_tx.clone();
+                        let claude_release_rx = claude_release_rx.clone();
+                        move || {
+                            let call = claude_calls.fetch_add(1, Ordering::SeqCst);
+                            let claude_active = claude_active.clone();
+                            let claude_entered_tx = claude_entered_tx.clone();
+                            let claude_release_rx = claude_release_rx.clone();
+                            Box::pin(async move {
+                                if call == 0 {
+                                    return Ok(snapshot_with_session(
+                                        ProviderUsageProvider::Claude,
+                                        now,
+                                        25,
+                                    ));
+                                }
+                                let _active = ActiveFetchGuard::enter(claude_active);
+                                let tx = claude_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = claude_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                                Ok(snapshot_with_session(
+                                    ProviderUsageProvider::Claude,
+                                    now,
+                                    99,
+                                ))
+                            })
+                        }
+                    }),
+                },
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Codex,
+                    fetch: Arc::new({
+                        let codex_calls = codex_calls.clone();
+                        let codex_entered_tx = codex_entered_tx.clone();
+                        let codex_release_rx = codex_release_rx.clone();
+                        move || {
+                            let call = codex_calls.fetch_add(1, Ordering::SeqCst);
+                            let codex_entered_tx = codex_entered_tx.clone();
+                            let codex_release_rx = codex_release_rx.clone();
+                            Box::pin(async move {
+                                if call == 0 {
+                                    return Ok(codex_snapshot_with_credits(now, 1));
+                                }
+                                let tx = codex_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = codex_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                                Ok(codex_snapshot_with_credits(now, 4))
+                            })
+                        }
+                    }),
+                },
+            ],
+            Arc::new(move || now),
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        );
+
+        // Prime cached "ok" snapshots for both providers.
+        let initial = service.refresh(None).await;
+        assert_eq!(initial.providers[0].status, ProviderUsageStatus::Ok);
+        assert_eq!(initial.providers[1].status, ProviderUsageStatus::Ok);
+
+        // Start a mixed forced refresh where both Claude and Codex block on channels.
+        let in_flight = tokio::spawn({
+            let service = service.clone();
+            async move { service.refresh_forced(None).await }
+        });
+        claude_entered_rx.await.expect("claude entered");
+        codex_entered_rx.await.expect("codex entered");
+        assert_eq!(claude_active.load(Ordering::SeqCst), 1);
+
+        // Revoke Claude to ask while Codex stays allow.
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Allow,
+            })
+            .await;
+
+        // Claude's worker must be aborted without ever releasing its channel.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if claude_active.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Claude worker must be aborted immediately on revocation");
+
+        // Immediately reading cache shows Claude purged and unavailable, never the prior "ok" snapshot.
+        let immediate = service.read().await;
+        assert_eq!(
+            immediate.providers[0].status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(
+            immediate.providers[0].usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Ask)
+        );
+        assert!(immediate.providers[0].session.is_none());
+
+        // Re-allowing Claude before Codex even finishes and releasing Codex must complete cleanly
+        // without panicking and without the aborted Claude worker repopulating the cache.
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Allow,
+                codex: crate::server_settings::ProviderUsageAccess::Allow,
+            })
+            .await;
+        let _ = codex_release_tx.send(());
+        let finished = tokio::time::timeout(Duration::from_secs(1), in_flight)
+            .await
+            .expect("mixed refresh completes once Codex releases")
+            .expect("mixed refresh must not panic on abort");
+        assert_eq!(
+            finished.providers[0].status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(
+            finished.providers[0].usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Allow)
+        );
+        assert_eq!(finished.providers[1].status, ProviderUsageStatus::Ok);
+        assert_eq!(
+            finished.providers[1]
+                .rate_limit_reset_credits
+                .as_ref()
+                .map(|c| c.available_count),
+            Some(4)
+        );
+
+        let after_reallow = service.read().await;
+        assert_eq!(
+            after_reallow.providers[0].status,
+            ProviderUsageStatus::Unavailable,
+            "aborted in-flight Claude worker must not repopulate cache"
+        );
+        assert!(after_reallow.providers[0].session.is_none());
     }
 }

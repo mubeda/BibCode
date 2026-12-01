@@ -309,6 +309,19 @@ impl fmt::Debug for AgentActivityHandlerSlot {
     }
 }
 
+#[derive(Clone, Default)]
+struct UsageAccessHandlerSlot {
+    handler: Arc<RwLock<Option<crate::provider_usage::ProviderUsageService>>>,
+}
+
+impl fmt::Debug for UsageAccessHandlerSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UsageAccessHandlerSlot")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ProviderRefreshState {
     last_completed: Option<Instant>,
@@ -428,6 +441,7 @@ pub struct NativeServerControl {
     /// Bumped under the keybinding rules' write lock at each keybindings write.
     keybindings_version: Arc<AtomicU64>,
     agent_activity_handler: AgentActivityHandlerSlot,
+    usage_access_handler: UsageAccessHandlerSlot,
     next_provider_probe_sequence: Arc<AtomicU64>,
     latest_committed_provider_probe_sequence: Arc<AtomicU64>,
     #[cfg(test)]
@@ -583,6 +597,7 @@ impl NativeServerControl {
             providers_version: Arc::new(AtomicU64::new(0)),
             keybindings_version: Arc::new(AtomicU64::new(0)),
             agent_activity_handler: AgentActivityHandlerSlot::default(),
+            usage_access_handler: UsageAccessHandlerSlot::default(),
             next_provider_probe_sequence: Arc::new(AtomicU64::new(0)),
             latest_committed_provider_probe_sequence: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -784,6 +799,17 @@ impl NativeServerControl {
         *self.agent_activity_handler.handler.write().await = Some(handler);
     }
 
+    pub async fn usage_access_settings(&self) -> crate::server_settings::UsageAccessSettings {
+        usage_access_settings_from_document(&*self.settings.read().await)
+    }
+
+    pub async fn attach_provider_usage(&self, usage: crate::provider_usage::ProviderUsageService) {
+        *self.usage_access_handler.handler.write().await = Some(usage.clone());
+        usage
+            .on_usage_access_changed(self.usage_access_settings().await)
+            .await;
+    }
+
     pub async fn agent_activity_enabled(&self, source: AgentActivitySource) -> bool {
         agent_activity_enabled(&*self.settings.read().await, source)
     }
@@ -935,6 +961,17 @@ impl NativeServerControl {
                         == Some(target)
                 });
             *commit_control.settings.write().await = next.clone();
+            if let Some(usage) = commit_control
+                .usage_access_handler
+                .handler
+                .read()
+                .await
+                .clone()
+            {
+                usage
+                    .on_usage_access_changed(usage_access_settings_from_document(&next))
+                    .await;
+            }
             let next_fetch_interval = automatic_git_fetch_interval(&next);
             commit_control
                 .automatic_git_fetch_interval
@@ -3338,6 +3375,24 @@ fn validate_provider_options(options: &Value, field: &str) -> Result<(), String>
     Ok(())
 }
 
+fn usage_access_settings_from_document(
+    settings: &Value,
+) -> crate::server_settings::UsageAccessSettings {
+    let Some(usage_access) = settings.get("usageAccess").and_then(Value::as_object) else {
+        return crate::server_settings::UsageAccessSettings::default();
+    };
+    crate::server_settings::UsageAccessSettings {
+        claude: usage_access
+            .get("claude")
+            .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+        codex: usage_access
+            .get("codex")
+            .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+    }
+}
+
 fn sanitize_persisted_usage_access(settings: &mut Value) {
     let Some(object) = settings.as_object_mut() else {
         return;
@@ -3662,7 +3717,7 @@ fn environment_descriptor(
     capabilities["readOnlyCodexReviews"] = json!(true);
     capabilities["terminalSizeHandOver"] = json!(true);
     capabilities["sessionRenewal"] = json!(true);
-    capabilities["usageAccess"] = json!(false);
+    capabilities["usageAccess"] = json!(true);
     // A flag is advertised only when every method it promises is registered.
     capabilities["pipelinesReads"] =
         json!(crate::production::pipelines_rpc::pipelines_reads_registered());
@@ -10506,7 +10561,7 @@ done
         );
         assert_eq!(descriptor["capabilities"]["attachmentStaging"], true);
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
-        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], true);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({
@@ -10845,7 +10900,7 @@ done
             upgraded_settings["usageAccess"],
             json!({ "claude": "ask", "codex": "ask" })
         );
-        assert_eq!(upgraded.environment()["capabilities"]["usageAccess"], false);
+        assert_eq!(upgraded.environment()["capabilities"]["usageAccess"], true);
 
         // Corrupt usageAccess on disk falls back to ask without settings_load_error.
         let corrupt_temp = tempfile::tempdir().expect("tempdir");
