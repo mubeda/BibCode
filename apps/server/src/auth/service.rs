@@ -35,10 +35,10 @@ use crate::persistence::{
     AuthAuthoritySnapshot as PersistedAuthAuthoritySnapshot,
     AuthPairingLink as PersistedPairingLink, AuthPairingOffer as PersistedPairingOffer,
     AuthSession as PersistedAuthSession, AuthSessionClient as PersistedAuthSessionClient,
-    AuthSessionDeliveryState, ConfirmSessionRenewalOutcome, LiveMcpNamedClient, McpNamedClient,
-    McpOAuthAuthorization, McpOAuthCodeExchange, McpOAuthExchangeOutcome, McpOAuthRefreshOutcome,
-    McpOAuthRefreshRotation, NewAuthPairingOffer, NewAuthSession, PersistenceError, Repositories,
-    RevokedAccess,
+    AuthSessionDeliveryState, ConfirmSessionRenewalOutcome, FindOrCreatePendingRenewalOutcome,
+    LiveMcpNamedClient, McpNamedClient, McpOAuthAuthorization, McpOAuthCodeExchange,
+    McpOAuthExchangeOutcome, McpOAuthRefreshOutcome, McpOAuthRefreshRotation, NewAuthPairingOffer,
+    NewAuthSession, PersistenceError, Repositories, RevokeClientOutcome, RevokedAccess,
 };
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -247,6 +247,9 @@ pub struct AuthService {
     dpop: DpopVerifier,
     /// Non-request origins that may use the session cookie for mutations: the dev UI only.
     trusted_cookie_origins: Arc<[String]>,
+    /// Live connection IDs currently flushing a renewal confirmation reply; skipped by session
+    /// cancellation paths until disconnected or confirmation fails.
+    confirming_renewal_connections: Arc<std::sync::Mutex<HashSet<u64>>>,
     #[cfg(test)]
     test_hooks: Arc<AuthTestHooks>,
 }
@@ -266,6 +269,8 @@ pub(crate) struct AuthTestHooks {
     pub(crate) after_session_insert: std::sync::Mutex<Option<TestHold>>,
     /// After a session refresh read its row, before it takes the state lock (#324).
     pub(crate) after_refresh_read: std::sync::Mutex<Option<TestHold>>,
+    /// After confirmation commits in SQLite, before the in-memory state lock runs.
+    pub(crate) after_confirm_renewal_commit: std::sync::Mutex<Option<TestHold>>,
     /// Bumps the generation on every refresh read, as constant local churn would (#324).
     pub(crate) churn_refresh: std::sync::atomic::AtomicBool,
     /// Immediately before issuance sends its ClientUpserted, wherever that send sits (#294).
@@ -377,6 +382,41 @@ impl Drop for PendingSessionIssuanceGuard {
     }
 }
 
+struct ConfirmingRenewalGuard {
+    confirming: Arc<std::sync::Mutex<HashSet<u64>>>,
+    connection_id: Option<u64>,
+}
+
+impl ConfirmingRenewalGuard {
+    fn arm(confirming: &Arc<std::sync::Mutex<HashSet<u64>>>, connection_id: Option<u64>) -> Self {
+        if let Some(id) = connection_id {
+            confirming
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+        }
+        Self {
+            confirming: Arc::clone(confirming),
+            connection_id,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.connection_id = None;
+    }
+}
+
+impl Drop for ConfirmingRenewalGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.connection_id.take() {
+            self.confirming
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DesktopBootstrap {
     credential: String,
@@ -389,6 +429,7 @@ struct AuthState {
     pairings: HashMap<String, PairingRecord>,
     pairing_offer_idempotency: HashMap<(String, String), StoredPairingOffer>,
     live_connections: HashMap<String, HashMap<u64, CancellationToken>>,
+    superseded_sessions: HashMap<String, String>,
     next_connection_id: u64,
     authority_generation: u64,
     /// Remote MCP authorizations waiting for a person (slice R), oldest first.
@@ -838,6 +879,7 @@ impl AuthService {
             redeemed_websocket_tickets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dpop: DpopVerifier::new(secret_store),
             trusted_cookie_origins,
+            confirming_renewal_connections: Arc::default(),
             #[cfg(test)]
             test_hooks: Arc::default(),
         }
@@ -994,6 +1036,7 @@ impl AuthService {
         let access_events = Arc::downgrade(&self.access_events);
         let access_revision = Arc::downgrade(&self.access_revision);
         let watcher_running = Arc::downgrade(&self.authority_watcher_running);
+        let confirming_renewal_connections = Arc::downgrade(&self.confirming_renewal_connections);
         #[cfg(test)]
         let hooks = Arc::downgrade(&self.test_hooks);
         tokio::spawn(async move {
@@ -1018,11 +1061,13 @@ impl AuthService {
                     Some(access_events),
                     Some(access_revision),
                     Some(watcher_running),
+                    Some(confirming_renewal_connections),
                 ) = (
                     state.upgrade(),
                     access_events.upgrade(),
                     access_revision.upgrade(),
                     watcher_running.upgrade(),
+                    confirming_renewal_connections.upgrade(),
                 )
                 else {
                     break;
@@ -1052,6 +1097,7 @@ impl AuthService {
                                         &state,
                                         &access_events,
                                         &access_revision,
+                                        &confirming_renewal_connections,
                                         snapshot,
                                         generation,
                                     )
@@ -1711,7 +1757,7 @@ impl AuthService {
                 return Ok(());
             }
         };
-        let change = if refreshed.is_hidden_pending_renewal() {
+        let change = if refreshed.is_pending_renewal() {
             if let Some(current) = state.sessions.get(session_id) {
                 refreshed.connected_count = current.connected_count;
                 refreshed.proof_key_thumbprint = current.proof_key_thumbprint.clone();
@@ -1729,7 +1775,7 @@ impl AuthService {
             if current.last_connected_at_ms > refreshed.last_connected_at_ms {
                 refreshed.last_connected_at_ms = current.last_connected_at_ms;
             }
-            (current.is_hidden_pending_renewal() || refreshed.view(false) != previous_view)
+            (current.is_pending_renewal() || refreshed.view(false) != previous_view)
                 .then(|| AuthAccessChange::ClientUpserted(Box::new(refreshed.view(false))))
         } else {
             Some(AuthAccessChange::ClientUpserted(Box::new(
@@ -1760,7 +1806,7 @@ impl AuthService {
                     || (session.expires_at_ms <= now
                         && !(renewable && session.mcp_resource.is_some()))
             })
-            .map(|(session_id, session)| (session_id.clone(), !session.is_hidden_pending_renewal()))
+            .map(|(session_id, session)| (session_id.clone(), !session.is_pending_renewal()))
             .collect::<Vec<_>>();
         if dead.is_empty() {
             return;
@@ -1776,16 +1822,18 @@ impl AuthService {
 
     async fn remove_cached_session(&self, session_id: &str) {
         let mut state = self.state.lock().await;
-        let removed = state.sessions.remove(session_id).is_some();
-        cancel_live_connections(&mut state, session_id);
-        if removed {
+        let removed = state.sessions.remove(session_id);
+        cancel_live_connections(&mut state, &self.confirming_renewal_connections, session_id);
+        if let Some(removed) = removed {
             state.bump_authority_generation();
-            self.emit_access_change(
-                &state,
-                AuthAccessChange::ClientRemoved {
-                    session_id: session_id.to_owned(),
-                },
-            );
+            if !removed.is_pending_renewal() {
+                self.emit_access_change(
+                    &state,
+                    AuthAccessChange::ClientRemoved {
+                        session_id: session_id.to_owned(),
+                    },
+                );
+            }
         }
     }
 
@@ -2453,7 +2501,8 @@ impl AuthService {
         if current_session_id == target_session_id {
             return Err(AuthError::CurrentSessionRevokeNotAllowed);
         }
-        self.revoke_session(target_session_id).await
+        self.revoke_session_for(Some(current_session_id), target_session_id)
+            .await
     }
 
     /// **Stop** (#139, slice X1): revokes an outside agent, which ends its calls and owned
@@ -2882,12 +2931,13 @@ impl AuthService {
         let mut state = self.state.lock().await;
         let pending = state.sessions.get(session_id).is_some_and(|session| {
             session.delivery_state == AuthSessionDeliveryState::PendingPairing
+                && session.renews_session_id.is_none()
         });
         if !pending {
             return Ok(false);
         }
         state.sessions.remove(session_id);
-        cancel_live_connections(&mut state, session_id);
+        cancel_live_connections(&mut state, &self.confirming_renewal_connections, session_id);
         state.bump_authority_generation();
         self.emit_access_change(
             &state,
@@ -2917,7 +2967,10 @@ impl AuthService {
         let Some(session) = state.sessions.get_mut(session_id) else {
             return Ok(false);
         };
-        if session.revoked_at_ms.is_some() || session.expires_at_ms <= now {
+        if session.revoked_at_ms.is_some()
+            || session.expires_at_ms <= now
+            || session.is_pending_renewal()
+        {
             return Ok(false);
         }
         if session.delivery_state == AuthSessionDeliveryState::Active {
@@ -3005,42 +3058,98 @@ impl AuthService {
             )
         };
 
-        let existing = if let Some(repositories) = &self.repositories {
-            if let Some(persisted) = repositories
-                .find_pending_renewal_auth_session(caller_session_id.to_owned(), format_iso(now))
+        if let Some(repositories) = &self.repositories {
+            {
+                let mut state = self.state.lock().await;
+                self.prune_dead_sessions(&mut state, now);
+                let has_cached_pending = state.sessions.values().any(|session| {
+                    session.renews_session_id.as_deref() == Some(caller_session_id)
+                        && session.is_pending_renewal()
+                        && session.revoked_at_ms.is_none()
+                        && session.expires_at_ms > now
+                        && session
+                            .issued_at_ms
+                            .saturating_add(PENDING_PAIRING_SWEEP_GRACE_MS)
+                            > now
+                });
+                if !has_cached_pending && state.sessions.len() >= MAX_ACTIVE_SESSIONS {
+                    return Err(SessionRenewalError::StoreError(
+                        "active session capacity exceeded".to_owned(),
+                    ));
+                }
+            }
+            let replacement_id = Uuid::new_v4().to_string();
+            let expires_at_ms = now.saturating_add(SESSION_TTL_MS);
+            let candidate = SessionRecord {
+                session_id: replacement_id,
+                subject,
+                scopes,
+                method,
+                client,
+                issued_at_ms: now,
+                expires_at_ms,
+                revoked_at_ms: None,
+                last_connected_at_ms: None,
+                connected_count: 0,
+                proof_key_thumbprint: None,
+                transport: SessionTransport::E2ee,
+                reach,
+                off_host,
+                mcp_access: None,
+                mcp_access_hand_back: None,
+                mcp_resource: None,
+                delivery_state: AuthSessionDeliveryState::PendingPairing,
+                mcp_named_client: None,
+                renews_session_id: Some(caller_session_id.to_owned()),
+            };
+            let record = match repositories
+                .find_or_create_pending_renewal_auth_session(
+                    persisted_auth_session(&candidate),
+                    caller_session_id.to_owned(),
+                    format_iso(now),
+                    format_iso(now - PENDING_PAIRING_SWEEP_GRACE_MS),
+                )
                 .await
                 .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?
             {
-                let mut record = session_record_from_persisted(persisted)
-                    .map_err(|error| SessionRenewalError::StoreError(format!("{error:?}")))?;
-                record.transport = SessionTransport::E2ee;
-                if record
-                    .issued_at_ms
-                    .saturating_add(PENDING_PAIRING_SWEEP_GRACE_MS)
-                    > now
-                {
-                    Some(record)
-                } else {
-                    let _ = repositories
-                        .revoke_pending_auth_sessions(
-                            format_iso(now),
-                            format_iso(now - PENDING_PAIRING_SWEEP_GRACE_MS),
-                        )
-                        .await
-                        .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
-                    None
+                FindOrCreatePendingRenewalOutcome::Existing(persisted) => {
+                    let mut record = session_record_from_persisted(*persisted)
+                        .map_err(|error| SessionRenewalError::StoreError(format!("{error:?}")))?;
+                    record.transport = SessionTransport::E2ee;
+                    record
                 }
-            } else {
-                None
-            }
-        } else {
+                FindOrCreatePendingRenewalOutcome::Created(_) => candidate,
+                FindOrCreatePendingRenewalOutcome::CallerUnavailable => {
+                    return Err(SessionRenewalError::Ineligible(
+                        "caller session is not active",
+                    ));
+                }
+            };
+            let token = self
+                .sign_renewal_token(&record)
+                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
+            let replacement_id = record.session_id.clone();
+            let expires_at = format_iso(record.expires_at_ms);
+            let mut state = self.state.lock().await;
+            state.sessions.insert(replacement_id.clone(), record);
+            state.bump_authority_generation();
+            drop(state);
+            self.ensure_authority_watcher();
+            return Ok(SessionRenewalResult {
+                replacement_session_id: replacement_id,
+                credential: token,
+                expires_at,
+            });
+        }
+
+        let existing = {
             let state = self.state.lock().await;
             state
                 .sessions
                 .values()
                 .find(|session| {
                     session.renews_session_id.as_deref() == Some(caller_session_id)
-                        && session.delivery_state == AuthSessionDeliveryState::PendingRenewal
+                        && session.is_pending_renewal()
                         && session.revoked_at_ms.is_none()
                         && session.expires_at_ms > now
                         && session
@@ -3097,22 +3206,13 @@ impl AuthService {
             mcp_access: None,
             mcp_access_hand_back: None,
             mcp_resource: None,
-            delivery_state: AuthSessionDeliveryState::PendingRenewal,
+            delivery_state: AuthSessionDeliveryState::PendingPairing,
             mcp_named_client: None,
             renews_session_id: Some(caller_session_id.to_owned()),
         };
         let token = self
             .sign_renewal_token(&replacement)
             .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
-        if let Some(repositories) = &self.repositories {
-            repositories
-                .create_pending_renewal_auth_session(
-                    persisted_auth_session(&replacement),
-                    caller_session_id.to_owned(),
-                )
-                .await
-                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
-        }
         let mut state = self.state.lock().await;
         state.sessions.insert(replacement_id.clone(), replacement);
         state.bump_authority_generation();
@@ -3175,6 +3275,11 @@ impl AuthService {
                 "session renewal confirmation requires an E2EE connection",
             ));
         }
+        let mut confirm_guard =
+            ConfirmingRenewalGuard::arm(&self.confirming_renewal_connections, caller_connection_id);
+        if caller_connection_id.is_some() {
+            self.state.lock().await.bump_authority_generation();
+        }
         self.refresh_session_from_repository_classified(caller_session_id, now)
             .await
             .map_err(|failure| match failure {
@@ -3214,12 +3319,16 @@ impl AuthService {
                 .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?
             {
                 ConfirmSessionRenewalOutcome::Confirmed(persisted) => {
+                    #[cfg(test)]
+                    reach_hold(&self.test_hooks.after_confirm_renewal_commit).await;
                     let mut record = session_record_from_persisted(*persisted)
                         .map_err(|error| SessionRenewalError::StoreError(format!("{error:?}")))?;
                     record.transport = SessionTransport::E2ee;
                     record
                 }
                 ConfirmSessionRenewalOutcome::CallerUnavailable => {
+                    drop(confirm_guard);
+                    self.remove_cached_session(caller_session_id).await;
                     return Err(SessionRenewalError::Ineligible(
                         "caller session is no longer active",
                     ));
@@ -3238,7 +3347,7 @@ impl AuthService {
                 ));
             };
             if replacement.renews_session_id.as_deref() != Some(caller_session_id)
-                || replacement.delivery_state != AuthSessionDeliveryState::PendingRenewal
+                || !replacement.is_pending_renewal()
                 || replacement.revoked_at_ms.is_some()
                 || replacement.expires_at_ms <= now
             {
@@ -3253,20 +3362,33 @@ impl AuthService {
 
         let promoted_view = promoted.view(false);
         let mut state = self.state.lock().await;
-        state.sessions.remove(caller_session_id);
-        cancel_other_live_connections(&mut state, caller_session_id, caller_connection_id);
+        let removed_caller = state.sessions.remove(caller_session_id);
+        cancel_other_live_connections(
+            &mut state,
+            &self.confirming_renewal_connections,
+            caller_session_id,
+            caller_connection_id,
+        );
+        if self.repositories.is_none() {
+            state
+                .superseded_sessions
+                .insert(caller_session_id.to_owned(), promoted.session_id.clone());
+        }
         state.sessions.insert(promoted.session_id.clone(), promoted);
         state.bump_authority_generation();
         self.emit_access_change(
             &state,
             AuthAccessChange::ClientUpserted(Box::new(promoted_view)),
         );
-        self.emit_access_change(
-            &state,
-            AuthAccessChange::ClientRemoved {
-                session_id: caller_session_id.to_owned(),
-            },
-        );
+        if removed_caller.is_some_and(|caller| !caller.is_pending_renewal()) {
+            self.emit_access_change(
+                &state,
+                AuthAccessChange::ClientRemoved {
+                    session_id: caller_session_id.to_owned(),
+                },
+            );
+        }
+        confirm_guard.disarm();
         Ok(())
     }
 
@@ -3328,21 +3450,61 @@ impl AuthService {
     }
 
     async fn revoke_session(&self, target_session_id: &str) -> Result<bool, AuthError> {
+        self.revoke_session_for(None, target_session_id).await
+    }
+
+    async fn revoke_session_for(
+        &self,
+        current_session_id: Option<&str>,
+        target_session_id: &str,
+    ) -> Result<bool, AuthError> {
         let revoked_at = now_ms();
         if let Some(repositories) = &self.repositories {
-            let revoked = repositories
-                .revoke_auth_session_and_identity(
-                    target_session_id.to_owned(),
-                    format_iso(revoked_at),
-                )
-                .await
-                .map_err(|error| AuthError::Internal(error.to_string()))?;
-            let changed = revoked != RevokedAccess::default();
+            let revoked = if let Some(current_session_id) = current_session_id {
+                match repositories
+                    .revoke_client_session(
+                        current_session_id.to_owned(),
+                        target_session_id.to_owned(),
+                        format_iso(revoked_at),
+                    )
+                    .await
+                    .map_err(|error| AuthError::Internal(error.to_string()))?
+                {
+                    RevokeClientOutcome::SelfRevokeNotAllowed => {
+                        return Err(AuthError::CurrentSessionRevokeNotAllowed);
+                    }
+                    RevokeClientOutcome::Done(revoked) => revoked,
+                }
+            } else {
+                repositories
+                    .revoke_auth_session_and_identity(
+                        target_session_id.to_owned(),
+                        format_iso(revoked_at),
+                    )
+                    .await
+                    .map_err(|error| AuthError::Internal(error.to_string()))?
+            };
+            let changed = !revoked.sessions.is_empty()
+                || !revoked.named_clients.is_empty()
+                || !revoked.pairings.is_empty();
             self.forget_revoked(revoked).await;
             return Ok(changed);
         }
         let mut state = self.state.lock().await;
-        let Some(session) = state.sessions.get_mut(target_session_id) else {
+        let mut resolved_id = target_session_id.to_owned();
+        if !state.sessions.contains_key(&resolved_id) {
+            let mut visited = HashSet::from([resolved_id.clone()]);
+            while let Some(next_id) = state.superseded_sessions.get(&resolved_id).cloned() {
+                if !visited.insert(next_id.clone()) {
+                    break;
+                }
+                resolved_id = next_id;
+            }
+        }
+        if current_session_id == Some(resolved_id.as_str()) {
+            return Err(AuthError::CurrentSessionRevokeNotAllowed);
+        }
+        let Some(session) = state.sessions.get_mut(&resolved_id) else {
             return Ok(false);
         };
         if session.revoked_at_ms.is_some() {
@@ -3350,12 +3512,36 @@ impl AuthService {
         }
         session.revoked_at_ms = Some(revoked_at);
         let session_id = session.session_id.clone();
+        let is_visible = !session.is_pending_renewal();
         state.sessions.remove(&session_id);
-        cancel_live_connections(&mut state, &session_id);
+        cancel_live_connections(
+            &mut state,
+            &self.confirming_renewal_connections,
+            &session_id,
+        );
+        let pending_ids = state
+            .sessions
+            .iter()
+            .filter(|(_, candidate)| {
+                candidate.is_pending_renewal()
+                    && candidate.renews_session_id.as_deref() == Some(session_id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for pending_id in pending_ids {
+            state.sessions.remove(&pending_id);
+            cancel_live_connections(
+                &mut state,
+                &self.confirming_renewal_connections,
+                &pending_id,
+            );
+        }
         state.bump_authority_generation();
-        self.emit_access_change(&state, AuthAccessChange::ClientRemoved { session_id });
+        if is_visible {
+            self.emit_access_change(&state, AuthAccessChange::ClientRemoved { session_id });
+        }
         drop(state);
-        Ok(true)
+        Ok(is_visible)
     }
 
     /// Drops what a person's revoke ended from the cache, ends its live connections and sends
@@ -3368,9 +3554,13 @@ impl AuthService {
             tracing::info!(named_client_id = %client_id, "ended a named MCP client's identity");
         }
         let mut state = self.state.lock().await;
-        for session_id in &revoked.sessions {
+        for session_id in revoked
+            .sessions
+            .iter()
+            .chain(revoked.hidden_sessions.iter())
+        {
             state.sessions.remove(session_id);
-            cancel_live_connections(&mut state, session_id);
+            cancel_live_connections(&mut state, &self.confirming_renewal_connections, session_id);
         }
         let pairings = revoked
             .pairings
@@ -3412,17 +3602,23 @@ impl AuthService {
         let mut state = self.state.lock().await;
         let mut revoked = 0;
         let mut removed_session_ids = Vec::new();
+        let mut revoked_session_ids = Vec::new();
         for session in state.sessions.values_mut() {
             if session.session_id != current_session_id && session.revoked_at_ms.is_none() {
                 session.revoked_at_ms = Some(now);
-                removed_session_ids.push(session.session_id.clone());
-                revoked += 1;
+                revoked_session_ids.push(session.session_id.clone());
+                if !session.is_pending_renewal() {
+                    removed_session_ids.push(session.session_id.clone());
+                    revoked += 1;
+                }
             }
         }
-        for session_id in &removed_session_ids {
-            cancel_live_connections(&mut state, session_id);
+        for session_id in &revoked_session_ids {
+            cancel_live_connections(&mut state, &self.confirming_renewal_connections, session_id);
         }
-        state.bump_authority_generation();
+        if !revoked_session_ids.is_empty() {
+            state.bump_authority_generation();
+        }
         for session_id in removed_session_ids {
             self.emit_access_change(&state, AuthAccessChange::ClientRemoved { session_id });
         }
@@ -3521,6 +3717,10 @@ impl AuthService {
     }
 
     async fn mark_disconnected(&self, session_id: &str, connection_id: u64) {
+        self.confirming_renewal_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connection_id);
         let mut state = self.state.lock().await;
         let disconnected = if let Some(connections) = state.live_connections.get_mut(session_id) {
             let disconnected = connections.remove(&connection_id).is_some();
@@ -3857,14 +4057,13 @@ impl AuthService {
 }
 
 impl SessionRecord {
-    fn is_hidden_pending_renewal(&self) -> bool {
-        self.delivery_state == AuthSessionDeliveryState::PendingRenewal
+    fn is_pending_renewal(&self) -> bool {
+        self.delivery_state == AuthSessionDeliveryState::PendingPairing
+            && self.renews_session_id.is_some()
     }
 
     fn is_visible_client_session(&self, now_ms: i64) -> bool {
-        self.revoked_at_ms.is_none()
-            && self.expires_at_ms > now_ms
-            && !self.is_hidden_pending_renewal()
+        self.revoked_at_ms.is_none() && self.expires_at_ms > now_ms && !self.is_pending_renewal()
     }
 
     fn principal(&self) -> Principal {
@@ -3915,27 +4114,34 @@ impl PairingRecord {
     }
 }
 
-fn cancel_live_connections(state: &mut AuthState, session_id: &str) {
-    if let Some(connections) = state.live_connections.remove(session_id) {
-        for shutdown in connections.into_values() {
-            shutdown.cancel();
-        }
-    }
+fn cancel_live_connections(
+    state: &mut AuthState,
+    confirming_renewal_connections: &std::sync::Mutex<HashSet<u64>>,
+    session_id: &str,
+) {
+    cancel_other_live_connections(state, confirming_renewal_connections, session_id, None);
 }
 
 fn cancel_other_live_connections(
     state: &mut AuthState,
+    confirming_renewal_connections: &std::sync::Mutex<HashSet<u64>>,
     session_id: &str,
     except_connection_id: Option<u64>,
 ) {
     let Some(connections) = state.live_connections.get_mut(session_id) else {
         return;
     };
+    let confirming = confirming_renewal_connections
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cancel_ids = connections
         .keys()
         .copied()
-        .filter(|connection_id| Some(*connection_id) != except_connection_id)
+        .filter(|connection_id| {
+            Some(*connection_id) != except_connection_id && !confirming.contains(connection_id)
+        })
         .collect::<Vec<_>>();
+    drop(confirming);
     for connection_id in cancel_ids {
         if let Some(shutdown) = connections.remove(&connection_id) {
             shutdown.cancel();
@@ -3958,7 +4164,7 @@ fn emit_access_change_on(
         && held
             .sessions
             .get(&view.session_id)
-            .is_some_and(SessionRecord::is_hidden_pending_renewal)
+            .is_some_and(SessionRecord::is_pending_renewal)
     {
         return;
     }
@@ -3984,6 +4190,7 @@ async fn reconcile_authority_snapshot(
     state: &Mutex<AuthState>,
     access_events: &broadcast::Sender<AuthAccessEvent>,
     access_revision: &AtomicU64,
+    confirming_renewal_connections: &std::sync::Mutex<HashSet<u64>>,
     snapshot: PersistedAuthAuthoritySnapshot,
     expected_generation: u64,
 ) -> Result<bool, AuthError> {
@@ -4033,7 +4240,7 @@ async fn reconcile_authority_snapshot(
 
     let mut next_sessions = HashMap::with_capacity(sessions.len());
     for mut session in sessions {
-        let hidden = session.is_hidden_pending_renewal();
+        let hidden = session.is_pending_renewal();
         if let Some(current) = state.sessions.get(&session.session_id) {
             let previous_view = current.view(false);
             session.connected_count = current.connected_count;
@@ -4042,9 +4249,7 @@ async fn reconcile_authority_snapshot(
             if current.last_connected_at_ms > session.last_connected_at_ms {
                 session.last_connected_at_ms = current.last_connected_at_ms;
             }
-            if !hidden
-                && (current.is_hidden_pending_renewal() || session.view(false) != previous_view)
-            {
+            if !hidden && (current.is_pending_renewal() || session.view(false) != previous_view) {
                 changes.push(AuthAccessChange::ClientUpserted(Box::new(
                     session.view(false),
                 )));
@@ -4060,12 +4265,12 @@ async fn reconcile_authority_snapshot(
         .sessions
         .iter()
         .filter(|(session_id, current)| {
-            !next_sessions.contains_key(*session_id) && !current.is_hidden_pending_renewal()
+            !next_sessions.contains_key(*session_id) && !current.is_pending_renewal()
         })
         .map(|(session_id, _)| session_id.clone())
         .collect::<Vec<_>>();
     for session_id in removed_sessions {
-        cancel_live_connections(&mut state, &session_id);
+        cancel_live_connections(&mut state, confirming_renewal_connections, &session_id);
         changes.push(AuthAccessChange::ClientRemoved { session_id });
     }
 
@@ -9974,8 +10179,9 @@ mod tests {
         );
         assert_eq!(
             persisted.delivery_state,
-            AuthSessionDeliveryState::PendingRenewal
+            AuthSessionDeliveryState::PendingPairing
         );
+        assert!(persisted.is_pending_renewal());
         assert_eq!(persisted.subject, "one-time-token");
         assert_eq!(persisted.method, "bearer-access-token");
         assert_eq!(persisted.off_host, Some(false));
@@ -10326,6 +10532,7 @@ mod tests {
                 &auth.state,
                 &auth.access_events,
                 &auth.access_revision,
+                &auth.confirming_renewal_connections,
                 snapshot,
                 generation,
             )
@@ -10784,7 +10991,10 @@ mod tests {
         let s0 = mint_near_expiry_e2ee_session(&auth, &repositories, "Phone").await;
         let s0_id = s0.principal.session_id.clone();
 
-        let r1 = auth.renew_session(&s0_id, true, None).await.expect("renew 1");
+        let r1 = auth
+            .renew_session(&s0_id, true, None)
+            .await
+            .expect("renew 1");
         auth.confirm_session_renewal(&s0_id, &r1.replacement_session_id, true, None, None)
             .await
             .expect("confirm 1");
@@ -10844,13 +11054,16 @@ mod tests {
             .renew_session(&r2.replacement_session_id, true, None)
             .await
             .expect("renew 3");
+        let r2_token = auth
+            .resign_test_token(&r2.replacement_session_id, near_expiry_ms)
+            .await;
 
         // Self-revocation guard must refuse when caller IS the resolved live successor of s0_id.
         assert!(matches!(
             auth.revoke_client(&r2.replacement_session_id, &s0_id).await,
             Err(AuthError::CurrentSessionRevokeNotAllowed)
         ));
-        assert!(auth.authenticate_e2ee_bearer(&r2.credential).await.is_ok());
+        assert!(auth.authenticate_e2ee_bearer(&r2_token).await.is_ok());
 
         let mut events = auth.access_events.subscribe();
         assert!(
@@ -10859,7 +11072,7 @@ mod tests {
                 .expect("revoke captured s0_id")
         );
         assert_eq!(
-            auth.authenticate_e2ee_bearer(&r2.credential)
+            auth.authenticate_e2ee_bearer(&r2_token)
                 .await
                 .unwrap_err()
                 .class,
@@ -10941,13 +11154,189 @@ mod tests {
 
         confirming_guard.close().await;
         assert_eq!(auth.live_connection_count_for_test(&caller_id).await, 0);
+        assert!(
+            auth.confirming_renewal_connections
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_superseded_auth_mid_commit_does_not_cancel_confirming_socket() {
+        let (auth, repositories, _secrets) = mcp_test_service().await;
+        let caller = mint_near_expiry_e2ee_session(&auth, &repositories, "Mid Commit").await;
+        let caller_id = caller.principal.session_id.clone();
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("renew");
+
+        let confirming_shutdown = CancellationToken::new();
+        let confirming_guard = auth
+            .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+            .await
+            .expect("connect confirming socket");
+
+        let (hold, reached, resume) = test_hold();
+        *auth
+            .test_hooks()
+            .after_confirm_renewal_commit
+            .lock()
+            .unwrap() = Some(hold);
+
+        let confirm_auth = auth.clone();
+        let cid = caller_id.clone();
+        let rid = renewed.replacement_session_id.clone();
+        let conn_id = confirming_guard.connection_id();
+        let confirm_task = tokio::spawn(async move {
+            confirm_auth
+                .confirm_session_renewal(&cid, &rid, true, None, conn_id)
+                .await
+        });
+
+        reached.await.expect("confirm committed in SQLite");
+        let rejection = auth
+            .authenticate_e2ee_bearer(&caller.token)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.class, E2eeRejectionClass::Revoked);
+        assert!(
+            !confirming_shutdown.is_cancelled(),
+            "mid-commit superseded-token reconnect must not cancel confirming socket"
+        );
+        resume.send(()).expect("resume confirm");
+        confirm_task
+            .await
+            .expect("confirm join")
+            .expect("confirm succeeds");
+        assert!(!confirming_shutdown.is_cancelled());
+
+        confirming_guard.close().await;
+        assert!(
+            auth.confirming_renewal_connections
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_revocation_resolves_superseded_chain_and_excludes_pending_renewals() {
+        let config = ServerConfig::new(".");
+        let auth = AuthService::new(&config, vec![19_u8; 32]);
+
+        let admin_pairing = auth
+            .issue_pairing(
+                owned_scopes(ADMINISTRATIVE_SCOPES),
+                Some("Admin".to_owned()),
+            )
+            .await
+            .unwrap();
+        let admin = auth
+            .exchange_bootstrap(
+                &admin_pairing.credential,
+                None,
+                ClientMetadata::default(),
+                None,
+                SessionTransport::Plain,
+            )
+            .await
+            .unwrap();
+
+        let p0 = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("In-Memory Device".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (s0, _) = auth
+            .exchange_pairing_bootstrap(&p0.credential, ClientMetadata::default())
+            .await
+            .unwrap();
+        let near_expiry_ms = now_ms() + 10 * 24 * 60 * 60 * 1_000;
+        auth.set_session_expiry_for_test(&s0.principal.session_id, near_expiry_ms)
+            .await;
+
+        let r1 = auth
+            .renew_session(&s0.principal.session_id, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.revoke_other_clients(&admin.principal.session_id)
+                .await
+                .unwrap(),
+            1,
+            "bulk revoke must exclude hidden pending renewal in memory"
+        );
+        assert!(
+            auth.confirm_session_renewal(
+                &s0.principal.session_id,
+                &r1.replacement_session_id,
+                true,
+                None,
+                None,
+            )
+            .await
+            .is_err()
+        );
+
+        let p2 = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("Chain Device".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (s2, _) = auth
+            .exchange_pairing_bootstrap(&p2.credential, ClientMetadata::default())
+            .await
+            .unwrap();
+        auth.set_session_expiry_for_test(&s2.principal.session_id, near_expiry_ms)
+            .await;
+        let r2 = auth
+            .renew_session(&s2.principal.session_id, true, None)
+            .await
+            .unwrap();
+        auth.confirm_session_renewal(
+            &s2.principal.session_id,
+            &r2.replacement_session_id,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            auth.revoke_client(&r2.replacement_session_id, &s2.principal.session_id)
+                .await,
+            Err(AuthError::CurrentSessionRevokeNotAllowed)
+        ));
+        assert!(
+            auth.revoke_client(&admin.principal.session_id, &s2.principal.session_id)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            auth.authenticate_token(&r2.credential, SessionTransport::E2ee)
+                .await,
+            Err(AuthError::InvalidCredential)
+        ));
     }
 
     #[tokio::test]
     async fn revoke_other_clients_excludes_pending_renewals_from_count_and_events() {
         let (auth, repositories, _secrets) = mcp_test_service().await;
         let admin_pairing = auth
-            .issue_pairing(owned_scopes(ADMINISTRATIVE_SCOPES), Some("Admin".to_owned()))
+            .issue_pairing(
+                owned_scopes(ADMINISTRATIVE_SCOPES),
+                Some("Admin".to_owned()),
+            )
             .await
             .expect("admin pairing");
         let admin = auth

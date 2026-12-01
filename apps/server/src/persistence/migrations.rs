@@ -3164,7 +3164,12 @@ fn migration_079(transaction: &Transaction<'_>) -> Result<()> {
         transaction.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_auth_sessions_renews_session_id
                ON auth_sessions(renews_session_id)
-              WHERE renews_session_id IS NOT NULL;",
+              WHERE renews_session_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_auth_sessions_pending_renewal
+               ON auth_sessions(renews_session_id)
+              WHERE delivery_state = 'pending-pairing'
+                AND renews_session_id IS NOT NULL
+                AND revoked_at IS NULL;",
         )?;
     }
     Ok(())
@@ -5866,6 +5871,18 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(has_index);
+        let unique_index_sql: String = connection.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_auth_sessions_pending_renewal'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(
+            unique_index_sql.contains("UNIQUE INDEX")
+                && unique_index_sql.contains("pending-pairing")
+                && unique_index_sql.contains("renews_session_id IS NOT NULL")
+                && unique_index_sql.contains("revoked_at IS NULL"),
+            "unexpected unique index sql: {unique_index_sql}"
+        );
 
         let mut bare = rusqlite::Connection::open_in_memory()?;
         run_migrations(&mut bare, Some(78))?;

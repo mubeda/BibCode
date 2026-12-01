@@ -756,7 +756,7 @@ refused pairing credential at `warn` with a fixed class only, never the offered
 input or the credential.
 E2EE authentication replies also include the session's `expiresAt` timestamp;
 when an eligible active bearer E2EE paired session has fewer than 15 days left,
-it can mint one `renews_session_id`-bound `pending-renewal` replacement via
+it can mint one `renews_session_id`-bound `pending-pairing` replacement via
 `auth.renewSession` (hidden from client lists and access streams until
 confirmed) and atomically promote the replacement while revoking the superseded
 session and closing the RPC socket via `auth.confirmSessionRenewal`.

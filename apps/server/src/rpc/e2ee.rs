@@ -3926,7 +3926,12 @@ mod tests {
         assert!(reply.get("reason").is_none(), "{reply}");
         assert!(reply.get("expiredAt").is_none(), "{reply}");
         let pairing_trace_id = reply["traceId"].as_str().expect("traceId").to_owned();
-        expected_events.push((pairing_trace_id.clone(), "pairing_refused", "pairing", false));
+        expected_events.push((
+            pairing_trace_id.clone(),
+            "pairing_refused",
+            "pairing",
+            false,
+        ));
 
         let nope_log_offset = capture.text().len();
         let nope_reply = send_e2ee_auth_and_recv(
@@ -4563,7 +4568,15 @@ mod tests {
         );
         let _ = socket_b.close(None).await;
 
-        // Genuine caller confirms and receives Success, then the server closes its live E2EE socket.
+        // Genuine caller confirms while a concurrent superseded-token reconnect hits the server
+        // mid-confirmation; the confirming socket must still receive Success and close cleanly.
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *auth
+            .test_hooks()
+            .after_confirm_renewal_commit
+            .lock()
+            .unwrap() = Some((reached_tx, resume_rx));
         send_e2ee_rpc(
             &mut socket,
             &mut transport,
@@ -4572,6 +4585,22 @@ mod tests {
             json!({ "replacementSessionId": replacement_id }),
         )
         .await;
+        timeout(Duration::from_secs(2), reached_rx)
+            .await
+            .expect("confirm commit hold reached")
+            .expect("confirm hold channel");
+
+        let concurrent_superseded_ack = send_e2ee_auth_and_recv(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": active_token }),
+        )
+        .await;
+        assert_eq!(concurrent_superseded_ack["type"], "e2ee_error");
+        assert_eq!(concurrent_superseded_ack["code"], "unauthorized");
+        assert_eq!(concurrent_superseded_ack["reason"], "revoked");
+        resume_tx.send(()).expect("resume confirm");
+
         let confirm_reply = timeout(
             Duration::from_secs(2),
             recv_e2ee_json_or_close(&mut socket, &mut transport),

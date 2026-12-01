@@ -1,12 +1,13 @@
 use bibcode_server::orchestration::TurnDeliveryState;
 use bibcode_server::persistence::{
     AuthPairingLink, AuthSessionClient, AuthSessionDeliveryState, CheckpointDiffBlob,
-    CommandReceipt, Database, EVENT_PAGE_SIZE, NewAuthPairingOffer, NewAuthSession,
-    NewOrchestrationEvent, ProjectionCheckpoint, ProjectionPendingApproval,
-    ProjectionPendingTurnStart, ProjectionProject, ProjectionState, ProjectionThread,
-    ProjectionThreadActivity, ProjectionThreadMessage, ProjectionThreadProposedPlan,
-    ProjectionThreadSession, ProjectionTurnById, ProviderSessionRuntime, Repositories,
-    WorktreeRemovalReceipt, WorktreeRepositoryPinOutcome, run_migrations,
+    CommandReceipt, ConfirmSessionRenewalOutcome, Database, EVENT_PAGE_SIZE,
+    FindOrCreatePendingRenewalOutcome, NewAuthPairingOffer, NewAuthSession, NewOrchestrationEvent,
+    ProjectionCheckpoint, ProjectionPendingApproval, ProjectionPendingTurnStart, ProjectionProject,
+    ProjectionState, ProjectionThread, ProjectionThreadActivity, ProjectionThreadMessage,
+    ProjectionThreadProposedPlan, ProjectionThreadSession, ProjectionTurnById,
+    ProviderSessionRuntime, Repositories, RevokeClientOutcome, WorktreeRemovalReceipt,
+    WorktreeRepositoryPinOutcome, run_migrations,
 };
 use std::collections::HashMap;
 
@@ -382,6 +383,7 @@ fn public_repository_api_inventory_is_explicit() {
         "consume_auth_pairing_link",
         "complete_auth_pairing_offer",
         "confirm_pending_auth_session",
+        "confirm_session_renewal",
         "count_active_work",
         "create_auth_pairing_link",
         "create_auth_pairing_link_with_offer",
@@ -400,6 +402,7 @@ fn public_repository_api_inventory_is_explicit() {
         "delete_thread_session",
         "delete_turns_by_thread",
         "finalize_command_receipt",
+        "find_or_create_pending_renewal_auth_session",
         "freeze_provider_turn_session",
         "get_auth_pairing_link_by_credential",
         "get_auth_session",
@@ -417,6 +420,8 @@ fn public_repository_api_inventory_is_explicit() {
         "get_thread_session",
         "get_turn_by_id",
         "get_worktree_removal_receipt",
+        "has_persisted_auth_sessions",
+        "is_pending_renewal",
         "list_active_auth_pairing_links",
         "list_active_auth_sessions",
         "list_activities_by_thread",
@@ -467,6 +472,7 @@ fn public_repository_api_inventory_is_explicit() {
         "cancel_auth_pairing_offer",
         "revoke_auth_session",
         "revoke_auth_session_and_identity",
+        "revoke_client_session",
         "count_active_auth_pairing_links",
         "has_mcp_named_clients",
         "create_named_mcp_pairing_link",
@@ -2825,4 +2831,86 @@ async fn requeue_provider_turn_is_attempt_conditioned_and_preserves_payload() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn concurrent_pending_renewals_and_superseded_revocations_are_serialized() {
+    let (_temp, first, second) = migrated_repository_pair().await;
+    let base_session = |id: &str, delivery_state| NewAuthSession {
+        session_id: id.to_owned(),
+        subject: "one-time-token".to_owned(),
+        scopes: json!(["orchestration:read"]),
+        method: "bearer-access-token".to_owned(),
+        client: auth_client(id),
+        issued_at: T1.to_owned(),
+        expires_at: FUTURE.to_owned(),
+        reach: Some("another-device".to_owned()),
+        off_host: Some(false),
+        mcp_access: None,
+        delivery_state,
+    };
+    first
+        .create_auth_session(base_session("caller-0", AuthSessionDeliveryState::Active))
+        .await
+        .expect("create caller");
+
+    let (outcome_1, outcome_2) = tokio::join!(
+        first.find_or_create_pending_renewal_auth_session(
+            base_session("pending-a", AuthSessionDeliveryState::PendingPairing),
+            "caller-0".to_owned(),
+            T2.to_owned(),
+            T0.to_owned(),
+        ),
+        second.find_or_create_pending_renewal_auth_session(
+            base_session("pending-b", AuthSessionDeliveryState::PendingPairing),
+            "caller-0".to_owned(),
+            T2.to_owned(),
+            T0.to_owned(),
+        ),
+    );
+    let session_1 = match outcome_1.expect("first find_or_create") {
+        FindOrCreatePendingRenewalOutcome::Created(row)
+        | FindOrCreatePendingRenewalOutcome::Existing(row) => row,
+        FindOrCreatePendingRenewalOutcome::CallerUnavailable => panic!("caller available"),
+    };
+    let session_2 = match outcome_2.expect("second find_or_create") {
+        FindOrCreatePendingRenewalOutcome::Created(row)
+        | FindOrCreatePendingRenewalOutcome::Existing(row) => row,
+        FindOrCreatePendingRenewalOutcome::CallerUnavailable => panic!("caller available"),
+    };
+    assert_eq!(session_1.session_id, session_2.session_id);
+    assert!(session_1.is_pending_renewal());
+
+    let ConfirmSessionRenewalOutcome::Confirmed(promoted) = first
+        .confirm_session_renewal(
+            "caller-0".to_owned(),
+            session_1.session_id.clone(),
+            TIME_3.to_owned(),
+        )
+        .await
+        .expect("confirm renewal")
+    else {
+        panic!("expected confirmation");
+    };
+    assert!(!promoted.is_pending_renewal());
+
+    assert_eq!(
+        second
+            .revoke_client_session(
+                promoted.session_id.clone(),
+                "caller-0".to_owned(),
+                TIME_3.to_owned(),
+            )
+            .await
+            .expect("self revoke check"),
+        RevokeClientOutcome::SelfRevokeNotAllowed
+    );
+    let RevokeClientOutcome::Done(revoked) = second
+        .revoke_client_session("admin".to_owned(), "caller-0".to_owned(), TIME_3.to_owned())
+        .await
+        .expect("revoke superseded caller")
+    else {
+        panic!("expected revocation");
+    };
+    assert_eq!(revoked.sessions, vec![promoted.session_id]);
 }
