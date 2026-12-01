@@ -9956,5 +9956,113 @@ describe("ChatView composer model picker provider scope (#347)", () => {
         );
       expect(diffSurface).toEqual({ id: "diff", kind: "diff", threadId: childThreadId });
     });
+
+    it.each([
+      ["antigravity", "Antigravity sent an update that was too large to display"],
+      ["cursor", "Cursor sent an update that was too large to display"],
+      ["grok", "Grok sent an update that was too large to display"],
+    ] as const)(
+      "renders oversized-update continuation copy from a server thread snapshot with lastErrorReason line_too_long (%s)",
+      async (providerName, expectedAttribution) => {
+        const expectedBody =
+          "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+        vi.unstubAllGlobals();
+        Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+        h.realChildren = true;
+        try {
+          for (const rawLastError of [
+            expectedBody,
+            "Provider event stream ended unexpectedly: BiBCode lost its connection",
+            null,
+          ]) {
+            seedEnvironment(makeEnvironmentPresentation({ label: "Local" }));
+            seedProject(makeProject({ workspaceRoot: "/workspace/bibcode" }));
+            seedServerThread(
+              makeThread({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make(providerName),
+                  model: "auto",
+                },
+                session: {
+                  threadId: ThreadId.make("thread-1"),
+                  providerName,
+                  status: "error",
+                  runtimeMode: "full-access",
+                  activeTurnId: null,
+                  updatedAt: "2026-11-30T18:00:02.000Z",
+                  lastError: rawLastError,
+                  lastErrorClass: "transport_error",
+                  lastErrorReason: "line_too_long",
+                },
+              }),
+            );
+            const container = document.createElement("div");
+            document.body.append(container);
+            const root = createRoot(container);
+            await act(async () => {
+              root.render(serverRoute);
+              await Promise.resolve();
+            });
+            try {
+              const text = container.textContent ?? "";
+              expect(text).toContain(expectedAttribution);
+              expect(text).toContain(expectedBody);
+              expect(text).not.toContain("lost its connection");
+              expect(text).not.toContain("—");
+            } finally {
+              await act(async () => root.unmount());
+              container.remove();
+            }
+          }
+        } finally {
+          h.realChildren = false;
+        }
+      },
+    );
+
+    it("keeps connection-lost banner copy for transport_error without lastErrorReason (older servers)", async () => {
+      vi.unstubAllGlobals();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      h.realChildren = true;
+      try {
+        seedEnvironment(makeEnvironmentPresentation({ label: "Local" }));
+        seedProject(makeProject({ workspaceRoot: "/workspace/bibcode" }));
+        seedServerThread(
+          makeThread({
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              model: "auto",
+            },
+            session: {
+              threadId: ThreadId.make("thread-1"),
+              providerName: "antigravity",
+              status: "error",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              updatedAt: "2026-11-30T18:00:02.000Z",
+              lastError: "Provider event stream ended unexpectedly.",
+              lastErrorClass: "transport_error",
+            },
+          }),
+        );
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        await act(async () => {
+          root.render(serverRoute);
+          await Promise.resolve();
+        });
+        try {
+          const text = container.textContent ?? "";
+          expect(text).toContain("BiBCode lost its connection to Antigravity");
+          expect(text).toContain("Provider event stream ended unexpectedly.");
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      } finally {
+        h.realChildren = false;
+      }
+    });
   });
 });

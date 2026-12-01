@@ -470,6 +470,7 @@ import {
   resolveSendEnvMode,
   revokeBlobPreviewUrl,
   revokeUserMessagePreviewUrls,
+  formatSessionLastError,
   threadErrorAttribution,
   threadErrorCompactAction,
   COMPACT_CONVERSATION_COMMAND,
@@ -2654,8 +2655,13 @@ function ChatViewContent(props: ChatViewProps) {
     () => findBlockingDelivery(activeThread?.messages ?? []),
     [activeThread?.messages],
   );
-  const sessionLastError = serverThread?.session?.lastError ?? null;
   const sessionLastErrorClass = serverThread?.session?.lastErrorClass ?? null;
+  const sessionLastErrorReason = serverThread?.session?.lastErrorReason ?? null;
+  const sessionLastError = formatSessionLastError({
+    lastError: serverThread?.session?.lastError,
+    lastErrorClass: sessionLastErrorClass,
+    lastErrorReason: sessionLastErrorReason,
+  });
   const sessionLastErrorShownInline = useMemo(
     () =>
       isServerThread &&
@@ -2691,6 +2697,7 @@ function ChatViewContent(props: ChatViewProps) {
       : threadErrorAttribution({
           isBiBCodeAction: localServerError !== null,
           errorClass: sessionLastErrorClass,
+          errorReason: sessionLastErrorReason,
           providerName: serverThread?.session?.providerName ?? null,
         });
   const blockingId = blocker?.id ?? null;

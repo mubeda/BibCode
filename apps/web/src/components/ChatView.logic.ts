@@ -824,9 +824,32 @@ export function hasServerAcknowledgedLocalDispatch(input: {
  * Returns `null` when nothing truthful can be said, in which case the banner
  * renders exactly as before.
  */
+export const LINE_TOO_LONG_ERROR_BODY =
+  "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+
+export function formatSessionLastError(input: {
+  readonly lastError: string | null | undefined;
+  readonly lastErrorClass: string | null | undefined;
+  readonly lastErrorReason?: string | null | undefined;
+}): string | null {
+  const trimmed = input.lastError?.trim() ?? "";
+  if (input.lastErrorClass === "transport_error" && input.lastErrorReason === "line_too_long") {
+    if (
+      trimmed.length === 0 ||
+      trimmed.includes("Provider event stream ended unexpectedly:") ||
+      trimmed.toLowerCase().includes("lost its connection")
+    ) {
+      return LINE_TOO_LONG_ERROR_BODY;
+    }
+    return trimmed;
+  }
+  return input.lastError ?? null;
+}
+
 export function threadErrorAttribution(input: {
   readonly isBiBCodeAction: boolean;
   readonly errorClass: string | null | undefined;
+  readonly errorReason?: string | null | undefined;
   readonly providerName: string | null | undefined;
 }): string | null {
   if (input.isBiBCodeAction) {
@@ -842,6 +865,9 @@ export function threadErrorAttribution(input: {
     case "provider_error":
       return `${agent} reported an error`;
     case "transport_error":
+      if (input.errorReason === "line_too_long") {
+        return `${agent} sent an update that was too large to display`;
+      }
       return `BiBCode lost its connection to ${provider ?? "the agent"}`;
     case "session_stopped":
       return "BiBCode stopped this session";
