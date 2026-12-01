@@ -269,6 +269,8 @@ pub(crate) struct AuthTestHooks {
     pub(crate) after_session_insert: std::sync::Mutex<Option<TestHold>>,
     /// After a session refresh read its row, before it takes the state lock (#324).
     pub(crate) after_refresh_read: std::sync::Mutex<Option<TestHold>>,
+    /// Before confirmation runs the SQLite transaction, while the confirmation guard is armed.
+    pub(crate) before_confirm_renewal_commit: std::sync::Mutex<Option<TestHold>>,
     /// After confirmation commits in SQLite, before the in-memory state lock runs.
     pub(crate) after_confirm_renewal_commit: std::sync::Mutex<Option<TestHold>>,
     /// Bumps the generation on every refresh read, as constant local churn would (#324).
@@ -3309,6 +3311,8 @@ impl AuthService {
         }
 
         let promoted = if let Some(repositories) = &self.repositories {
+            #[cfg(test)]
+            reach_hold(&self.test_hooks.before_confirm_renewal_commit).await;
             match repositories
                 .confirm_session_renewal(
                     caller_session_id.to_owned(),
@@ -11392,5 +11396,509 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn direct_sqlite_revoke_before_confirm_cancels_confirming_socket() {
+        let (auth, repositories, _secrets) = mcp_test_service().await;
+        auth.test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+        let caller =
+            mint_near_expiry_e2ee_session(&auth, &repositories, "Direct SQLite Revoke").await;
+        let caller_id = caller.principal.session_id.clone();
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("renew");
+
+        let confirming_shutdown = CancellationToken::new();
+        let confirming_guard = auth
+            .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+            .await
+            .expect("connect confirming socket");
+        let conn_id = confirming_guard.connection_id();
+
+        let revoked_at = format_iso(now_ms());
+        repositories
+            .database()
+            .call({
+                let sid = caller_id.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET revoked_at = ? WHERE session_id = ?",
+                        rusqlite::params![revoked_at, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("revoke caller directly in SQLite");
+
+        let confirm_result = auth
+            .confirm_session_renewal(
+                &caller_id,
+                &renewed.replacement_session_id,
+                true,
+                None,
+                conn_id,
+            )
+            .await;
+        assert!(
+            confirm_result.is_err(),
+            "revoked caller must fail confirm_session_renewal"
+        );
+        assert!(
+            confirming_shutdown.is_cancelled(),
+            "failed confirm_session_renewal must cancel revoked connection shutdown token"
+        );
+        assert_eq!(
+            auth.live_connection_count_for_test(&caller_id).await,
+            0,
+            "failed confirm_session_renewal must not leave uncancelled revoked socket tracked"
+        );
+        confirming_guard.close().await;
+        assert!(
+            auth.confirming_renewal_connections
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn revoke_client_during_in_flight_confirm_before_commit_cancels_socket_on_failure_and_abort()
+     {
+        // Case 1: in-flight confirm paused before commit, caller revoked via revoke_client, then confirm resumes and fails.
+        {
+            let (auth, repositories, _secrets) = mcp_test_service().await;
+            let caller = mint_near_expiry_e2ee_session(&auth, &repositories, "Pause Resume").await;
+            let caller_id = caller.principal.session_id.clone();
+            let renewed = auth
+                .renew_session(&caller_id, true, None)
+                .await
+                .expect("renew");
+
+            let confirming_shutdown = CancellationToken::new();
+            let confirming_guard = auth
+                .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+                .await
+                .expect("connect confirming socket");
+            let conn_id = confirming_guard.connection_id();
+
+            let (hold, reached, resume) = test_hold();
+            *auth
+                .test_hooks()
+                .before_confirm_renewal_commit
+                .lock()
+                .unwrap() = Some(hold);
+
+            let confirm_auth = auth.clone();
+            let cid = caller_id.clone();
+            let rid = renewed.replacement_session_id.clone();
+            let confirm_task = tokio::spawn(async move {
+                confirm_auth
+                    .confirm_session_renewal(&cid, &rid, true, None, conn_id)
+                    .await
+            });
+
+            reached.await.expect("confirm reached pre-commit hold");
+            assert!(
+                auth.revoke_client("admin-session", &caller_id)
+                    .await
+                    .expect("revoke caller during confirm")
+            );
+            assert!(
+                !confirming_shutdown.is_cancelled(),
+                "socket stays open while in-flight confirm is still armed"
+            );
+
+            resume.send(()).expect("resume confirm");
+            let confirm_result = confirm_task.await.expect("confirm join");
+            assert!(
+                confirm_result.is_err(),
+                "confirm must fail when caller was revoked before commit"
+            );
+            assert!(
+                confirming_shutdown.is_cancelled(),
+                "failed confirm must cancel confirming socket after pre-commit revocation"
+            );
+            assert_eq!(auth.live_connection_count_for_test(&caller_id).await, 0);
+            confirming_guard.close().await;
+            assert!(
+                auth.confirming_renewal_connections
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Case 2: in-flight confirm paused before commit, caller revoked via revoke_client, then confirm future is aborted/dropped.
+        {
+            let (auth, repositories, _secrets) = mcp_test_service().await;
+            let caller = mint_near_expiry_e2ee_session(&auth, &repositories, "Pause Abort").await;
+            let caller_id = caller.principal.session_id.clone();
+            let renewed = auth
+                .renew_session(&caller_id, true, None)
+                .await
+                .expect("renew");
+
+            let confirming_shutdown = CancellationToken::new();
+            let confirming_guard = auth
+                .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+                .await
+                .expect("connect confirming socket");
+            let conn_id = confirming_guard.connection_id();
+
+            let (hold, reached, _resume) = test_hold();
+            *auth
+                .test_hooks()
+                .before_confirm_renewal_commit
+                .lock()
+                .unwrap() = Some(hold);
+
+            let confirm_auth = auth.clone();
+            let cid = caller_id.clone();
+            let rid = renewed.replacement_session_id.clone();
+            let confirm_task = tokio::spawn(async move {
+                confirm_auth
+                    .confirm_session_renewal(&cid, &rid, true, None, conn_id)
+                    .await
+            });
+
+            reached.await.expect("confirm reached pre-commit hold");
+            assert!(
+                auth.revoke_client("admin-session", &caller_id)
+                    .await
+                    .expect("revoke caller during confirm")
+            );
+            assert!(
+                !confirming_shutdown.is_cancelled(),
+                "revoke skipped cancellation while confirm guard was armed"
+            );
+
+            confirm_task.abort();
+            let _ = confirm_task.await;
+            assert!(
+                confirming_shutdown.is_cancelled(),
+                "dropping failed/cancelled confirm guard must flush skipped cancellations"
+            );
+            confirming_guard.close().await;
+            assert_eq!(auth.live_connection_count_for_test(&caller_id).await, 0);
+            assert!(
+                auth.confirming_renewal_connections
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn second_confirm_failure_on_same_connection_preserves_first_confirm_protection() {
+        let (auth, repositories, _secrets) = mcp_test_service().await;
+        let caller = mint_near_expiry_e2ee_session(&auth, &repositories, "Double Confirm").await;
+        let caller_id = caller.principal.session_id.clone();
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("renew");
+
+        let other = mint_near_expiry_e2ee_session(&auth, &repositories, "Other Caller").await;
+        let other_id = other.principal.session_id.clone();
+
+        let confirming_shutdown = CancellationToken::new();
+        let confirming_guard = auth
+            .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+            .await
+            .expect("connect confirming socket");
+        let conn_id = confirming_guard.connection_id();
+
+        auth.confirm_session_renewal(
+            &caller_id,
+            &renewed.replacement_session_id,
+            true,
+            None,
+            conn_id,
+        )
+        .await
+        .expect("first confirm succeeds");
+        assert!(!confirming_shutdown.is_cancelled());
+
+        // Second confirm for the same caller fails without stripping reply-flush protection.
+        let repeat_err = auth
+            .confirm_session_renewal(
+                &caller_id,
+                &renewed.replacement_session_id,
+                true,
+                None,
+                conn_id,
+            )
+            .await;
+        assert!(repeat_err.is_err());
+
+        // Even a second confirm that arms on the same connection ID and fails after arming must not strip it.
+        let other_err = auth
+            .confirm_session_renewal(&other_id, "missing-replacement-id", true, None, conn_id)
+            .await;
+        assert!(other_err.is_err());
+
+        // Concurrent superseded-token reconnect must still not cancel the confirming socket.
+        let rejection = auth
+            .authenticate_e2ee_bearer(&caller.token)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.class, E2eeRejectionClass::Revoked);
+        assert!(
+            !confirming_shutdown.is_cancelled(),
+            "second failing confirm on same connection must not strip first confirm's protection"
+        );
+
+        confirming_guard.close().await;
+        assert_eq!(auth.live_connection_count_for_test(&caller_id).await, 0);
+        assert!(
+            auth.confirming_renewal_connections
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_revoke_after_commit_prevents_republishing_revoked_promoted_successor() {
+        let (auth, repositories, _secrets) = mcp_test_service().await;
+        auth.test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+        let caller =
+            mint_near_expiry_e2ee_session(&auth, &repositories, "Post-Commit Revoke").await;
+        let caller_id = caller.principal.session_id.clone();
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("renew");
+        let replacement_id = renewed.replacement_session_id.clone();
+
+        let (hold, reached, resume) = test_hold();
+        *auth
+            .test_hooks()
+            .after_confirm_renewal_commit
+            .lock()
+            .unwrap() = Some(hold);
+
+        let confirm_auth = auth.clone();
+        let cid = caller_id.clone();
+        let rid = replacement_id.clone();
+        let confirm_task = tokio::spawn(async move {
+            confirm_auth
+                .confirm_session_renewal(&cid, &rid, true, None, None)
+                .await
+        });
+
+        reached.await.expect("confirm committed in SQLite");
+        let mut events = auth.subscribe_access();
+        assert!(
+            auth.revoke_client("admin-session", &caller_id)
+                .await
+                .expect("revoke caller resolves to promoted successor")
+        );
+
+        let mut saw_successor_removed = false;
+        while let Ok(event) = events.try_recv() {
+            if let AuthAccessChange::ClientRemoved { session_id } = event.change
+                && session_id == replacement_id
+            {
+                saw_successor_removed = true;
+            }
+        }
+        assert!(
+            saw_successor_removed,
+            "revoke_client must emit ClientRemoved for the promoted successor"
+        );
+
+        resume.send(()).expect("resume confirm");
+        confirm_task
+            .await
+            .expect("confirm join")
+            .expect("confirm committed prior to revoke returns Ok(())");
+
+        while let Ok(event) = events.try_recv() {
+            if let AuthAccessChange::ClientUpserted(view) = event.change {
+                assert_ne!(
+                    view.session_id, replacement_id,
+                    "resuming confirm must not emit ClientUpserted for already-revoked successor"
+                );
+            }
+        }
+        assert!(
+            !auth
+                .state
+                .lock()
+                .await
+                .sessions
+                .contains_key(&replacement_id),
+            "revoked promoted successor must not remain in state.sessions"
+        );
+        assert!(
+            !auth
+                .list_clients("admin-session")
+                .await
+                .iter()
+                .any(|client| client.session_id == replacement_id),
+            "revoked promoted successor must not reappear in list_clients"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_server_renew_reuses_pending_renewal_when_at_max_active_sessions_capacity() {
+        let shared = IndependentAuthRepositories::new().await;
+        let secrets_a = tempfile::tempdir().expect("secret dir a");
+        let secrets_b = tempfile::tempdir().expect("secret dir b");
+        let store_a = SecretStore::new(secrets_a.path()).await.expect("store a");
+        let store_b = SecretStore::new(secrets_b.path()).await.expect("store b");
+        let config = ServerConfig::new(".");
+        let signing_secret = vec![23_u8; 32];
+
+        let auth_a = AuthService::new_with_persistence(
+            &config,
+            signing_secret.clone(),
+            store_a,
+            shared.first.clone(),
+        )
+        .await
+        .expect("auth a");
+        let auth_b = AuthService::new_with_persistence(
+            &config,
+            signing_secret,
+            store_b,
+            shared.second.clone(),
+        )
+        .await
+        .expect("auth b");
+        auth_a
+            .test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+        auth_b
+            .test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+
+        let caller = mint_near_expiry_e2ee_session(&auth_a, &shared.first, "Caller").await;
+        let other = mint_near_expiry_e2ee_session(&auth_a, &shared.first, "Other").await;
+        let caller_id = caller.principal.session_id.clone();
+        let other_id = other.principal.session_id.clone();
+        auth_b
+            .authenticate_e2ee_bearer(&caller.token)
+            .await
+            .expect("auth_b recognizes caller");
+        auth_b
+            .authenticate_e2ee_bearer(&other.token)
+            .await
+            .expect("auth_b recognizes other");
+
+        // Fill SQLite and server A's cache up to MAX_ACTIVE_SESSIONS (2 callers + 4094 fillers = 4096).
+        let now = now_ms();
+        let issued_iso = format_iso(now);
+        let expires_iso = format_iso(now + SESSION_TTL_MS);
+        let filler_count = MAX_ACTIVE_SESSIONS - 2;
+        shared
+            .first
+            .database()
+            .call({
+                let issued_iso = issued_iso.clone();
+                let expires_iso = expires_iso.clone();
+                move |connection| {
+                    let tx = connection.transaction()?;
+                    let mut stmt = tx.prepare(
+                        "INSERT INTO auth_sessions (
+                            session_id, subject, scopes, method, issued_at, expires_at, delivery_state
+                         ) VALUES (?, 'one-time-token', '[\"orchestration:read\"]',
+                            'bearer-access-token', ?, ?, 'active')",
+                    )?;
+                    for idx in 0..filler_count {
+                        stmt.execute(rusqlite::params![
+                            format!("cap-filler-{idx}"),
+                            issued_iso,
+                            expires_iso
+                        ])?;
+                    }
+                    drop(stmt);
+                    tx.commit()?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("fill SQLite sessions to MAX_ACTIVE_SESSIONS");
+        {
+            let mut state = auth_a.state.lock().await;
+            for idx in 0..filler_count {
+                let sid = format!("cap-filler-{idx}");
+                state.sessions.insert(
+                    sid.clone(),
+                    SessionRecord {
+                        session_id: sid,
+                        subject: "one-time-token".to_owned(),
+                        scopes: owned_scopes(STANDARD_SCOPES),
+                        method: "bearer-access-token".to_owned(),
+                        client: ClientMetadata::default(),
+                        issued_at_ms: now,
+                        expires_at_ms: now + SESSION_TTL_MS,
+                        revoked_at_ms: None,
+                        last_connected_at_ms: None,
+                        connected_count: 0,
+                        proof_key_thumbprint: None,
+                        transport: SessionTransport::Plain,
+                        reach: None,
+                        off_host: None,
+                        mcp_access: None,
+                        mcp_access_hand_back: None,
+                        mcp_resource: None,
+                        delivery_state: AuthSessionDeliveryState::Active,
+                        mcp_named_client: None,
+                        renews_session_id: None,
+                    },
+                );
+            }
+            assert_eq!(state.sessions.len(), MAX_ACTIVE_SESSIONS);
+        }
+
+        // Revoke one filler on server B (so SQLite drops to 4095 while server A's cache remains at 4096),
+        // then mint caller's pending renewal on server B (bringing SQLite back to 4096).
+        assert!(
+            auth_b
+                .revoke_client("admin-session", "cap-filler-0")
+                .await
+                .expect("revoke one filler on server B")
+        );
+        let b_renewal = auth_b
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("server B mints caller pending renewal");
+
+        // Server A's cache is at MAX_ACTIVE_SESSIONS and lacks b_renewal, and SQLite is at MAX_ACTIVE_SESSIONS:
+        // renewing caller on server A must reuse server B's existing pending renewal.
+        let a_renewal = auth_a
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("server A must reuse existing pending renewal at capacity");
+        assert_eq!(
+            a_renewal.replacement_session_id,
+            b_renewal.replacement_session_id
+        );
+
+        // A brand-new renewal for a different caller at capacity must still fail with active session capacity exceeded.
+        assert!(matches!(
+            auth_a.renew_session(&other_id, true, None).await,
+            Err(SessionRenewalError::StoreError(ref message))
+                if message == "active session capacity exceeded"
+        ));
+        assert!(matches!(
+            auth_b.renew_session(&other_id, true, None).await,
+            Err(SessionRenewalError::StoreError(ref message))
+                if message == "active session capacity exceeded"
+        ));
+
+        shared.close().await;
     }
 }
