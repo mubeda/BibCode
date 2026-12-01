@@ -90,6 +90,13 @@ export class EnvironmentRegistry extends Context.Service<
       | EnvironmentNotRegisteredError
       | PlatformEnvironmentRemovalError
     >;
+    readonly replaceBearerConnection: (
+      replacement: Persistence.ConnectionReplacement,
+      options?: { readonly desired?: boolean },
+    ) => Effect.Effect<
+      Persistence.ConnectionReplacementResult,
+      Persistence.ConnectionPersistenceError
+    >;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
     readonly reconcilePlatform: (
       registrations: ReadonlyArray<PlatformConnectionRegistration>,
@@ -827,6 +834,56 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const replaceBearerConnection = Effect.fn("EnvironmentRegistry.replaceBearerConnection")(
+    function* (
+      replacement: Persistence.ConnectionReplacement,
+      options?: { readonly desired?: boolean },
+    ) {
+      const environmentId = replacement.environmentId;
+      return yield* withLeaseLock(
+        environmentId,
+        Effect.gen(function* () {
+          if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
+            const currentEntry = (yield* SubscriptionRef.get(entries)).get(environmentId) ?? null;
+            return { replaced: false, current: currentEntry, previous: null };
+          }
+          const result = yield* registrations.replaceConnection(replacement);
+          if (result.current === null) {
+            yield* Ref.update(persistedTargetsByEnvironment, (current) => {
+              const next = new Map(current);
+              next.delete(environmentId);
+              return next;
+            });
+            const runtimeEntry = (yield* SubscriptionRef.get(entries)).get(environmentId);
+            if (runtimeEntry !== undefined) {
+              yield* cleanupRemovedEntryLocked(runtimeEntry, runtimeEntry.profile);
+            }
+            return result;
+          }
+          const currentEntry = result.current;
+          yield* Ref.update(persistedTargetsByEnvironment, (current) => {
+            const next = new Map(current);
+            next.set(environmentId, currentEntry.target);
+            return next;
+          });
+          if (result.replaced) {
+            if (options?.desired === true) {
+              yield* Ref.update(desiredStates, (current) => {
+                const next = new Map(current);
+                next.set(environmentId, true);
+                return next;
+              });
+            }
+            yield* installEntryLocked(currentEntry);
+          } else {
+            yield* installEntryLocked(currentEntry, { retainEquivalentRuntime: true });
+          }
+          return result;
+        }),
+      );
+    },
+  );
+
   const removeRelayEnvironments = Effect.fn("EnvironmentRegistry.removeRelayEnvironments")(
     function* () {
       const relayEnvironmentIds = [...(yield* SubscriptionRef.get(entries)).values()]
@@ -1061,6 +1118,7 @@ export const make = Effect.gen(function* () {
     start,
     register,
     rollbackRegistration,
+    replaceBearerConnection,
     registerPlatform,
     reconcilePlatform,
     remove,

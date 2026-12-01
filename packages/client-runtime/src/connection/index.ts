@@ -16,6 +16,7 @@ export {
   type BearerConnectionUpdateInput,
   ConnectionOnboarding,
   type PairingConnectionInput,
+  type RePairRemoteServerInput,
   type SshConnectionInput,
   prepareBearerConnectionUpdate,
   preparePairingRegistration,

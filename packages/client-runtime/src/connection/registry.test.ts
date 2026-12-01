@@ -385,7 +385,11 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         });
         yield* Ref.update(storedCredentials, (current) => {
           const next = new Map(current);
-          next.set(currentTarget.connectionId, replacement.credential);
+          if (replacement.credential === null) {
+            next.delete(currentTarget.connectionId);
+          } else {
+            next.set(currentTarget.connectionId, replacement.credential);
+          }
           return next;
         });
         return {
@@ -2493,4 +2497,104 @@ describe("persisted target labels", () => {
     expect(Equal.equals(changed, target)).toBe(false);
     expect({ ...changed }).toEqual({ ...target, label: "New name" });
   });
+});
+
+describe("EnvironmentRegistry.replaceBearerConnection", () => {
+  it.effect(
+    "replaces URLs, hostKey, expiry, and credential in place while preserving alias and concurrent rename",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [BEARER_TARGET],
+          [BEARER_PROFILE],
+          [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.rename(BEARER_TARGET.environmentId, "Build Box");
+          const result = yield* registry.replaceBearerConnection(
+            {
+              environmentId: BEARER_TARGET.environmentId,
+              expectedConnectionId: BEARER_TARGET.connectionId,
+              serverEnvironmentId: EnvironmentId.make("server-env-2"),
+              httpBaseUrl: "https://renewed.example.test",
+              wsBaseUrl: "wss://renewed.example.test",
+              hostKey: "pk-rotated",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+              credential: new BearerConnectionCredential({
+                token: "new-bearer-token",
+                expiresAt: "2026-12-31T00:00:00.000Z",
+              }),
+            },
+            { desired: true },
+          );
+          expect(result.replaced).toBe(true);
+          expect(result.previous?.profile.httpBaseUrl).toBe(BEARER_PROFILE.httpBaseUrl);
+          const entry = (yield* SubscriptionRef.get(registry.entries)).get(
+            BEARER_TARGET.environmentId,
+          );
+          expect(entry?.target.label).toBe("Build Box");
+          expect(
+            entry?.profile !== undefined &&
+              Option.isSome(entry.profile) &&
+              entry.profile.value._tag === "BearerConnectionProfile"
+              ? {
+                  httpBaseUrl: entry.profile.value.httpBaseUrl,
+                  hostKey: entry.profile.value.hostKey,
+                  expiresAt: entry.profile.value.expiresAt,
+                }
+              : null,
+          ).toEqual({
+            httpBaseUrl: "https://renewed.example.test",
+            hostKey: "pk-rotated",
+            expiresAt: "2026-12-31T00:00:00.000Z",
+          });
+          expect(
+            (yield* Ref.get(harness.storedCredentials)).get(BEARER_TARGET.connectionId),
+          ).toEqual(
+            new BearerConnectionCredential({
+              token: "new-bearer-token",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+            }),
+          );
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("refuses replacement when deleted or expectedCredentialToken mismatches", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const mismatch = yield* registry.replaceBearerConnection({
+          environmentId: BEARER_TARGET.environmentId,
+          expectedConnectionId: BEARER_TARGET.connectionId,
+          httpBaseUrl: "https://other.example.test",
+          wsBaseUrl: "wss://other.example.test",
+          hostKey: "pk-other",
+          expiresAt: null,
+          credential: new BearerConnectionCredential({ token: "wrong-race" }),
+          expectedCredentialToken: "different-token",
+        });
+        expect(mismatch.replaced).toBe(false);
+
+        yield* registry.remove(BEARER_TARGET.environmentId);
+        const afterDelete = yield* registry.replaceBearerConnection({
+          environmentId: BEARER_TARGET.environmentId,
+          expectedConnectionId: BEARER_TARGET.connectionId,
+          httpBaseUrl: "https://other.example.test",
+          wsBaseUrl: "wss://other.example.test",
+          hostKey: "pk-other",
+          expiresAt: null,
+          credential: new BearerConnectionCredential({ token: "resurrect" }),
+        });
+        expect(afterDelete.replaced).toBe(false);
+        expect(afterDelete.current).toBeNull();
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
 });

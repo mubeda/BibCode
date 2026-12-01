@@ -272,10 +272,13 @@ export function replaceConnectionInCatalog(
       candidate.environmentId === replacement.environmentId ? nextTarget : candidate,
     ),
     profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, nextProfile),
-    credentials: replaceCatalogValue(document.credentials, (value) => value.connectionId, {
-      connectionId: currentTarget.connectionId,
-      credential: replacement.credential,
-    }),
+    credentials:
+      replacement.credential === null
+        ? document.credentials.filter((value) => value.connectionId !== currentTarget.connectionId)
+        : replaceCatalogValue(document.credentials, (value) => value.connectionId, {
+            connectionId: currentTarget.connectionId,
+            credential: replacement.credential,
+          }),
   };
 
   return {

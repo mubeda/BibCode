@@ -65,7 +65,7 @@ export interface ConnectionReplacement {
   readonly wsBaseUrl: string;
   readonly hostKey: string | null;
   readonly expiresAt: string | null;
-  readonly credential: ConnectionCredential;
+  readonly credential: ConnectionCredential | null;
   readonly expectedCredentialToken?: string;
 }
 

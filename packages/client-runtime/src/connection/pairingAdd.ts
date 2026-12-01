@@ -1,6 +1,7 @@
 import {
   EnvironmentAuthorizationError,
-  type EnvironmentId,
+  EnvironmentId,
+  type ExecutionEnvironmentDescriptor,
   type RemotePairingCodePayload,
   WS_METHODS,
 } from "@bibcode/contracts";
@@ -37,6 +38,7 @@ import {
   type ConnectionAttemptError,
   type PreparedConnection,
 } from "./model.ts";
+import { isDesktopLocalConnectionId } from "./presentation.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import { remoteEnvironmentId } from "./remoteIdentity.ts";
 import { storageIdentityTargetKey } from "./storageIdentity.ts";
@@ -74,9 +76,47 @@ export class PairingLoopbackAcknowledgementRequiredError extends Schema.TaggedEr
   }
 }
 
+export class PairingIdentityChangeConfirmationRequiredError extends Schema.TaggedError<PairingIdentityChangeConfirmationRequiredError>()(
+  "PairingIdentityChangeConfirmationRequiredError",
+  {
+    targetEnvironmentId: EnvironmentId,
+    label: Schema.String,
+    reason: Schema.Literals(["host-key-changed", "legacy-identity-unpinned"]),
+    previousHostKey: Schema.NullOr(Schema.String),
+    nextHostKey: Schema.String,
+    previousStorageInstanceId: Schema.NullOr(Schema.String),
+    nextStorageInstanceId: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason === "host-key-changed"
+      ? `${this.label} is presenting a different host key than the one previously saved. Confirm before replacing it.`
+      : `${this.label} has no pinned host identity yet. Confirm before pinning this host identity and key.`;
+  }
+}
+
+export class PairingRePairUnsupportedTargetError extends Schema.TaggedError<PairingRePairUnsupportedTargetError>()(
+  "PairingRePairUnsupportedTargetError",
+  {
+    environmentId: EnvironmentId,
+    reason: Schema.Literals(["not-found", "not-bearer"]),
+  },
+) {
+  override get message(): string {
+    return this.reason === "not-found"
+      ? "This saved remote server is no longer available."
+      : "Only saved remote servers paired with a pairing code can be paired again.";
+  }
+}
+
 export interface VerifyPairingCodeInput {
   readonly code: string;
   readonly label?: string;
+  readonly allowLoopbackTunnel?: boolean;
+}
+
+export interface RePairSavedBearerServerOptions {
+  readonly confirmIdentityChange?: boolean;
   readonly allowLoopbackTunnel?: boolean;
 }
 
@@ -204,12 +244,15 @@ const parsePayload = (
           : new PairingCodeParseError({ detail: String(cause) }),
   });
 
-export const verifyAndAddPairingCode = Effect.fn(
-  "clientRuntime.connection.pairingAdd.verifyAndAddPairingCode",
-)(function* (input: VerifyPairingCodeInput) {
-  const payload = yield* parsePayload(input.code);
-  const label = input.label?.trim() || payload.name;
+const isPairingIdentityChangeConfirmationRequiredError = Schema.is(
+  PairingIdentityChangeConfirmationRequiredError,
+);
+const isPairingRePairUnsupportedTargetError = Schema.is(PairingRePairUnsupportedTargetError);
 
+const parsePairingCodeAndEndpoint = Effect.fn(
+  "clientRuntime.connection.pairingAdd.parsePairingCodeAndEndpoint",
+)(function* (code: string, allowLoopbackTunnel: boolean | undefined) {
+  const payload = yield* parsePayload(code);
   switch (classifyPairingEndpoint(payload.endpoint)) {
     case "unconnectable":
       return yield* new PairingAddError({
@@ -217,7 +260,7 @@ export const verifyAndAddPairingCode = Effect.fn(
         detail: `The pairing endpoint ${payload.endpoint} is not a connectable address.`,
       });
     case "loopback":
-      if (input.allowLoopbackTunnel !== true) {
+      if (allowLoopbackTunnel !== true) {
         return yield* new PairingLoopbackAcknowledgementRequiredError({
           endpoint: payload.endpoint,
         });
@@ -227,6 +270,145 @@ export const verifyAndAddPairingCode = Effect.fn(
     case "public":
       break;
   }
+  const httpBaseUrl = yield* Effect.try({
+    try: () => normalizeHttpBaseUrl(payload.endpoint),
+    catch: () =>
+      new PairingAddError({
+        reason: "unreachable",
+        detail: `The pairing endpoint ${payload.endpoint} is not a valid HTTP URL.`,
+      }),
+  });
+  return { payload, httpBaseUrl };
+});
+
+const fetchCompatibleDescriptor = Effect.fn(
+  "clientRuntime.connection.pairingAdd.fetchCompatibleDescriptor",
+)(function* (httpBaseUrl: string) {
+  const descriptor = yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
+    Effect.mapError((error) => {
+      const mapped = mapRemoteEnvironmentError(error);
+      return new PairingAddError({ reason: "unreachable", detail: mapped.message });
+    }),
+  );
+  const verdict = computeCompatVerdict(descriptor);
+  if (verdict.kind === "server-too-old" || verdict.kind === "client-too-old") {
+    return yield* new PairingAddError({
+      reason: "incompatible",
+      detail:
+        verdict.kind === "server-too-old"
+          ? `${descriptor.label} runs a protocol older than this app supports. Update the server.`
+          : `${descriptor.label} requires a newer app. Update this app.`,
+    });
+  }
+  return descriptor;
+});
+
+const verifyPairingSession = Effect.fn("clientRuntime.connection.pairingAdd.verifyPairingSession")(
+  function* (options: {
+    readonly session: RpcSession.RpcSession;
+    readonly descriptor: ExecutionEnvironmentDescriptor;
+    readonly expectedStorageInstanceId: string;
+    readonly environmentId: EnvironmentId;
+  }) {
+    yield* options.session.ready;
+    const authenticated = yield* options.session.e2eeAuthenticated;
+    if (authenticated === null || authenticated.credential === undefined) {
+      return yield* new PairingAddError({
+        reason: "pairing-rejected",
+        detail: "The host did not return a device credential.",
+      });
+    }
+    if (
+      authenticated.storageInstanceId !== options.expectedStorageInstanceId ||
+      (authenticated.environmentId !== undefined &&
+        authenticated.environmentId !== options.descriptor.environmentId)
+    ) {
+      return yield* new PairingAddError({
+        reason: "host-identity-mismatch",
+        detail: POST_BOOTSTRAP_IDENTITY_MISMATCH_DETAIL,
+      });
+    }
+    const config = yield* options.session.initialConfig;
+    if (
+      config.environment.environmentId !== options.descriptor.environmentId ||
+      config.environment.storageInstanceId !== options.expectedStorageInstanceId
+    ) {
+      return yield* new PairingAddError({
+        reason: "host-identity-mismatch",
+        detail: POST_BOOTSTRAP_IDENTITY_MISMATCH_DETAIL,
+      });
+    }
+    return {
+      credential: authenticated.credential,
+      expiresAt: authenticated.expiresAt ?? null,
+      environmentId: options.environmentId,
+      storageInstanceId: authenticated.storageInstanceId,
+      pairingConfirmationRequired: authenticated.pairingConfirmationRequired === true,
+    };
+  },
+);
+
+const confirmPairingStep = Effect.fn("clientRuntime.connection.pairingAdd.confirmPairingStep")(
+  function* (options: {
+    readonly session: RpcSession.RpcSession;
+    readonly registry: EnvironmentRegistry.EnvironmentRegistry["Service"];
+    readonly environmentId: EnvironmentId;
+    readonly endpoint: string;
+    readonly pairingConfirmationRequired: boolean;
+    readonly markAuthorityOwned: () => void;
+    readonly rollbackLocalWrites: () => Effect.Effect<ReadonlyArray<string>>;
+  }) {
+    const confirmed = yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const confirmation = yield* restore(
+          options.session.client[WS_METHODS.authConfirmPairing]({}),
+        ).pipe(Effect.exit);
+        if (confirmation._tag === "Failure") {
+          const disposition = classifyPairingConfirmationFailure(
+            confirmation.cause,
+            options.pairingConfirmationRequired,
+            classifyPairingEndpoint(options.endpoint) === "loopback",
+          );
+          if (disposition === "rollback") {
+            return yield* pairingConfirmationFailure(confirmation.cause);
+          }
+          // Ambiguous: the confirmation may have committed server-side,
+          // so removing/reverting the durable local credential is no longer safe.
+          return false;
+        }
+        return true;
+      }),
+    );
+    options.markAuthorityOwned();
+
+    // Interruptible from here on. The supervisor connecting with the saved
+    // credential is the bearer proof, so pairing opens no extra socket.
+    yield* options.registry.retryNow(options.environmentId);
+    if (!confirmed) {
+      const proof = yield* pairingBearerProof(options.registry, options.environmentId);
+      if (proof === "rejected") {
+        const cleanupFailures = yield* options.rollbackLocalWrites();
+        const cleanupDetail =
+          cleanupFailures.length === 0
+            ? ""
+            : ` Local cleanup also failed: ${cleanupFailures.join("; ")}.`;
+        return yield* new PairingAddError({
+          reason: "pairing-rejected",
+          detail: `The server rejected the paired credential before confirmation completed; the one-time code was consumed, so generate a new pairing code and pair again.${cleanupDetail}`,
+        });
+      }
+    }
+  },
+);
+
+export const verifyAndAddPairingCode = Effect.fn(
+  "clientRuntime.connection.pairingAdd.verifyAndAddPairingCode",
+)(function* (input: VerifyPairingCodeInput) {
+  const { payload, httpBaseUrl } = yield* parsePairingCodeAndEndpoint(
+    input.code,
+    input.allowLoopbackTunnel,
+  );
+  const label = input.label?.trim() || payload.name;
 
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   const identities = yield* Persistence.AcceptedStorageIdentityStore;
@@ -245,37 +427,13 @@ export const verifyAndAddPairingCode = Effect.fn(
     }
   }
 
-  const httpBaseUrl = yield* Effect.try({
-    try: () => normalizeHttpBaseUrl(payload.endpoint),
-    catch: () =>
-      new PairingAddError({
-        reason: "unreachable",
-        detail: `The pairing endpoint ${payload.endpoint} is not a valid HTTP URL.`,
-      }),
-  });
-  const descriptor = yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
-    Effect.mapError((error) => {
-      const mapped = mapRemoteEnvironmentError(error);
-      return new PairingAddError({ reason: "unreachable", detail: mapped.message });
-    }),
-  );
+  const descriptor = yield* fetchCompatibleDescriptor(httpBaseUrl);
 
   const saved = entries.get(environmentId);
   if (saved !== undefined) {
     return yield* new PairingAddError({
       reason: "duplicate-storage-identity",
       detail: `${saved.target.label} is already saved.`,
-    });
-  }
-
-  const verdict = computeCompatVerdict(descriptor);
-  if (verdict.kind === "server-too-old" || verdict.kind === "client-too-old") {
-    return yield* new PairingAddError({
-      reason: "incompatible",
-      detail:
-        verdict.kind === "server-too-old"
-          ? `${descriptor.label} runs a protocol older than this app supports. Update the server.`
-          : `${descriptor.label} requires a newer app. Update this app.`,
     });
   }
 
@@ -303,39 +461,12 @@ export const verifyAndAddPairingCode = Effect.fn(
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const session = yield* sessions.connect(prepared);
-      yield* session.ready;
-      const authenticated = yield* session.e2eeAuthenticated;
-      if (authenticated === null || authenticated.credential === undefined) {
-        return yield* new PairingAddError({
-          reason: "pairing-rejected",
-          detail: "The host did not return a device credential.",
-        });
-      }
-      if (
-        authenticated.storageInstanceId !== payload.storageInstanceId ||
-        (authenticated.environmentId !== undefined &&
-          authenticated.environmentId !== descriptor.environmentId)
-      ) {
-        return yield* new PairingAddError({
-          reason: "host-identity-mismatch",
-          detail: POST_BOOTSTRAP_IDENTITY_MISMATCH_DETAIL,
-        });
-      }
-      const config = yield* session.initialConfig;
-      if (
-        config.environment.environmentId !== descriptor.environmentId ||
-        config.environment.storageInstanceId !== payload.storageInstanceId
-      ) {
-        return yield* new PairingAddError({
-          reason: "host-identity-mismatch",
-          detail: POST_BOOTSTRAP_IDENTITY_MISMATCH_DETAIL,
-        });
-      }
-      const verified = {
-        credential: authenticated.credential,
+      const verified = yield* verifyPairingSession({
+        session,
+        descriptor,
+        expectedStorageInstanceId: payload.storageInstanceId,
         environmentId,
-        storageInstanceId: authenticated.storageInstanceId,
-      };
+      });
       const registration = new BearerConnectionRegistration({
         target,
         profile: new BearerConnectionProfile({
@@ -345,8 +476,12 @@ export const verifyAndAddPairingCode = Effect.fn(
           httpBaseUrl,
           wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
           hostKey: payload.hostKey,
+          expiresAt: verified.expiresAt,
         }),
-        credential: new BearerConnectionCredential({ token: verified.credential }),
+        credential: new BearerConnectionCredential({
+          token: verified.credential,
+          expiresAt: verified.expiresAt,
+        }),
       });
       const identity = {
         targetKey: storageIdentityTargetKey(target),
@@ -358,8 +493,8 @@ export const verifyAndAddPairingCode = Effect.fn(
       let authorityOwned = false;
       let cleanupCompleted = false;
 
-      const rollbackLocalWrites = () => {
-        return Effect.gen(function* () {
+      const rollbackLocalWrites = () =>
+        Effect.gen(function* () {
           const cleanupFailures: string[] = [];
           if (identityWritten) {
             const failure = yield* identities
@@ -384,7 +519,6 @@ export const verifyAndAddPairingCode = Effect.fn(
           cleanupCompleted = true;
           return cleanupFailures;
         });
-      };
 
       const persistAndConfirm = Effect.gen(function* () {
         yield* Effect.uninterruptible(
@@ -409,56 +543,17 @@ export const verifyAndAddPairingCode = Effect.fn(
             identityWritten = true;
           }),
         );
-        const confirmed = yield* Effect.uninterruptibleMask((restore) =>
-          Effect.gen(function* () {
-            const confirmation = yield* restore(
-              session.client[WS_METHODS.authConfirmPairing]({}),
-            ).pipe(Effect.exit);
-            if (confirmation._tag === "Failure") {
-              const disposition = classifyPairingConfirmationFailure(
-                confirmation.cause,
-                authenticated.pairingConfirmationRequired === true,
-                classifyPairingEndpoint(payload.endpoint) === "loopback",
-              );
-              if (disposition === "rollback") {
-                return yield* pairingConfirmationFailure(confirmation.cause);
-              }
-              // Ambiguous: the confirmation may have committed server-side,
-              // so removing the durable local credential is no longer safe.
-              return false;
-            }
-            return true;
-          }),
-        );
-        authorityOwned = true;
-
-        // Interruptible from here on. The supervisor connecting with the
-        // saved credential is the bearer proof, so pairing opens no extra
-        // verification socket and an unresponsive host can no longer pin an
-        // uncancellable fiber through three fresh handshakes.
-        yield* registry.retryNow(verified.environmentId);
-        if (!confirmed) {
-          const proof = yield* pairingBearerProof(registry, verified.environmentId);
-          if (proof === "rejected") {
-            // The server conclusively refuses the credential: the ambiguous
-            // confirmation did not commit and the pending session is revoked.
-            // Reporting success would save a permanently dead entry.
-            // authorityOwned stays true so the outer handler passes this
-            // failure through instead of re-wrapping it; cleanup runs here.
-            const cleanupFailures = yield* rollbackLocalWrites();
-            const cleanupDetail =
-              cleanupFailures.length === 0
-                ? ""
-                : ` Local cleanup also failed: ${cleanupFailures.join("; ")}.`;
-            return yield* new PairingAddError({
-              reason: "pairing-rejected",
-              detail: `The server rejected the paired credential before confirmation completed; the one-time code was consumed, so generate a new pairing code and pair again.${cleanupDetail}`,
-            });
-          }
-          // "authenticated" proves the saved credential is active;
-          // "inconclusive" keeps the saved entry and leaves recovery to the
-          // supervisor, exactly like a lost confirmation reply.
-        }
+        yield* confirmPairingStep({
+          session,
+          registry,
+          environmentId: verified.environmentId,
+          endpoint: payload.endpoint,
+          pairingConfirmationRequired: verified.pairingConfirmationRequired,
+          markAuthorityOwned: () => {
+            authorityOwned = true;
+          },
+          rollbackLocalWrites,
+        });
         return registration.target.environmentId as EnvironmentId;
       });
 
@@ -489,5 +584,273 @@ export const verifyAndAddPairingCode = Effect.fn(
     }),
   ).pipe(
     Effect.mapError((error) => (isPairingAddError(error) ? error : classifyAttemptError(error))),
+  );
+});
+
+export const rePairSavedBearerServer = Effect.fn(
+  "clientRuntime.connection.pairingAdd.rePairSavedBearerServer",
+)(function* (
+  targetEnvironmentId: EnvironmentId,
+  pairingCode: string,
+  options?: RePairSavedBearerServerOptions,
+) {
+  const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+  const identities = yield* Persistence.AcceptedStorageIdentityStore;
+  const entries = yield* SubscriptionRef.get(registry.entries);
+  const existingEntry = entries.get(targetEnvironmentId);
+  if (existingEntry === undefined) {
+    return yield* new PairingRePairUnsupportedTargetError({
+      environmentId: targetEnvironmentId,
+      reason: "not-found",
+    });
+  }
+  if (
+    existingEntry.target._tag !== "BearerConnectionTarget" ||
+    isDesktopLocalConnectionId(existingEntry.target.connectionId) ||
+    Option.isNone(existingEntry.profile) ||
+    existingEntry.profile.value._tag !== "BearerConnectionProfile"
+  ) {
+    return yield* new PairingRePairUnsupportedTargetError({
+      environmentId: targetEnvironmentId,
+      reason: "not-bearer",
+    });
+  }
+  const existingTarget = existingEntry.target;
+  const existingProfile = existingEntry.profile.value;
+
+  const { payload, httpBaseUrl } = yield* parsePairingCodeAndEndpoint(
+    pairingCode,
+    options?.allowLoopbackTunnel,
+  );
+
+  const targetKey = storageIdentityTargetKey(existingTarget);
+  const acceptedOption = yield* identities.get(targetKey);
+  const previousAccepted = Option.getOrNull(acceptedOption);
+  if (previousAccepted !== null && previousAccepted !== payload.storageInstanceId) {
+    return yield* new PairingAddError({
+      reason: "host-identity-mismatch",
+      detail: "This pairing code belongs to a different host.",
+    });
+  }
+  if (previousAccepted === null) {
+    for (const otherEntry of entries.values()) {
+      if (otherEntry.target.environmentId === targetEnvironmentId) continue;
+      const otherAccepted = yield* identities.get(storageIdentityTargetKey(otherEntry.target));
+      if (
+        (Option.isSome(otherAccepted) && otherAccepted.value === payload.storageInstanceId) ||
+        otherEntry.target.environmentId === remoteEnvironmentId(payload.storageInstanceId)
+      ) {
+        return yield* new PairingAddError({
+          reason: "duplicate-storage-identity",
+          detail: `${otherEntry.target.label} already uses this server's storage identity.`,
+        });
+      }
+    }
+  }
+
+  const previousHostKey = existingProfile.hostKey;
+  if (options?.confirmIdentityChange !== true) {
+    if (previousAccepted === null || previousHostKey === null) {
+      return yield* new PairingIdentityChangeConfirmationRequiredError({
+        targetEnvironmentId,
+        label: existingTarget.label,
+        reason: "legacy-identity-unpinned",
+        previousHostKey,
+        nextHostKey: payload.hostKey,
+        previousStorageInstanceId: previousAccepted,
+        nextStorageInstanceId: payload.storageInstanceId,
+      });
+    }
+    if (previousHostKey !== payload.hostKey) {
+      return yield* new PairingIdentityChangeConfirmationRequiredError({
+        targetEnvironmentId,
+        label: existingTarget.label,
+        reason: "host-key-changed",
+        previousHostKey,
+        nextHostKey: payload.hostKey,
+        previousStorageInstanceId: previousAccepted,
+        nextStorageInstanceId: payload.storageInstanceId,
+      });
+    }
+  }
+
+  const descriptor = yield* fetchCompatibleDescriptor(httpBaseUrl);
+  const sessions = yield* RpcSession.RpcSessionFactory;
+  const prepared: PreparedConnection = {
+    environmentId: targetEnvironmentId,
+    label: existingTarget.label,
+    descriptor,
+    httpBaseUrl,
+    socketUrl: e2eeSocketUrl(deriveWsBaseUrl(httpBaseUrl)),
+    httpAuthorization: null,
+    e2ee: {
+      hostKey: payload.hostKey,
+      auth: { kind: "pairing", token: payload.token },
+    },
+    target: new BearerConnectionTarget({
+      ...existingTarget,
+      serverEnvironmentId: descriptor.environmentId,
+    }),
+  };
+
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const session = yield* sessions.connect(prepared);
+      const verified = yield* verifyPairingSession({
+        session,
+        descriptor,
+        expectedStorageInstanceId: payload.storageInstanceId,
+        environmentId: targetEnvironmentId,
+      });
+      const identity = {
+        targetKey,
+        storageInstanceId: verified.storageInstanceId,
+      };
+      let previousSnapshot: Persistence.ConnectionReplacementResult["previous"] = null;
+      let replacedWritten = false;
+      let identityWritten = false;
+      let previousStorageInstanceId: string | null = previousAccepted;
+      let authorityOwned = false;
+      let cleanupCompleted = false;
+
+      // Safe compensation restores the prior saved entry conditionally via
+      // `replaceBearerConnection` (never deleting the saved entry with add-flow
+      // `rollbackRegistration`, preserving concurrent renames, and respecting
+      // concurrent deletions or newer replacements).
+      const restorePreviousSavedServer = () =>
+        Effect.gen(function* () {
+          const cleanupFailures: string[] = [];
+          if (identityWritten) {
+            const failure = yield* identities
+              .rollbackAcceptance(identity, previousStorageInstanceId)
+              .pipe(
+                Effect.match({
+                  onFailure: (cause) => `identity cleanup failed: ${cause.message}`,
+                  onSuccess: () => null,
+                }),
+              );
+            if (failure !== null) cleanupFailures.push(failure);
+          }
+          if (replacedWritten && previousSnapshot !== null) {
+            const snapshot = previousSnapshot;
+            const failure = yield* registry
+              .replaceBearerConnection({
+                environmentId: targetEnvironmentId,
+                expectedConnectionId: snapshot.target.connectionId,
+                serverEnvironmentId: snapshot.target.serverEnvironmentId,
+                httpBaseUrl: snapshot.profile.httpBaseUrl,
+                wsBaseUrl: snapshot.profile.wsBaseUrl,
+                hostKey: snapshot.profile.hostKey,
+                expiresAt: snapshot.profile.expiresAt,
+                credential: snapshot.credential,
+                expectedCredentialToken: verified.credential,
+              })
+              .pipe(
+                Effect.match({
+                  onFailure: (cause) => `saved server restore failed: ${cause.message}`,
+                  onSuccess: () => null,
+                }),
+              );
+            if (failure !== null) cleanupFailures.push(failure);
+          }
+          cleanupCompleted = true;
+          return cleanupFailures;
+        });
+
+      const persistAndConfirm = Effect.gen(function* () {
+        yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const result = yield* registry
+              .replaceBearerConnection(
+                {
+                  environmentId: targetEnvironmentId,
+                  expectedConnectionId: existingTarget.connectionId,
+                  serverEnvironmentId: descriptor.environmentId,
+                  httpBaseUrl,
+                  wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
+                  hostKey: payload.hostKey,
+                  expiresAt: verified.expiresAt,
+                  credential: new BearerConnectionCredential({
+                    token: verified.credential,
+                    expiresAt: verified.expiresAt,
+                  }),
+                },
+                { desired: true },
+              )
+              .pipe(Effect.mapError(() => postBootstrapPersistenceError("the server connection")));
+            if (!result.replaced || result.previous === null) {
+              return yield* new PairingAddError({
+                reason: "local-persistence-failed",
+                detail:
+                  "The saved server was removed or modified concurrently before pairing could update it.",
+              });
+            }
+            previousSnapshot = result.previous;
+            replacedWritten = true;
+          }),
+        );
+        if (previousAccepted !== identity.storageInstanceId) {
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              previousStorageInstanceId = yield* identities
+                .transition(identity.targetKey, (currentStorageInstanceId) => ({
+                  result: currentStorageInstanceId,
+                  mutation: {
+                    _tag: "Set" as const,
+                    storageInstanceId: identity.storageInstanceId,
+                  },
+                }))
+                .pipe(Effect.mapError(() => postBootstrapPersistenceError("the server identity")));
+              identityWritten = true;
+            }),
+          );
+        }
+        yield* confirmPairingStep({
+          session,
+          registry,
+          environmentId: targetEnvironmentId,
+          endpoint: payload.endpoint,
+          pairingConfirmationRequired: verified.pairingConfirmationRequired,
+          markAuthorityOwned: () => {
+            authorityOwned = true;
+          },
+          rollbackLocalWrites: restorePreviousSavedServer,
+        });
+        return targetEnvironmentId;
+      });
+
+      return yield* persistAndConfirm.pipe(
+        Effect.catch((error) =>
+          authorityOwned
+            ? Effect.fail(error)
+            : Effect.gen(function* () {
+                const cleanupFailures = yield* restorePreviousSavedServer();
+                const cleanupDetail =
+                  cleanupFailures.length === 0
+                    ? " Your saved server entry was kept intact."
+                    : ` Local cleanup also failed: ${cleanupFailures.join("; ")}.`;
+                return yield* new PairingAddError({
+                  reason: "local-persistence-failed",
+                  detail: `${error.detail}${cleanupDetail}`,
+                });
+              }),
+        ),
+        Effect.ensuring(
+          Effect.suspend(() =>
+            authorityOwned || cleanupCompleted
+              ? Effect.void
+              : restorePreviousSavedServer().pipe(Effect.ignore),
+          ),
+        ),
+      );
+    }),
+  ).pipe(
+    Effect.mapError((error) =>
+      isPairingAddError(error) ||
+      isPairingIdentityChangeConfirmationRequiredError(error) ||
+      isPairingRePairUnsupportedTargetError(error)
+        ? error
+        : classifyAttemptError(error),
+    ),
   );
 });
