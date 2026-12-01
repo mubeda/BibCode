@@ -486,7 +486,7 @@ type ConnectedClientListRowProps = {
   onRevokeSession: (sessionId: ServerClientSessionRecord["sessionId"]) => void;
 };
 
-const ConnectedClientListRow = memo(function ConnectedClientListRow({
+export const ConnectedClientListRow = memo(function ConnectedClientListRow({
   clientSession,
   presentation = "current",
   revokingClientSessionId,
@@ -540,6 +540,12 @@ const ConnectedClientListRow = memo(function ConnectedClientListRow({
               </>
             ) : null}
             <AccessScopeSummary scopes={clientSession.scopes} label="Client scopes" />
+            {clientSession.expiresAt ? (
+              <>
+                <span aria-hidden> · </span>
+                <span>{`Expires ${formatAccessTimestamp(clientSession.expiresAt)}`}</span>
+              </>
+            ) : null}
           </p>
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">

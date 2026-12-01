@@ -8,8 +8,12 @@ import {
   ADD_SERVER_FAILURE_REASONS,
   countRunningThreadsForEnvironment,
   describeAddServerFailure,
+  describeBearerExpiryWarning,
   describeRenameServerFailure,
+  describeRePairFailure,
+  describeSavedServerConnectionFailure,
   describeSshEnvironmentAddedToast,
+  isSavedBearerEnvironment,
   resolvePairingAddFailureDetail,
   describeCompatBadge,
   formatServerVersionLabel,
@@ -18,6 +22,7 @@ import {
   resolvePairingAddFailureReason,
   resolveTransportBadge,
 } from "./connectPresentation";
+import { formatAccessTimestamp } from "./shared";
 
 describe("formatServerVersionLabel", () => {
   it("renders the D16 version string and hides unknown versions", () => {
@@ -251,6 +256,258 @@ describe("describeSshEnvironmentAddedToast", () => {
     expect(describeSshEnvironmentAddedToast({ label: "GPU box", updated: true })).toEqual({
       title: "Environment updated",
       description: "GPU box is connecting over SSH.",
+    });
+  });
+});
+
+describe("describeSavedServerConnectionFailure", () => {
+  it("formats expired reason with formatted expiry date and Copy trace ID", () => {
+    const expiredAt = "2026-11-29T12:00:00.000Z";
+    const result = describeSavedServerConnectionFailure({
+      phase: "error",
+      error: "Credential expired",
+      traceId: "tr-exp-1",
+      reason: "expired",
+      expiredAt,
+      canPairAgain: true,
+    });
+    expect(result).toEqual({
+      kind: "auth-blocked",
+      message: `This device's pairing expired on ${formatAccessTimestamp(expiredAt)}. Pair again to reconnect.`,
+      traceId: "tr-exp-1",
+      canRetry: false,
+      canPairAgainPrimary: true,
+    });
+  });
+
+  it("maps store_error to a retryable transient notice rather than forcing Pair again", () => {
+    const result = describeSavedServerConnectionFailure({
+      phase: "reconnecting",
+      error: "Temporary storage error",
+      traceId: "tr-store-2",
+      reason: "store_error",
+      retryable: true,
+      canPairAgain: false,
+    });
+    expect(result).toEqual({
+      kind: "transient-store-error",
+      message:
+        "The host had a temporary storage error checking your credentials. Try again in a moment.",
+      traceId: "tr-store-2",
+      canRetry: true,
+      canPairAgainPrimary: false,
+    });
+  });
+
+  it("maps revoked, unknown_session, claim_mismatch, unknown future reason, and omits blank trace IDs", () => {
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "Revoked",
+        traceId: "  ",
+        reason: "revoked",
+        canPairAgain: true,
+      }),
+    ).toEqual({
+      kind: "auth-blocked",
+      message: "This device's pairing was revoked on the server. Pair again to reconnect.",
+      traceId: null,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    });
+
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "Unknown session",
+        traceId: "tr-unk",
+        reason: "unknown_session",
+        canPairAgain: true,
+      })?.message,
+    ).toContain("no longer recognizes");
+
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "Claim mismatch",
+        traceId: null,
+        reason: "claim_mismatch",
+        canPairAgain: true,
+      })?.message,
+    ).toContain("mismatched session credential");
+
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "Future error",
+        traceId: null,
+        reason: "future_server_reason",
+        canPairAgain: true,
+      }),
+    ).toEqual({
+      kind: "auth-blocked",
+      message: "The server rejected this device's saved credential. Pair again to reconnect.",
+      traceId: null,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    });
+  });
+
+  it("keeps generic unauthorized copy when an older server omits reason and traceId", () => {
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "The host rejected authentication",
+        traceId: null,
+        canPairAgain: true,
+      }),
+    ).toEqual({
+      kind: "auth-blocked",
+      message: "The server rejected this device's saved credential. Pair again to reconnect.",
+      traceId: null,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    });
+  });
+});
+
+describe("describeBearerExpiryWarning", () => {
+  const dayMs = 24 * 60 * 60 * 1_000;
+  const nowMs = Date.parse("2026-12-01T12:00:00.000Z");
+
+  it("shows warning at exactly 7 days, <7 days, <24h (Expires soon), and clamps past expiry (Expired)", () => {
+    const exact7 = describeBearerExpiryWarning({
+      isSavedBearer: true,
+      expiresAt: new Date(nowMs + 7 * dayMs).toISOString(),
+      phase: "offline",
+      sessionRenewal: undefined,
+      nowMs,
+    });
+    expect(exact7?.headline).toBe("Expires in 7 days");
+
+    const under1Day = describeBearerExpiryWarning({
+      isSavedBearer: true,
+      expiresAt: new Date(nowMs + 4 * 60 * 60 * 1_000).toISOString(),
+      phase: "offline",
+      sessionRenewal: undefined,
+      nowMs,
+    });
+    expect(under1Day?.headline).toBe("Expires soon");
+
+    const pastClockSkew = describeBearerExpiryWarning({
+      isSavedBearer: true,
+      expiresAt: new Date(nowMs - 2 * dayMs).toISOString(),
+      phase: "offline",
+      sessionRenewal: undefined,
+      nowMs,
+    });
+    expect(pastClockSkew?.headline).toBe("Expired");
+    expect(pastClockSkew?.message).not.toContain("-2");
+  });
+
+  it("shows warning when connected to an older server unable to renew, and hides when healthy/renewable or null", () => {
+    const connectedNoRenew = describeBearerExpiryWarning({
+      isSavedBearer: true,
+      expiresAt: new Date(nowMs + 3 * dayMs).toISOString(),
+      phase: "connected",
+      sessionRenewal: false,
+      nowMs,
+    });
+    expect(connectedNoRenew?.headline).toBe("Expires in 3 days");
+    expect(connectedNoRenew?.message).toContain("cannot renew");
+
+    expect(
+      describeBearerExpiryWarning({
+        isSavedBearer: true,
+        expiresAt: new Date(nowMs + 3 * dayMs).toISOString(),
+        phase: "connected",
+        sessionRenewal: true,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    expect(
+      describeBearerExpiryWarning({
+        isSavedBearer: true,
+        expiresAt: new Date(nowMs + 8 * dayMs).toISOString(),
+        phase: "offline",
+        sessionRenewal: undefined,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    expect(
+      describeBearerExpiryWarning({
+        isSavedBearer: true,
+        expiresAt: null,
+        phase: "offline",
+        sessionRenewal: undefined,
+        nowMs,
+      }),
+    ).toBeNull();
+
+    expect(
+      describeBearerExpiryWarning({
+        isSavedBearer: false,
+        expiresAt: new Date(nowMs + 2 * dayMs).toISOString(),
+        phase: "offline",
+        sessionRenewal: undefined,
+        nowMs,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("isSavedBearerEnvironment and describeRePairFailure", () => {
+  it("identifies saved bearer targets and excludes SSH, Relay, and WSL", () => {
+    expect(
+      isSavedBearerEnvironment(
+        {
+          target: { _tag: "BearerConnectionTarget", connectionId: "bearer:remote:1" },
+          profile: { _tag: "None" },
+        } as never,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isSavedBearerEnvironment(
+        {
+          target: { _tag: "BearerConnectionTarget", connectionId: "local:wsl:Ubuntu" },
+          profile: { _tag: "None" },
+        } as never,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isSavedBearerEnvironment(
+        {
+          target: { _tag: "SshConnectionTarget" },
+          profile: { _tag: "None" },
+        } as never,
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isSavedBearerEnvironment(
+        {
+          target: { _tag: "RelayConnectionTarget" },
+          profile: { _tag: "None" },
+        } as never,
+        true,
+      ),
+    ).toBe(false);
+  });
+
+  it("maps mismatched host during Pair again without suggesting duplicate-entry removal", () => {
+    const described = describeRePairFailure({
+      _tag: "PairingAddError",
+      reason: "host-identity-mismatch",
+      detail: "This pairing code belongs to a different host.",
+    });
+    expect(described).toEqual({
+      title: "Different server",
+      detail:
+        "This pairing code belongs to a different host. Your saved server was left untouched.",
     });
   });
 });

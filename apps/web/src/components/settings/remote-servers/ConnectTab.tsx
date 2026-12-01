@@ -53,6 +53,7 @@ import {
   connectPairing as connectPairingAtom,
   connectRemoteServer as connectRemoteServerAtom,
   connectSshEnvironment as connectSshEnvironmentAtom,
+  rePairRemoteServer as rePairRemoteServerAtom,
 } from "~/connection/onboarding";
 import { desktopSshHostsStateAtom } from "~/state/desktopSshHosts";
 import { useOpenHostDashboard } from "~/state/hostDashboard";
@@ -91,7 +92,9 @@ import { Checkbox } from "../../ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../../ui/collapsible";
 import {
   Dialog,
+  DialogClose,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
@@ -115,7 +118,7 @@ import { Skeleton } from "../../ui/skeleton";
 import { Textarea } from "../../ui/textarea";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
-import { SettingsSection } from "../settingsLayout";
+import { SettingsSection, useRelativeTimeTick } from "../settingsLayout";
 import {
   ServerUpdateBadge,
   type ServerUpdateStatus,
@@ -138,16 +141,26 @@ import {
   ADD_SERVER_FAILURE_REASONS,
   countRunningThreadsForEnvironment,
   describeAddServerFailure,
+  describeBearerExpiryWarning,
   describeCompatBadge,
   describeRenameServerFailure,
+  describeRePairFailure,
+  describeSavedServerConnectionFailure,
   describeSshEnvironmentAddedToast,
   formatServerVersionLabel,
   isLoopbackAcknowledgementRequired,
+  isSavedBearerEnvironment,
   normalizePairingCodeInput,
   resolvePairingAddFailureDetail,
   resolvePairingAddFailureReason,
+  resolveRePairIdentityConfirmation,
   resolveTransportBadge,
 } from "./connectPresentation";
+
+type RePairServerRequest = {
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+};
 
 type RemoteServerRowProps = {
   environment: EnvironmentPresentation;
@@ -160,6 +173,8 @@ type RemoteServerRowProps = {
   removingEnvironmentId: EnvironmentId | null;
   onConnect: (environmentId: EnvironmentId) => void;
   onDisconnect: (environmentId: EnvironmentId) => void;
+  onRetryConnection: (environmentId: EnvironmentId) => void;
+  onRequestRePair: (request: RePairServerRequest) => void;
   onRequestRemove: (environmentId: EnvironmentId, label: string) => void;
   onRequestRename: (request: RenameServerRequest) => void;
   onCheckForUpdate: () => void;
@@ -179,6 +194,8 @@ function RemoteServerRow({
   removingEnvironmentId,
   onConnect,
   onDisconnect,
+  onRetryConnection,
+  onRequestRePair,
   onRequestRemove,
   onRequestRename,
   onCheckForUpdate,
@@ -201,12 +218,16 @@ function RemoteServerRow({
           ? "bg-destructive"
           : "bg-muted-foreground/40";
   const statusTooltip = connectionStatusText(environment.connection);
-  const statusLine = environment.connection.error
-    ? "error"
-    : environment.connection.notice
-      ? "notice"
-      : null;
-  const errorTraceId = environment.connection.traceId;
+  const failureInfo = describeSavedServerConnectionFailure(environment.connection);
+  const statusLine =
+    environment.connection.error || failureInfo !== null
+      ? "error"
+      : environment.connection.notice
+        ? "notice"
+        : null;
+  const rawTraceId = failureInfo?.traceId ?? environment.connection.traceId;
+  const errorTraceId =
+    typeof rawTraceId === "string" && rawTraceId.trim().length > 0 ? rawTraceId.trim() : null;
   const { copyToClipboard: copyTraceIdToClipboard } = useCopyToClipboard<{ traceId: string }>({
     target: "trace ID",
     onCopy: ({ traceId }) => {
@@ -292,6 +313,23 @@ function RemoteServerRow({
   // environment you connect to or remove here — its lifecycle is driven by the
   // WSL on/off + distro picker on this page.
   const isWslEnvironment = isDesktopLocalConnectionTarget(environment.entry.target);
+  const savedBearer = isSavedBearerEnvironment(environment.entry, environment.relayManaged);
+  const bearerProfile =
+    Option.isSome(environment.entry.profile) &&
+    environment.entry.profile.value._tag === "BearerConnectionProfile"
+      ? environment.entry.profile.value
+      : null;
+  const nowMs = useRelativeTimeTick(60_000);
+  const expiryWarning = describeBearerExpiryWarning({
+    isSavedBearer: savedBearer,
+    expiresAt: bearerProfile?.expiresAt ?? null,
+    phase: connectionState,
+    sessionRenewal: environment.serverConfig?.environment.capabilities.sessionRenewal,
+    reason: environment.connection.reason,
+    nowMs,
+  });
+  const showPrimaryPairAgain = savedBearer && failureInfo?.canPairAgainPrimary === true;
+  const showRetryStoreError = failureInfo?.kind === "transient-store-error";
 
   return (
     <div className={ITEM_ROW_CLASSNAME}>
@@ -356,27 +394,52 @@ function RemoteServerRow({
             </p>
           ) : null}
           {statusLine === "error" ? (
-            <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-destructive text-xs">
-              {/* Wraps so the action half of the message stays readable; the
-                  clamp only bounds an unusually long detail, which the status
-                  dot's tooltip still shows in full. */}
-              <span className="min-w-0 line-clamp-3 wrap-break-word">
-                {connectionStatusText({
-                  phase: connectionState,
-                  error: environment.connection.error,
-                  traceId: errorTraceId,
-                })}
-              </span>
-              {errorTraceId ? (
-                <button
-                  type="button"
-                  className="shrink-0 underline underline-offset-2"
-                  onClick={() => copyTraceId(errorTraceId)}
-                >
-                  Copy trace ID
-                </button>
-              ) : null}
-            </p>
+            failureInfo?.kind === "transient-store-error" ? (
+              <p
+                role="status"
+                aria-live="polite"
+                className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-foreground"
+              >
+                <TriangleAlertIcon
+                  aria-hidden="true"
+                  className="mt-0.5 size-3.5 shrink-0 self-center text-warning"
+                />
+                <span className="min-w-0 line-clamp-3 wrap-break-word">{failureInfo.message}</span>
+                {errorTraceId ? (
+                  <button
+                    type="button"
+                    className="shrink-0 underline underline-offset-2"
+                    onClick={() => copyTraceId(errorTraceId)}
+                  >
+                    Copy trace ID
+                  </button>
+                ) : null}
+              </p>
+            ) : (
+              <p className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-destructive text-xs">
+                {/* Wraps so the action half of the message stays readable; the
+                    clamp only bounds an unusually long detail, which the status
+                    dot's tooltip still shows in full. */}
+                <span className="min-w-0 line-clamp-3 wrap-break-word">
+                  {failureInfo !== null
+                    ? failureInfo.message
+                    : connectionStatusText({
+                        phase: connectionState,
+                        error: environment.connection.error,
+                        traceId: errorTraceId,
+                      })}
+                </span>
+                {errorTraceId ? (
+                  <button
+                    type="button"
+                    className="shrink-0 underline underline-offset-2"
+                    onClick={() => copyTraceId(errorTraceId)}
+                  >
+                    Copy trace ID
+                  </button>
+                ) : null}
+              </p>
+            )
           ) : statusLine === "notice" ? (
             <p
               role="status"
@@ -390,6 +453,19 @@ function RemoteServerRow({
               <span className="min-w-0 flex-1 wrap-break-word">
                 {environment.connection.notice}
               </span>
+            </p>
+          ) : null}
+          {expiryWarning ? (
+            <p
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/5 px-2.5 py-1.5 text-xs text-foreground"
+            >
+              <TriangleAlertIcon
+                aria-hidden="true"
+                className="mt-0.5 size-3.5 shrink-0 text-warning"
+              />
+              <span className="min-w-0 flex-1 wrap-break-word">{expiryWarning.message}</span>
             </p>
           ) : null}
           {failedRun ? (
@@ -477,6 +553,24 @@ function RemoteServerRow({
             </Tooltip>
           ) : (
             <>
+              {showPrimaryPairAgain ? (
+                <Button
+                  size="xs"
+                  disabled={removingEnvironmentId === environmentId}
+                  onClick={() => onRequestRePair({ environmentId, label: environment.label })}
+                >
+                  Pair again
+                </Button>
+              ) : showRetryStoreError ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={removingEnvironmentId === environmentId}
+                  onClick={() => onRetryConnection(environmentId)}
+                >
+                  Retry
+                </Button>
+              ) : null}
               <Button
                 size="xs"
                 variant="outline"
@@ -501,6 +595,13 @@ function RemoteServerRow({
                   }
                 />
                 <MenuPopup align="end">
+                  {savedBearer ? (
+                    <MenuItem
+                      onClick={() => onRequestRePair({ environmentId, label: environment.label })}
+                    >
+                      Pair again…
+                    </MenuItem>
+                  ) : null}
                   <MenuItem
                     onClick={() =>
                       onRequestRename({
@@ -840,6 +941,224 @@ function CloudRemoteEnvironmentRows({
   ) : null;
 }
 
+function RePairServerDialog({
+  request,
+  onClose,
+  onSubmit,
+}: {
+  readonly request: RePairServerRequest | null;
+  readonly onClose: () => void;
+  readonly onSubmit: (input: {
+    readonly environmentId: EnvironmentId;
+    readonly code: string;
+    readonly confirmIdentityChange: boolean;
+    readonly allowLoopbackTunnel: boolean;
+  }) => Promise<unknown>;
+}) {
+  return request === null ? null : (
+    <RePairServerDialogBody
+      key={request.environmentId}
+      request={request}
+      onClose={onClose}
+      onSubmit={onSubmit}
+    />
+  );
+}
+
+const RePairServerDialogBody = memo(function RePairServerDialogBody({
+  request,
+  onClose,
+  onSubmit,
+}: {
+  readonly request: RePairServerRequest;
+  readonly onClose: () => void;
+  readonly onSubmit: (input: {
+    readonly environmentId: EnvironmentId;
+    readonly code: string;
+    readonly confirmIdentityChange: boolean;
+    readonly allowLoopbackTunnel: boolean;
+  }) => Promise<unknown>;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [pairingCodeInput, setPairingCodeInput] = useState("");
+  const [tunnelAcknowledged, setTunnelAcknowledged] = useState(false);
+  const [flowDemandsAcknowledgement, setFlowDemandsAcknowledgement] = useState(false);
+  const [pendingConfirmation, setPendingConfirmation] = useState<ReturnType<
+    typeof resolveRePairIdentityConfirmation
+  > | null>(null);
+  const [errorBox, setErrorBox] = useState<{
+    readonly title: string;
+    readonly detail: string;
+  } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  const normalizedCode = normalizePairingCodeInput(pairingCodeInput);
+  const decodedPairingCode = useMemo(() => {
+    if (normalizedCode === null) return null;
+    try {
+      return parsePairingCode(normalizedCode);
+    } catch {
+      return null;
+    }
+  }, [normalizedCode]);
+  const requiresTunnelAcknowledgement =
+    flowDemandsAcknowledgement ||
+    (decodedPairingCode !== null &&
+      (decodedPairingCode.reach === "this-computer" ||
+        classifyPairingEndpoint(decodedPairingCode.endpoint) === "loopback"));
+
+  const runSubmit = useCallback(
+    async (confirmIdentityChange: boolean) => {
+      if (normalizedCode === null) {
+        setErrorBox({
+          title: "Pairing code required",
+          detail: "Paste a pairing code generated on this host to continue.",
+        });
+        return;
+      }
+      if (requiresTunnelAcknowledgement && !tunnelAcknowledged) return;
+      setSubmitting(true);
+      setErrorBox(null);
+      const failure = await onSubmit({
+        environmentId: request.environmentId,
+        code: normalizedCode,
+        confirmIdentityChange,
+        allowLoopbackTunnel: tunnelAcknowledged,
+      });
+      setSubmitting(false);
+      if (failure === null) {
+        onClose();
+        return;
+      }
+      if (isLoopbackAcknowledgementRequired(failure)) {
+        setFlowDemandsAcknowledgement(true);
+        return;
+      }
+      const identityConfirm = resolveRePairIdentityConfirmation(failure);
+      if (identityConfirm !== null) {
+        setPendingConfirmation(identityConfirm);
+        return;
+      }
+      setPendingConfirmation(null);
+      setErrorBox(describeRePairFailure(failure));
+    },
+    [
+      normalizedCode,
+      onClose,
+      onSubmit,
+      request.environmentId,
+      requiresTunnelAcknowledgement,
+      tunnelAcknowledged,
+    ],
+  );
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
+      }}
+    >
+      <DialogPopup className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Pair {request.label} again</DialogTitle>
+          <DialogDescription>
+            Paste a fresh pairing code from this host. Your saved name ({request.label}) and local
+            workspace stay intact.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="space-y-4">
+            <label className="block">
+              <span className="mb-1.5 block text-xs font-medium text-foreground">Pairing code</span>
+              <Textarea
+                ref={textareaRef}
+                value={pairingCodeInput}
+                onChange={(event) => {
+                  setPairingCodeInput(event.target.value);
+                  setTunnelAcknowledged(false);
+                  setFlowDemandsAcknowledgement(false);
+                  setPendingConfirmation(null);
+                  setErrorBox(null);
+                }}
+                placeholder="bibcode://pair?code=…"
+                disabled={submitting}
+                spellCheck={false}
+              />
+            </label>
+            {requiresTunnelAcknowledgement ? (
+              <label className="flex items-start gap-3 rounded-md border border-warning/30 bg-warning/5 px-3 py-2.5 text-xs text-foreground">
+                <Checkbox
+                  checked={tunnelAcknowledged}
+                  onCheckedChange={(checked) => setTunnelAcknowledged(checked === true)}
+                  disabled={submitting}
+                />
+                <span>
+                  This address is only reachable on the server itself. I have set up a tunnel (SSH
+                  port forward or similar) from this device.
+                </span>
+              </label>
+            ) : null}
+            {pendingConfirmation ? (
+              <div
+                role="alert"
+                className="space-y-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2.5 text-xs text-foreground"
+              >
+                <p className="font-medium">
+                  {pendingConfirmation.reason === "host-key-changed"
+                    ? "Host key changed"
+                    : "Confirm host identity"}
+                </p>
+                <p>
+                  {pendingConfirmation.reason === "host-key-changed"
+                    ? `${request.label} is presenting a different host key than the one previously pinned. Your saved server has not been changed yet.`
+                    : `${request.label} did not have a pinned host identity or host key on this device yet. Confirm before pinning it.`}
+                </p>
+              </div>
+            ) : null}
+            {errorBox ? (
+              <div
+                role="alert"
+                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+              >
+                <p className="font-medium">{errorBox.title}</p>
+                <p className="mt-1">{errorBox.detail}</p>
+              </div>
+            ) : null}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" disabled={submitting} />}>
+            Cancel
+          </DialogClose>
+          {pendingConfirmation ? (
+            <Button
+              disabled={submitting || (requiresTunnelAcknowledgement && !tunnelAcknowledged)}
+              onClick={() => void runSubmit(true)}
+            >
+              {submitting ? "Pairing…" : "Confirm identity & Pair again"}
+            </Button>
+          ) : (
+            <Button
+              disabled={submitting || (requiresTunnelAcknowledgement && !tunnelAcknowledged)}
+              onClick={() => void runSubmit(false)}
+            >
+              {submitting ? "Pairing…" : "Pair again"}
+            </Button>
+          )}
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
+  );
+});
+
 export const SERVER_UPDATE_CHECK_ENABLED = true;
 
 export function ConnectTab({
@@ -861,6 +1180,7 @@ export function ConnectTab({
   const primaryEnvironment = usePrimaryEnvironment();
   const connectPairing = useAtomCommand(connectPairingAtom, { reportFailure: false });
   const connectRemoteServer = useAtomCommand(connectRemoteServerAtom, { reportFailure: false });
+  const rePairRemoteServer = useAtomCommand(rePairRemoteServerAtom, { reportFailure: false });
   const connectSshEnvironment = useAtomCommand(connectSshEnvironmentAtom, {
     reportFailure: false,
   });
@@ -868,6 +1188,7 @@ export function ConnectTab({
   const disconnectEnvironment = useAtomCommand(environmentCatalog.disconnect, {
     reportFailure: false,
   });
+  const retryNowEnvironment = useAtomCommand(environmentCatalog.retryNow, { reportFailure: false });
   const removeEnvironment = useAtomCommand(environmentCatalog.remove, { reportFailure: false });
   const renameEnvironment = useAtomCommand(environmentCatalog.rename, { reportFailure: false });
   const runRemoteUpdateCheck = useAtomCommand(remoteUpdateEnvironment.check, {
@@ -940,6 +1261,7 @@ export function ConnectTab({
     readonly label: string;
   } | null>(null);
   const [renameRequest, setRenameRequest] = useState<RenameServerRequest | null>(null);
+  const [rePairRequest, setRePairRequest] = useState<RePairServerRequest | null>(null);
   const runningRemovalCount =
     removalCandidate === null
       ? 0
@@ -1262,6 +1584,34 @@ export function ConnectTab({
     [renameEnvironment],
   );
   const closeRenameDialog = useCallback(() => setRenameRequest(null), []);
+  const closeRePairDialog = useCallback(() => setRePairRequest(null), []);
+  const handleRetryConnection = useCallback(
+    (environmentId: EnvironmentId) => {
+      void retryNowEnvironment(environmentId);
+    },
+    [retryNowEnvironment],
+  );
+  const handleSubmitRePair = useCallback(
+    async (input: {
+      readonly environmentId: EnvironmentId;
+      readonly code: string;
+      readonly confirmIdentityChange: boolean;
+      readonly allowLoopbackTunnel: boolean;
+    }): Promise<unknown> => {
+      const result = await rePairRemoteServer(input);
+      if (result._tag === "Success") {
+        toastManager.add({
+          type: "success",
+          title: "Server paired again",
+          description: "Credentials and connection details were updated in place.",
+        });
+        return null;
+      }
+      if (isAtomCommandInterrupted(result)) return null;
+      return squashAtomCommandFailure(result);
+    },
+    [rePairRemoteServer],
+  );
 
   const handleConnectSshHost = useCallback(
     async (target: DesktopSshEnvironmentTarget, label?: string) => {
@@ -1695,6 +2045,8 @@ export function ConnectTab({
             removingEnvironmentId={removingSavedEnvironmentId}
             onConnect={handleConnectSavedBackend}
             onDisconnect={handleDisconnectSavedBackend}
+            onRetryConnection={handleRetryConnection}
+            onRequestRePair={setRePairRequest}
             onRequestRemove={(environmentId, label) =>
               setRemovalCandidate({ environmentId, label })
             }
@@ -1744,6 +2096,11 @@ export function ConnectTab({
         request={renameRequest}
         onClose={closeRenameDialog}
         onRename={handleRenameSavedBackend}
+      />
+      <RePairServerDialog
+        request={rePairRequest}
+        onClose={closeRePairDialog}
+        onSubmit={handleSubmitRePair}
       />
     </>
   );

@@ -1,9 +1,14 @@
 import {
   connectionTransportSecurity,
+  isDesktopLocalConnectionId,
   type CompatVerdict,
   type ConnectionTransportSecurityInput,
+  type EnvironmentConnectionPresentation,
+  type EnvironmentPresentation,
   type PairingAddFailureReason,
 } from "@bibcode/client-runtime/connection";
+
+import { formatAccessTimestamp } from "./shared";
 
 /**
  * Toast after an SSH environment is saved. Registration returns before any
@@ -209,4 +214,261 @@ export function countRunningThreadsForEnvironment(
   return shells.filter(
     (shell) => shell.environmentId === environmentId && shell.session?.status === "running",
   ).length;
+}
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
+const ONE_DAY_MS = 24 * 60 * 60 * 1_000;
+
+export function isSavedBearerEnvironment(
+  entry: EnvironmentPresentation["entry"],
+  relayManaged: boolean,
+): boolean {
+  return (
+    !relayManaged &&
+    entry.target._tag === "BearerConnectionTarget" &&
+    !isDesktopLocalConnectionId(entry.target.connectionId)
+  );
+}
+
+export interface SavedServerConnectionFailure {
+  readonly kind: "transient-store-error" | "auth-blocked" | "generic";
+  readonly message: string;
+  readonly traceId: string | null;
+  readonly canRetry: boolean;
+  readonly canPairAgainPrimary: boolean;
+}
+
+function normalizeTraceId(traceId: string | null | undefined): string | null {
+  if (typeof traceId !== "string") return null;
+  const trimmed = traceId.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function describeSavedServerConnectionFailure(
+  connection: Pick<
+    EnvironmentConnectionPresentation,
+    "phase" | "error" | "traceId" | "reason" | "expiredAt" | "retryable" | "canPairAgain"
+  >,
+): SavedServerConnectionFailure | null {
+  if (connection.error === null && connection.reason === undefined) {
+    return null;
+  }
+  const traceId = normalizeTraceId(connection.traceId);
+
+  if (connection.reason === "store_error") {
+    return {
+      kind: "transient-store-error",
+      message:
+        "The host had a temporary storage error checking your credentials. Try again in a moment.",
+      traceId,
+      canRetry: true,
+      canPairAgainPrimary: false,
+    };
+  }
+
+  if (connection.reason === "expired") {
+    const expiredAt =
+      typeof connection.expiredAt === "string" && !Number.isNaN(Date.parse(connection.expiredAt))
+        ? formatAccessTimestamp(connection.expiredAt)
+        : null;
+    return {
+      kind: "auth-blocked",
+      message:
+        expiredAt !== null
+          ? `This device's pairing expired on ${expiredAt}. Pair again to reconnect.`
+          : "This device's pairing has expired. Pair again to reconnect.",
+      traceId,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    };
+  }
+
+  if (connection.reason === "revoked") {
+    return {
+      kind: "auth-blocked",
+      message: "This device's pairing was revoked on the server. Pair again to reconnect.",
+      traceId,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    };
+  }
+
+  if (connection.reason === "unknown_session") {
+    return {
+      kind: "auth-blocked",
+      message: "The server no longer recognizes this device session. Pair again to reconnect.",
+      traceId,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    };
+  }
+
+  if (connection.reason === "claim_mismatch") {
+    return {
+      kind: "auth-blocked",
+      message: "This device sent a mismatched session credential. Pair again to reconnect.",
+      traceId,
+      canRetry: false,
+      canPairAgainPrimary: true,
+    };
+  }
+
+  if (connection.reason !== undefined || connection.canPairAgain === true) {
+    return {
+      kind: "auth-blocked",
+      message: "The server rejected this device's saved credential. Pair again to reconnect.",
+      traceId,
+      canRetry: false,
+      canPairAgainPrimary: connection.canPairAgain ?? true,
+    };
+  }
+
+  return null;
+}
+
+export interface BearerExpiryWarning {
+  readonly headline: string;
+  readonly message: string;
+}
+
+export interface BearerExpiryWarningInput {
+  readonly isSavedBearer: boolean;
+  readonly expiresAt: string | null | undefined;
+  readonly phase: EnvironmentConnectionPresentation["phase"];
+  readonly sessionRenewal: boolean | undefined;
+  readonly reason?: string | null | undefined;
+  readonly nowMs: number;
+}
+
+export function describeBearerExpiryWarning(
+  input: BearerExpiryWarningInput,
+): BearerExpiryWarning | null {
+  if (!input.isSavedBearer) return null;
+  if (input.reason === "expired") return null;
+  if (typeof input.expiresAt !== "string") return null;
+  const expiresAtMs = Date.parse(input.expiresAt);
+  if (!Number.isFinite(expiresAtMs)) return null;
+
+  const isConnectedAndRenewable = input.phase === "connected" && input.sessionRenewal === true;
+  if (isConnectedAndRenewable) return null;
+
+  const remainingMs = expiresAtMs - input.nowMs;
+  if (remainingMs > SEVEN_DAYS_MS) return null;
+
+  const formattedDate = formatAccessTimestamp(input.expiresAt);
+  const cannotRenewOnConnected = input.phase === "connected" && input.sessionRenewal !== true;
+
+  if (remainingMs <= 0) {
+    return {
+      headline: "Expired",
+      message: cannotRenewOnConnected
+        ? `Expired (${formattedDate}). This server cannot renew sessions automatically, so pair again to stay connected.`
+        : `Expired (${formattedDate}). Reconnect to renew if your clock differs, or pair again to replace it.`,
+    };
+  }
+
+  if (remainingMs < ONE_DAY_MS) {
+    return {
+      headline: "Expires soon",
+      message: cannotRenewOnConnected
+        ? `Expires soon (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
+        : `Expires soon (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
+    };
+  }
+
+  const days = Math.floor(remainingMs / ONE_DAY_MS);
+  const headline = `Expires in ${days} ${days === 1 ? "day" : "days"}`;
+  return {
+    headline,
+    message: cannotRenewOnConnected
+      ? `${headline} (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
+      : `${headline} (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
+  };
+}
+
+export interface RePairIdentityConfirmation {
+  readonly reason: "host-key-changed" | "legacy-identity-unpinned";
+  readonly label: string;
+  readonly previousHostKey: string | null;
+  readonly nextHostKey: string;
+  readonly previousStorageInstanceId: string | null;
+  readonly nextStorageInstanceId: string;
+}
+
+export function resolveRePairIdentityConfirmation(
+  error: unknown,
+): RePairIdentityConfirmation | null {
+  if (error === null || typeof error !== "object") return null;
+  const candidate = error as Record<string, unknown>;
+  if (candidate._tag !== "PairingIdentityChangeConfirmationRequiredError") return null;
+  const reason = candidate.reason;
+  if (reason !== "host-key-changed" && reason !== "legacy-identity-unpinned") return null;
+  if (
+    typeof candidate.label !== "string" ||
+    typeof candidate.nextHostKey !== "string" ||
+    typeof candidate.nextStorageInstanceId !== "string"
+  ) {
+    return null;
+  }
+  return {
+    reason,
+    label: candidate.label,
+    previousHostKey:
+      typeof candidate.previousHostKey === "string" ? candidate.previousHostKey : null,
+    nextHostKey: candidate.nextHostKey,
+    previousStorageInstanceId:
+      typeof candidate.previousStorageInstanceId === "string"
+        ? candidate.previousStorageInstanceId
+        : null,
+    nextStorageInstanceId: candidate.nextStorageInstanceId,
+  };
+}
+
+export function describeRePairFailure(error: unknown): {
+  readonly title: string;
+  readonly detail: string;
+} {
+  const reason = resolvePairingAddFailureReason(error);
+  const detail = resolvePairingAddFailureDetail(error);
+  if (reason === "host-identity-mismatch") {
+    return {
+      title: "Different server",
+      detail:
+        "This pairing code belongs to a different host. Your saved server was left untouched.",
+    };
+  }
+  if (reason !== null) {
+    return describeAddServerFailure(reason, detail);
+  }
+  if (error !== null && typeof error === "object") {
+    const candidate = error as { _tag?: unknown; message?: unknown };
+    if (
+      candidate._tag === "PairingCodeParseError" ||
+      candidate._tag === "PairingCodeUnsupportedVersionError"
+    ) {
+      return {
+        title: "Invalid pairing code",
+        detail:
+          typeof candidate.message === "string" && candidate.message.trim().length > 0
+            ? candidate.message
+            : "Check the pairing code and try again.",
+      };
+    }
+    if (candidate._tag === "PairingRePairUnsupportedTargetError") {
+      return {
+        title: "Cannot pair again",
+        detail:
+          typeof candidate.message === "string" && candidate.message.trim().length > 0
+            ? candidate.message
+            : "Only saved remote servers paired with a pairing code can be paired again.",
+      };
+    }
+  }
+  return {
+    title: "Could not pair again",
+    detail:
+      error instanceof Error && error.message.trim().length > 0
+        ? error.message
+        : "Could not pair this server again. Check the code and try again.",
+  };
 }
