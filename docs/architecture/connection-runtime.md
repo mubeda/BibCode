@@ -464,33 +464,84 @@ observable platform scenarios and supported recovery actions.
 ## Local store deadlines
 
 WebKit can leave an IndexedDB request pending without any event (#381). Every
-request the web connection storage makes therefore has a 10-second deadline
-(`CONNECTION_DATABASE_DEADLINE_MS` in `apps/web/src/connection/databaseHealth.ts`):
-the open, whether or not `blocked` fired, each read, each write transaction,
-and the recovery deletion (15 seconds). A host timer enforces it, because the
-catalog compare-and-set runs inside uninterruptible regions. A missed deadline
-aborts the transaction when it can, and fails the request with the existing
+request the web connection storage makes therefore has a 10-second visible
+deadline (`CONNECTION_DATABASE_DEADLINE_MS` in
+`apps/web/src/connection/databaseHealth.ts`): the open, whether or not `blocked`
+fired, each read, each write transaction, and the recovery deletion (15
+seconds). While `document.visibilityState !== "visible"`, the 10-second visible
+budget pauses so macOS WebKit background timer throttling does not trigger false
+deadlines, up to a 5-minute wall-clock safety cap from request start
+(`CONNECTION_DATABASE_HIDDEN_MAX_MS = 300_000`) so uninterruptible catalog
+operations remain bounded; non-browser environments where `document` is
+undefined fall back to a plain 10-second wall-clock timer with
+`visibilityState: "unknown"`. A host timer enforces it, because the catalog
+compare-and-set runs inside uninterruptible regions, and every settle path
+removes its `visibilitychange` listener. A missed deadline aborts the
+transaction when it can, and fails the request with the existing
 `ConnectionTransientError`. A write that misses its deadline says that its
-outcome is unknown. It is never reported as saved and the storage layer does
-not retry it. A write whose transaction IndexedDB aborts fails at once as not
-saved and leaves the store available. An event that arrives after the deadline
-is ignored, and a late open is closed. A recovery deletion that misses its
+outcome is unknown. It is never reported as saved and the storage layer does not
+retry it. A write whose transaction IndexedDB aborts fails at once as not saved
+and leaves the store available. An event that arrives after the deadline is
+ignored for request settlement, and a late open is always closed (even past the
+60-second late-answer diagnostic window). A recovery deletion that misses its
 deadline, blocked or silent, enters the same timed-out state, and its later
 events change nothing.
 
-The miss is published as `unavailable` connection-database health with
-`timedOut: true`. Publishing it mutes open monitors that started earlier, so a
-late success cannot report the store as ready. `ConnectionDatabaseRecoveryDialog`
-shows a timed-out store as not responding and tells the user to quit BiBCode
-and open it again. It offers only Copy diagnostics: no reset, because a reset
-of an unprotected store deletes saved servers for a condition a restart
-clears, and no Reload, because nothing shows that a reload in the same process
-recovers. There is no in-memory or fallback store.
+Missed deadlines are scoped by store and criticality (`apps/web/src/connection/storage.ts`):
+
+- **Cache-only operations** (`shell` and `thread` object stores — `saveShell`,
+  `saveThread`, `loadShell`, `loadThread`, `removeThread`, `clear` — plus
+  best-effort `catalog` quarantine writes) fail locally and log a content-free
+  warning without reporting global timed-out health, opening the blocking
+  recovery dialog, showing a toast, or changing `data-connection-store` from
+  `ready`.
+- **Blocking operations** (`open` on any host, and blocking IndexedDB-backed
+  `catalog` reads/compares/compare-and-sets when the catalog lives in IndexedDB)
+  publish `unavailable` connection-database health with `timedOut: true` and
+  `timeoutSource` (`"open" | "catalog" | "delete"`). Publishing it mutes open
+  monitors that started earlier and increments `timeoutGeneration`, so neither a
+  late open success nor a stale pre-timeout `catalog` request can report ready.
+  When the store timed out on `"catalog"` over an already-open handle, a
+  subsequent blocking `catalog` operation started at or after
+  `timeoutGeneration` that completes successfully automatically republishes
+  `ready` and closes `ConnectionDatabaseRecoveryDialog`; late `open` callbacks,
+  `shell`/`thread`/quarantine successes, `"delete"` timeouts, and `incompatible`
+  states never clear global health.
+
+`ConnectionDatabaseRecoveryDialog` shows a timed-out store as not responding and
+tells the user to quit BiBCode and open it again. It offers only Copy
+diagnostics: no reset, because a reset of an unprotected store deletes saved
+servers for a condition a restart clears, and no Reload, because nothing shows
+that a reload in the same process recovers. There is no in-memory or fallback
+store.
+
+Every missed IndexedDB deadline — whether cache-only, `open`, or `catalog` —
+also emits a content-free diagnostic record (`apps/web/src/connection/storageTimeoutDiagnostics.ts`,
+wired from `apps/web/src/routes/__root.tsx` via `startStorageTimeoutDiagnostics.ts`)
+carrying only a 16-hex `reportId`, `operation`, `store`, bounded `valueBytes`
+(`null` for non-writes or circular/non-serializable values), `elapsedMs`,
+`visibilityState`, and `lateAnswer` / `lateElapsedMs`. Records buffer in a
+validated, 20-entry FIFO `localStorage` queue (with multi-tab claim leases and
+safe fallback when `localStorage` is unavailable) so startup `open` timeouts and
+offline stalls survive restart, update in place if a late event arrives within
+60 seconds before flush (or emit a correlated follow-up with the same `reportId`
+if already flushed), and flush paced below 20 reports/minute over
+`diagnostics.reportStorageTimeout` only when the verified connected session
+advertises `capabilities.storageTimeoutDiagnostics`. When a primary server
+target exists, diagnostics flush only to that primary server; on hosted static
+or remote-only pages without a primary target, they flush to the currently
+active connected remote environment when it advertises the capability. Because
+`withDeadline` calls `transaction.abort()` at the deadline, a slow write that
+later answers typically observes `lateAnswer: "abort"` (or `"error"`) from its
+own abort, whereas late reads and opens observe `"success"` (or `"error"`).
+Entries dequeue only after `{ accepted: true }`, retain on `{ rateLimited: true }`
+or disconnect, and drop with a local warning on permanent authorization or
+validation errors.
 
 The dialog, which is mounted on every route, also sets
 `data-connection-store` on `<html>` (`connection/connectionStoreReadiness.ts`):
 `pending` until the catalog is ready, `ready` once it is, and `failed` when the
-runtime failed or the store timed out. The E2E harness waits on it.
+runtime failed or a blocking store operation timed out. The E2E harness waits on it.
 
 A failed open fails the connection runtime layer. The catalog atom then holds a
 failure, which `createEnvironmentCatalogAtoms` publishes as `failed: true` and

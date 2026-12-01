@@ -79,6 +79,7 @@ function createBrowserLocalApi(): LocalApi {
       getProcessResourceHistory: () => Promise.reject(unavailableLocalBackendError()),
       getProfilerStatus: () => Promise.reject(unavailableLocalBackendError()),
       reportProfilerClientBatch: () => Promise.reject(unavailableLocalBackendError()),
+      reportStorageTimeout: () => Promise.reject(unavailableLocalBackendError()),
       signalProcess: () => Promise.reject(unavailableLocalBackendError()),
     },
   };

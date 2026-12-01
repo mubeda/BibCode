@@ -48,6 +48,11 @@ import {
   reportConnectionDatabaseTimedOut,
   reportConnectionDatabaseUnavailable,
 } from "./databaseHealth";
+import {
+  STORAGE_TIMEOUT_LATE_WINDOW_MS,
+  type StorageTimeoutReportHandle,
+  storageTimeoutDiagnostics,
+} from "./storageTimeoutDiagnostics";
 
 const CATALOG_STORE_NAME = "catalog";
 const SHELL_STORE_NAME = "shell";
@@ -133,7 +138,7 @@ export type DeadlineStore = "open" | "catalog" | "shell" | "thread";
 export type DeadlineCriticality = "blocking" | "cache";
 export type DeadlineEventKind = "success" | "complete" | "error" | "abort";
 export type DiagnosticStorageOperation = "open" | "read" | "write" | "delete";
-export type DiagnosticVisibilityState = "visible" | "hidden" | "prerender" | "unknown";
+export type DiagnosticVisibilityState = "visible" | "hidden" | "unknown";
 
 type DeadlineOperation = "open" | "read" | "write" | "compare" | "compare and set" | "remove";
 const WRITE_OPERATIONS: ReadonlySet<DeadlineOperation> = new Set([
@@ -165,7 +170,7 @@ function currentVisibilityState(): DiagnosticVisibilityState {
   const doc = currentDocument();
   if (doc === undefined) return "unknown";
   const state = doc.visibilityState;
-  if (state === "visible" || state === "hidden" || state === "prerender") {
+  if (state === "visible" || state === "hidden") {
     return state;
   }
   return "unknown";
@@ -215,6 +220,8 @@ function withDeadline<A>(
     let settled = false;
     let visibleTimer: ReturnType<typeof setTimeout> | undefined;
     let capTimer: ReturnType<typeof setTimeout> | undefined;
+    let lateWindowTimer: ReturnType<typeof setTimeout> | undefined;
+    let lateReportHandle: StorageTimeoutReportHandle | undefined;
     let detachVisibility: (() => void) | undefined;
 
     const cleanupTimers = () => {
@@ -230,8 +237,23 @@ function withDeadline<A>(
       detachVisibility = undefined;
     };
 
+    const closeLateWindow = () => {
+      if (lateWindowTimer !== undefined) {
+        clearTimeout(lateWindowTimer);
+        lateWindowTimer = undefined;
+      }
+      lateReportHandle = undefined;
+    };
+
     const transaction = register((effect, eventKind) => {
-      if (settled) return false;
+      if (settled) {
+        if (lateReportHandle !== undefined) {
+          const handle = lateReportHandle;
+          closeLateWindow();
+          handle.recordLateAnswer(eventKind, Math.max(0, Math.round(nowMs() - startedAt)));
+        }
+        return false;
+      }
       settled = true;
       cleanupTimers();
       if (
@@ -250,13 +272,21 @@ function withDeadline<A>(
       if (settled) return;
       settled = true;
       cleanupTimers();
+      const elapsedMs = Math.max(0, Math.round(nowMs() - startedAt));
+      const visibilityState = currentVisibilityState();
+      lateReportHandle = storageTimeoutDiagnostics.recordTimeout({
+        operation: mapDeadlineOperation(operation),
+        store,
+        value: options.value,
+        elapsedMs,
+        visibilityState,
+      });
+      lateWindowTimer = setTimeout(closeLateWindow, STORAGE_TIMEOUT_LATE_WINDOW_MS);
       try {
         transaction?.abort();
       } catch {
         // The transaction already committed or finished.
       }
-      const elapsedMs = Math.max(0, Math.round(nowMs() - startedAt));
-      const visibilityState = currentVisibilityState();
       const seconds = CONNECTION_DATABASE_DEADLINE_MS / 1_000;
       if (criticality === "blocking") {
         reportConnectionDatabaseTimedOut(

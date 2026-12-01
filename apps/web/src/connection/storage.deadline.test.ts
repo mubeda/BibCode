@@ -1,5 +1,6 @@
 import { EnvironmentCacheStore } from "@bibcode/client-runtime/platform";
 import {
+  type DiagnosticsReportStorageTimeoutInput,
   EnvironmentId,
   type OrchestrationShellSnapshot,
   type OrchestrationThread,
@@ -22,6 +23,11 @@ import {
   resetConnectionDatabaseHealthForTest,
 } from "./databaseHealth";
 import { connectionStorageLayer, makeCatalogBackend } from "./storage";
+import {
+  STORAGE_TIMEOUT_FLUSH_INTERVAL_MS,
+  STORAGE_TIMEOUT_LATE_WINDOW_MS,
+  storageTimeoutDiagnostics,
+} from "./storageTimeoutDiagnostics";
 
 const DEADLINE_MS = 10_000;
 const environmentId = EnvironmentId.make("environment-1");
@@ -187,6 +193,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  storageTimeoutDiagnostics.resetForTest();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   resetConnectionDatabaseHealthForTest();
@@ -573,5 +580,96 @@ describe("connection storage deadlines", () => {
           timeoutSource: "catalog",
         });
       }),
+  );
+
+  it.effect(
+    "drives storageTimeoutDiagnostics with exact lateAnswer event kinds, 16-hex reportId correlation, and 60 s listener detach while late open still closes past 60 s",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fakeDoc = new FakeVisibilityDocument("visible");
+          vi.stubGlobal("document", fakeDoc);
+
+          const sent: DiagnosticsReportStorageTimeoutInput[] = [];
+          storageTimeoutDiagnostics.setSender(async (_envId, input) => {
+            sent.push(input);
+            return { accepted: true, rateLimited: false };
+          });
+          storageTimeoutDiagnostics.setTargetEnvironmentId(environmentId);
+
+          // (1) Aborted write on thread store -> initial "none" then late "abort" correlated by same 16-hex reportId.
+          const { database, requests, transactions } = silentDatabase();
+          installOpenDatabase(database);
+          const services = yield* Layer.build(connectionStorageLayer);
+          const cacheStore = services.mapUnsafe.get(EnvironmentCacheStore.key) as
+            | typeof EnvironmentCacheStore.Service
+            | undefined;
+
+          const writeFiber = yield* start(
+            cacheStore!.saveThread(environmentId, {
+              thread: orchestrationThread(),
+              resumeFrom: null,
+            }),
+          );
+          yield* advance(DEADLINE_MS);
+          failureText(writeFiber);
+          yield* advance(1);
+          expect(sent).toHaveLength(1);
+          const writeInitial = sent[0]!;
+          expect(writeInitial.reportId).toMatch(/^[0-9a-f]{16}$/);
+          expect(writeInitial.operation).toBe("write");
+          expect(writeInitial.store).toBe("thread");
+          expect(writeInitial.valueBytes).toBeGreaterThan(0);
+          expect(writeInitial.visibilityState).toBe("visible");
+          expect(writeInitial.lateAnswer).toBe("none");
+          expect(writeInitial.lateElapsedMs).toBeNull();
+
+          yield* advance(1_999);
+          transactions.at(-1)!.fire("abort");
+          yield* advance(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS);
+          expect(sent).toHaveLength(2);
+          expect(sent[1]!.reportId).toBe(writeInitial.reportId);
+          expect(sent[1]!.lateAnswer).toBe("abort");
+          expect(sent[1]!.lateElapsedMs).toBe(12_000);
+
+          // (2) Late read success within 60 s correlates with same reportId and lateAnswer: "success".
+          const readFiber = yield* start(cacheStore!.loadShell(environmentId));
+          yield* advance(DEADLINE_MS);
+          failureText(readFiber);
+          yield* advance(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS);
+          const readInitial = sent[sent.length - 1]!;
+          expect(readInitial.operation).toBe("read");
+          expect(readInitial.store).toBe("shell");
+          expect(readInitial.valueBytes).toBeNull();
+          expect(readInitial.lateAnswer).toBe("none");
+
+          yield* advance(1_500);
+          requests.at(-1)!.result = undefined;
+          requests.at(-1)!.fire("success");
+          yield* advance(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS);
+          const readFollowUp = sent[sent.length - 1]!;
+          expect(readFollowUp.reportId).toBe(readInitial.reportId);
+          expect(readFollowUp.lateAnswer).toBe("success");
+
+          // (3) Late open past 60 s detaches diagnostic tracking (no follow-up sent) while STILL closing its handle.
+          const openRequests = installSilentOpen();
+          const openFiber = yield* start(buildStorage);
+          yield* advance(DEADLINE_MS);
+          failureText(openFiber);
+          yield* advance(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS);
+          const countAfterOpenInitial = sent.length;
+          expect(sent[countAfterOpenInitial - 1]!.store).toBe("open");
+          expect(sent[countAfterOpenInitial - 1]!.lateAnswer).toBe("none");
+
+          yield* advance(STORAGE_TIMEOUT_LATE_WINDOW_MS + 5_000);
+          const lateOpenDb = silentDatabase();
+          openRequests[0]!.result = lateOpenDb.database;
+          openRequests[0]!.fire("success");
+          yield* advance(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS);
+
+          expect(lateOpenDb.close).toHaveBeenCalledOnce();
+          expect(sent).toHaveLength(countAfterOpenInitial);
+        }),
+      ),
   );
 });

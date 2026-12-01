@@ -195,6 +195,9 @@ vi.mock("../profiler/startClientCollector", () => ({
     };
   },
 }));
+vi.mock("../connection/startStorageTimeoutDiagnostics", () => ({
+  startStorageTimeoutDiagnostics: () => () => undefined,
+}));
 
 vi.mock("../hooks/useTheme", () => ({
   syncBrowserChromeTheme: () => {
