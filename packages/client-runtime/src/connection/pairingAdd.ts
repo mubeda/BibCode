@@ -794,26 +794,31 @@ export const rePairSavedBearerServer = Effect.fn(
         if (previousAccepted !== identity.storageInstanceId) {
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
+              type IdentityTransitionOutcome =
+                | { readonly accepted: true; readonly previous: string | null }
+                | { readonly accepted: false; readonly current: string | null };
               const transition = yield* identities
-                .transition(identity.targetKey, (currentStorageInstanceId) =>
-                  currentStorageInstanceId === previousAccepted
-                    ? {
-                        result: {
-                          accepted: true as const,
-                          previous: currentStorageInstanceId,
+                .transition<IdentityTransitionOutcome>(
+                  identity.targetKey,
+                  (currentStorageInstanceId) =>
+                    currentStorageInstanceId === previousAccepted
+                      ? {
+                          result: {
+                            accepted: true as const,
+                            previous: currentStorageInstanceId,
+                          },
+                          mutation: {
+                            _tag: "Set" as const,
+                            storageInstanceId: identity.storageInstanceId,
+                          },
+                        }
+                      : {
+                          result: {
+                            accepted: false as const,
+                            current: currentStorageInstanceId,
+                          },
+                          mutation: { _tag: "Keep" as const },
                         },
-                        mutation: {
-                          _tag: "Set" as const,
-                          storageInstanceId: identity.storageInstanceId,
-                        },
-                      }
-                    : {
-                        result: {
-                          accepted: false as const,
-                          current: currentStorageInstanceId,
-                        },
-                        mutation: { _tag: "Keep" as const },
-                      },
                 )
                 .pipe(Effect.mapError(() => postBootstrapPersistenceError("the server identity")));
               if (!transition.accepted) {

@@ -131,7 +131,9 @@ interface HarnessOptions {
   ) => Effect.Effect<void>;
   readonly beforeSessionResult?: (
     prepared: PreparedConnection,
-  ) => Effect.Effect<{ readonly storageInstanceId: string; readonly credential: string } | void>;
+  ) => Effect.Effect<
+    { readonly storageInstanceId: string; readonly credential: string } | undefined
+  >;
 }
 
 const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
@@ -389,8 +391,11 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
         environmentId: options.configEnvironmentId ?? currentDescriptor.environmentId,
         storageInstanceId: options.configStorageInstanceId ?? currentDescriptor.storageInstanceId,
       });
+      const emptyOverride: Effect.Effect<
+        { readonly storageInstanceId: string; readonly credential: string } | undefined
+      > = Effect.succeed(undefined);
       return Effect.acquireRelease(
-        (options.beforeSessionResult?.(prepared) ?? Effect.void).pipe(
+        (options.beforeSessionResult?.(prepared) ?? emptyOverride).pipe(
           Effect.map((override) => {
             const storageId =
               override !== undefined

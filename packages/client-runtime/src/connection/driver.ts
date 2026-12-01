@@ -13,10 +13,7 @@ import { RpcClientError } from "effect/rpc/RpcClientError";
 const isRpcClientError = Schema.is(RpcClientError);
 
 import * as Persistence from "../platform/persistence.ts";
-import {
-  BearerConnectionCredential,
-  type ConnectionCatalogEntry,
-} from "./catalog.ts";
+import { BearerConnectionCredential, type ConnectionCatalogEntry } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   ConnectionTransientError,

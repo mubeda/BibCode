@@ -1037,7 +1037,7 @@ describe("ConnectionDriver sliding renewal", () => {
                 if (progress.stage === "configuring" && progress.session !== undefined) {
                   yield* Stream.runDrain(
                     progress.session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}),
-                  ).pipe(Effect.ignore, Effect.forkScoped);
+                  ).pipe(Effect.ignore, Effect.forkChild);
                   yield* Effect.yieldNow;
                 }
               }),

@@ -211,10 +211,7 @@ const DISCARDABLE_STAGED_REASONS: ReadonlySet<string> = new Set([
   "expired",
 ]);
 
-const TRANSIENT_STAGED_REASONS: ReadonlySet<string> = new Set([
-  "store_error",
-  "pending_delivery",
-]);
+const TRANSIENT_STAGED_REASONS: ReadonlySet<string> = new Set(["store_error", "pending_delivery"]);
 
 type StagedTokenFailureDisposition =
   | "host-identity-mismatch"
@@ -288,9 +285,7 @@ export const make = Effect.gen(function* () {
               current.stagedBearerToken !== attemptedPrimaryToken)
           );
         }
-        return (
-          current.token !== attemptedPrimaryToken || current.stagedBearerToken !== undefined
-        );
+        return current.token !== attemptedPrimaryToken || current.stagedBearerToken !== undefined;
       }),
       Effect.orElseSucceed(() => false),
     );
@@ -475,9 +470,7 @@ export const make = Effect.gen(function* () {
         closed: Deferred.await(disconnected),
         e2eeAuthenticated:
           connection.e2ee === null ? Effect.succeed(null) : Deferred.await(e2eeAuthenticated),
-        authenticatedSlot: Effect.succeed(
-          connection.e2ee === null ? null : ("primary" as const),
-        ),
+        authenticatedSlot: Effect.succeed(connection.e2ee === null ? null : ("primary" as const)),
       } satisfies EstablishingRpcSession,
     };
   });

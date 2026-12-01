@@ -1960,7 +1960,8 @@ describe("RpcSessionFactory", () => {
             ],
           ]);
           const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
-            get: (connectionId) => Effect.succeed(Option.fromNullishOr(profilesMap.get(connectionId))),
+            get: (connectionId) =>
+              Effect.succeed(Option.fromNullishOr(profilesMap.get(connectionId))),
             put: (profile) =>
               Effect.sync(() => void profilesMap.set(profile.connectionId, profile)),
             remove: (connectionId) => Effect.sync(() => void profilesMap.delete(connectionId)),
@@ -2030,10 +2031,7 @@ describe("RpcSessionFactory", () => {
             Effect.provide(sessionLayer),
             Effect.provideService(ConnectionResolver.ConnectionResolver, resolver),
             Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
-            Effect.provideService(
-              ConnectionCredentialStore.ConnectionCredentialStore,
-              store,
-            ),
+            Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, store),
             Effect.provideService(ConnectionProfileStore.ConnectionProfileStore, profileStore),
           );
 
