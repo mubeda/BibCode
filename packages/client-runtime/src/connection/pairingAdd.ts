@@ -743,6 +743,7 @@ export const rePairSavedBearerServer = Effect.fn(
                 hostKey: snapshot.profile.hostKey,
                 expiresAt: snapshot.profile.expiresAt,
                 credential: snapshot.credential,
+                expectedHostKey: payload.hostKey,
                 expectedCredentialToken: verified.credential,
               })
               .pipe(
@@ -765,6 +766,7 @@ export const rePairSavedBearerServer = Effect.fn(
                 {
                   environmentId: targetEnvironmentId,
                   expectedConnectionId: existingTarget.connectionId,
+                  expectedHostKey: previousHostKey,
                   serverEnvironmentId: descriptor.environmentId,
                   httpBaseUrl,
                   wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
@@ -792,15 +794,36 @@ export const rePairSavedBearerServer = Effect.fn(
         if (previousAccepted !== identity.storageInstanceId) {
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              previousStorageInstanceId = yield* identities
-                .transition(identity.targetKey, (currentStorageInstanceId) => ({
-                  result: currentStorageInstanceId,
-                  mutation: {
-                    _tag: "Set" as const,
-                    storageInstanceId: identity.storageInstanceId,
-                  },
-                }))
+              const transition = yield* identities
+                .transition(identity.targetKey, (currentStorageInstanceId) =>
+                  currentStorageInstanceId === previousAccepted
+                    ? {
+                        result: {
+                          accepted: true as const,
+                          previous: currentStorageInstanceId,
+                        },
+                        mutation: {
+                          _tag: "Set" as const,
+                          storageInstanceId: identity.storageInstanceId,
+                        },
+                      }
+                    : {
+                        result: {
+                          accepted: false as const,
+                          current: currentStorageInstanceId,
+                        },
+                        mutation: { _tag: "Keep" as const },
+                      },
+                )
                 .pipe(Effect.mapError(() => postBootstrapPersistenceError("the server identity")));
+              if (!transition.accepted) {
+                return yield* new PairingAddError({
+                  reason: "local-persistence-failed",
+                  detail:
+                    "This server's host identity changed concurrently before pairing could save it. Start Pair again with fresh confirmation.",
+                });
+              }
+              previousStorageInstanceId = transition.previous;
               identityWritten = true;
             }),
           );

@@ -1964,6 +1964,33 @@ describe("RpcSessionFactory", () => {
             put: (profile) =>
               Effect.sync(() => void profilesMap.set(profile.connectionId, profile)),
             remove: (connectionId) => Effect.sync(() => void profilesMap.delete(connectionId)),
+            compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+              Effect.sync(() => {
+                const cred = map.get(connectionId);
+                if (
+                  cred === undefined ||
+                  cred._tag !== "BearerConnectionCredential" ||
+                  cred.token !== expectedToken
+                ) {
+                  return false;
+                }
+                const current = profilesMap.get(connectionId);
+                if (
+                  current === undefined ||
+                  current._tag !== "BearerConnectionProfile" ||
+                  current.expiresAt === expiresAt
+                ) {
+                  return false;
+                }
+                profilesMap.set(
+                  connectionId,
+                  new BearerConnectionProfile({
+                    ...current,
+                    expiresAt,
+                  }),
+                );
+                return true;
+              }),
           });
           const accepted = new Map<string, string>([["bearer:bearer:env-1", "store-test"]]);
           const identities = Persistence.AcceptedStorageIdentityStore.of({

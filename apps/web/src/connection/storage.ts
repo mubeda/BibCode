@@ -9,6 +9,7 @@ import {
   ConnectionTargetStore,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   EnvironmentCacheStore,
+  compareAndSwapProfileExpiresAtInCatalog,
   registerConnectionInCatalog,
   relabelConnectionInCatalog,
   removeCatalogValue,
@@ -1127,6 +1128,18 @@ export const connectionStorageLayer = Layer.effectContext(
             connectionId,
           ),
         })),
+      compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+        catalog.modify((document) => {
+          const result = compareAndSwapProfileExpiresAtInCatalog(
+            document,
+            connectionId,
+            expectedToken,
+            expiresAt,
+          );
+          return result.swapped
+            ? { mutation: { _tag: "Set", document: result.document }, result: true }
+            : { mutation: { _tag: "Keep" }, result: false };
+        }),
     });
     const credentialStore = CredentialStore.make({
       get: (connectionId) =>

@@ -613,6 +613,37 @@ describe("ConnectionDriver sliding renewal", () => {
           Effect.andThen(Effect.sync(() => void profilesMap.set(profile.connectionId, profile))),
         ),
       remove: (connectionId) => Effect.sync(() => void profilesMap.delete(connectionId)),
+      compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+        (options.beforeProfileWrite?.() ?? Effect.void).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              const cred = credentialsMap.get(connectionId);
+              if (
+                cred === undefined ||
+                cred._tag !== "BearerConnectionCredential" ||
+                cred.token !== expectedToken
+              ) {
+                return false;
+              }
+              const current = profilesMap.get(connectionId);
+              if (
+                current === undefined ||
+                current._tag !== "BearerConnectionProfile" ||
+                current.expiresAt === expiresAt
+              ) {
+                return false;
+              }
+              profilesMap.set(
+                connectionId,
+                new BearerConnectionProfile({
+                  ...current,
+                  expiresAt,
+                }),
+              );
+              return true;
+            }),
+          ),
+        ),
     });
     const store = yield* makeIdentityStore(new Map([["bearer:bearer:remote-1", "store-a"]]));
     const resolver = ConnectionResolver.ConnectionResolver.of({
@@ -923,6 +954,51 @@ describe("ConnectionDriver sliding renewal", () => {
           expect(profile.httpBaseUrl).toBe("https://paired-new.example.test");
           expect(profile.hostKey).toBe("pk-new");
           expect(profile.expiresAt).toBe(pairedExpiry);
+        }
+
+        // When the token still matches, expiresAt backfill updates only expiresAt on the live profile
+        // without restoring stale httpBaseUrl, hostKey, or label from an earlier prepared snapshot.
+        let editedOnce = false;
+        const sameTokenHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: null,
+          }),
+          authReplyExpiresAt: backfilledExpiry,
+          sessionRenewalCapability: false,
+          beforeProfileWrite: () =>
+            Effect.sync(() => {
+              if (editedOnce) return;
+              editedOnce = true;
+              sameTokenHarness.profilesMap.set(
+                bearerTarget.connectionId,
+                new BearerConnectionProfile({
+                  connectionId: bearerTarget.connectionId,
+                  environmentId: bearerTarget.environmentId,
+                  label: "Renamed Live Box",
+                  httpBaseUrl: "https://same-token-live.example.test",
+                  wsBaseUrl: "wss://same-token-live.example.test",
+                  hostKey: "pk-live",
+                  expiresAt: null,
+                }),
+              );
+            }),
+        });
+
+        yield* Effect.scoped(
+          sameTokenHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+
+        const updated = sameTokenHarness.profilesMap.get(bearerTarget.connectionId);
+        expect(updated?._tag).toBe("BearerConnectionProfile");
+        if (updated?._tag === "BearerConnectionProfile") {
+          expect(updated.label).toBe("Renamed Live Box");
+          expect(updated.httpBaseUrl).toBe("https://same-token-live.example.test");
+          expect(updated.hostKey).toBe("pk-live");
+          expect(updated.expiresAt).toBe(backfilledExpiry);
         }
       }),
   );

@@ -14,6 +14,16 @@ export class ConnectionProfileStore extends Context.Service<
     ) => Effect.Effect<Option.Option<ConnectionProfile>, ConnectionAttemptError>;
     readonly put: (profile: ConnectionProfile) => Effect.Effect<void, ConnectionAttemptError>;
     readonly remove: (connectionId: string) => Effect.Effect<void, ConnectionAttemptError>;
+    /**
+     * Atomically updates only `expiresAt` on the live `BearerConnectionProfile`
+     * while the saved bearer credential token still equals `expectedToken`.
+     * Returns whether it wrote.
+     */
+    readonly compareAndSwapExpiresAt: (
+      connectionId: string,
+      expectedToken: string,
+      expiresAt: string,
+    ) => Effect.Effect<boolean, ConnectionAttemptError>;
   }
 >()("@bibcode/client-runtime/connection/profileStore/ConnectionProfileStore") {}
 

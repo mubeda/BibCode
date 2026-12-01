@@ -125,6 +125,10 @@ interface HarnessOptions {
   readonly pauseAfterRegistrationCommit?: boolean;
   readonly pauseAfterIdentityCommit?: boolean;
   readonly descriptorForUrl?: (url: string) => ExecutionEnvironmentDescriptor;
+  readonly beforeIdentityTransition?: (
+    targetKey: string,
+    accepted: Map<string, string>,
+  ) => Effect.Effect<void>;
   readonly beforeSessionResult?: (
     prepared: PreparedConnection,
   ) => Effect.Effect<{ readonly storageInstanceId: string; readonly credential: string } | void>;
@@ -229,7 +233,9 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
               existing.target._tag !== "BearerConnectionTarget" ||
               existing.target.connectionId !== replacement.expectedConnectionId ||
               Option.isNone(existing.profile) ||
-              existing.profile.value._tag !== "BearerConnectionProfile"
+              existing.profile.value._tag !== "BearerConnectionProfile" ||
+              (replacement.expectedHostKey !== undefined &&
+                existing.profile.value.hostKey !== replacement.expectedHostKey)
             ) {
               return { replaced: false, current: existing, previous: null };
             }
@@ -355,6 +361,7 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
           )
         : Effect.uninterruptible(
             Effect.gen(function* () {
+              yield* options.beforeIdentityTransition?.(targetKey, accepted) ?? Effect.void;
               const transition = decide(accepted.get(targetKey) ?? null);
               if (transition.mutation._tag === "Set") {
                 events.push("accept-identity");
@@ -1819,6 +1826,57 @@ describe("rePairSavedBearerServer", () => {
           hostKey: hostKeyA,
         });
         expect(harness.savedCredentials.get(savedTarget.connectionId)?.token).toBe("cred-a");
+      }),
+  );
+
+  it.effect(
+    "refuses Pair again and rolls back the entry when identities.transition sees a concurrent accepted identity change",
+    () =>
+      Effect.gen(function* () {
+        const storageA = "storage-host-a";
+        const storageB = "storage-host-b";
+        const legacyProfile = new BearerConnectionProfile({
+          ...savedProfile,
+          hostKey: null,
+        });
+        let raced = false;
+        const harness = yield* makeHarness({
+          entries: new Map([
+            [savedEnvId, { target: savedTarget, profile: Option.some(legacyProfile) }],
+          ]),
+          savedCredentials: new Map([[savedTarget.connectionId, savedCredential]]),
+          descriptorForUrl: () => descriptor({ storageInstanceId: storageB }),
+          authenticatedStorageInstanceId: storageB,
+          configStorageInstanceId: storageB,
+          beforeIdentityTransition: (key, accepted) =>
+            Effect.sync(() => {
+              if (!raced) {
+                raced = true;
+                accepted.set(key, storageA);
+              }
+            }),
+        });
+
+        const res = yield* harness
+          .rePair(
+            savedEnvId,
+            validPayload({
+              endpoint: "http://host-b.example.test:3773",
+              hostKey: "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB",
+              storageInstanceId: storageB,
+            }),
+            { confirmIdentityChange: true },
+          )
+          .pipe(Effect.result);
+
+        expect(Result.isFailure(res)).toBe(true);
+        if (Result.isFailure(res)) {
+          expect(res.failure).toBeInstanceOf(PairingAddError);
+        }
+        expect(harness.acceptedIdentity(storageIdentityTargetKey(savedTarget))).toBe(storageA);
+        const restored = (yield* SubscriptionRef.get(harness.entries)).get(savedEnvId);
+        expect(restored).toEqual({ target: savedTarget, profile: Option.some(legacyProfile) });
+        expect(harness.savedCredentials.get(savedTarget.connectionId)).toEqual(savedCredential);
       }),
   );
 });

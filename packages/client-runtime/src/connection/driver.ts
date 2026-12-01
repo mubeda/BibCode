@@ -15,7 +15,6 @@ const isRpcClientError = Schema.is(RpcClientError);
 import * as Persistence from "../platform/persistence.ts";
 import {
   BearerConnectionCredential,
-  BearerConnectionProfile,
   type ConnectionCatalogEntry,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
@@ -79,24 +78,16 @@ export const make = Effect.gen(function* () {
     ConnectionProfileStore.ConnectionProfileStore,
   );
 
-  const syncProfileExpiresAt = (connectionId: string, expiresAt: string | null) =>
+  const syncProfileExpiresAt = (
+    connectionId: string,
+    expectedToken: string,
+    expiresAt: string | null,
+  ) =>
     Option.isNone(profileStoreOption) || expiresAt === null
       ? Effect.void
-      : profileStoreOption.value.get(connectionId).pipe(
-          Effect.flatMap((profile) =>
-            Option.isSome(profile) &&
-            profile.value._tag === "BearerConnectionProfile" &&
-            profile.value.expiresAt !== expiresAt
-              ? profileStoreOption.value.put(
-                  new BearerConnectionProfile({
-                    ...profile.value,
-                    expiresAt,
-                  }),
-                )
-              : Effect.void,
-          ),
-          Effect.ignore,
-        );
+      : profileStoreOption.value
+          .compareAndSwapExpiresAt(connectionId, expectedToken, expiresAt)
+          .pipe(Effect.ignore);
 
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
     entry: ConnectionCatalogEntry,
@@ -176,7 +167,11 @@ export const make = Effect.gen(function* () {
           promoted.value.value.token === authenticatedCredential
         ) {
           effectiveExpiresAt = promoted.value.value.expiresAt;
-          yield* syncProfileExpiresAt(connectionId, promoted.value.value.expiresAt);
+          yield* syncProfileExpiresAt(
+            connectionId,
+            authenticatedCredential,
+            promoted.value.value.expiresAt,
+          );
         }
       } else if (authenticated?.expiresAt !== undefined) {
         const nextExpiresAt = authenticated.expiresAt;
@@ -202,7 +197,7 @@ export const make = Effect.gen(function* () {
               }),
           )
           .pipe(Effect.ignore);
-        yield* syncProfileExpiresAt(connectionId, nextExpiresAt);
+        yield* syncProfileExpiresAt(connectionId, authenticatedCredential, nextExpiresAt);
       }
     }
 

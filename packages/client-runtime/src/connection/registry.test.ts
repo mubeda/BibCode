@@ -344,7 +344,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
           currentTarget._tag !== "BearerConnectionTarget" ||
           currentTarget.connectionId !== replacement.expectedConnectionId ||
           currentProfile === undefined ||
-          currentProfile._tag !== "BearerConnectionProfile"
+          currentProfile._tag !== "BearerConnectionProfile" ||
+          (replacement.expectedHostKey !== undefined &&
+            currentProfile.hostKey !== replacement.expectedHostKey)
         ) {
           return { replaced: false, current: currentEntry, previous: null };
         }
@@ -585,6 +587,39 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         const next = new Map(current);
         next.delete(connectionId);
         return next;
+      }),
+    compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+      Effect.gen(function* () {
+        const cred = (yield* Ref.get(storedCredentials)).get(connectionId);
+        if (
+          cred === undefined ||
+          cred._tag !== "BearerConnectionCredential" ||
+          cred.token !== expectedToken
+        ) {
+          return false;
+        }
+        let swapped = false;
+        yield* Ref.update(storedProfiles, (current) => {
+          const existing = current.get(connectionId);
+          if (
+            existing === undefined ||
+            existing._tag !== "BearerConnectionProfile" ||
+            existing.expiresAt === expiresAt
+          ) {
+            return current;
+          }
+          swapped = true;
+          const next = new Map(current);
+          next.set(
+            connectionId,
+            new BearerConnectionProfile({
+              ...existing,
+              expiresAt,
+            }),
+          );
+          return next;
+        });
+        return swapped;
       }),
   });
   const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({

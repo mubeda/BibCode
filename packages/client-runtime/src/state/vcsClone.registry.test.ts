@@ -190,6 +190,7 @@ function makeHarness() {
             get: () => Effect.succeed(Option.none()),
             put: unused("profile put"),
             remove: unused("profile remove"),
+            compareAndSwapExpiresAt: unused("compareAndSwapExpiresAt"),
           }),
         ),
         Layer.succeed(

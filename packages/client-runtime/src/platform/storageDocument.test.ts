@@ -19,6 +19,7 @@ import {
 } from "../connection/model.ts";
 import {
   compareAndSwapCredentialInCatalog,
+  compareAndSwapProfileExpiresAtInCatalog,
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   registerConnectionInCatalog,
@@ -482,5 +483,75 @@ describe("ConnectionCatalogDocument", () => {
     });
     expect(refused.replaced).toBe(false);
     expect(refused.document.targets).toEqual([]);
+  });
+
+  it("replaceConnectionInCatalog refuses mismatched expectedHostKey and compareAndSwapProfileExpiresAtInCatalog patches only expiresAt when token matches", () => {
+    const initial = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: new BearerConnectionProfile({
+          ...BEARER_PROFILE,
+          label: "Live Label",
+          httpBaseUrl: "https://live.example.test",
+          wsBaseUrl: "wss://live.example.test",
+          hostKey: "pk-live",
+          expiresAt: null,
+        }),
+        credential: new BearerConnectionCredential({
+          token: "active-1",
+          expiresAt: null,
+        }),
+      }),
+    );
+
+    const hostKeyMismatch = replaceConnectionInCatalog(initial, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: null,
+      httpBaseUrl: "https://stale.example.test",
+      wsBaseUrl: "wss://stale.example.test",
+      hostKey: "pk-stale",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({ token: "stale-cred" }),
+    });
+    expect(hostKeyMismatch.replaced).toBe(false);
+    expect(hostKeyMismatch.document).toBe(initial);
+
+    const wrongToken = compareAndSwapProfileExpiresAtInCatalog(
+      initial,
+      BEARER_TARGET.connectionId,
+      "old-token",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(wrongToken.swapped).toBe(false);
+    expect(wrongToken.document).toBe(initial);
+
+    const matched = compareAndSwapProfileExpiresAtInCatalog(
+      initial,
+      BEARER_TARGET.connectionId,
+      "active-1",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(matched.swapped).toBe(true);
+    expect(matched.document.profiles[0]).toEqual(
+      new BearerConnectionProfile({
+        connectionId: BEARER_TARGET.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: "Live Label",
+        httpBaseUrl: "https://live.example.test",
+        wsBaseUrl: "wss://live.example.test",
+        hostKey: "pk-live",
+        expiresAt: "2027-02-01T00:00:00.000Z",
+      }),
+    );
+
+    const idempotent = compareAndSwapProfileExpiresAtInCatalog(
+      matched.document,
+      BEARER_TARGET.connectionId,
+      "active-1",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(idempotent.swapped).toBe(false);
   });
 });

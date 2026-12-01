@@ -119,6 +119,34 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
     get: (connectionId) => Effect.succeed(Option.fromNullishOr(profiles.get(connectionId))),
     put: (profile) => Effect.sync(() => void profiles.set(profile.connectionId, profile)),
     remove: (connectionId) => Effect.sync(() => void profiles.delete(connectionId)),
+    compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+      Effect.sync(() => {
+        if (!savedConnectionIds.has(connectionId)) return false;
+        const cred = credentials.get(connectionId);
+        if (
+          cred === undefined ||
+          cred._tag !== "BearerConnectionCredential" ||
+          cred.token !== expectedToken
+        ) {
+          return false;
+        }
+        const current = profiles.get(connectionId);
+        if (
+          current === undefined ||
+          current._tag !== "BearerConnectionProfile" ||
+          current.expiresAt === expiresAt
+        ) {
+          return false;
+        }
+        profiles.set(
+          connectionId,
+          new BearerConnectionProfile({
+            ...current,
+            expiresAt,
+          }),
+        );
+        return true;
+      }),
   });
   const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
     get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),

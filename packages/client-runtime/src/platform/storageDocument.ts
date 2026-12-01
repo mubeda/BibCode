@@ -207,6 +207,59 @@ export function compareAndSwapCredentialInCatalog(
   };
 }
 
+export interface ProfileExpiresAtSwapResult {
+  readonly document: ConnectionCatalogDocument;
+  readonly swapped: boolean;
+}
+
+/**
+ * Atomically updates only `expiresAt` on the live `BearerConnectionProfile`
+ * when a saved environment still owns `connectionId` and the current saved
+ * bearer credential token equals `expectedToken`. Leaves `httpBaseUrl`,
+ * `wsBaseUrl`, `hostKey`, and `label` untouched.
+ */
+export function compareAndSwapProfileExpiresAtInCatalog(
+  document: ConnectionCatalogDocument,
+  connectionId: string,
+  expectedToken: string,
+  expiresAt: string,
+): ProfileExpiresAtSwapResult {
+  if (!document.targets.some((target) => connectionIdOf(target) === connectionId)) {
+    return { document, swapped: false };
+  }
+  const existingCredential = document.credentials.find(
+    (entry) => entry.connectionId === connectionId,
+  )?.credential;
+  if (
+    existingCredential === undefined ||
+    existingCredential._tag !== "BearerConnectionCredential" ||
+    existingCredential.token !== expectedToken
+  ) {
+    return { document, swapped: false };
+  }
+  const existingProfile = document.profiles.find(
+    (profile) => profile.connectionId === connectionId,
+  );
+  if (
+    existingProfile === undefined ||
+    existingProfile._tag !== "BearerConnectionProfile" ||
+    existingProfile.expiresAt === expiresAt
+  ) {
+    return { document, swapped: false };
+  }
+  const nextProfile = new BearerConnectionProfile({
+    ...existingProfile,
+    expiresAt,
+  });
+  return {
+    document: {
+      ...document,
+      profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, nextProfile),
+    },
+    swapped: true,
+  };
+}
+
 export interface ConditionalConnectionReplacement extends ConnectionReplacementResult {
   readonly document: ConnectionCatalogDocument;
 }
@@ -214,7 +267,7 @@ export interface ConditionalConnectionReplacement extends ConnectionReplacementR
 /**
  * Replaces a saved bearer connection's endpoints, host key, expiry, and
  * credential in place while preserving its local alias (`target.label`).
- * Refuses concurrent deletion or mismatched `expectedCredentialToken`.
+ * Refuses concurrent deletion, mismatched `expectedHostKey`, or mismatched `expectedCredentialToken`.
  */
 export function replaceConnectionInCatalog(
   document: ConnectionCatalogDocument,
@@ -237,6 +290,12 @@ export function replaceConnectionInCatalog(
     (candidate) => candidate.connectionId === currentTarget.connectionId,
   );
   if (currentProfile === undefined || currentProfile._tag !== "BearerConnectionProfile") {
+    return { document, replaced: false, current, previous: null };
+  }
+  if (
+    replacement.expectedHostKey !== undefined &&
+    currentProfile.hostKey !== replacement.expectedHostKey
+  ) {
     return { document, replaced: false, current, previous: null };
   }
   const currentCredential =

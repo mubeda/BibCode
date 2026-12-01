@@ -2101,6 +2101,47 @@ describe("connectionStorageLayer", () => {
           ),
         );
 
+        // Conditional expiry CAS patches only expiresAt when token matches and refuses stale tokens.
+        expect(
+          yield* profileStore.compareAndSwapExpiresAt(
+            connectionId,
+            "repaired-token",
+            "2027-03-01T00:00:00.000Z",
+          ),
+        ).toBe(true);
+        expect(yield* profileStore.get(connectionId)).toEqual(
+          Option.some(
+            new BearerConnectionProfile({
+              connectionId,
+              environmentId,
+              label: "Build Box",
+              httpBaseUrl: "https://updated.example.test/",
+              wsBaseUrl: "wss://updated.example.test/",
+              hostKey: "pk-updated",
+              expiresAt: "2027-03-01T00:00:00.000Z",
+            }),
+          ),
+        );
+        expect(
+          yield* profileStore.compareAndSwapExpiresAt(
+            connectionId,
+            "stale-token",
+            "2027-04-01T00:00:00.000Z",
+          ),
+        ).toBe(false);
+        expect(
+          yield* registrationStore.replaceConnection({
+            environmentId,
+            expectedConnectionId: connectionId,
+            expectedHostKey: "pk-stale",
+            httpBaseUrl: "https://stale.example.test/",
+            wsBaseUrl: "wss://stale.example.test/",
+            hostKey: "pk-other",
+            expiresAt: "2027-04-01T00:00:00.000Z",
+            credential: new BearerConnectionCredential({ token: "stale" }),
+          }),
+        ).toMatchObject({ replaced: false });
+
         // Concurrent deletion refuses cleanly without recreating a deleted row.
         yield* registrationStore.remove(bearerRegistration().target);
         const afterDelete = yield* registrationStore.replaceConnection({
