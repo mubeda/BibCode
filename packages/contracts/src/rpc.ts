@@ -579,6 +579,9 @@ export const WS_METHODS = {
   // Shell methods
   shellOpenInEditor: "shell.openInEditor",
 
+  // Diagnostics methods
+  diagnosticsReportStorageTimeout: "diagnostics.reportStorageTimeout",
+
   // Filesystem methods
   filesystemBrowse: "filesystem.browse",
   assetsCreateUrl: "assets.createUrl",
@@ -911,6 +914,66 @@ export const WsServerGetTraceDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetTrace
   success: ServerTraceDiagnosticsResult,
   error: EnvironmentRpcError,
 });
+
+export const StorageTimeoutReportId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{16}$/));
+export type StorageTimeoutReportId = typeof StorageTimeoutReportId.Type;
+
+export const StorageTimeoutOperation = Schema.Literals(["open", "read", "write", "delete"]);
+export type StorageTimeoutOperation = typeof StorageTimeoutOperation.Type;
+
+export const StorageTimeoutStore = Schema.Literals(["open", "catalog", "shell", "thread"]);
+export type StorageTimeoutStore = typeof StorageTimeoutStore.Type;
+
+export const StorageTimeoutVisibilityState = Schema.Literals(["visible", "hidden", "unknown"]);
+export type StorageTimeoutVisibilityState = typeof StorageTimeoutVisibilityState.Type;
+
+export const StorageTimeoutLateAnswer = Schema.Literals([
+  "none",
+  "success",
+  "complete",
+  "error",
+  "abort",
+]);
+export type StorageTimeoutLateAnswer = typeof StorageTimeoutLateAnswer.Type;
+
+export const StorageTimeoutValueBytes = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 256_000_000 }),
+);
+export const StorageTimeoutElapsedMs = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 3_600_000 }),
+);
+
+export const DiagnosticsReportStorageTimeoutInput = Schema.Struct({
+  reportId: StorageTimeoutReportId,
+  operation: StorageTimeoutOperation,
+  store: StorageTimeoutStore,
+  valueBytes: Schema.NullOr(StorageTimeoutValueBytes),
+  elapsedMs: StorageTimeoutElapsedMs,
+  visibilityState: StorageTimeoutVisibilityState,
+  lateAnswer: StorageTimeoutLateAnswer,
+  lateElapsedMs: Schema.optional(Schema.NullOr(StorageTimeoutElapsedMs)),
+});
+export type DiagnosticsReportStorageTimeoutInput = typeof DiagnosticsReportStorageTimeoutInput.Type;
+
+export const DiagnosticsReportStorageTimeoutResult = Schema.Struct({
+  accepted: Schema.Boolean,
+  rateLimited: Schema.Boolean,
+});
+export type DiagnosticsReportStorageTimeoutResult =
+  typeof DiagnosticsReportStorageTimeoutResult.Type;
+
+/**
+ * Content-free client IndexedDB deadline diagnostic report (#448). Advertised by the
+ * descriptor's `capabilities.storageTimeoutDiagnostics`; never sent to a server without it.
+ */
+export const WsDiagnosticsReportStorageTimeoutRpc = Rpc.make(
+  WS_METHODS.diagnosticsReportStorageTimeout,
+  {
+    payload: DiagnosticsReportStorageTimeoutInput,
+    success: DiagnosticsReportStorageTimeoutResult,
+    error: EnvironmentRpcError,
+  },
+);
 
 /**
  * The server's redacted diagnostic bundle over this connection (#194). Advertised by the
@@ -2497,6 +2560,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsDeleteEntryRpc,
   WsProjectsDuplicateEntryRpc,
   WsShellOpenInEditorRpc,
+  WsDiagnosticsReportStorageTimeoutRpc,
   WsFilesystemBrowseRpc,
   WsAssetsCreateUrlRpc,
   WsProjectsCreateDownloadUrlRpc,

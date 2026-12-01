@@ -726,6 +726,12 @@ fn register_diagnostics_rpcs(registry: &mut RpcRegistry, services: &ServerTermin
             async move { ingest_client_batch(request.payload, &environment_id) }
         },
     );
+    registry.register_unary(
+        "diagnostics.reportStorageTimeout",
+        |_request, _cancellation| async move {
+            Ok(json!({ "accepted": false, "rateLimited": false }))
+        },
+    );
 
     let sampler = services.resource_sampler.clone();
     registry.register_unary("server.signalProcess", move |request, _cancellation| {

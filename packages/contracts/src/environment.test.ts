@@ -143,6 +143,13 @@ describe("execution environment contracts", () => {
     expect(decodeTerminalCapabilities({ diagnosticLogs: true }).diagnosticLogs).toBe(true);
   });
 
+  it("defaults storageTimeoutDiagnostics off for older servers and preserves advertised support", () => {
+    expect(decodeTerminalCapabilities({}).storageTimeoutDiagnostics).toBe(false);
+    expect(
+      decodeTerminalCapabilities({ storageTimeoutDiagnostics: true }).storageTimeoutDiagnostics,
+    ).toBe(true);
+  });
+
   it("defaults the profiler capability off for older servers and preserves advertised support", () => {
     expect(decodeTerminalCapabilities({}).profiler).toBe(false);
     expect(decodeTerminalCapabilities({ profiler: true }).profiler).toBe(true);

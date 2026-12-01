@@ -467,6 +467,7 @@ pub struct NativeServerControl {
     full_provider_refresh_running: Arc<AtomicBool>,
     provider_refresh_state: Arc<std::sync::Mutex<ProviderRefreshState>>,
     activity_protocol_registered: Arc<AtomicBool>,
+    storage_timeout_diagnostics_registered: Arc<AtomicBool>,
     /// Cleared by the startup Git version read when Git is older than 2.38.
     merge_into_git_supported: Arc<AtomicBool>,
     config_events: broadcast::Sender<Value>,
@@ -619,6 +620,7 @@ impl NativeServerControl {
                 std::sync::Mutex::new(ProviderRefreshState::default()),
             ),
             activity_protocol_registered: Arc::new(AtomicBool::new(false)),
+            storage_timeout_diagnostics_registered: Arc::new(AtomicBool::new(false)),
             merge_into_git_supported: Arc::new(AtomicBool::new(true)),
             config_events,
             trace_diagnostics,
@@ -658,11 +660,20 @@ impl NativeServerControl {
             .store(true, Ordering::Release);
     }
 
+    /// Advertises `storageTimeoutDiagnostics` only when `diagnostics.reportStorageTimeout` is
+    /// registered on the RPC router (#448).
+    pub(super) fn set_storage_timeout_diagnostics_registered(&self, registered: bool) {
+        self.storage_timeout_diagnostics_registered
+            .store(registered, Ordering::Release);
+    }
+
     fn environment(&self) -> Value {
         environment_descriptor(
             &self.config,
             self.activity_protocol_registered.load(Ordering::Acquire),
             self.merge_into_git_supported.load(Ordering::Acquire),
+            self.storage_timeout_diagnostics_registered
+                .load(Ordering::Acquire),
         )
     }
 
@@ -2678,10 +2689,14 @@ impl ProductionServerControl for NativeServerControl {
                         control.activity_protocol_registered.load(Ordering::Acquire);
                     let merge_into_git_supported =
                         control.merge_into_git_supported.load(Ordering::Acquire);
+                    let storage_timeout_diagnostics_registered = control
+                        .storage_timeout_diagnostics_registered
+                        .load(Ordering::Acquire);
                     let environment = environment_descriptor(
                         &control.config,
                         activity_protocol_registered,
                         merge_into_git_supported,
+                        storage_timeout_diagnostics_registered,
                     );
                     if send_event(
                         &sender,
@@ -2713,6 +2728,7 @@ impl ProductionServerControl for NativeServerControl {
                                     &control.config,
                                     activity_protocol_registered,
                                     merge_into_git_supported,
+                                    storage_timeout_diagnostics_registered,
                                 ),
                             },
                         }),
@@ -3551,6 +3567,7 @@ fn environment_descriptor(
     config: &ServerConfig,
     activity_protocol_registered: bool,
     merge_into_git_supported: bool,
+    storage_timeout_diagnostics_registered: bool,
 ) -> Value {
     // Built apart from the descriptor: one literal holding both exceeds `json!`'s recursion limit.
     let mut capabilities = json!({
@@ -3608,6 +3625,7 @@ fn environment_descriptor(
         json!(crate::production::pipelines_rpc::pipelines_reads_registered());
     capabilities["pipelinesMutations"] =
         json!(crate::production::pipelines_rpc::pipelines_mutations_registered());
+    capabilities["storageTimeoutDiagnostics"] = json!(storage_timeout_diagnostics_registered);
     json!({
         "environmentId": config.environment_id,
         "label": config.environment_label,
@@ -10322,7 +10340,7 @@ done
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
         for supported in [true, false] {
-            let descriptor = environment_descriptor(&config, false, supported);
+            let descriptor = environment_descriptor(&config, false, supported, false);
             assert_eq!(
                 descriptor["capabilities"]["gitManagerMergeIntoOperations"],
                 supported
@@ -10330,11 +10348,43 @@ done
         }
     }
 
+    #[tokio::test]
+    async fn environment_descriptor_gates_storage_timeout_diagnostics_on_rpc_registration() {
+        let temp = tempfile::tempdir().expect("state directory");
+        let config = running_test_config(temp.path());
+        hermetic_providers::write_hermetic_settings(&config.state_dir(), json!({}));
+        let control = NativeServerControl::new(config.clone(), json!({"policy": "test"})).await;
+
+        let empty_registry = crate::rpc::RpcRegistry::empty();
+        control.set_storage_timeout_diagnostics_registered(
+            empty_registry.has_method("diagnostics.reportStorageTimeout"),
+        );
+        assert_eq!(
+            control.config_snapshot().await["environment"]["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
+
+        let mut registered_registry = crate::rpc::RpcRegistry::empty();
+        registered_registry.register_unary(
+            "diagnostics.reportStorageTimeout",
+            |_request, _cancellation| async move {
+                Ok(json!({ "accepted": true, "rateLimited": false }))
+            },
+        );
+        control.set_storage_timeout_diagnostics_registered(
+            registered_registry.has_method("diagnostics.reportStorageTimeout"),
+        );
+        assert_eq!(
+            control.config_snapshot().await["environment"]["capabilities"]["storageTimeoutDiagnostics"],
+            true
+        );
+    }
+
     #[test]
     fn environment_descriptor_advertises_complete_worktree_catalog_surface() {
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, true);
         assert_eq!(descriptor["capabilities"]["repositoryIdentity"], true);
         assert_eq!(descriptor["capabilities"]["worktreeCatalog"], true);
         assert_eq!(
@@ -10380,7 +10430,7 @@ done
         let temp = tempfile::tempdir().expect("state directory");
         let mut config = running_test_config(temp.path());
         config.boot_id = Some(uuid::Uuid::nil());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, false);
         assert_eq!(descriptor["bootId"], "00000000-0000-0000-0000-000000000000");
         assert_eq!(descriptor["capabilities"]["remoteUpdateControl"], true);
         assert_eq!(descriptor["capabilities"]["remoteUpdateProgress"], true);
@@ -10407,6 +10457,10 @@ done
         // `server.getConfig` carries this descriptor; a client downloads a remote
         // environment's logs only when it says so (#194).
         assert_eq!(descriptor["capabilities"]["diagnosticLogs"], true);
+        assert_eq!(
+            descriptor["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
         assert_eq!(descriptor["capabilities"]["attachmentStaging"], true);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
@@ -10422,7 +10476,7 @@ done
     fn environment_descriptor_advertises_the_protocol_compatibility_window() {
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, false);
         assert_eq!(descriptor["remoteProtocolVersion"], 1);
         assert_eq!(descriptor["minCompatibleRemoteProtocol"], 1);
     }
@@ -10445,9 +10499,13 @@ done
         let expected = prepared.storage_instance_id.to_string();
         config.storage_instance_id = Some(prepared.storage_instance_id);
 
-        let descriptor = environment_descriptor(&config, true, true);
+        let descriptor = environment_descriptor(&config, true, true, false);
 
         assert_eq!(descriptor["storageInstanceId"], expected);
+        assert_eq!(
+            descriptor["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
         let encoded = descriptor.to_string();
         assert!(!encoded.contains(&resolved.requested.display().to_string()));
         assert!(!encoded.contains(&resolved.effective.display().to_string()));
@@ -10486,15 +10544,15 @@ done
         assert!(!platform_os().is_empty());
         assert!(!platform_arch().is_empty());
         assert!(
-            environment_descriptor(&config, false, true)["capabilities"]["repositoryIdentity"]
+            environment_descriptor(&config, false, true, false)["capabilities"]["repositoryIdentity"]
                 == true
         );
         assert_eq!(
-            environment_descriptor(&config, false, true)["capabilities"]["worktreeCatalog"],
+            environment_descriptor(&config, false, true, false)["capabilities"]["worktreeCatalog"],
             true
         );
         assert_eq!(
-            environment_descriptor(&config, false, true)["capabilities"]["worktreeCatalogRefreshReason"],
+            environment_descriptor(&config, false, true, false)["capabilities"]["worktreeCatalogRefreshReason"],
             true
         );
         let editors = available_editors();

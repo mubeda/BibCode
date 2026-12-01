@@ -928,6 +928,10 @@ impl RpcRegistry {
         Ok((request, context.with_admission(admission)))
     }
 
+    pub fn has_method(&self, name: &str) -> bool {
+        self.methods.contains_key(name)
+    }
+
     pub fn validate_complete(&self) -> Result<(), String> {
         let mut issues = Vec::new();
         for spec in ACTIVE_RPC_METHODS {

@@ -184,6 +184,9 @@ pub fn finalize_rpc_registry(
 ) -> Result<(), String> {
     registry.validate_complete()?;
     control.mark_activity_protocol_registered_after_validation();
+    control.set_storage_timeout_diagnostics_registered(
+        registry.has_method("diagnostics.reportStorageTimeout"),
+    );
     Ok(())
 }
 

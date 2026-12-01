@@ -91,6 +91,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   profiler: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `server.downloadDiagnosticLogs`: the diagnostic bundle over RPC (#194). */
   diagnosticLogs: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** `diagnostics.reportStorageTimeout`: content-free browser IndexedDB deadline diagnostics (#448). */
+  storageTimeoutDiagnostics: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `device.*` methods, the device media socket, and `enableDevicePreviews`. */
   devicePreviews: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `device.refreshCatalog` reruns device discovery past its cache (#169). */

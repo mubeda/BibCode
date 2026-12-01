@@ -38,6 +38,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     attachmentStaging: false,
     profiler: false,
     diagnosticLogs: false,
+    storageTimeoutDiagnostics: false,
     devicePreviews: false,
     deviceCatalogRefresh: false,
     cliSessionHistory: false,

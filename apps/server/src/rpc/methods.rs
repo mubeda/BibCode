@@ -75,6 +75,7 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     mutation_unary("device.rotate"),
     read_stream("device.subscribeCatalog"),
     read_stream("device.subscribeFrames"),
+    read_unary("diagnostics.reportStorageTimeout"),
     read_unary("filesystem.browse"),
     mutation_unary("git.preparePullRequestThread"),
     mutation_unary("git.resolvePullRequest"),

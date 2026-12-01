@@ -78,6 +78,7 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
             "attachmentStaging": true,
             "profiler": true,
             "diagnosticLogs": true,
+            "storageTimeoutDiagnostics": true,
             "devicePreviews": true,
             "deviceCatalogRefresh": true,
             "cliSessionHistory": true,
@@ -1424,6 +1425,11 @@ mod tests {
         assert_eq!(descriptor["capabilities"]["profiler"], true);
         // A client asks for `server.downloadDiagnosticLogs` only when this is set (#194).
         assert_eq!(descriptor["capabilities"]["diagnosticLogs"], true);
+        // A client sends `diagnostics.reportStorageTimeout` only when this is set (#448).
+        assert_eq!(
+            descriptor["capabilities"]["storageTimeoutDiagnostics"],
+            true
+        );
         assert_eq!(descriptor["capabilities"]["devicePreviews"], true);
         // A client offers Refresh devices only when the server has `device.refreshCatalog` (#169).
         assert_eq!(descriptor["capabilities"]["deviceCatalogRefresh"], true);
