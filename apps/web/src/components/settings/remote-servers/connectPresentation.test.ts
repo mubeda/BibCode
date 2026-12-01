@@ -369,6 +369,27 @@ describe("describeSavedServerConnectionFailure", () => {
       canPairAgainPrimary: true,
     });
   });
+
+  it("returns null for non-bearer SSH/Relay/WSL auth errors where canPairAgain is false", () => {
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "ssh-box rejected a new pairing credential. Check SSH access and reconnect.",
+        traceId: null,
+        reason: "unauthorized",
+        canPairAgain: false,
+      }),
+    ).toBeNull();
+    expect(
+      describeSavedServerConnectionFailure({
+        phase: "error",
+        error: "Relay token expired",
+        traceId: "tr-relay",
+        reason: "expired",
+        canPairAgain: false,
+      }),
+    ).toBeNull();
+  });
 });
 
 describe("describeBearerExpiryWarning", () => {
@@ -425,6 +446,18 @@ describe("describeBearerExpiryWarning", () => {
         nowMs,
       }),
     ).toBeNull();
+
+    const connectedRenewalFailed = describeBearerExpiryWarning({
+      isSavedBearer: true,
+      expiresAt: new Date(nowMs + 3 * dayMs).toISOString(),
+      phase: "connected",
+      sessionRenewal: true,
+      renewalFailed: true,
+      nowMs,
+    } as Parameters<typeof describeBearerExpiryWarning>[0] & { readonly renewalFailed?: boolean });
+    expect(connectedRenewalFailed?.headline).toBe("Expires in 3 days");
+    expect(connectedRenewalFailed?.message).toContain("Automatic session renewal failed");
+    expect(connectedRenewalFailed?.message).toContain("Pair again");
 
     expect(
       describeBearerExpiryWarning({

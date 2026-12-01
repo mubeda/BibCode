@@ -985,6 +985,7 @@ interface TestConnection {
   readonly expiredAt?: string | null;
   readonly retryable?: boolean;
   readonly canPairAgain?: boolean;
+  readonly renewalFailed?: boolean;
 }
 
 function environment(input: {
@@ -3957,5 +3958,118 @@ describe("R3/R4/R6 pairing observability, Pair again, and pre-expiry warning", (
     const markup = render(<ShareTab />);
     expect(markup).toContain("Field Tablet");
     expect(markup).toContain(`Expires ${formatAccessTimestamp("2026-12-27T15:00:00.000Z")}`);
+  });
+
+  it("shows <=7 day warning on connected bearer when sessionRenewal is enabled but renewalFailed is true", () => {
+    stubBrowserWindow();
+    const nowMs = Date.now();
+    const threeDaysOut = new Date(nowMs + 3 * 24 * 60 * 60 * 1_000).toISOString();
+    h.environments = [
+      environment({
+        id: "connected-renewal-failed",
+        label: "Renewal Failed Host",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:renew-failed",
+        bearerProfile: { hostKey: "pk-1", expiresAt: threeDaysOut },
+        connection: { phase: "connected", renewalFailed: true },
+        serverConfig: {
+          environment: {
+            serverVersion: "0.5.0",
+            capabilities: { remoteUpdateControl: false, sessionRenewal: true },
+          },
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain(formatAccessTimestamp(threeDaysOut));
+    expect(markup).toContain("Automatic session renewal failed");
+  });
+
+  it("preserves SSH, Relay, and WSL transport error text instead of showing Pair again copy", () => {
+    stubDesktopWindow();
+    h.environments = [
+      environment({
+        id: "ssh-rejected",
+        label: "SSH Box",
+        targetTag: "SshConnectionTarget",
+        connectionId: "ssh:ssh-box",
+        sshTarget: { alias: "ssh-box", hostname: "ssh.example.test", username: "dev", port: 22 },
+        connection: {
+          phase: "error",
+          error: "ssh-box rejected a new pairing credential. Check SSH access and reconnect.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: "tr-ssh-1",
+        },
+      }),
+      environment({
+        id: "relay-rejected",
+        label: "Relay Box",
+        targetTag: "RelayConnectionTarget",
+        relayManaged: true,
+        connection: {
+          phase: "error",
+          error: "Relay authorization failed. Sign in again.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: "tr-relay-1",
+        },
+      }),
+      environment({
+        id: "wsl-rejected",
+        label: "WSL Ubuntu",
+        targetTag: "DesktopLocalConnectionTarget",
+        connectionId: "local:wsl:Ubuntu",
+        connection: {
+          phase: "error",
+          error: "WSL local token rejected.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: null,
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain("ssh-box rejected a new pairing credential");
+    expect(markup).toContain("Relay authorization failed");
+    expect(markup).toContain("WSL local token rejected");
+    expect(markup).not.toContain("Pair again");
+  });
+
+  it("uses text-foreground for Pair again validation error box text instead of low-contrast text-destructive", async () => {
+    stubBrowserWindow();
+    h.environments = [
+      environment({
+        id: "bearer-contrast",
+        label: "Contrast Box",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:contrast",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "error",
+          error: "Credential revoked",
+          reason: "revoked",
+          canPairAgain: true,
+          traceId: null,
+        },
+      }),
+    ];
+
+    const container = await mountConnections(<ConnectTab />);
+    await act(async () => {
+      clickButton("Pair again");
+    });
+    await act(async () => {
+      clickButton("Pair again");
+      await flush();
+    });
+
+    const alertBox = container.querySelector('[role="alert"]');
+    expect(alertBox).not.toBeNull();
+    expect(alertBox?.textContent).toContain("Pairing code required");
+    expect(alertBox?.classList.contains("text-foreground")).toBe(true);
+    expect(alertBox?.classList.contains("text-destructive")).toBe(false);
   });
 });

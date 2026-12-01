@@ -124,6 +124,10 @@ interface HarnessOptions {
   readonly supervisorStatesHang?: boolean;
   readonly pauseAfterRegistrationCommit?: boolean;
   readonly pauseAfterIdentityCommit?: boolean;
+  readonly descriptorForUrl?: (url: string) => ExecutionEnvironmentDescriptor;
+  readonly beforeSessionResult?: (
+    prepared: PreparedConnection,
+  ) => Effect.Effect<{ readonly storageInstanceId: string; readonly credential: string } | void>;
 }
 
 const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
@@ -379,78 +383,98 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
         storageInstanceId: options.configStorageInstanceId ?? currentDescriptor.storageInstanceId,
       });
       return Effect.acquireRelease(
-        Effect.succeed({
-          client: {
-            [WS_METHODS.authConfirmPairing]: () =>
-              Effect.gen(function* () {
-                events.push("confirm");
-                const latestIdentity = acceptedIdentities.at(-1);
-                if (
-                  latestIdentity !== undefined &&
-                  options.concurrentIdentityBeforeConfirmationFailure !== undefined
-                ) {
-                  accepted.set(
-                    latestIdentity.targetKey,
-                    options.concurrentIdentityBeforeConfirmationFailure,
-                  );
-                }
-                if (options.concurrentRenameBeforeConfirmation !== undefined) {
-                  const newLabel = options.concurrentRenameBeforeConfirmation;
-                  yield* SubscriptionRef.update(entries, (current) => {
-                    const next = new Map(current);
-                    for (const [envId, candidate] of next) {
-                      if (candidate.target._tag === "BearerConnectionTarget") {
-                        next.set(envId, {
-                          target: new BearerConnectionTarget({
-                            ...candidate.target,
-                            label: newLabel,
-                          }),
-                          profile: Option.map(candidate.profile, (p) =>
-                            p._tag === "BearerConnectionProfile"
-                              ? new BearerConnectionProfile({ ...p, label: newLabel })
-                              : p,
-                          ),
-                        });
-                      }
+        (options.beforeSessionResult?.(prepared) ?? Effect.void).pipe(
+          Effect.map((override) => {
+            const storageId =
+              override !== undefined
+                ? override.storageInstanceId
+                : (options.authenticatedStorageInstanceId ?? STORAGE_IDENTITY);
+            const configStorageId =
+              override !== undefined
+                ? override.storageInstanceId
+                : configDescriptor.storageInstanceId;
+            const credential =
+              override !== undefined ? override.credential : "minted-device-credential";
+            return {
+              client: {
+                [WS_METHODS.authConfirmPairing]: () =>
+                  Effect.gen(function* () {
+                    events.push("confirm");
+                    const latestIdentity = acceptedIdentities.at(-1);
+                    if (
+                      latestIdentity !== undefined &&
+                      options.concurrentIdentityBeforeConfirmationFailure !== undefined
+                    ) {
+                      accepted.set(
+                        latestIdentity.targetKey,
+                        options.concurrentIdentityBeforeConfirmationFailure,
+                      );
                     }
-                    return next;
-                  });
-                }
-                if (options.concurrentRemoveBeforeConfirmation === true) {
-                  yield* SubscriptionRef.update(entries, (current) => {
-                    const next = new Map(current);
-                    for (const [envId, candidate] of next) {
-                      if (candidate.target._tag === "BearerConnectionTarget") {
-                        next.delete(envId);
-                        savedCredentials.delete(candidate.target.connectionId);
-                      }
+                    if (options.concurrentRenameBeforeConfirmation !== undefined) {
+                      const newLabel = options.concurrentRenameBeforeConfirmation;
+                      yield* SubscriptionRef.update(entries, (current) => {
+                        const next = new Map(current);
+                        for (const [envId, candidate] of next) {
+                          if (candidate.target._tag === "BearerConnectionTarget") {
+                            next.set(envId, {
+                              target: new BearerConnectionTarget({
+                                ...candidate.target,
+                                label: newLabel,
+                              }),
+                              profile: Option.map(candidate.profile, (p) =>
+                                p._tag === "BearerConnectionProfile"
+                                  ? new BearerConnectionProfile({ ...p, label: newLabel })
+                                  : p,
+                              ),
+                            });
+                          }
+                        }
+                        return next;
+                      });
                     }
-                    return next;
-                  });
-                }
-              }).pipe(Effect.flatMap(confirmationOutcome)),
-          } as unknown as RpcSession.RpcSession["client"],
-          initialConfig: Effect.sync(() => {
-            events.push("verify");
-            return { environment: configDescriptor } as ServerConfig;
+                    if (options.concurrentRemoveBeforeConfirmation === true) {
+                      yield* SubscriptionRef.update(entries, (current) => {
+                        const next = new Map(current);
+                        for (const [envId, candidate] of next) {
+                          if (candidate.target._tag === "BearerConnectionTarget") {
+                            next.delete(envId);
+                            savedCredentials.delete(candidate.target.connectionId);
+                          }
+                        }
+                        return next;
+                      });
+                    }
+                  }).pipe(Effect.flatMap(confirmationOutcome)),
+              } as unknown as RpcSession.RpcSession["client"],
+              initialConfig: Effect.sync(() => {
+                events.push("verify");
+                return {
+                  environment: {
+                    ...configDescriptor,
+                    storageInstanceId: configStorageId,
+                  },
+                } as ServerConfig;
+              }),
+              ready: Effect.void,
+              connected: Effect.void,
+              probe: Effect.void,
+              closed: Effect.never,
+              e2eeAuthenticated: Effect.succeed({
+                type: "e2ee_authenticated" as const,
+                credential,
+                environmentId:
+                  options.authenticatedEnvironmentId ?? currentDescriptor.environmentId,
+                storageInstanceId: storageId,
+                ...(options.authenticatedExpiresAt !== undefined
+                  ? { expiresAt: options.authenticatedExpiresAt }
+                  : {}),
+                ...((options.pairingConfirmationRequired ?? true)
+                  ? { pairingConfirmationRequired: true as const }
+                  : {}),
+              }),
+            };
           }),
-          ready: Effect.void,
-          connected: Effect.void,
-          probe: Effect.void,
-          closed: Effect.never,
-          e2eeAuthenticated: Effect.succeed({
-            type: "e2ee_authenticated" as const,
-            credential: "minted-device-credential",
-            environmentId: options.authenticatedEnvironmentId ?? currentDescriptor.environmentId,
-            storageInstanceId: options.authenticatedStorageInstanceId ?? STORAGE_IDENTITY,
-            ...(options.authenticatedExpiresAt !== undefined
-              ? { expiresAt: options.authenticatedExpiresAt }
-              : {}),
-            ...((options.pairingConfirmationRequired ?? true)
-              ? { pairingConfirmationRequired: true as const }
-              : {}),
-          }),
-        }),
+        ),
         () => Effect.sync(() => void (closedSessions += 1)),
       );
     },
@@ -464,7 +488,9 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
     if (!url.endsWith("/.well-known/bibcode/environment")) {
       return Promise.reject(new Error(`Unexpected plaintext request: ${url}`));
     }
-    return Promise.resolve(Response.json(currentDescriptor));
+    return Promise.resolve(
+      Response.json(options.descriptorForUrl ? options.descriptorForUrl(url) : currentDescriptor),
+    );
   }) satisfies typeof fetch;
   const layer = Layer.mergeAll(
     remoteHttpClientLayer(fetchFn),
@@ -1707,6 +1733,91 @@ describe("rePairSavedBearerServer", () => {
         expect(Result.isFailure(removeRes)).toBe(true);
         expect(removedHarness.rollbackRegistrationCalls()).toBe(0);
         expect((yield* SubscriptionRef.get(removedHarness.entries)).has(savedEnvId)).toBe(false);
+      }),
+  );
+
+  it.effect(
+    "refuses a stale concurrent legacy Pair again without overwriting the winner's identity, host key, or endpoints",
+    () =>
+      Effect.gen(function* () {
+        const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
+        const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+        const storageA = "storage-host-a";
+        const storageB = "storage-host-b";
+        const legacyProfile = new BearerConnectionProfile({
+          ...savedProfile,
+          hostKey: null,
+        });
+        const bPaused = yield* Deferred.make<void>();
+        const releaseB = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          entries: new Map([
+            [savedEnvId, { target: savedTarget, profile: Option.some(legacyProfile) }],
+          ]),
+          savedCredentials: new Map([[savedTarget.connectionId, savedCredential]]),
+          descriptorForUrl: (url) =>
+            descriptor({
+              storageInstanceId: url.includes("host-a") ? storageA : storageB,
+            }),
+          beforeSessionResult: (prepared) =>
+            Effect.gen(function* () {
+              if (prepared.httpBaseUrl.includes("host-b")) {
+                yield* Deferred.succeed(bPaused, undefined);
+                yield* Deferred.await(releaseB);
+                return { storageInstanceId: storageB, credential: "cred-b" };
+              }
+              return { storageInstanceId: storageA, credential: "cred-a" };
+            }),
+        });
+
+        const fiberB = yield* harness
+          .rePair(
+            savedEnvId,
+            validPayload({
+              endpoint: "http://host-b.example.test:3773",
+              hostKey: hostKeyB,
+              storageInstanceId: storageB,
+            }),
+            { confirmIdentityChange: true },
+          )
+          .pipe(Effect.result, Effect.forkChild);
+
+        yield* Deferred.await(bPaused);
+
+        const resultA = yield* harness.rePair(
+          savedEnvId,
+          validPayload({
+            endpoint: "http://host-a.example.test:3773",
+            hostKey: hostKeyA,
+            storageInstanceId: storageA,
+          }),
+          { confirmIdentityChange: true },
+        );
+        expect(resultA).toBe(savedEnvId);
+
+        yield* Deferred.succeed(releaseB, undefined);
+        const resultB = yield* Fiber.join(fiberB);
+        expect(Result.isFailure(resultB)).toBe(true);
+        if (Result.isFailure(resultB)) {
+          expect(resultB.failure).toBeInstanceOf(PairingAddError);
+        }
+
+        expect(harness.acceptedIdentity(storageIdentityTargetKey(savedTarget))).toBe(storageA);
+        const entry = (yield* SubscriptionRef.get(harness.entries)).get(savedEnvId);
+        expect(
+          entry?.profile !== undefined &&
+            Option.isSome(entry.profile) &&
+            entry.profile.value._tag === "BearerConnectionProfile"
+            ? {
+                httpBaseUrl: entry.profile.value.httpBaseUrl,
+                hostKey: entry.profile.value.hostKey,
+              }
+            : null,
+        ).toEqual({
+          httpBaseUrl: "http://host-a.example.test:3773/",
+          hostKey: hostKeyA,
+        });
+        expect(harness.savedCredentials.get(savedTarget.connectionId)?.token).toBe("cred-a");
       }),
   );
 });

@@ -1,4 +1,10 @@
-import { EnvironmentId, WS_METHODS, type ServerConfig } from "@bibcode/contracts";
+import {
+  AuthSessionRenewalError,
+  EnvironmentId,
+  ORCHESTRATION_WS_METHODS,
+  WS_METHODS,
+  type ServerConfig,
+} from "@bibcode/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -8,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import type { RpcClientError } from "effect/rpc/RpcClientError";
 import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSupport";
@@ -548,12 +555,14 @@ describe("ConnectionDriver sliding renewal", () => {
         readonly credential: string;
         readonly expiresAt: DateTime.Utc;
       },
-      RpcClientError
+      RpcClientError | AuthSessionRenewalError
     >;
     readonly onConfirmSessionRenewal?: (input: {
       readonly replacementSessionId: string;
-    }) => Effect.Effect<Record<string, never>, RpcClientError>;
+    }) => Effect.Effect<Record<string, never>, RpcClientError | AuthSessionRenewalError>;
     readonly beforeStageCas?: () => Effect.Effect<void>;
+    readonly beforeProfileWrite?: () => Effect.Effect<void>;
+    readonly onSubscribeShell?: () => void;
   }) {
     const credentialsMap = new Map<string, ConnectionCredential>([
       [bearerTarget.connectionId, options.initialCredential],
@@ -592,7 +601,10 @@ describe("ConnectionDriver sliding renewal", () => {
     });
     const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
       get: (connectionId) => Effect.succeed(Option.fromNullishOr(profilesMap.get(connectionId))),
-      put: (profile) => Effect.sync(() => void profilesMap.set(profile.connectionId, profile)),
+      put: (profile) =>
+        (options.beforeProfileWrite?.() ?? Effect.void).pipe(
+          Effect.andThen(Effect.sync(() => void profilesMap.set(profile.connectionId, profile))),
+        ),
       remove: (connectionId) => Effect.sync(() => void profilesMap.delete(connectionId)),
     });
     const store = yield* makeIdentityStore(new Map([["bearer:bearer:remote-1", "store-a"]]));
@@ -671,6 +683,13 @@ describe("ConnectionDriver sliding renewal", () => {
             }) =>
               Ref.update(confirmCalls, (items) => [...items, input.replacementSessionId]).pipe(
                 Effect.andThen(options.onConfirmSessionRenewal?.(input) ?? Effect.succeed({})),
+              ),
+            [ORCHESTRATION_WS_METHODS.subscribeShell]: () =>
+              Stream.fromEffect(
+                Effect.sync(() => {
+                  options.onSubscribeShell?.();
+                  return {};
+                }),
               ),
           } as unknown as EstablishingRpcSession["client"],
           connected: Effect.void,
@@ -835,6 +854,168 @@ describe("ConnectionDriver sliding renewal", () => {
           renewedExpiry,
         );
         expect(yield* Ref.get(harness.renewCalls)).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "does not overwrite newer endpoints or hostKey when expiry backfill races with concurrent Pair again",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const backfilledExpiry = isoDaysFrom(nowMs, 25);
+        const pairedExpiry = isoDaysFrom(nowMs, 40);
+        let racedOnce = false;
+        const harness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: null,
+          }),
+          authReplyExpiresAt: backfilledExpiry,
+          sessionRenewalCapability: false,
+          beforeProfileWrite: () =>
+            Effect.sync(() => {
+              if (racedOnce) return;
+              racedOnce = true;
+              harness.profilesMap.set(
+                bearerTarget.connectionId,
+                new BearerConnectionProfile({
+                  connectionId: bearerTarget.connectionId,
+                  environmentId: bearerTarget.environmentId,
+                  label: "Build Box",
+                  httpBaseUrl: "https://paired-new.example.test",
+                  wsBaseUrl: "wss://paired-new.example.test",
+                  hostKey: "pk-new",
+                  expiresAt: pairedExpiry,
+                }),
+              );
+              harness.credentialsMap.set(
+                bearerTarget.connectionId,
+                new BearerConnectionCredential({
+                  token: "paired-new-token",
+                  expiresAt: pairedExpiry,
+                }),
+              );
+            }),
+        });
+
+        yield* Effect.scoped(
+          harness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+
+        const profile = harness.profilesMap.get(bearerTarget.connectionId);
+        expect(profile?._tag).toBe("BearerConnectionProfile");
+        if (profile?._tag === "BearerConnectionProfile") {
+          expect(profile.httpBaseUrl).toBe("https://paired-new.example.test");
+          expect(profile.hostKey).toBe("pk-new");
+          expect(profile.expiresAt).toBe(pairedExpiry);
+        }
+      }),
+  );
+
+  it.effect(
+    "does not publish configuring or send consumer subscriptions before sliding renewal completes reconnect",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 10);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+        let subscribeShellCalls = 0;
+        const harness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-2",
+              credential: "staged-2",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onSubscribeShell: () => {
+            subscribeShellCalls += 1;
+          },
+        });
+        const stages: string[] = [];
+        const exit = yield* Effect.scoped(
+          harness.driver
+            .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
+              Effect.gen(function* () {
+                stages.push(progress.stage);
+                if (progress.stage === "configuring" && progress.session !== undefined) {
+                  yield* Stream.runDrain(
+                    progress.session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}),
+                  ).pipe(Effect.ignore, Effect.forkScoped);
+                  yield* Effect.yieldNow;
+                }
+              }),
+            )
+            .pipe(Effect.flip),
+        );
+        expect(exit._tag).toBe("ConnectionTransientError");
+        expect(subscribeShellCalls).toBe(0);
+        expect(stages).toEqual(["preparing", "opening"]);
+        expect(yield* Ref.get(harness.renewCalls)).toBe(1);
+        expect(yield* Ref.get(harness.confirmCalls)).toEqual(["sess-2"]);
+      }),
+  );
+
+  it.effect(
+    "marks connected lease with renewalFailed when renewSession or confirmSessionRenewal fails",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+
+        const renewFailHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "store-error",
+                message: "Cannot mint replacement.",
+              }),
+            ),
+        });
+        const renewFailLease = yield* Effect.scoped(
+          renewFailHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect((renewFailLease as { readonly renewalFailed?: boolean }).renewalFailed).toBe(true);
+
+        const confirmFailHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "invalid-replacement",
+                message: "Confirm rejected.",
+              }),
+            ),
+        });
+        const confirmFailLease = yield* Effect.scoped(
+          confirmFailHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect((confirmFailLease as { readonly renewalFailed?: boolean }).renewalFailed).toBe(true);
       }),
   );
 });
