@@ -520,13 +520,16 @@ impl NativeServerControl {
         let settings_path = state_directory.join("settings.json");
         let keybindings_path = state_directory.join("keybindings.json");
         let (mut settings, settings_load_error) = match read_json::<Value>(&settings_path).await {
-            Ok(Some(settings)) => match validate_settings_document(&settings) {
-                Ok(()) => (settings, None),
-                Err(cause) => (
-                    json!({}),
-                    Some(settings_error(&settings_path, "normalize", &cause)),
-                ),
-            },
+            Ok(Some(mut settings)) => {
+                sanitize_persisted_usage_access(&mut settings);
+                match validate_settings_document(&settings) {
+                    Ok(()) => (settings, None),
+                    Err(cause) => (
+                        json!({}),
+                        Some(settings_error(&settings_path, "normalize", &cause)),
+                    ),
+                }
+            }
             Ok(None) => (json!({}), None),
             Err(error) => (
                 json!({}),
@@ -2939,6 +2942,23 @@ fn validate_settings_document(settings: &Value) -> Result<(), String> {
             .ok_or_else(|| "agentMessaging must be an object".to_owned())?;
         validate_optional_bool(agent_messaging, "enabled")?;
     }
+    if let Some(usage_access) = object.get("usageAccess") {
+        let usage_access = usage_access
+            .as_object()
+            .ok_or_else(|| "usageAccess must be an object".to_owned())?;
+        for provider in ["claude", "codex"] {
+            if let Some(value) = usage_access.get(provider) {
+                match value.as_str() {
+                    Some("ask" | "allow" | "deny") => {}
+                    _ => {
+                        return Err(format!(
+                            "usageAccess.{provider} must be \"ask\", \"allow\", or \"deny\""
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3318,6 +3338,26 @@ fn validate_provider_options(options: &Value, field: &str) -> Result<(), String>
     Ok(())
 }
 
+fn sanitize_persisted_usage_access(settings: &mut Value) {
+    let Some(object) = settings.as_object_mut() else {
+        return;
+    };
+    let Some(usage_access) = object.get_mut("usageAccess") else {
+        return;
+    };
+    let Some(usage_access_obj) = usage_access.as_object_mut() else {
+        *usage_access = json!({});
+        return;
+    };
+    for provider in ["claude", "codex"] {
+        if let Some(value) = usage_access_obj.get_mut(provider)
+            && !matches!(value.as_str(), Some("ask" | "allow" | "deny"))
+        {
+            *value = json!("ask");
+        }
+    }
+}
+
 fn apply_settings_defaults(settings: &mut Value) {
     if !settings.is_object() {
         *settings = json!({});
@@ -3358,6 +3398,7 @@ fn apply_settings_defaults(settings: &mut Value) {
             "providerSessionDefaults": {},
             "terminal": { "webglEnabled": true },
             "agentMessaging": { "enabled": false },
+            "usageAccess": { "claude": "ask", "codex": "ask" },
         }),
     );
     // A blank path reads as the default, as the settings contract decodes it.
@@ -10781,6 +10822,117 @@ done
         assert_eq!(
             control.settings.read().await["enableAssistantStreaming"],
             true
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_access_defaults_sanitizes_corrupt_disk_rejects_invalid_patches_and_merges_partial_updates()
+     {
+        // Upgraded environment without usageAccess loads as ask/ask without settings_load_error.
+        let upgraded_temp = tempfile::tempdir().expect("tempdir");
+        let upgraded_config = running_test_config(upgraded_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &upgraded_config.state_dir(),
+            json!({ "enableAssistantStreaming": true }),
+        );
+        let upgraded = NativeServerControl::new(upgraded_config, json!({})).await;
+        assert!(upgraded.settings_load_error.is_none());
+        let upgraded_settings = upgraded
+            .call("server.getSettings", json!({}), CancellationToken::new())
+            .await
+            .expect("getSettings");
+        assert_eq!(
+            upgraded_settings["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+        assert_eq!(upgraded.environment()["capabilities"]["usageAccess"], false);
+
+        // Corrupt usageAccess on disk falls back to ask without settings_load_error.
+        let corrupt_temp = tempfile::tempdir().expect("tempdir");
+        let corrupt_config = ServerConfig::new(corrupt_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &corrupt_config.state_dir(),
+            json!({ "usageAccess": { "claude": "always", "codex": 42 } }),
+        );
+        let corrupt = NativeServerControl::new(corrupt_config, json!({})).await;
+        assert!(
+            corrupt.settings_load_error.is_none(),
+            "corrupt disk usageAccess must not set settings_load_error: {:?}",
+            corrupt.settings_load_error
+        );
+        assert_eq!(
+            corrupt.settings.read().await["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+
+        // Non-object usageAccess on disk also falls back cleanly.
+        let non_obj_temp = tempfile::tempdir().expect("tempdir");
+        let non_obj_config = ServerConfig::new(non_obj_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &non_obj_config.state_dir(),
+            json!({ "usageAccess": "allow" }),
+        );
+        let non_obj = NativeServerControl::new(non_obj_config, json!({})).await;
+        assert!(non_obj.settings_load_error.is_none());
+        assert_eq!(
+            non_obj.settings.read().await["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+
+        // Incoming server.updateSettings patch with invalid literal is rejected.
+        assert!(
+            upgraded
+                .call(
+                    "server.updateSettings",
+                    json!({ "patch": { "usageAccess": { "claude": "always" } } }),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            upgraded
+                .call(
+                    "server.updateSettings",
+                    json!({ "patch": { "usageAccess": "allow" } }),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Partial update preserves sibling provider and survives restart.
+        upgraded
+            .call(
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "codex": "deny" } } }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("set codex deny");
+        let updated = upgraded
+            .call(
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "claude": "allow" } } }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("set claude allow");
+        assert_eq!(
+            updated["usageAccess"],
+            json!({ "claude": "allow", "codex": "deny" })
+        );
+
+        let restarted =
+            NativeServerControl::new(ServerConfig::new(upgraded_temp.path()), json!({})).await;
+        assert!(restarted.settings_load_error.is_none());
+        let reloaded = restarted
+            .call("server.getSettings", json!({}), CancellationToken::new())
+            .await
+            .expect("getSettings after restart");
+        assert_eq!(
+            reloaded["usageAccess"],
+            json!({ "claude": "allow", "codex": "deny" })
         );
     }
 }

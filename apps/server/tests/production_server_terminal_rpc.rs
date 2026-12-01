@@ -1022,6 +1022,7 @@ async fn provider_usage_refresh_rpc_forces_a_fetch_only_when_requested() {
                             updated_at: now,
                             error: None,
                             metadata: BTreeMap::new(),
+                            usage_access: None,
                         })
                     })
                 }
@@ -3500,5 +3501,89 @@ async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profi
             ),
             "unexpected field {key} in client.storage_timeout profiler event: {obj:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    let usage = provider_usage::ProviderUsageService::new(
+        vec![
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Claude,
+                fetch: Arc::new(move || {
+                    Box::pin(async move {
+                        Ok(provider_usage::ProviderUsageSnapshot {
+                            provider: provider_usage::ProviderUsageProvider::Claude,
+                            status: provider_usage::ProviderUsageStatus::Unavailable,
+                            session: None,
+                            weekly: None,
+                            fable_weekly: None,
+                            window_groups: Vec::new(),
+                            plan_type: None,
+                            rate_limit_reset_credits: None,
+                            updated_at: now,
+                            error: Some("Usage access has not been allowed.".to_owned()),
+                            metadata: BTreeMap::new(),
+                            usage_access: Some(
+                                bibcode_server::server_settings::ProviderUsageAccess::Ask,
+                            ),
+                        })
+                    })
+                }),
+            },
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Codex,
+                fetch: Arc::new(move || {
+                    Box::pin(async move {
+                        Ok(provider_usage::ProviderUsageSnapshot {
+                            provider: provider_usage::ProviderUsageProvider::Codex,
+                            status: provider_usage::ProviderUsageStatus::Unavailable,
+                            session: None,
+                            weekly: None,
+                            fable_weekly: None,
+                            window_groups: Vec::new(),
+                            plan_type: None,
+                            rate_limit_reset_credits: None,
+                            updated_at: now,
+                            error: Some("Usage access is denied.".to_owned()),
+                            metadata: BTreeMap::new(),
+                            usage_access: Some(
+                                bibcode_server::server_settings::ProviderUsageAccess::Deny,
+                            ),
+                        })
+                    })
+                }),
+            },
+        ],
+        Arc::new(move || now),
+    );
+    let temp = TempDir::new().expect("temporary directory");
+    let mut registry = RpcRegistry::empty();
+    register_server_terminal_rpc(&mut registry, fixture_services_with_usage(usage));
+    let handle = ServerRuntime::start_with_registry(test_config(&temp), registry)
+        .await
+        .expect("Rust server starts");
+    let mut socket = Some(open_socket(handle.local_addr()).await);
+
+    let result = AssertUnwindSafe(async {
+        let socket = socket.as_mut().expect("socket");
+        let usage =
+            success_value(request(socket, "1", "server.refreshProviderUsage", json!({})).await);
+        assert_eq!(usage["providers"][0]["provider"], "claude");
+        assert_eq!(usage["providers"][0]["status"], "unavailable");
+        assert_eq!(usage["providers"][0]["usageAccess"], "ask");
+        assert_eq!(usage["providers"][1]["provider"], "codex");
+        assert_eq!(usage["providers"][1]["status"], "unavailable");
+        assert_eq!(usage["providers"][1]["usageAccess"], "deny");
+    })
+    .catch_unwind()
+    .await;
+
+    close_socket(&mut socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
     }
 }

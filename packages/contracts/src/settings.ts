@@ -275,6 +275,27 @@ export const McpCapabilitiesPatch = Schema.Struct({
 });
 export type McpCapabilitiesPatch = typeof McpCapabilitiesPatch.Type;
 
+export const ProviderUsageAccess = Schema.Literals(["ask", "allow", "deny"]);
+export type ProviderUsageAccess = typeof ProviderUsageAccess.Type;
+export const DEFAULT_PROVIDER_USAGE_ACCESS: ProviderUsageAccess = "ask";
+
+const LossyProviderUsageAccess = ProviderUsageAccess.pipe(
+  Schema.withDecodingDefault(Effect.succeed(DEFAULT_PROVIDER_USAGE_ACCESS)),
+  Schema.catchDecoding(() => Effect.succeedSome(DEFAULT_PROVIDER_USAGE_ACCESS)),
+);
+
+export const ProviderUsageAccessSettings = Schema.Struct({
+  claude: LossyProviderUsageAccess,
+  codex: LossyProviderUsageAccess,
+});
+export type ProviderUsageAccessSettings = typeof ProviderUsageAccessSettings.Type;
+
+export const ProviderUsageAccessPatch = Schema.Struct({
+  claude: Schema.optionalKey(ProviderUsageAccess),
+  codex: Schema.optionalKey(ProviderUsageAccess),
+});
+export type ProviderUsageAccessPatch = typeof ProviderUsageAccessPatch.Type;
+
 export const ThreadEnvMode = Schema.Literals(["local", "worktree"]);
 export type ThreadEnvMode = typeof ThreadEnvMode.Type;
 
@@ -696,6 +717,20 @@ export const ServerSettings = Schema.Struct({
   ),
   terminal: TerminalSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   agentMessaging: AgentMessagingSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  usageAccess: ProviderUsageAccessSettings.pipe(
+    Schema.catchDecoding(() =>
+      Effect.succeedSome({
+        claude: DEFAULT_PROVIDER_USAGE_ACCESS,
+        codex: DEFAULT_PROVIDER_USAGE_ACCESS,
+      }),
+    ),
+    Schema.withDecodingDefaultType(
+      Effect.succeed({
+        claude: DEFAULT_PROVIDER_USAGE_ACCESS,
+        codex: DEFAULT_PROVIDER_USAGE_ACCESS,
+      }),
+    ),
+  ),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -859,6 +894,7 @@ export const ServerSettingsPatch = Schema.Struct({
   // The web UI sends a fully-formed map every time it edits this field.
   providerInstances: Schema.optionalKey(Schema.Record(ProviderInstanceId, ProviderInstanceConfig)),
   providerSessionDefaults: Schema.optionalKey(ProviderSessionDefaultsMap),
+  usageAccess: Schema.optionalKey(ProviderUsageAccessPatch),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 

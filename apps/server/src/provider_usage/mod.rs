@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
 use sha2::{Digest, Sha256};
@@ -99,6 +100,7 @@ pub struct ProviderUsageSnapshot {
     pub updated_at: OffsetDateTime,
     pub error: Option<String>,
     pub metadata: BTreeMap<String, String>,
+    pub usage_access: Option<crate::server_settings::ProviderUsageAccess>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,9 +124,16 @@ pub struct ConsumeCodexRateLimitResetResult {
     pub usage: ProviderUsageResult,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderUsageResetErrorCode {
+    UsageAccessDenied,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderUsageCommandError {
     pub message: String,
+    pub code: Option<ProviderUsageResetErrorCode>,
 }
 
 impl ProviderUsageCommandError {
@@ -132,6 +141,15 @@ impl ProviderUsageCommandError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
+        }
+    }
+
+    #[must_use]
+    pub fn usage_access_denied(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(ProviderUsageResetErrorCode::UsageAccessDenied),
         }
     }
 }
@@ -863,6 +881,7 @@ async fn fetch_codex_usage() -> Result<ProviderUsageSnapshot, ProviderUsageFetch
                 metadata: [("source".to_owned(), "backend".to_owned())]
                     .into_iter()
                     .collect(),
+                usage_access: None,
             });
         }
         codex_backend::CodexBackendFetch::Fallback(_) => {}
@@ -1100,6 +1119,7 @@ fn usage_snapshot<const N: usize>(
             .into_iter()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect(),
+        usage_access: None,
     }
 }
 
@@ -1214,6 +1234,7 @@ fn unavailable_snapshot(
         updated_at: now,
         error: Some(error.into()),
         metadata: BTreeMap::new(),
+        usage_access: None,
     }
 }
 
@@ -1234,6 +1255,7 @@ fn error_snapshot(
         updated_at: now,
         error: Some(error.into()),
         metadata: BTreeMap::new(),
+        usage_access: None,
     }
 }
 
@@ -1479,6 +1501,7 @@ done"#,
             updated_at,
             error: None,
             metadata: BTreeMap::new(),
+            usage_access: None,
         }
     }
 
@@ -1504,6 +1527,7 @@ done"#,
             updated_at,
             error: None,
             metadata: BTreeMap::new(),
+            usage_access: None,
         }
     }
 
@@ -2598,6 +2622,7 @@ done"#,
                         updated_at: now,
                         error: None,
                         metadata: BTreeMap::new(),
+                        usage_access: None,
                     })
                 })
             }),
@@ -2664,6 +2689,7 @@ done"#,
             updated_at: now,
             error: None,
             metadata: BTreeMap::new(),
+            usage_access: None,
         };
         assert_eq!(
             apply_staleness(fresh.clone(), now).status,
@@ -2887,6 +2913,27 @@ done"#,
             !invocations.exists(),
             "targeted forced antigravity refresh must never spawn agy (--version or -p /usage); logged: {:?}",
             std::fs::read_to_string(&invocations).ok()
+        );
+    }
+
+    #[test]
+    fn provider_usage_types_expose_optional_usage_access_and_denied_reset_error_code() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let mut snapshot = unavailable_snapshot(ProviderUsageProvider::Claude, now, "ask");
+        assert_eq!(snapshot.usage_access, None);
+        snapshot.usage_access = Some(crate::server_settings::ProviderUsageAccess::Ask);
+        assert_eq!(
+            snapshot.usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Ask)
+        );
+
+        let generic = ProviderUsageCommandError::new("generic");
+        assert_eq!(generic.code, None);
+        let denied =
+            ProviderUsageCommandError::usage_access_denied("Codex usage access is not allowed.");
+        assert_eq!(
+            denied.code,
+            Some(ProviderUsageResetErrorCode::UsageAccessDenied)
         );
     }
 }

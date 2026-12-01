@@ -165,6 +165,7 @@ fn snapshot(provider: ProviderUsageProvider, updated_at: OffsetDateTime) -> Prov
         updated_at,
         error: None,
         metadata: Default::default(),
+        usage_access: None,
     }
 }
 

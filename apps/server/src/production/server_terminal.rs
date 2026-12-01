@@ -2064,7 +2064,7 @@ fn provider_usage_to_wire(result: ProviderUsageResult) -> Value {
 }
 
 fn provider_usage_snapshot_to_wire(snapshot: ProviderUsageSnapshot) -> Value {
-    json!({
+    let mut value = json!({
         "provider": match snapshot.provider {
             ProviderUsageProvider::Claude => "claude",
             ProviderUsageProvider::Codex => "codex",
@@ -2084,7 +2084,11 @@ fn provider_usage_snapshot_to_wire(snapshot: ProviderUsageSnapshot) -> Value {
         "updatedAt": format_time(snapshot.updated_at),
         "error": snapshot.error,
         "metadata": snapshot.metadata,
-    })
+    });
+    if let Some(usage_access) = snapshot.usage_access {
+        value["usageAccess"] = json!(usage_access);
+    }
+    value
 }
 
 fn rate_limit_reset_credits_to_wire(credits: RateLimitResetCredits) -> Value {
@@ -2108,10 +2112,14 @@ fn consume_codex_rate_limit_reset_to_wire(result: ConsumeCodexRateLimitResetResu
 }
 
 fn provider_usage_reset_error_to_wire(error: ProviderUsageCommandError) -> Value {
-    json!({
+    let mut value = json!({
         "_tag": "ServerProviderUsageResetError",
         "message": error.message,
-    })
+    });
+    if let Some(code) = error.code {
+        value["code"] = json!(code);
+    }
+    value
 }
 
 fn provider_usage_group_to_wire(group: ProviderUsageWindowGroup) -> Value {
@@ -3416,6 +3424,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             error: None,
             metadata: BTreeMap::new(),
+            usage_access: None,
         });
         assert_eq!(wire["provider"], "antigravity");
         assert_eq!(wire["windowGroups"][0]["id"], "gemini");
@@ -3993,6 +4002,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
                 ProviderUsageSnapshot {
                     provider: ProviderUsageProvider::Codex,
@@ -4006,6 +4016,7 @@ mod tests {
                     updated_at: now,
                     error: Some("unavailable".to_owned()),
                     metadata: BTreeMap::from([("source".to_owned(), "test".to_owned())]),
+                    usage_access: None,
                 },
             ],
         });
@@ -4163,6 +4174,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
                 ProviderUsageSnapshot {
                     provider: ProviderUsageProvider::Codex,
@@ -4185,6 +4197,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
             ],
         };
@@ -4227,6 +4240,55 @@ mod tests {
                 "message": "Codex reset request failed.",
             })
         );
+        assert_eq!(
+            provider_usage_reset_error_to_wire(ProviderUsageCommandError::usage_access_denied(
+                "Codex usage access is not allowed."
+            )),
+            json!({
+                "_tag": "ServerProviderUsageResetError",
+                "code": "usage_access_denied",
+                "message": "Codex usage access is not allowed.",
+            })
+        );
+
+        let consent_wire = provider_usage_to_wire(ProviderUsageResult {
+            read_at: now,
+            is_fetching: false,
+            providers: vec![
+                ProviderUsageSnapshot {
+                    provider: ProviderUsageProvider::Claude,
+                    status: ProviderUsageStatus::Unavailable,
+                    session: None,
+                    weekly: None,
+                    fable_weekly: None,
+                    window_groups: Vec::new(),
+                    plan_type: None,
+                    rate_limit_reset_credits: None,
+                    updated_at: now,
+                    error: Some("Claude usage access has not been allowed.".to_owned()),
+                    metadata: BTreeMap::new(),
+                    usage_access: Some(crate::server_settings::ProviderUsageAccess::Ask),
+                },
+                ProviderUsageSnapshot {
+                    provider: ProviderUsageProvider::Codex,
+                    status: ProviderUsageStatus::Unavailable,
+                    session: None,
+                    weekly: None,
+                    fable_weekly: None,
+                    window_groups: Vec::new(),
+                    plan_type: None,
+                    rate_limit_reset_credits: None,
+                    updated_at: now,
+                    error: Some("Codex usage access is denied.".to_owned()),
+                    metadata: BTreeMap::new(),
+                    usage_access: Some(crate::server_settings::ProviderUsageAccess::Deny),
+                },
+            ],
+        });
+        assert_eq!(consent_wire["providers"][0]["status"], "unavailable");
+        assert_eq!(consent_wire["providers"][0]["usageAccess"], "ask");
+        assert_eq!(consent_wire["providers"][1]["status"], "unavailable");
+        assert_eq!(consent_wire["providers"][1]["usageAccess"], "deny");
     }
 
     #[test]

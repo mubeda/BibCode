@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { NonNegativeInt } from "./baseSchemas.ts";
+import { ProviderUsageAccess } from "./settings.ts";
 
 export const ServerProviderUsageProvider = Schema.Literals(["claude", "codex", "antigravity"]);
 export type ServerProviderUsageProvider = typeof ServerProviderUsageProvider.Type;
@@ -59,6 +60,7 @@ export const ServerProviderUsageSnapshot = Schema.Struct({
   updatedAt: Schema.DateTimeUtc,
   error: Schema.NullOr(Schema.String),
   metadata: Schema.Record(Schema.String, Schema.String),
+  usageAccess: Schema.optionalKey(ProviderUsageAccess),
 });
 export type ServerProviderUsageSnapshot = typeof ServerProviderUsageSnapshot.Type;
 
@@ -98,9 +100,13 @@ export const ConsumeCodexRateLimitResetResult = Schema.Struct({
 });
 export type ConsumeCodexRateLimitResetResult = typeof ConsumeCodexRateLimitResetResult.Type;
 
+export const ServerProviderUsageResetErrorCode = Schema.Literals(["usage_access_denied"]);
+export type ServerProviderUsageResetErrorCode = typeof ServerProviderUsageResetErrorCode.Type;
+
 export class ServerProviderUsageResetError extends Schema.TaggedError<ServerProviderUsageResetError>()(
   "ServerProviderUsageResetError",
   {
     message: Schema.String,
+    code: Schema.optionalKey(ServerProviderUsageResetErrorCode),
   },
 ) {}
