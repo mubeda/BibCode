@@ -1138,7 +1138,7 @@ describe("ConnectionDriver sliding renewal", () => {
             () => Effect.void,
           ),
         );
-        expect((renewFailLease as { readonly renewalFailed?: boolean }).renewalFailed).toBe(true);
+        expect(renewFailLease.renewalFailed).toBe(true);
 
         const confirmFailHarness = yield* makeBearerHarness({
           initialCredential: new BearerConnectionCredential({
@@ -1161,7 +1161,7 @@ describe("ConnectionDriver sliding renewal", () => {
             () => Effect.void,
           ),
         );
-        expect((confirmFailLease as { readonly renewalFailed?: boolean }).renewalFailed).toBe(true);
+        expect(confirmFailLease.renewalFailed).toBe(true);
       }),
   );
 });

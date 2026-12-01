@@ -250,7 +250,10 @@ export function describeSavedServerConnectionFailure(
     "phase" | "error" | "traceId" | "reason" | "expiredAt" | "retryable" | "canPairAgain"
   >,
 ): SavedServerConnectionFailure | null {
-  if (connection.error === null && connection.reason === undefined) {
+  if (
+    connection.error === null &&
+    (connection.reason === undefined || connection.reason === null)
+  ) {
     return null;
   }
   const traceId = normalizeTraceId(connection.traceId);
@@ -264,6 +267,10 @@ export function describeSavedServerConnectionFailure(
       canRetry: true,
       canPairAgainPrimary: false,
     };
+  }
+
+  if (connection.canPairAgain !== true) {
+    return null;
   }
 
   if (connection.reason === "expired") {
@@ -336,6 +343,7 @@ export interface BearerExpiryWarningInput {
   readonly expiresAt: string | null | undefined;
   readonly phase: EnvironmentConnectionPresentation["phase"];
   readonly sessionRenewal: boolean | undefined;
+  readonly renewalFailed?: boolean | undefined;
   readonly reason?: string | null | undefined;
   readonly nowMs: number;
 }
@@ -349,30 +357,36 @@ export function describeBearerExpiryWarning(
   const expiresAtMs = Date.parse(input.expiresAt);
   if (!Number.isFinite(expiresAtMs)) return null;
 
-  const isConnectedAndRenewable = input.phase === "connected" && input.sessionRenewal === true;
+  const isConnectedAndRenewable =
+    input.phase === "connected" && input.sessionRenewal === true && input.renewalFailed !== true;
   if (isConnectedAndRenewable) return null;
 
   const remainingMs = expiresAtMs - input.nowMs;
   if (remainingMs > SEVEN_DAYS_MS) return null;
 
   const formattedDate = formatAccessTimestamp(input.expiresAt);
+  const connectedRenewalFailed = input.phase === "connected" && input.renewalFailed === true;
   const cannotRenewOnConnected = input.phase === "connected" && input.sessionRenewal !== true;
 
   if (remainingMs <= 0) {
     return {
       headline: "Expired",
-      message: cannotRenewOnConnected
-        ? `Expired (${formattedDate}). This server cannot renew sessions automatically, so pair again to stay connected.`
-        : `Expired (${formattedDate}). Reconnect to renew if your clock differs, or pair again to replace it.`,
+      message: connectedRenewalFailed
+        ? `Expired (${formattedDate}). Automatic session renewal failed. Pair again to replace it.`
+        : cannotRenewOnConnected
+          ? `Expired (${formattedDate}). This server cannot renew sessions automatically, so pair again to stay connected.`
+          : `Expired (${formattedDate}). Reconnect to renew if your clock differs, or pair again to replace it.`,
     };
   }
 
   if (remainingMs < ONE_DAY_MS) {
     return {
       headline: "Expires soon",
-      message: cannotRenewOnConnected
-        ? `Expires soon (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
-        : `Expires soon (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
+      message: connectedRenewalFailed
+        ? `Expires soon (${formattedDate}). Automatic session renewal failed. Pair again to replace it.`
+        : cannotRenewOnConnected
+          ? `Expires soon (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
+          : `Expires soon (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
     };
   }
 
@@ -380,9 +394,11 @@ export function describeBearerExpiryWarning(
   const headline = `Expires in ${days} ${days === 1 ? "day" : "days"}`;
   return {
     headline,
-    message: cannotRenewOnConnected
-      ? `${headline} (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
-      : `${headline} (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
+    message: connectedRenewalFailed
+      ? `${headline} (${formattedDate}). Automatic session renewal failed. Pair again to replace it.`
+      : cannotRenewOnConnected
+        ? `${headline} (${formattedDate}). This server cannot renew sessions automatically, so pair again to replace it.`
+        : `${headline} (${formattedDate}). Reconnect to renew it, or use Pair again to replace it.`,
   };
 }
 

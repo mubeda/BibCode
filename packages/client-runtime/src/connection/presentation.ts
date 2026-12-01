@@ -31,6 +31,7 @@ export interface EnvironmentConnectionPresentation {
   readonly expiredAt?: string | null;
   readonly retryable?: boolean;
   readonly canPairAgain?: boolean;
+  readonly renewalFailed?: boolean;
 }
 
 export interface EnvironmentPresentation {
@@ -144,7 +145,12 @@ export function presentConnectionState(
       };
     }
     case "connected":
-      return { phase: "connected", error: null, traceId: null };
+      return {
+        phase: "connected",
+        error: null,
+        traceId: null,
+        ...(state.renewalFailed === true ? { renewalFailed: true } : {}),
+      };
     case "backoff":
       return {
         phase: "reconnecting",

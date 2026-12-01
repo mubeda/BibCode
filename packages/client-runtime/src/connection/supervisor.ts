@@ -717,6 +717,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       generation,
       lastFailure: null,
       retryAt: null,
+      ...(active.lease.renewalFailed === true ? { renewalFailed: true } : {}),
     });
     // Only now: data the session held while unverified must find the environment connected.
     yield* active.lease.open ?? Effect.void;

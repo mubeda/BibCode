@@ -147,6 +147,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly random?: number;
   readonly selection?: SubscriptionRef.SubscriptionRef<EnvironmentId | null>;
+  readonly renewalFailed?: boolean;
 }) {
   const selection = options?.selection ?? (yield* SubscriptionRef.make<EnvironmentId | null>(null));
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
@@ -213,6 +214,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
     return {
       prepared,
       session,
+      ...(options?.renewalFailed === true ? { renewalFailed: true } : {}),
       open: Effect.void,
     } satisfies ConnectionDriver.EnvironmentConnectionLease;
   });
@@ -1690,6 +1692,21 @@ describe("EnvironmentSupervisor", () => {
       expect(attempt).toBe(2);
       expect(connected.attempt).toBe(1);
       expect(connected.retryAt).toBeNull();
+    }),
+  );
+
+  it.effect("preserves lease.renewalFailed on connected supervisor state", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ renewalFailed: true });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        targetRef: yield* Ref.make<ConnectionTarget>(TARGET_ENTRY.target),
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      const connected = yield* eventuallyState(
+        supervisor.state,
+        (value) => value.phase === "connected",
+      );
+      expect(connected.renewalFailed).toBe(true);
     }),
   );
 });

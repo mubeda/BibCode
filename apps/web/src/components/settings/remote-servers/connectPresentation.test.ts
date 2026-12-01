@@ -454,7 +454,7 @@ describe("describeBearerExpiryWarning", () => {
       sessionRenewal: true,
       renewalFailed: true,
       nowMs,
-    } as Parameters<typeof describeBearerExpiryWarning>[0] & { readonly renewalFailed?: boolean });
+    });
     expect(connectedRenewalFailed?.headline).toBe("Expires in 3 days");
     expect(connectedRenewalFailed?.message).toContain("Automatic session renewal failed");
     expect(connectedRenewalFailed?.message).toContain("Pair again");

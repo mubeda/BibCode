@@ -218,7 +218,10 @@ function RemoteServerRow({
           ? "bg-destructive"
           : "bg-muted-foreground/40";
   const statusTooltip = connectionStatusText(environment.connection);
-  const failureInfo = describeSavedServerConnectionFailure(environment.connection);
+  const savedBearer = isSavedBearerEnvironment(environment.entry, environment.relayManaged);
+  const failureInfo = savedBearer
+    ? describeSavedServerConnectionFailure(environment.connection)
+    : null;
   const statusLine =
     environment.connection.error || failureInfo !== null
       ? "error"
@@ -313,7 +316,6 @@ function RemoteServerRow({
   // environment you connect to or remove here — its lifecycle is driven by the
   // WSL on/off + distro picker on this page.
   const isWslEnvironment = isDesktopLocalConnectionTarget(environment.entry.target);
-  const savedBearer = isSavedBearerEnvironment(environment.entry, environment.relayManaged);
   const bearerProfile =
     Option.isSome(environment.entry.profile) &&
     environment.entry.profile.value._tag === "BearerConnectionProfile"
@@ -325,6 +327,7 @@ function RemoteServerRow({
     expiresAt: bearerProfile?.expiresAt ?? null,
     phase: connectionState,
     sessionRenewal: environment.serverConfig?.environment.capabilities.sessionRenewal,
+    renewalFailed: environment.connection.renewalFailed,
     reason: environment.connection.reason,
     nowMs,
   });
@@ -1126,10 +1129,16 @@ const RePairServerDialogBody = memo(function RePairServerDialogBody({
             {errorBox ? (
               <div
                 role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+                className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-foreground"
               >
-                <p className="font-medium">{errorBox.title}</p>
-                <p className="mt-1">{errorBox.detail}</p>
+                <TriangleAlertIcon
+                  aria-hidden="true"
+                  className="mt-0.5 size-3.5 shrink-0 text-destructive"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="font-medium">{errorBox.title}</p>
+                  <p className="mt-1">{errorBox.detail}</p>
+                </div>
               </div>
             ) : null}
           </div>
@@ -1803,9 +1812,18 @@ export function ConnectTab({
           </label>
         ) : null}
         {describedFailure ? (
-          <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-            <p className="font-medium">{describedFailure.title}</p>
-            <p className="mt-1">{describedFailure.detail}</p>
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-foreground"
+          >
+            <TriangleAlertIcon
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0 text-destructive"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-medium">{describedFailure.title}</p>
+              <p className="mt-1">{describedFailure.detail}</p>
+            </div>
           </div>
         ) : savedBackendError ? (
           <p className="text-xs text-destructive">{savedBackendError}</p>
@@ -1890,8 +1908,15 @@ export function ConnectTab({
           </label>
         </div>
         {savedBackendError || discoveredSshHostsError ? (
-          <div className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
-            {savedBackendError ?? discoveredSshHostsError}
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-foreground"
+          >
+            <TriangleAlertIcon
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0 text-destructive"
+            />
+            <span className="min-w-0 flex-1">{savedBackendError ?? discoveredSshHostsError}</span>
           </div>
         ) : null}
         <Button

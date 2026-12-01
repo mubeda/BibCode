@@ -548,5 +548,20 @@ describe("connection presentation", () => {
       );
       expect(blocked.canPairAgain).toBe(false);
     }
+
+    expect(
+      presentConnectionState(
+        supervisorState({
+          phase: "connected",
+          renewalFailed: true,
+        }),
+        ENTRY,
+      ),
+    ).toEqual({
+      phase: "connected",
+      error: null,
+      traceId: null,
+      renewalFailed: true,
+    });
   });
 });

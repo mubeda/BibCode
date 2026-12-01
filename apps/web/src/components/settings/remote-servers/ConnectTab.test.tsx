@@ -4071,5 +4071,31 @@ describe("R3/R4/R6 pairing observability, Pair again, and pre-expiry warning", (
     expect(alertBox?.textContent).toContain("Pairing code required");
     expect(alertBox?.classList.contains("text-foreground")).toBe(true);
     expect(alertBox?.classList.contains("text-destructive")).toBe(false);
+
+    // Add Server validation error box also uses high-contrast text-foreground copy.
+    h.hasCloudConfig = false;
+    h.commands.connectRemoteServer.mockResolvedValueOnce(
+      failure({ _tag: "PairingAddError", reason: "pairing-rejected", detail: "expired" }),
+    );
+    const addContainer = await mountConnections(<ConnectTab />);
+    await act(async () => {
+      invoke(control("textarea", "bibcode://pair?code=…"), "onChange", {
+        target: { value: "abc123" },
+      });
+    });
+    await act(async () => {
+      const addSubmit = [...findControls("button", "Add Server")]
+        .toReversed()
+        .find((entry) => typeof entry.props.onClick === "function");
+      if (!addSubmit) throw new Error("No Add Server submit button");
+      invoke(addSubmit, "onClick");
+      await flush();
+    });
+    const addAlerts = Array.from(addContainer.querySelectorAll('[role="alert"]'));
+    expect(addAlerts.length).toBeGreaterThan(0);
+    for (const box of addAlerts) {
+      expect(box.classList.contains("text-foreground")).toBe(true);
+      expect(box.classList.contains("text-destructive")).toBe(false);
+    }
   });
 });

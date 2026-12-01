@@ -50,6 +50,7 @@ export interface EnvironmentConnectionLease {
   readonly prepared: PreparedConnection;
   readonly session: RpcSession.RpcSession;
   readonly expiresAt?: string | null;
+  readonly renewalFailed?: boolean;
   /**
    * Releases what the session held back while unverified. The supervisor runs it once
    * it reports the connection connected, so held data meets a connected environment.
@@ -241,6 +242,7 @@ export const make = Effect.gen(function* () {
     if (!shouldDeferConfiguring) {
       yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
     }
+    let renewalFailed = false;
     yield* Effect.gen(function* () {
       yield* established.ready;
       const initialConfig = yield* established.initialConfig;
@@ -280,6 +282,7 @@ export const make = Effect.gen(function* () {
             if (renewedExit._tag === "Success") {
               const renewal = renewedExit.value;
               const renewedExpiresAtIso = DateTime.formatIso(renewal.expiresAt);
+              let renewalCasError = false;
               const staged = yield* credentialStore
                 .compareAndSwapCredential(
                   connectionId,
@@ -295,7 +298,10 @@ export const make = Effect.gen(function* () {
                       stagedExpiresAt: renewedExpiresAtIso,
                     }),
                 )
-                .pipe(Effect.orElseSucceed(() => false));
+                .pipe(
+                  Effect.tapError(() => Effect.sync(() => void (renewalCasError = true))),
+                  Effect.orElseSucceed(() => false),
+                );
               if (staged) {
                 const confirmedExit = yield* established.client[
                   WS_METHODS.authConfirmSessionRenewal
@@ -313,7 +319,12 @@ export const make = Effect.gen(function* () {
                     immediateReconnect: true,
                   });
                 }
+                renewalFailed = true;
+              } else if (renewalCasError) {
+                renewalFailed = true;
               }
+            } else {
+              renewalFailed = true;
             }
           }
         }
@@ -327,6 +338,7 @@ export const make = Effect.gen(function* () {
       prepared,
       session: gate.session,
       ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}),
+      ...(renewalFailed ? { renewalFailed: true } : {}),
       open: gate.open,
     } satisfies EnvironmentConnectionLease;
   });

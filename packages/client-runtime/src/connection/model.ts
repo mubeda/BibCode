@@ -228,6 +228,7 @@ export interface SupervisorConnectionState {
   readonly retryAt: number | null;
   /** Set by the supervisor while configuring is slow; absent otherwise. */
   readonly notice?: string;
+  readonly renewalFailed?: boolean;
 }
 
 export type ConnectionProjectionPhase = "disconnected" | "synchronizing" | "ready";

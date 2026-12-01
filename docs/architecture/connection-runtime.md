@@ -305,20 +305,36 @@ nullable `expiresAt`, and `BearerConnectionCredential` additively stores optiona
 `stagedBearerToken` and `stagedExpiresAt` for two-phase sliding renewal. All
 dual-slot credential transitions (`compareAndSwapCredential`) use compare-and-swap
 so a delayed tab or stale acknowledgement cannot overwrite a newer promoted or
-re-paired credential.
+re-paired credential, and profile `expiresAt` backfill uses
+`ConnectionProfileStore.compareAndSwapExpiresAt` (keyed on matching the
+authenticated bearer token inside the catalog transaction) so it never restores
+stale endpoints or host keys. Re-pair replacements (`replaceBearerConnection`)
+also guard `expectedHostKey` and check `currentStorageInstanceId === previousAccepted`
+inside `identities.transition` before mutating storage identity.
 
-When `e2ee_authenticated` reports an `expiresAt` with fewer than 15 days
-remaining and the server advertises `sessionRenewal`, `ConnectionDriver` runs
-`auth.renewSession` inside the pre-subscription configuring gate (after storage
-identity verification and before `gate.open`), stages the replacement token via
-CAS, and sends `auth.confirmSessionRenewal`. Because confirmation atomically
-promotes the replacement, revokes the superseded session, and closes the live
-socket, the driver requests an immediate zero-backoff reconnect in
-`EnvironmentSupervisor` and `ConnectionResolver` prepares the staged token first
-with the active token as `fallbackBearerCredential`. On reconnect, `RpcSessionFactory`
-deletes the staged slot only on signature-verified `revoked`, `unknown_session`,
-or `expired` rejections; on `pending_delivery` or transient failures it preserves
-both slots and falls back to the active token without auth-blocking.
+When a saved remote bearer connection has no pending `stagedBearerToken` and its
+saved `expiresAt` is within 15 days or unknown (`null`), `ConnectionDriver`
+defers reporting `configuring` (so consumer subscriptions are not sent) until
+storage identity verification and sliding renewal finish. When
+`e2ee_authenticated` reports an `expiresAt` with fewer than 15 days remaining
+and the server advertises `sessionRenewal`, `ConnectionDriver` runs
+`auth.renewSession`, stages the replacement token via CAS, and sends
+`auth.confirmSessionRenewal`. Because confirmation atomically promotes the
+replacement, revokes the superseded session, and closes the live socket, the
+driver requests an immediate zero-backoff reconnect in `EnvironmentSupervisor`
+and `ConnectionResolver` prepares the staged token first with the active token
+as `fallbackBearerCredential`. If `auth.renewSession` or
+`auth.confirmSessionRenewal` fails, the driver keeps the connection open and
+sets `renewalFailed` on the lease so the UI keeps pre-expiry Pair again warnings
+visible rather than suppressing them. On reconnect, `RpcSessionFactory` promotes
+`stagedBearerToken` only when `authenticatedSlot === "primary"`, discards the
+staged slot only on signature-verified `revoked`, `unknown_session`, or `expired`
+rejections, and preserves both slots when `authenticatedSlot === "fallback"`
+after `pending_delivery` or transient errors. Staged `store_error` preserves its
+retry classification and `traceId` if fallback is rejected, double authoritative
+rejections surface `ConnectionBlockedError`, and before blocking any bearer
+attempt `RpcSessionFactory` checks whether another tab already updated the saved
+credential and converts stale-credential rejections to `immediateReconnect: true`.
 
 Structured `e2ee_error` frames carry optional `reason`, `expiredAt`, and
 `traceId`. A server `store_error` rejection maps to a retryable
