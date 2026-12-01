@@ -237,6 +237,7 @@ const makeDriver = Effect.fn("TestConnectionDriver.make")(function* (
             probe: Effect.void,
             closed: Effect.never,
             e2eeAuthenticated: Effect.succeed(null),
+            authenticatedSlot: Effect.succeed(null),
           } satisfies EstablishingRpcSession),
         ),
         () => Ref.update(sessionReleaseCount, (count) => count + 1),
@@ -563,6 +564,12 @@ describe("ConnectionDriver sliding renewal", () => {
     readonly beforeStageCas?: () => Effect.Effect<void>;
     readonly beforeProfileWrite?: () => Effect.Effect<void>;
     readonly onSubscribeShell?: () => void;
+    readonly authenticatedSlot?: "primary" | "fallback";
+    readonly fallbackPreparedCredential?: {
+      readonly staged: string;
+      readonly fallback: string;
+    };
+    readonly ready?: Effect.Effect<void>;
   }) {
     const credentialsMap = new Map<string, ConnectionCredential>([
       [bearerTarget.connectionId, options.initialCredential],
@@ -639,13 +646,17 @@ describe("ConnectionDriver sliding renewal", () => {
             auth: {
               kind: "bearer",
               credential:
-                useStaged && bearerCred?.stagedBearerToken
-                  ? bearerCred.stagedBearerToken
-                  : (bearerCred?.token ?? "active"),
+                options.fallbackPreparedCredential !== undefined
+                  ? options.fallbackPreparedCredential.staged
+                  : useStaged && bearerCred?.stagedBearerToken
+                    ? bearerCred.stagedBearerToken
+                    : (bearerCred?.token ?? "active"),
             },
-            ...(useStaged && bearerCred?.stagedBearerToken && bearerCred.token
-              ? { fallbackBearerCredential: bearerCred.token }
-              : {}),
+            ...(options.fallbackPreparedCredential !== undefined
+              ? { fallbackBearerCredential: options.fallbackPreparedCredential.fallback }
+              : useStaged && bearerCred?.stagedBearerToken && bearerCred.token
+                ? { fallbackBearerCredential: bearerCred.token }
+                : {}),
           },
           target: bearerTarget,
         } satisfies PreparedConnection);
@@ -696,7 +707,7 @@ describe("ConnectionDriver sliding renewal", () => {
           initialConfig: Effect.succeed({
             environment: connection.descriptor,
           } as ServerConfig),
-          ready: Effect.void,
+          ready: options.ready ?? Effect.void,
           probe: Effect.void,
           closed: Effect.never,
           e2eeAuthenticated: Effect.succeed({
@@ -705,6 +716,7 @@ describe("ConnectionDriver sliding renewal", () => {
               ? { expiresAt: options.authReplyExpiresAt }
               : {}),
           }),
+          authenticatedSlot: Effect.succeed(options.authenticatedSlot ?? "primary"),
         } satisfies EstablishingRpcSession),
     });
     const driver = yield* ConnectionDriver.make.pipe(
@@ -764,8 +776,8 @@ describe("ConnectionDriver sliding renewal", () => {
           throw new Error(`Expected ConnectionTransientError, got ${exit._tag}`);
         }
         expect(exit.immediateReconnect).toBe(true);
-        // Must have stayed in configuring (never reached synchronizing/connected).
-        expect(stages).toEqual(["preparing", "opening", "configuring"]);
+        // Must never publish configuring/session before renewal finishes and triggers reconnect.
+        expect(stages).toEqual(["preparing", "opening"]);
         expect(yield* Ref.get(harness.renewCalls)).toBe(1);
         expect(yield* Ref.get(harness.confirmCalls)).toEqual(["sess-2"]);
         const saved = harness.credentialsMap.get(bearerTarget.connectionId);
@@ -961,6 +973,64 @@ describe("ConnectionDriver sliding renewal", () => {
         expect(stages).toEqual(["preparing", "opening"]);
         expect(yield* Ref.get(harness.renewCalls)).toBe(1);
         expect(yield* Ref.get(harness.confirmCalls)).toEqual(["sess-2"]);
+      }),
+  );
+
+  it.effect(
+    "still pipelines configuring on non-renewing >=15 day bearer connections and renews active fallback after staged discard",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const healthyExpiry = isoDaysFrom(nowMs, 30);
+        const ready = yield* Deferred.make<void>();
+        const earlySessions: unknown[] = [];
+        const fastHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: healthyExpiry,
+          }),
+          authReplyExpiresAt: healthyExpiry,
+          sessionRenewalCapability: true,
+          ready: Deferred.await(ready),
+        });
+        const connecting = yield* fastHarness.driver
+          .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
+            Effect.sync(() => {
+              if (progress.stage === "configuring" && progress.session !== undefined) {
+                earlySessions.push(progress.session);
+              }
+            }),
+          )
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust(0);
+        expect(earlySessions).toHaveLength(1);
+        yield* Deferred.succeed(ready, undefined);
+        const lease = yield* Fiber.join(connecting);
+        expect(lease.session).toBe(earlySessions[0]);
+
+        // Fallback active token (<15d) after staged token was discarded can still renew.
+        const expiringSoon = isoDaysFrom(nowMs, 10);
+        const fallbackHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          authenticatedSlot: "fallback",
+          fallbackPreparedCredential: { staged: "discarded-staged", fallback: "active-1" },
+        });
+        // Simulate prepare() having prepared staged + fallback, then session discarded staged before fallback auth.
+        const fallbackRes = yield* Effect.scoped(
+          fallbackHarness.driver
+            .connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void)
+            .pipe(Effect.flip),
+        );
+        expect(fallbackRes._tag).toBe("ConnectionTransientError");
+        if (fallbackRes._tag === "ConnectionTransientError") {
+          expect(fallbackRes.immediateReconnect).toBe(true);
+        }
+        expect(yield* Ref.get(fallbackHarness.renewCalls)).toBe(1);
       }),
   );
 

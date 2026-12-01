@@ -330,6 +330,7 @@ const makeStorageIdentityHarness = Effect.fn("TestStorageIdentityHarness.make")(
               probe: Effect.void,
               closed: Effect.never,
               e2eeAuthenticated: Effect.succeed(null),
+              authenticatedSlot: Effect.succeed(null),
             } satisfies RpcSession.EstablishingRpcSession),
             () => Ref.update(sessionReleaseCount, (count) => count + 1),
           ),

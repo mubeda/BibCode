@@ -472,6 +472,7 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
                   ? { pairingConfirmationRequired: true as const }
                   : {}),
               }),
+              authenticatedSlot: Effect.succeed("primary" as const),
             };
           }),
         ),

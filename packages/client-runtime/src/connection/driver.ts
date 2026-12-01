@@ -116,26 +116,45 @@ export const make = Effect.gen(function* () {
     const established = yield* sessions.connect(prepared);
     yield* established.connected;
     const authenticated = yield* established.e2eeAuthenticated;
+    const authenticatedSlot = yield* established.authenticatedSlot;
 
-    // Promote a staged renewal token once it authenticates, or backfill
-    // `expiresAt` from `e2ee_authenticated` on legacy null-expiry entries.
+    const isSavedRemoteBearer =
+      prepared.target._tag === "BearerConnectionTarget" &&
+      !isDesktopLocalConnectionId(prepared.target.connectionId) &&
+      prepared.e2ee !== null &&
+      prepared.e2ee.auth.kind === "bearer";
+    const authenticatedViaFallbackSlot =
+      prepared.e2ee !== null &&
+      prepared.e2ee.fallbackBearerCredential !== undefined &&
+      authenticatedSlot === "fallback";
+    const authenticatedViaStagedSlot =
+      prepared.e2ee !== null &&
+      prepared.e2ee.fallbackBearerCredential !== undefined &&
+      authenticatedSlot === "primary";
+    const authenticatedCredential =
+      prepared.e2ee !== null && prepared.e2ee.auth.kind === "bearer"
+        ? authenticatedViaFallbackSlot
+          ? prepared.e2ee.fallbackBearerCredential!
+          : prepared.e2ee.auth.credential
+        : null;
+
+    // Promote a staged renewal token only when the staged token itself authenticated,
+    // or backfill `expiresAt` on the active slot (preserving any staged token).
     let effectiveExpiresAt: string | null | undefined = authenticated?.expiresAt;
     if (
       prepared.target._tag === "BearerConnectionTarget" &&
-      prepared.e2ee !== null &&
-      prepared.e2ee.auth.kind === "bearer" &&
+      authenticatedCredential !== null &&
       Option.isSome(credentialStoreOption)
     ) {
       const connectionId = prepared.target.connectionId;
       const credentialStore = credentialStoreOption.value;
-      const usedCredential = prepared.e2ee.auth.credential;
-      if (prepared.e2ee.fallbackBearerCredential !== undefined) {
+      if (authenticatedViaStagedSlot) {
         yield* credentialStore
           .compareAndSwapCredential(
             connectionId,
             (current) =>
               current._tag === "BearerConnectionCredential" &&
-              current.stagedBearerToken === usedCredential,
+              current.stagedBearerToken === authenticatedCredential,
             (current) => {
               const promotedExpiry =
                 authenticated?.expiresAt ??
@@ -143,7 +162,7 @@ export const make = Effect.gen(function* () {
                   ? (current.stagedExpiresAt ?? current.expiresAt)
                   : null);
               return new BearerConnectionCredential({
-                token: usedCredential,
+                token: authenticatedCredential,
                 expiresAt: promotedExpiry,
               });
             },
@@ -153,7 +172,8 @@ export const make = Effect.gen(function* () {
         if (
           Option.isSome(promoted) &&
           Option.isSome(promoted.value) &&
-          promoted.value.value._tag === "BearerConnectionCredential"
+          promoted.value.value._tag === "BearerConnectionCredential" &&
+          promoted.value.value.token === authenticatedCredential
         ) {
           effectiveExpiresAt = promoted.value.value.expiresAt;
           yield* syncProfileExpiresAt(connectionId, promoted.value.value.expiresAt);
@@ -165,7 +185,7 @@ export const make = Effect.gen(function* () {
             connectionId,
             (current) =>
               current._tag === "BearerConnectionCredential" &&
-              current.token === usedCredential &&
+              current.token === authenticatedCredential &&
               current.expiresAt !== nextExpiresAt,
             (current) =>
               new BearerConnectionCredential({
@@ -186,13 +206,46 @@ export const make = Effect.gen(function* () {
       }
     }
 
+    let shouldDeferConfiguring = false;
+    if (
+      isSavedRemoteBearer &&
+      authenticatedCredential !== null &&
+      Option.isSome(credentialStoreOption)
+    ) {
+      const saved = yield* credentialStoreOption.value
+        .get(prepared.target.connectionId)
+        .pipe(Effect.option);
+      const currentCredential =
+        Option.isSome(saved) &&
+        Option.isSome(saved.value) &&
+        saved.value.value._tag === "BearerConnectionCredential"
+          ? saved.value.value
+          : null;
+      if (
+        currentCredential !== null &&
+        currentCredential.token === authenticatedCredential &&
+        currentCredential.stagedBearerToken === undefined
+      ) {
+        const expiresAtIso = authenticated?.expiresAt ?? currentCredential.expiresAt;
+        const expiresAtMs = expiresAtIso !== null ? Date.parse(expiresAtIso) : Number.NaN;
+        const nowMs = yield* Clock.currentTimeMillis;
+        shouldDeferConfiguring =
+          expiresAtIso === null ||
+          (Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < SLIDING_RENEWAL_WINDOW_MS);
+      }
+    }
+
     // Consumers get the session now and send their read subscriptions alongside the
     // config request instead of a round trip after it; the gate holds their data, and
-    // every other call, until the config's identity check below passes.
+    // every other call, until the config's identity check below passes. When sliding
+    // renewal may run, defer publishing `configuring` / `gate.session` until after
+    // identity verification and renewal so zero subscriptions leave on a closing socket.
     const gate = yield* RpcSession.makeVerifiedSessionGate(established);
     // An attempt that ends unverified, or a lease that closes, fails whatever is held.
     yield* Effect.addFinalizer(() => gate.close);
-    yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
+    if (!shouldDeferConfiguring) {
+      yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
+    }
     yield* Effect.gen(function* () {
       yield* established.ready;
       const initialConfig = yield* established.initialConfig;
@@ -203,10 +256,8 @@ export const make = Effect.gen(function* () {
       // Two-phase sliding renewal runs right after authentication & identity
       // verification, before releasing consumer subscriptions / mutations.
       if (
-        prepared.target._tag === "BearerConnectionTarget" &&
-        !isDesktopLocalConnectionId(prepared.target.connectionId) &&
-        prepared.e2ee !== null &&
-        prepared.e2ee.auth.kind === "bearer" &&
+        isSavedRemoteBearer &&
+        authenticatedCredential !== null &&
         initialConfig.environment.capabilities.sessionRenewal === true &&
         Option.isSome(credentialStoreOption)
       ) {
@@ -221,7 +272,7 @@ export const make = Effect.gen(function* () {
             : null;
         if (
           currentCredential !== null &&
-          currentCredential.token === prepared.e2ee.auth.credential &&
+          currentCredential.token === authenticatedCredential &&
           currentCredential.stagedBearerToken === undefined
         ) {
           const expiresAtIso = authenticated?.expiresAt ?? currentCredential.expiresAt;
@@ -271,6 +322,9 @@ export const make = Effect.gen(function* () {
             }
           }
         }
+      }
+      if (shouldDeferConfiguring) {
+        yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
       }
     }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : gate.close)));
     yield* reportProgress({ stage: "synchronizing", prepared, session: gate.session });

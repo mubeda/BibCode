@@ -84,6 +84,7 @@ export interface RpcSession {
  */
 export interface EstablishingRpcSession extends RpcSession {
   readonly connected: Effect.Effect<void, ConnectionAttemptError>;
+  readonly authenticatedSlot: Effect.Effect<"primary" | "fallback" | null>;
 }
 
 export class RpcSessionFactory extends Context.Service<
@@ -210,19 +211,49 @@ const DISCARDABLE_STAGED_REASONS: ReadonlySet<string> = new Set([
   "expired",
 ]);
 
+const TRANSIENT_STAGED_REASONS: ReadonlySet<string> = new Set([
+  "store_error",
+  "pending_delivery",
+]);
+
+type StagedTokenFailureDisposition =
+  | "host-identity-mismatch"
+  | "discard-staged"
+  | "keep-staged-transient"
+  | "keep-staged-authoritative-rejection";
+
 function resolveStagedTokenFailureDisposition(
   failure: E2eeProtocolError | null,
-): "host-identity-mismatch" | "discard-staged" | "keep-staged" {
-  if (failure === null) return "keep-staged";
+): StagedTokenFailureDisposition {
+  if (failure === null) return "keep-staged-transient";
   if (failure.reason === "host-identity-mismatch") return "host-identity-mismatch";
-  if (
-    failure.reason === "unauthorized" &&
-    failure.rejectionReason !== undefined &&
-    DISCARDABLE_STAGED_REASONS.has(failure.rejectionReason)
-  ) {
-    return "discard-staged";
+  if (failure.reason === "timeout" || failure.reason === "protocol") {
+    return "keep-staged-transient";
   }
-  return "keep-staged";
+  if (failure.reason === "unauthorized") {
+    if (
+      failure.rejectionReason !== undefined &&
+      DISCARDABLE_STAGED_REASONS.has(failure.rejectionReason)
+    ) {
+      return "discard-staged";
+    }
+    if (
+      failure.rejectionReason !== undefined &&
+      TRANSIENT_STAGED_REASONS.has(failure.rejectionReason)
+    ) {
+      return "keep-staged-transient";
+    }
+    return "keep-staged-authoritative-rejection";
+  }
+  return "keep-staged-transient";
+}
+
+function staleCredentialReconnectError(): ConnectionTransientErrorClass {
+  return new ConnectionTransientErrorClass({
+    reason: "connection-closed",
+    detail: "Saved credential was updated in another session; reconnecting.",
+    immediateReconnect: true,
+  });
 }
 
 export const make = Effect.gen(function* () {
@@ -231,7 +262,44 @@ export const make = Effect.gen(function* () {
     ConnectionCredentialStore.ConnectionCredentialStore,
   );
 
-  const connectSingle = Effect.fnUntraced(function* (connection: PreparedConnection) {
+  const hasNewerSavedBearerCredential = (
+    connection: PreparedConnection,
+    attemptedPrimaryToken: string,
+    attemptedFallbackToken?: string,
+  ): Effect.Effect<boolean> => {
+    if (
+      connection.target._tag !== "BearerConnectionTarget" ||
+      connection.e2ee === null ||
+      connection.e2ee.auth.kind !== "bearer" ||
+      Option.isNone(credentialStoreOption)
+    ) {
+      return Effect.succeed(false);
+    }
+    return credentialStoreOption.value.get(connection.target.connectionId).pipe(
+      Effect.map((saved) => {
+        if (Option.isNone(saved) || saved.value._tag !== "BearerConnectionCredential") {
+          return false;
+        }
+        const current = saved.value;
+        if (attemptedFallbackToken !== undefined) {
+          return (
+            current.token !== attemptedFallbackToken ||
+            (current.stagedBearerToken !== undefined &&
+              current.stagedBearerToken !== attemptedPrimaryToken)
+          );
+        }
+        return (
+          current.token !== attemptedPrimaryToken || current.stagedBearerToken !== undefined
+        );
+      }),
+      Effect.orElseSucceed(() => false),
+    );
+  };
+
+  const connectSingle = Effect.fnUntraced(function* (
+    connection: PreparedConnection,
+    options?: { readonly suppressStaleCredentialOverride?: boolean },
+  ) {
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": connection.environmentId,
     });
@@ -248,7 +316,20 @@ export const make = Effect.gen(function* () {
         e2eeFailure: Ref.get(e2eeAttemptFailure),
       }).pipe(
         Effect.flatMap(({ wasConnected, e2eeFailure }) =>
-          Deferred.fail(disconnected, e2eeFailure ?? disconnectError(wasConnected, disconnect)),
+          Effect.gen(function* () {
+            const resolved = e2eeFailure ?? disconnectError(wasConnected, disconnect);
+            if (
+              options?.suppressStaleCredentialOverride !== true &&
+              resolved._tag === "ConnectionBlockedError" &&
+              resolved.reason === "authentication" &&
+              connection.e2ee !== null &&
+              connection.e2ee.auth.kind === "bearer" &&
+              (yield* hasNewerSavedBearerCredential(connection, connection.e2ee.auth.credential))
+            ) {
+              return yield* Deferred.fail(disconnected, staleCredentialReconnectError());
+            }
+            return yield* Deferred.fail(disconnected, resolved);
+          }),
         ),
         Effect.asVoid,
       );
@@ -394,6 +475,9 @@ export const make = Effect.gen(function* () {
         closed: Deferred.await(disconnected),
         e2eeAuthenticated:
           connection.e2ee === null ? Effect.succeed(null) : Deferred.await(e2eeAuthenticated),
+        authenticatedSlot: Effect.succeed(
+          connection.e2ee === null ? null : ("primary" as const),
+        ),
       } satisfies EstablishingRpcSession,
     };
   });
@@ -431,6 +515,7 @@ export const make = Effect.gen(function* () {
     const outerConnected = yield* Deferred.make<void>();
     const outerDisconnected = yield* Deferred.make<never, ConnectionAttemptError>();
     const outerE2eeAuthenticated = yield* Deferred.make<E2eeAuthenticatedMessage | null>();
+    const outerAuthenticatedSlot = yield* Deferred.make<"primary" | "fallback" | null>();
 
     const activeScopeRef = yield* Ref.make<Scope.Closeable | null>(null);
     const activeSessionRef = yield* Ref.make<EstablishingRpcSession | null>(null);
@@ -444,7 +529,10 @@ export const make = Effect.gen(function* () {
 
     const attempt1Scope = yield* Scope.make();
     yield* Ref.set(activeScopeRef, attempt1Scope);
-    const attempt1 = yield* Scope.provide(connectSingle(connection), attempt1Scope);
+    const attempt1 = yield* Scope.provide(
+      connectSingle(connection, { suppressStaleCredentialOverride: true }),
+      attempt1Scope,
+    );
     yield* Ref.set(activeSessionRef, attempt1.session);
 
     const forwardClosed = (session: EstablishingRpcSession) =>
@@ -457,6 +545,7 @@ export const make = Effect.gen(function* () {
       const attempt1Exit = yield* attempt1.session.connected.pipe(Effect.exit);
       if (attempt1Exit._tag === "Success") {
         const authReply = yield* attempt1.session.e2eeAuthenticated;
+        yield* Deferred.succeed(outerAuthenticatedSlot, "primary");
         yield* Deferred.succeed(outerE2eeAuthenticated, authReply);
         yield* Deferred.succeed(outerConnected, undefined);
         yield* forwardClosed(attempt1.session);
@@ -490,12 +579,16 @@ export const make = Effect.gen(function* () {
           auth: { kind: "bearer", credential: fallbackBearerCredential },
         },
       };
-      const attempt2 = yield* Scope.provide(connectSingle(fallbackConnection), attempt2Scope);
+      const attempt2 = yield* Scope.provide(
+        connectSingle(fallbackConnection, { suppressStaleCredentialOverride: true }),
+        attempt2Scope,
+      );
       yield* Ref.set(activeSessionRef, attempt2.session);
 
       const attempt2Exit = yield* attempt2.session.connected.pipe(Effect.exit);
       if (attempt2Exit._tag === "Success") {
         const authReply = yield* attempt2.session.e2eeAuthenticated;
+        yield* Deferred.succeed(outerAuthenticatedSlot, "fallback");
         yield* Deferred.succeed(outerE2eeAuthenticated, authReply);
         yield* Deferred.succeed(outerConnected, undefined);
         yield* forwardClosed(attempt2.session);
@@ -509,10 +602,28 @@ export const make = Effect.gen(function* () {
         }),
       );
       if (
-        disposition === "keep-staged" &&
+        stagedToken !== null &&
+        ((attempt2Error._tag === "ConnectionBlockedError" &&
+          attempt2Error.reason === "authentication") ||
+          (attempt1Error._tag === "ConnectionBlockedError" &&
+            attempt1Error.reason === "authentication")) &&
+        (yield* hasNewerSavedBearerCredential(connection, stagedToken, fallbackBearerCredential))
+      ) {
+        yield* Deferred.fail(outerDisconnected, staleCredentialReconnectError());
+        return;
+      }
+      if (
+        disposition === "keep-staged-transient" &&
         attempt2Error._tag === "ConnectionBlockedError" &&
         attempt2Error.reason === "authentication"
       ) {
+        if (
+          attempt1Error._tag === "ConnectionTransientError" &&
+          attempt1Error.reason === "store-error"
+        ) {
+          yield* Deferred.fail(outerDisconnected, attempt1Error);
+          return;
+        }
         yield* Deferred.fail(
           outerDisconnected,
           new ConnectionTransientErrorClass({
@@ -615,6 +726,7 @@ export const make = Effect.gen(function* () {
       ),
       closed: Deferred.await(outerDisconnected),
       e2eeAuthenticated: Deferred.await(outerE2eeAuthenticated),
+      authenticatedSlot: Deferred.await(outerAuthenticatedSlot),
     } satisfies EstablishingRpcSession;
   });
 
