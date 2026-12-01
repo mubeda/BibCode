@@ -3098,15 +3098,6 @@ impl AuthService {
         };
 
         if let Some(repositories) = &self.repositories {
-            let max_active_sessions = {
-                let mut state = self.state.lock().await;
-                self.prune_dead_sessions(&mut state, now);
-                if state.sessions.len() >= MAX_ACTIVE_SESSIONS {
-                    0
-                } else {
-                    MAX_ACTIVE_SESSIONS
-                }
-            };
             let replacement_id = Uuid::new_v4().to_string();
             let expires_at_ms = now.saturating_add(SESSION_TTL_MS);
             let candidate = SessionRecord {
@@ -3137,7 +3128,7 @@ impl AuthService {
                     caller_session_id.to_owned(),
                     format_iso(now),
                     format_iso(now - PENDING_PAIRING_SWEEP_GRACE_MS),
-                    max_active_sessions,
+                    MAX_ACTIVE_SESSIONS,
                 )
                 .await
                 .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?
@@ -3391,30 +3382,37 @@ impl AuthService {
                         (state.authority_generation, state.reconcile_generation)
                     };
                     let observed_now = now_ms();
-                    let persisted = repositories
+                    let read_result: Result<Option<SessionRecord>, String> = match repositories
                         .get_auth_session(replacement_session_id.to_owned())
                         .await
-                        .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
-                    let candidate = match persisted {
-                        Some(row) if row.revoked_at.is_none() && !row.is_pending_renewal() => {
-                            let expires_at_ms =
-                                parse_timestamp_ms(&row.expires_at).map_err(|error| {
-                                    SessionRenewalError::StoreError(format!("{error:?}"))
-                                })?;
-                            if row.delivery_state == AuthSessionDeliveryState::Active
-                                && expires_at_ms > observed_now
-                            {
-                                let mut record =
-                                    session_record_from_persisted(row).map_err(|error| {
-                                        SessionRenewalError::StoreError(format!("{error:?}"))
-                                    })?;
-                                record.transport = SessionTransport::E2ee;
-                                Some(record)
-                            } else {
-                                None
-                            }
+                    {
+                        Ok(Some(row)) if row.revoked_at.is_none() && !row.is_pending_renewal() => {
+                            parse_timestamp_ms(&row.expires_at)
+                                .and_then(|expires_at_ms| {
+                                    if row.delivery_state == AuthSessionDeliveryState::Active
+                                        && expires_at_ms > observed_now
+                                    {
+                                        let mut record = session_record_from_persisted(row)?;
+                                        record.transport = SessionTransport::E2ee;
+                                        Ok(Some(record))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                })
+                                .map_err(|error| format!("{error:?}"))
                         }
-                        _ => None,
+                        Ok(_) => Ok(None),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    let candidate = match read_result {
+                        Ok(candidate) => candidate,
+                        Err(error) => {
+                            tracing::warn!(
+                                ?error,
+                                "failed to re-read promoted renewal after commit; skipping cache publish"
+                            );
+                            break (None, self.state.lock().await);
+                        }
                     };
                     let state = self.state.lock().await;
                     if (state.authority_generation, state.reconcile_generation) == read_fence {
@@ -3425,7 +3423,7 @@ impl AuthService {
         } else {
             #[cfg(test)]
             reach_hold(&self.test_hooks.before_confirm_renewal_commit).await;
-            let mut state = self.state.lock().await;
+            let state = self.state.lock().await;
             let caller_active = state.sessions.get(caller_session_id).is_some_and(|caller| {
                 is_eligible_renewal_caller(caller, caller_proof_key_thumbprint, now)
             });
@@ -3437,7 +3435,7 @@ impl AuthService {
                     "caller session is no longer active",
                 ));
             }
-            let Some(replacement) = state.sessions.get_mut(replacement_session_id) else {
+            let Some(replacement) = state.sessions.get(replacement_session_id) else {
                 return Err(SessionRenewalError::InvalidReplacement(
                     "replacement session is unknown",
                 ));
@@ -3451,9 +3449,9 @@ impl AuthService {
                     "replacement session is invalid or bound to another session",
                 ));
             }
-            replacement.delivery_state = AuthSessionDeliveryState::Active;
-            replacement.transport = SessionTransport::E2ee;
-            let promoted = replacement.clone();
+            let mut promoted = replacement.clone();
+            promoted.delivery_state = AuthSessionDeliveryState::Active;
+            promoted.transport = SessionTransport::E2ee;
             (Some(promoted), state)
         };
 
