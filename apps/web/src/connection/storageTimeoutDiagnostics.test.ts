@@ -257,6 +257,84 @@ describe("storageTimeoutDiagnostics", () => {
     expect(sent[0]!.reportId).toBe(handle.reportId);
   });
 
+  it("keeps in-memory queue authoritative when localStorage getItem works but setItem throws QuotaExceededError", async () => {
+    // Case 1: key already exists as "[]" while setItem throws QuotaExceededError.
+    const emptyQuotaStorage = {
+      length: 1,
+      clear: () => undefined,
+      getItem: (key: string) => (key === STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY ? "[]" : null),
+      key: () => STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY,
+      removeItem: () => {
+        throw new DOMException("quota", "QuotaExceededError");
+      },
+      setItem: () => {
+        throw new DOMException("quota", "QuotaExceededError");
+      },
+    } as Storage;
+
+    const d1 = createStorageTimeoutDiagnostics({ storage: emptyQuotaStorage });
+    const sent1: DiagnosticsReportStorageTimeoutInput[] = [];
+    d1.setSender(async (_envId, input) => {
+      sent1.push(input);
+      return { accepted: true, rateLimited: false };
+    });
+    d1.setTargetEnvironmentId(PRIMARY_ENV_ID);
+    const h1 = d1.recordTimeout({
+      operation: "write",
+      store: "thread",
+      value: "payload",
+      elapsedMs: 10_000,
+      visibilityState: "visible",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent1).toHaveLength(1);
+    expect(sent1[0]!.reportId).toBe(h1.reportId);
+
+    // Case 2: key holds an existing persisted report while subsequent setItem/removeItem fail.
+    // Report 1 must be sent ONCE (never resending in a loop) and report 2 must also be sent.
+    const existingReport: DiagnosticsReportStorageTimeoutInput = {
+      reportId: "1111222233334444",
+      operation: "open",
+      store: "open",
+      valueBytes: null,
+      elapsedMs: 10_000,
+      visibilityState: "visible",
+      lateAnswer: "none",
+      lateElapsedMs: null,
+    };
+    const stalePayload = JSON.stringify([{ report: existingReport }]);
+    const staleQuotaStorage = {
+      length: 1,
+      clear: () => undefined,
+      getItem: (key: string) =>
+        key === STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY ? stalePayload : null,
+      key: () => STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY,
+      removeItem: () => {
+        throw new DOMException("quota", "QuotaExceededError");
+      },
+      setItem: () => {
+        throw new DOMException("quota", "QuotaExceededError");
+      },
+    } as Storage;
+
+    const d2 = createStorageTimeoutDiagnostics({ storage: staleQuotaStorage });
+    const h2 = d2.recordTimeout({
+      operation: "write",
+      store: "shell",
+      value: "second",
+      elapsedMs: 10_050,
+      visibilityState: "visible",
+    });
+    const sent2: string[] = [];
+    d2.setSender(async (_envId, input) => {
+      sent2.push(input.reportId);
+      return { accepted: true, rateLimited: false };
+    });
+    d2.setTargetEnvironmentId(PRIMARY_ENV_ID);
+    await vi.advanceTimersByTimeAsync(STORAGE_TIMEOUT_FLUSH_INTERVAL_MS * 5);
+    expect(sent2).toEqual([existingReport.reportId, h2.reportId]);
+  });
+
   it("retains entries on rateLimited or transient disconnect, drops permanent auth/decode errors with console warning, and dequeues only after accepted: true", async () => {
     const { storage } = makeMemoryStorage();
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);

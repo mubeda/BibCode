@@ -3143,6 +3143,8 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
     let mut conn2 =
         Some(issue_scoped_socket(json!(["orchestration:read"]), "Read-only client 2").await);
 
+    let mut invalid_conn =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Invalid payload probe").await);
     let invalid_cases = [
         json!({
             "reportId": "NOT-HEX-16-CHARS",
@@ -3176,6 +3178,15 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
             "operation": "write",
             "store": "thread",
             "valueBytes": 100,
+            "elapsedMs": "CANARY_RAW_STRING_IN_NUMERIC",
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
             "elapsedMs": 10000,
             "visibilityState": "visible",
             "lateAnswer": "none",
@@ -3183,17 +3194,23 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
         }),
     ];
     for (idx, payload) in invalid_cases.into_iter().enumerate() {
-        assert_error_tag(
-            request(
-                conn1.as_mut().unwrap(),
-                &format!("{}", 100 + idx),
-                "diagnostics.reportStorageTimeout",
-                payload,
-            )
-            .await,
-            "RpcRequestInvalid",
+        let error_reply = request(
+            invalid_conn.as_mut().unwrap(),
+            &format!("{}", 100 + idx),
+            "diagnostics.reportStorageTimeout",
+            payload,
+        )
+        .await;
+        assert_error_tag(error_reply.clone(), "RpcRequestInvalid");
+        let serialized_error = format!("{error_reply:?}");
+        assert!(
+            !serialized_error.contains("CANARY_RAW_STRING_IN_NUMERIC")
+                && !serialized_error.contains("extraSecret")
+                && !serialized_error.contains("DO_NOT_LOG_SECRET"),
+            "validation error must never echo raw input: {serialized_error}"
         );
     }
+    close_socket(&mut invalid_conn).await;
 
     // 3. Per-connection 20/min limiter on conn1; 21st returns rateLimited=true and does not log;
     // conn2 keeps its own independent 20/min budget.
@@ -3267,6 +3284,29 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
         conn2_reply,
         json!({ "accepted": true, "rateLimited": false })
     );
+    // Idempotent duplicate delivery on conn2 returns accepted=true without writing a second log line.
+    let conn2_dup_reply = success_value(
+        request(
+            conn2.as_mut().unwrap(),
+            "401",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": conn2_marker,
+                "operation": "open",
+                "store": "open",
+                "valueBytes": null,
+                "elapsedMs": 10015,
+                "visibilityState": "hidden",
+                "lateAnswer": "success",
+                "lateElapsedMs": 13015,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        conn2_dup_reply,
+        json!({ "accepted": true, "rateLimited": false })
+    );
 
     close_socket(&mut conn1).await;
     close_socket(&mut conn2).await;
@@ -3296,21 +3336,26 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).expect("valid bundle zip");
     let mut combined_logs = String::new();
+    let mut combined_all = String::new();
     for idx in 0..archive.len() {
         let mut entry = archive.by_index(idx).expect("zip entry");
-        if entry.name().expect("zip entry name").ends_with(".log") {
-            let mut text = String::new();
-            let _ = entry.read_to_string(&mut text);
-            combined_logs.push_str(&text);
+        let name = entry.name().expect("zip entry name").into_owned();
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_ok() {
+            combined_all.push_str(&text);
+            if name.ends_with(".log") {
+                combined_logs.push_str(&text);
+            }
         }
     }
     assert!(
         combined_logs.contains(accepted_marker),
         "expected accepted reportId {accepted_marker} in exported bundle logs: {combined_logs}"
     );
-    assert!(
-        combined_logs.contains(conn2_marker),
-        "expected conn2 reportId {conn2_marker} in exported bundle logs: {combined_logs}"
+    assert_eq!(
+        combined_logs.matches(conn2_marker).count(),
+        1,
+        "expected idempotent duplicate delivery for {conn2_marker} to log exactly once: {combined_logs}"
     );
     assert!(
         combined_logs.contains("operation=\"write\"")
@@ -3319,14 +3364,141 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
         "expected structured storage timeout fields in bundle logs: {combined_logs}"
     );
     assert!(
-        !combined_logs.contains(dropped_marker),
-        "rate-limited reportId {dropped_marker} must not appear in server logs"
+        !combined_all.contains(dropped_marker),
+        "rate-limited reportId {dropped_marker} must not appear in bundle"
     );
     assert!(
-        !combined_logs.contains("DO_NOT_LOG_SECRET"),
-        "rejected extra field must never appear in server logs"
+        !combined_all.contains("DO_NOT_LOG_SECRET")
+            && !combined_all.contains("extraSecret")
+            && !combined_all.contains("CANARY_RAW_STRING_IN_NUMERIC"),
+        "rejected payload fields and values must never appear in any bundle entry (including server.trace.ndjson)"
     );
 
     restarted.shutdown();
     restarted.join().await.expect("restarted server joins");
+}
+
+#[tokio::test]
+async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profiler_enabled() {
+    let temp = TempDir::new().expect("temp dir");
+    hermetic_providers::write_hermetic_settings(&temp.path().join("userdata"), json!({}));
+    let config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_unsafe_no_auth();
+    let state_dir = config.state_dir();
+    let handle = ServerRuntime::start(config)
+        .await
+        .expect("production server starts");
+    let (socket, _) = connect_async(format!("ws://{}/ws", handle.local_addr()))
+        .await
+        .expect("WebSocket connects");
+    let mut socket = Some(socket);
+
+    // Enable the profiler and wait until it reports enabled=true.
+    let updated = success_value(
+        request(
+            socket.as_mut().unwrap(),
+            "1",
+            "server.updateSettings",
+            json!({ "patch": { "enableProfiler": true } }),
+        )
+        .await,
+    );
+    assert_eq!(updated["enableProfiler"], true);
+    for _ in 0..100 {
+        let status = success_value(
+            request(
+                socket.as_mut().unwrap(),
+                "2",
+                "server.getProfilerStatus",
+                json!({}),
+            )
+            .await,
+        );
+        if status["enabled"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let profiler_report_id = "deafbeef12345678";
+    let reply = success_value(
+        request(
+            socket.as_mut().unwrap(),
+            "3",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": profiler_report_id,
+                "operation": "write",
+                "store": "shell",
+                "valueBytes": 2048,
+                "elapsedMs": 10025,
+                "visibilityState": "visible",
+                "lateAnswer": "abort",
+                "lateElapsedMs": 11025,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(reply, json!({ "accepted": true, "rateLimited": false }));
+
+    close_socket(&mut socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
+
+    // Read persisted profiler events-*.ndjson and confirm the emitted client.storage_timeout event.
+    let profiler_dir = bibcode_server::diagnostics::profiler::profiler_dir(&state_dir);
+    let mut matched: Option<Value> = None;
+    for entry in std::fs::read_dir(&profiler_dir).expect("profiler dir exists") {
+        let path = entry.expect("dir entry").path();
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("events-") && name.ends_with(".ndjson"))
+        {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&path).expect("read events ndjson");
+        for line in contents.lines() {
+            if let Ok(event) = serde_json::from_str::<Value>(line)
+                && event["kind"] == "client.storage_timeout"
+                && event["reportId"] == profiler_report_id
+            {
+                matched = Some(event);
+            }
+        }
+    }
+    let event = matched.expect("expected persisted client.storage_timeout profiler event");
+    let obj = event.as_object().expect("event json object");
+    assert_eq!(obj["reportId"], profiler_report_id);
+    assert_eq!(obj["operation"], "write");
+    assert_eq!(obj["store"], "shell");
+    assert_eq!(obj["valueBytes"], 2048);
+    assert_eq!(obj["elapsedMs"], 10025);
+    assert_eq!(obj["visibilityState"], "visible");
+    assert_eq!(obj["lateAnswer"], "abort");
+    assert_eq!(obj["lateElapsedMs"], 11025);
+    for key in obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "v" | "bibcode"
+                    | "seq"
+                    | "sid"
+                    | "eventId"
+                    | "ts"
+                    | "kind"
+                    | "source"
+                    | "reportId"
+                    | "operation"
+                    | "store"
+                    | "valueBytes"
+                    | "elapsedMs"
+                    | "visibilityState"
+                    | "lateAnswer"
+                    | "lateElapsedMs"
+            ),
+            "unexpected field {key} in client.storage_timeout profiler event: {obj:?}"
+        );
+    }
 }

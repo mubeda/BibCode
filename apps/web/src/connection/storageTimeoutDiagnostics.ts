@@ -230,6 +230,7 @@ export function createStorageTimeoutDiagnostics(
   const hasExplicitStorage = "storage" in options;
   const tabId = options.tabId ?? generateHex16();
   let memoryQueue: QueuedStorageTimeoutEntry[] = [];
+  let memoryFallbackActive = false;
   let sender: StorageTimeoutSender | null = null;
   let targetEnvironmentId: string | null = null;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -243,6 +244,9 @@ export function createStorageTimeoutDiagnostics(
     readonly entries: QueuedStorageTimeoutEntry[];
     readonly persisted: boolean;
   } => {
+    if (memoryFallbackActive) {
+      return { entries: [...memoryQueue], persisted: false };
+    }
     const storage = activeStorage();
     if (storage === null) {
       return { entries: [...memoryQueue], persisted: false };
@@ -277,9 +281,24 @@ export function createStorageTimeoutDiagnostics(
       try {
         storage.setItem(STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY, JSON.stringify(trimmed));
         memoryQueue = [];
+        memoryFallbackActive = false;
         return true;
       } catch {
-        // QuotaExceededError or disabled storage: fall back to bounded in-memory queue.
+        if (trimmed.length === 0) {
+          try {
+            storage.removeItem(STORAGE_TIMEOUT_DIAGNOSTICS_QUEUE_KEY);
+            memoryQueue = [];
+            memoryFallbackActive = false;
+            return true;
+          } catch {
+            // Fall through to authoritative in-memory fallback.
+          }
+        }
+        // QuotaExceededError or disabled storage: make in-memory queue authoritative
+        // until a later write succeeds so stale localStorage entries are never re-read.
+        memoryQueue = [...trimmed];
+        memoryFallbackActive = true;
+        return false;
       }
     }
     memoryQueue = [...trimmed];
@@ -493,6 +512,7 @@ export function createStorageTimeoutDiagnostics(
       sender = null;
       targetEnvironmentId = null;
       memoryQueue = [];
+      memoryFallbackActive = false;
       lastSendAtMs = -Infinity;
     },
   };

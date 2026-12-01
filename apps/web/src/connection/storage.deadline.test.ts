@@ -556,9 +556,100 @@ describe("connection storage deadlines", () => {
         yield* advance(CONNECTION_DATABASE_HIDDEN_MAX_MS - 2_001);
         expect(cappedRead.pollUnsafe()).toBeUndefined();
         yield* advance(1);
-        expect(failureText(cappedRead)).toContain("did not answer");
+        expect(failureText(cappedRead)).toContain("did not answer within 300 seconds");
+        expect(getConnectionDatabaseHealth().message).toContain("300 seconds");
         expect(fakeDoc.visibilityListenerCount).toBe(0);
       }),
+  );
+
+  it.effect(
+    "enforces the 5-minute hidden cap if a delayed timer lets an IndexedDB answer arrive late, detaches diagnostic listeners at 60 s, and aborts interrupted clear transactions",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fakeDoc = new FakeVisibilityDocument("hidden");
+          vi.stubGlobal("document", fakeDoc);
+
+          // (1) Delayed timer past 5-minute cap: callback arriving at 301 s before capTimer runs
+          // must still trip the hidden cap rather than succeeding.
+          const { database, requests } = silentDatabase();
+          const backend = makeCatalogBackend(database);
+          const delayedRead = yield* start(backend.read);
+          const perfSpy = vi
+            .spyOn(performance, "now")
+            .mockReturnValue(performance.now() + CONNECTION_DATABASE_HIDDEN_MAX_MS + 1_000);
+          requests[0]!.result = "too-late";
+          requests[0]!.fire("success");
+          perfSpy.mockRestore();
+          yield* advance(0);
+          expect(failureText(delayedRead)).toContain("300 seconds");
+          expect(getConnectionDatabaseHealth()).toMatchObject({
+            status: "unavailable",
+            timedOut: true,
+            timeoutSource: "catalog",
+          });
+          resetConnectionDatabaseHealthForTest();
+
+          // (2) After 60 s late-answer window expires, diagnostic listeners are detached from the request.
+          fakeDoc.setVisibility("visible");
+          const trackedListeners = new Map<string, number>();
+          const trackedReq = new SilentTarget();
+          const origAdd = trackedReq.addEventListener.bind(trackedReq);
+          const origRemove = trackedReq.removeEventListener.bind(trackedReq);
+          trackedReq.addEventListener = (type, listener, options) => {
+            trackedListeners.set(type, (trackedListeners.get(type) ?? 0) + 1);
+            origAdd(type, listener, options);
+          };
+          trackedReq.removeEventListener = (type, listener, options) => {
+            trackedListeners.set(type, Math.max(0, (trackedListeners.get(type) ?? 0) - 1));
+            origRemove(type, listener, options);
+          };
+          const trackedDb = {
+            addEventListener: () => undefined,
+            close: vi.fn(),
+            transaction: () =>
+              Object.assign(new SilentTarget(), {
+                objectStore: () => ({ get: () => trackedReq }),
+              }),
+          } as unknown as IDBDatabase;
+          const leakyRead = yield* start(makeCatalogBackend(trackedDb).read);
+          yield* advance(DEADLINE_MS);
+          failureText(leakyRead);
+          expect(
+            (trackedListeners.get("success") ?? 0) + (trackedListeners.get("error") ?? 0),
+          ).toBe(2);
+          yield* advance(STORAGE_TIMEOUT_LATE_WINDOW_MS);
+          expect(
+            (trackedListeners.get("success") ?? 0) + (trackedListeners.get("error") ?? 0),
+          ).toBe(0);
+          resetConnectionDatabaseHealthForTest();
+
+          // (3) Interruption during clear() aborts sibling transaction and prevents late cursor deletes.
+          const clearDb = silentDatabase();
+          installOpenDatabase(clearDb.database);
+          const services = yield* Layer.build(connectionStorageLayer);
+          const cacheStore = services.mapUnsafe.get(EnvironmentCacheStore.key) as
+            | typeof EnvironmentCacheStore.Service
+            | undefined;
+          const clearFiber = yield* start(cacheStore!.clear(environmentId));
+          yield* advance(0);
+          expect(clearDb.transactions).toHaveLength(2);
+          const cursorReq = clearDb.requests[1]!;
+          const cursorDelete = vi.fn();
+          const cursorContinue = vi.fn();
+          // Fail the shell removal immediately so Effect interrupts the sibling thread range removal.
+          clearDb.transactions[0]!.error = new Error("shell-boom");
+          clearDb.transactions[0]!.fire("error");
+          yield* advance(0);
+          failureText(clearFiber);
+          expect(clearDb.transactions[1]!.abort).toHaveBeenCalledOnce();
+          // A late cursor event after interruption must NOT delete anything.
+          cursorReq.result = { delete: cursorDelete, continue: cursorContinue };
+          cursorReq.fire("success");
+          expect(cursorDelete).not.toHaveBeenCalled();
+          expect(cursorContinue).not.toHaveBeenCalled();
+        }),
+      ),
   );
 
   it.effect(

@@ -201,6 +201,8 @@ interface WithDeadlineOptions {
  * subsequent blocking `"catalog"` successes on an established open handle to
  * recover health to `ready`.
  */
+type DeadlineListen = (target: EventTarget, type: string, handler: () => void) => void;
+
 function withDeadline<A>(
   operation: DeadlineOperation,
   store: DeadlineStore,
@@ -210,6 +212,8 @@ function withDeadline<A>(
       effect: Effect.Effect<A, ConnectionTransientError>,
       eventKind: DeadlineEventKind,
     ) => boolean,
+    listen: DeadlineListen,
+    isSettled: () => boolean,
   ) => IDBTransaction | undefined,
   options: WithDeadlineOptions = {},
 ) {
@@ -217,12 +221,28 @@ function withDeadline<A>(
   return Effect.callback<A, ConnectionTransientError>((resume) => {
     const opStartedGeneration = getConnectionDatabaseTimeoutGeneration();
     const startedAt = nowMs();
+    const doc = currentDocument();
     let settled = false;
     let visibleTimer: ReturnType<typeof setTimeout> | undefined;
     let capTimer: ReturnType<typeof setTimeout> | undefined;
     let lateWindowTimer: ReturnType<typeof setTimeout> | undefined;
     let lateReportHandle: StorageTimeoutReportHandle | undefined;
     let detachVisibility: (() => void) | undefined;
+    const diagnosticListeners: Array<() => void> = [];
+    let transaction: IDBTransaction | undefined;
+
+    const detachDiagnosticListeners = () => {
+      while (diagnosticListeners.length > 0) {
+        diagnosticListeners.pop()?.();
+      }
+    };
+
+    const listen: DeadlineListen = (target, type, handler) => {
+      target.addEventListener(type, handler);
+      diagnosticListeners.push(() => {
+        target.removeEventListener?.(type, handler);
+      });
+    };
 
     const cleanupTimers = () => {
       if (visibleTimer !== undefined) {
@@ -243,32 +263,10 @@ function withDeadline<A>(
         lateWindowTimer = undefined;
       }
       lateReportHandle = undefined;
+      detachDiagnosticListeners();
     };
 
-    const transaction = register((effect, eventKind) => {
-      if (settled) {
-        if (lateReportHandle !== undefined) {
-          const handle = lateReportHandle;
-          closeLateWindow();
-          handle.recordLateAnswer(eventKind, Math.max(0, Math.round(nowMs() - startedAt)));
-        }
-        return false;
-      }
-      settled = true;
-      cleanupTimers();
-      if (
-        store === "catalog" &&
-        criticality === "blocking" &&
-        (eventKind === "success" || eventKind === "complete")
-      ) {
-        markConnectionDatabaseRecoveredFromCatalog(opStartedGeneration);
-      }
-      resume(effect);
-      return true;
-    });
-    if (settled) return;
-
-    const onTimeout = () => {
+    const onTimeout = (reason: "visible-deadline" | "hidden-cap") => {
       if (settled) return;
       settled = true;
       cleanupTimers();
@@ -287,12 +285,15 @@ function withDeadline<A>(
       } catch {
         // The transaction already committed or finished.
       }
-      const seconds = CONNECTION_DATABASE_DEADLINE_MS / 1_000;
+      const boundSeconds =
+        (reason === "hidden-cap"
+          ? CONNECTION_DATABASE_HIDDEN_MAX_MS
+          : CONNECTION_DATABASE_DEADLINE_MS) / 1_000;
       if (criticality === "blocking") {
         reportConnectionDatabaseTimedOut(
           wasBlocked()
-            ? `The local connection store did not open within ${seconds} seconds, because another BiBCode tab or window holds an older version of it open.`
-            : `The local connection store did not answer within ${seconds} seconds (${operation}).`,
+            ? `The local connection store did not open within ${boundSeconds} seconds, because another BiBCode tab or window holds an older version of it open.`
+            : `The local connection store did not answer within ${boundSeconds} seconds (${operation}).`,
           store === "open" ? "open" : "catalog",
         );
       } else {
@@ -303,7 +304,7 @@ function withDeadline<A>(
           visibilityState,
         });
       }
-      const detail = `the local connection store did not answer within ${seconds} seconds`;
+      const detail = `the local connection store did not answer within ${boundSeconds} seconds`;
       resume(
         Effect.fail(
           catalogError(
@@ -314,10 +315,54 @@ function withDeadline<A>(
       );
     };
 
-    const doc = currentDocument();
+    transaction = register(
+      (effect, eventKind) => {
+        if (settled) {
+          if (lateReportHandle !== undefined) {
+            const handle = lateReportHandle;
+            closeLateWindow();
+            handle.recordLateAnswer(eventKind, Math.max(0, Math.round(nowMs() - startedAt)));
+          }
+          return false;
+        }
+        // If a hidden renderer delayed timer delivery past the 5-minute wall-clock cap
+        // and dispatched an IndexedDB event first, enforce the cap rather than bypassing it.
+        if (doc !== undefined && nowMs() - startedAt >= CONNECTION_DATABASE_HIDDEN_MAX_MS) {
+          onTimeout("hidden-cap");
+          if (lateReportHandle !== undefined) {
+            const handle = lateReportHandle;
+            closeLateWindow();
+            handle.recordLateAnswer(eventKind, Math.max(0, Math.round(nowMs() - startedAt)));
+          }
+          return false;
+        }
+        settled = true;
+        cleanupTimers();
+        detachDiagnosticListeners();
+        if (
+          store === "catalog" &&
+          criticality === "blocking" &&
+          (eventKind === "success" || eventKind === "complete")
+        ) {
+          markConnectionDatabaseRecoveredFromCatalog(opStartedGeneration);
+        }
+        resume(effect);
+        return true;
+      },
+      listen,
+      () => settled,
+    );
+    if (settled) {
+      detachDiagnosticListeners();
+      return;
+    }
+
     if (doc === undefined) {
       // @effect-diagnostics-next-line globalTimersInEffect:off
-      visibleTimer = setTimeout(onTimeout, CONNECTION_DATABASE_DEADLINE_MS);
+      visibleTimer = setTimeout(
+        () => onTimeout("visible-deadline"),
+        CONNECTION_DATABASE_DEADLINE_MS,
+      );
     } else {
       let visibleElapsedMs = 0;
       let visibleSince: number | null = null;
@@ -332,10 +377,10 @@ function withDeadline<A>(
           visibleSince = now;
           const remaining = Math.max(0, CONNECTION_DATABASE_DEADLINE_MS - visibleElapsedMs);
           if (remaining === 0) {
-            onTimeout();
+            onTimeout("visible-deadline");
             return;
           }
-          visibleTimer = setTimeout(onTimeout, remaining);
+          visibleTimer = setTimeout(() => onTimeout("visible-deadline"), remaining);
         } else {
           visibleSince = null;
         }
@@ -352,7 +397,7 @@ function withDeadline<A>(
       };
 
       // @effect-diagnostics-next-line globalTimersInEffect:off
-      capTimer = setTimeout(onTimeout, CONNECTION_DATABASE_HIDDEN_MAX_MS);
+      capTimer = setTimeout(() => onTimeout("hidden-cap"), CONNECTION_DATABASE_HIDDEN_MAX_MS);
       if (typeof doc.addEventListener === "function") {
         doc.addEventListener("visibilitychange", onVisibilityChange);
         detachVisibility = () => {
@@ -362,7 +407,18 @@ function withDeadline<A>(
       scheduleVisibleTimer(startedAt);
     }
 
-    return Effect.sync(cleanupTimers);
+    return Effect.sync(() => {
+      if (!settled) {
+        settled = true;
+        cleanupTimers();
+        closeLateWindow();
+        try {
+          transaction?.abort();
+        } catch {
+          // The transaction already committed or finished.
+        }
+      }
+    });
   });
 }
 
@@ -388,7 +444,7 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
     "open",
     "open",
     "blocking",
-    (resume) => {
+    (resume, listen) => {
       if (typeof indexedDB === "undefined") {
         if (databaseName === CONNECTION_DATABASE_NAME) {
           reportConnectionDatabaseUnavailable("IndexedDB is unavailable in this browser context.");
@@ -400,13 +456,14 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         return undefined;
       }
       const request = indexedDB.open(databaseName, CONNECTION_DATABASE_VERSION);
+      let openedAccepted = false;
       if (databaseName === CONNECTION_DATABASE_NAME) {
         monitorConnectionDatabaseOpenRequest(request);
       }
-      request.addEventListener("blocked", () => {
+      listen(request, "blocked", () => {
         blocked = true;
       });
-      request.addEventListener("upgradeneeded", () => {
+      listen(request, "upgradeneeded", () => {
         if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
           request.result.createObjectStore(CATALOG_STORE_NAME);
         }
@@ -417,13 +474,13 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
           request.result.createObjectStore(THREAD_STORE_NAME);
         }
       });
-      request.addEventListener("error", () => {
+      listen(request, "error", () => {
         resume(
           Effect.fail(catalogError("open", request.error ?? "Unknown IndexedDB error")),
           "error",
         );
       });
-      request.addEventListener("success", () => {
+      listen(request, "success", () => {
         const database = request.result;
         // Close this connection when another context upgrades or deletes the
         // database, so one tab can never hold every other tab's recovery
@@ -431,9 +488,19 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         database.addEventListener("versionchange", () => {
           database.close();
         });
-        // An open that answers after its deadline is closed, because the runtime already failed.
-        if (!resume(Effect.succeed(database), "success")) database.close();
+        openedAccepted = resume(Effect.succeed(database), "success");
       });
+      // Kept outside diagnostic listener cleanup so an open that answers even past
+      // the 60-second late-answer window is always closed, because the runtime already failed.
+      request.addEventListener(
+        "success",
+        () => {
+          if (!openedAccepted) {
+            request.result.close();
+          }
+        },
+        { once: true },
+      );
       return undefined;
     },
     { wasBlocked: () => blocked },
@@ -446,16 +513,16 @@ function readDatabaseValue(
   key: IDBValidKey,
   criticality: DeadlineCriticality,
 ) {
-  return withDeadline<unknown>("read", storeName, criticality, (resume) => {
+  return withDeadline<unknown>("read", storeName, criticality, (resume, listen) => {
     const transaction = database.transaction(storeName, "readonly");
     const request = transaction.objectStore(storeName).get(key);
-    request.addEventListener("error", () => {
+    listen(request, "error", () => {
       resume(
         Effect.fail(catalogError("read", request.error ?? "Unknown IndexedDB read error")),
         "error",
       );
     });
-    request.addEventListener("success", () => {
+    listen(request, "success", () => {
       resume(Effect.succeed(request.result), "success");
     });
     return transaction;
@@ -472,19 +539,19 @@ function writeDatabaseValue(
     "write",
     storeName,
     "cache",
-    (resume) => {
+    (resume, listen) => {
       const transaction = database.transaction(storeName, "readwrite");
-      transaction.addEventListener("error", () => {
+      listen(transaction, "error", () => {
         resume(
           Effect.fail(catalogError("write", transaction.error ?? "Unknown IndexedDB write error")),
           "error",
         );
       });
-      transaction.addEventListener("complete", () => {
+      listen(transaction, "complete", () => {
         resume(Effect.void, "complete");
       });
       // An aborted transaction rolled back, so nothing was saved and the store still answers.
-      transaction.addEventListener("abort", () => {
+      listen(transaction, "abort", () => {
         resume(
           Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
           "abort",
@@ -508,10 +575,10 @@ function compareAndSetDatabaseValue(
     "compare and set",
     storeName,
     "blocking",
-    (resume) => {
+    (resume, listen, isSettled) => {
       const transaction = database.transaction(storeName, "readwrite");
       let matched = false;
-      transaction.addEventListener("error", () => {
+      listen(transaction, "error", () => {
         resume(
           Effect.fail(
             catalogError(
@@ -522,7 +589,7 @@ function compareAndSetDatabaseValue(
           "error",
         );
       });
-      transaction.addEventListener("abort", () => {
+      listen(transaction, "abort", () => {
         resume(
           Effect.fail(
             catalogError(
@@ -533,13 +600,14 @@ function compareAndSetDatabaseValue(
           "abort",
         );
       });
-      transaction.addEventListener("complete", () => {
+      listen(transaction, "complete", () => {
         resume(Effect.succeed(matched), "complete");
       });
 
       const store = transaction.objectStore(storeName);
       const request = store.get(key);
-      request.addEventListener("success", () => {
+      listen(request, "success", () => {
+        if (isSettled()) return;
         const current = typeof request.result === "string" ? request.result : null;
         if (current !== expected) return;
         matched = true;
@@ -557,10 +625,10 @@ function compareDatabaseValue(
   key: IDBValidKey,
   expected: string | null,
 ) {
-  return withDeadline<boolean>("compare", storeName, "blocking", (resume) => {
+  return withDeadline<boolean>("compare", storeName, "blocking", (resume, listen, isSettled) => {
     const transaction = database.transaction(storeName, "readwrite");
     let matched = false;
-    transaction.addEventListener("error", () => {
+    listen(transaction, "error", () => {
       resume(
         Effect.fail(
           catalogError("compare", transaction.error ?? "Unknown IndexedDB transaction error"),
@@ -568,7 +636,7 @@ function compareDatabaseValue(
         "error",
       );
     });
-    transaction.addEventListener("abort", () => {
+    listen(transaction, "abort", () => {
       resume(
         Effect.fail(
           catalogError("compare", transaction.error ?? "Unknown IndexedDB transaction abort"),
@@ -576,12 +644,13 @@ function compareDatabaseValue(
         "abort",
       );
     });
-    transaction.addEventListener("complete", () => {
+    listen(transaction, "complete", () => {
       resume(Effect.succeed(matched), "complete");
     });
 
     const request = transaction.objectStore(storeName).get(key);
-    request.addEventListener("success", () => {
+    listen(request, "success", () => {
+      if (isSettled()) return;
       const current = typeof request.result === "string" ? request.result : null;
       matched = current === expected;
     });
@@ -594,19 +663,19 @@ function removeDatabaseValue(
   storeName: "shell" | "thread",
   key: IDBValidKey,
 ) {
-  return withDeadline<void>("remove", storeName, "cache", (resume) => {
+  return withDeadline<void>("remove", storeName, "cache", (resume, listen) => {
     const transaction = database.transaction(storeName, "readwrite");
-    transaction.addEventListener("error", () => {
+    listen(transaction, "error", () => {
       resume(
         Effect.fail(catalogError("remove", transaction.error ?? "Unknown IndexedDB remove error")),
         "error",
       );
     });
-    transaction.addEventListener("complete", () => {
+    listen(transaction, "complete", () => {
       resume(Effect.void, "complete");
     });
     // An aborted transaction rolled back, so nothing was saved and the store still answers.
-    transaction.addEventListener("abort", () => {
+    listen(transaction, "abort", () => {
       resume(
         Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
         "abort",
@@ -622,32 +691,33 @@ function removeDatabaseValuesInRange(
   storeName: "shell" | "thread",
   range: IDBKeyRange,
 ) {
-  return withDeadline<void>("remove", storeName, "cache", (resume) => {
+  return withDeadline<void>("remove", storeName, "cache", (resume, listen, isSettled) => {
     const transaction = database.transaction(storeName, "readwrite");
-    transaction.addEventListener("error", () => {
+    listen(transaction, "error", () => {
       resume(
         Effect.fail(catalogError("remove", transaction.error ?? "Unknown IndexedDB cursor error")),
         "error",
       );
     });
-    transaction.addEventListener("complete", () => {
+    listen(transaction, "complete", () => {
       resume(Effect.void, "complete");
     });
     // An aborted transaction rolled back, so nothing was saved and the store still answers.
-    transaction.addEventListener("abort", () => {
+    listen(transaction, "abort", () => {
       resume(
         Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
         "abort",
       );
     });
     const request = transaction.objectStore(storeName).openCursor(range);
-    request.addEventListener("error", () => {
+    listen(request, "error", () => {
       resume(
         Effect.fail(catalogError("remove", request.error ?? "Unknown IndexedDB cursor error")),
         "error",
       );
     });
-    request.addEventListener("success", () => {
+    listen(request, "success", () => {
+      if (isSettled()) return;
       const cursor = request.result;
       if (cursor === null) {
         return;

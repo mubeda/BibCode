@@ -1853,6 +1853,48 @@ fn decode_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<T, Va
 
 const MAX_STORAGE_TIMEOUT_VALUE_BYTES: u64 = 256_000_000;
 const MAX_STORAGE_TIMEOUT_ELAPSED_MS: u64 = 3_600_000;
+const MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES: usize = 128;
+
+#[derive(Eq, PartialEq)]
+struct StorageTimeoutDeliveryKey {
+    report_id: String,
+    late_answer: &'static str,
+    late_elapsed_ms: Option<u64>,
+}
+
+/// Process-wide bounded deduplication ring so concurrent tabs or retries after a
+/// lost acknowledgement never write duplicate warning logs or profiler events for
+/// the same `(reportId, lateAnswer, lateElapsedMs)` delivery.
+fn record_storage_timeout_delivery(
+    report_id: &str,
+    late_answer: &'static str,
+    late_elapsed_ms: Option<u64>,
+) -> bool {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<StorageTimeoutDeliveryKey>>,
+    > = std::sync::OnceLock::new();
+    let ring = RECENT.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+            MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES,
+        ))
+    });
+    let mut guard = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = StorageTimeoutDeliveryKey {
+        report_id: report_id.to_owned(),
+        late_answer,
+        late_elapsed_ms,
+    };
+    if guard.iter().any(|existing| existing == &key) {
+        return false;
+    }
+    if guard.len() >= MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES {
+        guard.pop_front();
+    }
+    guard.push_back(key);
+    true
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1877,7 +1919,16 @@ fn handle_report_storage_timeout(
     payload: &Value,
     context: &crate::rpc::RpcSessionContext,
 ) -> Result<Value, Value> {
-    let input: StorageTimeoutReportInput = decode_payload(payload)?;
+    // Enforce the per-connection budget before deserializing so malformed floods
+    // cannot persist rejected-request trace lines either.
+    if !context.check_storage_timeout_rate_limit() {
+        return Ok(json!({ "accepted": false, "rateLimited": true }));
+    }
+
+    // Never echo serde error text (which can quote unknown keys or raw string
+    // values supplied in numeric fields) into RpcRequestInvalid or trace logs.
+    let input: StorageTimeoutReportInput = serde_json::from_value(payload.clone())
+        .map_err(|_| invalid_request("invalid storage timeout diagnostic report"))?;
     if input.report_id.len() != 16
         || !input
             .report_id
@@ -1946,8 +1997,8 @@ fn handle_report_storage_timeout(
         return Err(invalid_request("lateElapsedMs exceeds maximum bound"));
     }
 
-    if !context.check_storage_timeout_rate_limit() {
-        return Ok(json!({ "accepted": false, "rateLimited": true }));
+    if !record_storage_timeout_delivery(&input.report_id, late_answer, input.late_elapsed_ms) {
+        return Ok(json!({ "accepted": true, "rateLimited": false }));
     }
 
     tracing::warn!(
