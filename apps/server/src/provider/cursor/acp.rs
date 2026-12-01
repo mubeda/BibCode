@@ -1410,6 +1410,13 @@ fn inspect_oversized_prefix(prefix: &[u8]) -> OversizedPrefixInfo {
         }
     }
 
+    if stack.is_empty() {
+        skip_json_ws(prefix, &mut pos);
+        if pos < prefix.len() {
+            info.malformed_before_cut = true;
+        }
+    }
+
     info
 }
 
@@ -1435,6 +1442,7 @@ enum StdoutReadOutcome {
 async fn read_stdout_frame<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_bytes: usize,
+    max_drain_bytes: usize,
 ) -> Result<StdoutReadOutcome, AcpProtocolError> {
     let mut bytes = Vec::new();
     loop {
@@ -1511,10 +1519,42 @@ async fn read_stdout_frame<R: AsyncRead + Unpin>(
                 prefix.extend_from_slice(&buf[..take_from_chunk]);
             }
             reader.consume(buf_len);
+            let mut bytes_seen = projected;
+            let mut lf_observed = false;
+            // When max_bytes < 4 KiB and reads arrive in short chunks, keep filling the 4 KiB
+            // inspection prefix until '\n', EOF, prefix cap, or drain cap so classification does
+            // not depend on chunk boundaries.
+            while prefix.len() < OVERSIZED_PREFIX_INSPECT_BYTES && bytes_seen <= max_drain_bytes {
+                let next_buf =
+                    reader
+                        .fill_buf()
+                        .await
+                        .map_err(|error| AcpProtocolError::ReadFailure {
+                            stream: "stdout",
+                            message: error.to_string(),
+                        })?;
+                if next_buf.is_empty() {
+                    break;
+                }
+                if let Some(newline_pos) = next_buf.iter().position(|&b| b == b'\n') {
+                    let chunk = &next_buf[..newline_pos];
+                    let need = OVERSIZED_PREFIX_INSPECT_BYTES - prefix.len();
+                    prefix.extend_from_slice(&chunk[..chunk.len().min(need)]);
+                    bytes_seen = bytes_seen.saturating_add(newline_pos);
+                    reader.consume(newline_pos + 1);
+                    lf_observed = true;
+                    break;
+                }
+                let next_len = next_buf.len();
+                let need = OVERSIZED_PREFIX_INSPECT_BYTES - prefix.len();
+                prefix.extend_from_slice(&next_buf[..next_len.min(need)]);
+                bytes_seen = bytes_seen.saturating_add(next_len);
+                reader.consume(next_len);
+            }
             return Ok(StdoutReadOutcome::Oversized {
                 prefix,
-                bytes_seen: projected,
-                lf_observed: false,
+                bytes_seen,
+                lf_observed,
             });
         }
         bytes.extend_from_slice(buf);
@@ -1545,7 +1585,7 @@ async fn drain_oversized_until_lf<R: AsyncRead + Unpin>(
         if let Some(newline_pos) = buf.iter().position(|&b| b == b'\n') {
             bytes_seen = bytes_seen.saturating_add(newline_pos);
             reader.consume(newline_pos + 1);
-            return Ok((bytes_seen, bytes_seen <= max_drain_bytes));
+            return Ok((bytes_seen, true));
         }
         let buf_len = buf.len();
         bytes_seen = bytes_seen.saturating_add(buf_len);
@@ -1564,7 +1604,7 @@ async fn read_stdout_loop<R: AsyncRead + Unpin>(
     incoming: &mpsc::Sender<IncomingEvent>,
 ) -> Result<(), AcpProtocolError> {
     loop {
-        match read_stdout_frame(reader, max_bytes).await? {
+        match read_stdout_frame(reader, max_bytes, max_drain_bytes).await? {
             StdoutReadOutcome::Eof => {
                 return Err(AcpProtocolError::Closed {
                     reason: "stdout ended".to_owned(),
@@ -1575,12 +1615,23 @@ async fn read_stdout_loop<R: AsyncRead + Unpin>(
                 if line_bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                let envelope: StdoutRpcEnvelope =
-                    serde_json::from_slice(&line_bytes).map_err(|error| {
-                        AcpProtocolError::InvalidMessage {
-                            message: error.to_string(),
+                let envelope: StdoutRpcEnvelope = match serde_json::from_slice(&line_bytes) {
+                    Ok(envelope) => envelope,
+                    Err(slice_error) => {
+                        if std::str::from_utf8(&line_bytes).is_err() {
+                            let lossy = String::from_utf8_lossy(&line_bytes);
+                            serde_json::from_str(&lossy).map_err(|error| {
+                                AcpProtocolError::InvalidMessage {
+                                    message: error.to_string(),
+                                }
+                            })?
+                        } else {
+                            return Err(AcpProtocolError::InvalidMessage {
+                                message: slice_error.to_string(),
+                            });
                         }
-                    })?;
+                    }
+                };
                 route_stdout_envelope(envelope, inner, incoming).await?;
             }
             StdoutReadOutcome::Oversized {
@@ -1795,7 +1846,7 @@ async fn read_bounded_line<R: AsyncRead + Unpin>(
     max_bytes: usize,
     stream: &'static str,
 ) -> Result<Option<String>, AcpProtocolError> {
-    match read_stdout_frame(reader, max_bytes).await {
+    match read_stdout_frame(reader, max_bytes, max_bytes).await {
         Ok(StdoutReadOutcome::Eof) => Ok(None),
         Ok(StdoutReadOutcome::Line(bytes)) => Ok(Some(bytes_to_lossy_string(bytes))),
         Ok(StdoutReadOutcome::Oversized { .. }) => Err(AcpProtocolError::LineTooLong {
@@ -3037,7 +3088,7 @@ mod tests {
         // Case 2: toolCallId falls past 4 KiB prefix (and multi-byte UTF-8 sits right on the 4 KiB cut).
         let filler_before_cut = format!("{}\u{1F680}", "b".repeat(4000));
         let second_oversized = format!(
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"sess-B\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"pad\":\"{filler_before_cut}\",\"toolCallId\":\"tc-late\",\"args\":\"{}\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"sess-B\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"pad\":\"{filler_before_cut}\",\"toolCallId\":\"tc-late\",\"args\":\"{}\"}}}}}}\r\n",
             "c".repeat(8 * 1024)
         );
         let follow_up = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-B\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"text\":\"ok\"}}}\n";
@@ -3105,7 +3156,7 @@ mod tests {
         let max_bytes = 512;
         let max_drain = 2048;
         let pad = "p".repeat(600);
-        let cases: [(&str, String); 8] = [
+        let cases: [(&str, String); 9] = [
             (
                 "oversized response",
                 format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{pad}\"}}\n"),
@@ -3138,6 +3189,12 @@ mod tests {
                 "method as depth-1 value",
                 format!(
                     "{{\"jsonrpc\":\"2.0\",\"other\":\"method\",\"x\":\"session/update\",\"pad\":\"{pad}\"}}\n"
+                ),
+            ),
+            (
+                "concatenated root object followed by response",
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\"}}{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{pad}\"}}\n"
                 ),
             ),
             (
@@ -3250,6 +3307,42 @@ mod tests {
                     ..
                 })
             ));
+
+            // 3. Drainable notification whose LF arrives just beyond max_oversized_drain_bytes
+            // (through drain_oversized_until_lf with max_bytes > 4 KiB) must fail closed while
+            // still logging lf_observed=true.
+            let over_cap_prefix = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":\"";
+            let over_cap_suffix = "\"}";
+            let over_cap_len = 6146;
+            let over_cap_pad = over_cap_len - over_cap_prefix.len() - over_cap_suffix.len();
+            let over_cap_frame = format!(
+                "{over_cap_prefix}{}{over_cap_suffix}\n",
+                "z".repeat(over_cap_pad)
+            );
+            let reader = ChunkedReader {
+                data: over_cap_frame.into_bytes(),
+                offset: 0,
+                chunk_size: 128,
+            };
+            let (_stdin_peer3, stdin3) = duplex(1024);
+            let (stderr3, _stderr_peer3) = duplex(1024);
+            let (_conn3, mut incoming3) = AcpJsonRpcConnection::spawn(
+                reader,
+                stdin3,
+                stderr3,
+                AcpConnectionConfig {
+                    max_stdout_line_bytes: 5 * 1024,
+                    max_stderr_line_bytes: 512,
+                    max_oversized_drain_bytes: 6 * 1024,
+                },
+            );
+            assert!(matches!(
+                incoming3.recv().await,
+                Some(IncomingEvent::Closed {
+                    cause: AcpCloseCause::LineTooLong,
+                    ..
+                })
+            ));
         });
 
         let logs = capture.text();
@@ -3258,6 +3351,11 @@ mod tests {
         assert!(logs.contains("bytes_seen="), "logs: {logs}");
         assert!(logs.contains("lf_observed=true"), "logs: {logs}");
         assert!(logs.contains("lf_observed=false"), "logs: {logs}");
+        assert!(
+            logs.contains("bytes_seen=6146 lf_observed=true")
+                && logs.contains("ACP JSON-RPC stdout frame exceeded limit and closed connection"),
+            "expected lf_observed=true on terminated over-cap drain frame: {logs}"
+        );
         assert!(logs.contains("method=\"session/update\""), "logs: {logs}");
         assert!(logs.contains("method=\"other\""), "logs: {logs}");
         assert!(logs.contains("session_update=\"other\""), "logs: {logs}");
@@ -3275,5 +3373,93 @@ mod tests {
             "update canary leaked: {logs}"
         );
         assert!(!logs.contains(args_canary), "args canary leaked: {logs}");
+    }
+
+    #[tokio::test]
+    async fn normal_stdout_line_with_invalid_utf8_decodes_lossily() {
+        let mut payload =
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"x\":\"".to_vec();
+        payload.push(0xff);
+        payload.extend_from_slice(b"\"}}\n");
+        let reader = ChunkedReader {
+            data: payload,
+            offset: 0,
+            chunk_size: 32,
+        };
+        let (_stdin_peer, stdin) = duplex(1024);
+        let (stderr, _stderr_peer) = duplex(1024);
+        let (_conn, mut incoming) = AcpJsonRpcConnection::spawn(
+            reader,
+            stdin,
+            stderr,
+            AcpConnectionConfig {
+                max_stdout_line_bytes: 1024,
+                max_stderr_line_bytes: 512,
+                max_oversized_drain_bytes: 4096,
+            },
+        );
+        match incoming.recv().await {
+            Some(IncomingEvent::Notification { method, params }) => {
+                assert_eq!(method, "session/update");
+                assert_eq!(params["x"].as_str(), Some("\u{FFFD}"));
+            }
+            other => panic!("expected lossy Notification, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn short_reads_still_collect_full_4kib_prefix_before_classification() {
+        // Place top-level "method":"session/update" around byte ~1,000 (well inside 4 KiB) while
+        // max_stdout_line_bytes is 512, and test across multiple short chunk sizes.
+        let params_pad = "p".repeat(950);
+        let frame = format!(
+            "{{\"jsonrpc\":\"2.0\",\"params\":{{\"sessionId\":\"sess-short\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-short\",\"pad\":\"{params_pad}\"}}}},\"method\":\"session/update\"}}\n"
+        );
+        let follow_up =
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"ok\":true}}\n";
+        for chunk_size in [64_usize, 128, 512, 4096] {
+            let mut stream = Vec::new();
+            stream.extend_from_slice(frame.as_bytes());
+            stream.extend_from_slice(follow_up.as_bytes());
+            let reader = ChunkedReader {
+                data: stream,
+                offset: 0,
+                chunk_size,
+            };
+            let (_stdin_peer, stdin) = duplex(1024);
+            let (stderr, _stderr_peer) = duplex(1024);
+            let (_conn, mut incoming) = AcpJsonRpcConnection::spawn(
+                reader,
+                stdin,
+                stderr,
+                AcpConnectionConfig {
+                    max_stdout_line_bytes: 512,
+                    max_stderr_line_bytes: 512,
+                    max_oversized_drain_bytes: 8192,
+                },
+            );
+            match incoming.recv().await {
+                Some(IncomingEvent::SkippedOversizedNotification {
+                    session_id,
+                    session_update,
+                    tool_call_id,
+                    ..
+                }) => {
+                    assert_eq!(session_id.as_deref(), Some("sess-short"));
+                    assert_eq!(session_update.as_deref(), Some("tool_call_update"));
+                    assert_eq!(tool_call_id.as_deref(), Some("tc-short"));
+                }
+                other => {
+                    panic!(
+                        "chunk_size={chunk_size}: expected SkippedOversizedNotification, got {other:?}"
+                    )
+                }
+            }
+            assert!(matches!(
+                incoming.recv().await,
+                Some(IncomingEvent::Notification { method, params })
+                    if method == "session/update" && params["ok"] == true
+            ));
+        }
     }
 }

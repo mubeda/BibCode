@@ -13843,6 +13843,8 @@ fn spawn_event_pump(
         };
         let mut last_exit_reason: Option<String> = None;
         let mut last_exit_error_reason: Option<String> = None;
+        let mut last_exit_turn_id: Option<String> = None;
+        let mut observed_active_turn_id: Option<String> = None;
         let mut reasoning = ReasoningCoalescer::default();
         // An ask the resumed session recovered could not be recorded (#187).
         let mut recovered_ask_unprojected = false;
@@ -13895,6 +13897,7 @@ fn spawn_event_pump(
                             && event.payload.get("reason").and_then(Value::as_str)
                                 .is_some_and(|reason| reason.trim() == "Session stopped."));
                     if session_exited {
+                        last_exit_turn_id = event.turn_id.clone();
                         last_exit_reason = event
                             .payload
                             .get("reason")
@@ -14088,7 +14091,16 @@ fn spawn_event_pump(
                     // Any turn, delivered or started by the provider itself, cancels a pending idle
                     // deadline: the evaluation re-checks its generation after reading the session.
                     if event.event_type == "turn.started" {
+                        if event.thread_id == launch.thread_id && event.turn_id.is_some() {
+                            observed_active_turn_id = event.turn_id.clone();
+                        }
                         idle_generation.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if event.event_type == "turn.completed"
+                        && event.thread_id == launch.thread_id
+                        && (event.turn_id.is_none() || event.turn_id == observed_active_turn_id)
+                    {
+                        observed_active_turn_id = None;
                     }
                     let completion_generation = (event.event_type == "turn.completed")
                         .then(|| idle_generation.fetch_add(1, Ordering::Relaxed) + 1);
@@ -14267,7 +14279,9 @@ fn spawn_event_pump(
                     );
                     None
                 }
-            };
+            }
+            .or(last_exit_turn_id)
+            .or(observed_active_turn_id);
             // A provider may already have settled its turn before announcing exit.
             if let Some(turn_id) = active_turn_id {
                 let mut payload = json!({
@@ -18297,6 +18311,11 @@ impl ProviderDriver for CursorDriver {
                 Ok(()) => ProviderDeliveryOutcome::Accepted {
                     turn_id: Some(turn_id),
                 },
+                Err(CursorRuntimeError::Protocol(ref error)) if error.is_line_too_long() => {
+                    ProviderDeliveryOutcome::Accepted {
+                        turn_id: Some(turn_id),
+                    }
+                }
                 Err(
                     error @ CursorRuntimeError::Protocol(
                         crate::provider::cursor::acp::AcpProtocolError::RemoteRequest { .. },
@@ -18723,6 +18742,11 @@ impl ProviderDriver for AntigravityDriver {
                 Ok(()) => ProviderDeliveryOutcome::Accepted {
                     turn_id: Some(turn_id),
                 },
+                Err(AntigravityRuntimeError::Protocol(ref error)) if error.is_line_too_long() => {
+                    ProviderDeliveryOutcome::Accepted {
+                        turn_id: Some(turn_id),
+                    }
+                }
                 Err(
                     error @ (AntigravityRuntimeError::SignInRequired
                     | AntigravityRuntimeError::AccountDisabled { .. }
@@ -18779,6 +18803,11 @@ impl ProviderDriver for AntigravityDriver {
                 },
                 Err(AntigravityRuntimeError::SteerUnavailable { detail }) => {
                     ProviderDeliveryOutcome::Rejected { detail }
+                }
+                Err(AntigravityRuntimeError::Protocol(ref error)) if error.is_line_too_long() => {
+                    ProviderDeliveryOutcome::Accepted {
+                        turn_id: Some(turn_id),
+                    }
                 }
                 Err(
                     error @ (AntigravityRuntimeError::SignInRequired
@@ -42049,7 +42078,9 @@ while IFS= read -r line; do
       [ -z "$BIBCODE_TEST_REJECT_PROMPT" ] || { printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"prompt rejected"}}\n' "$id"; continue; }
       [ -z "$BIBCODE_TEST_DISCONNECT_AFTER_PROMPT" ] || exit 0
       if [ -n "$BIBCODE_TEST_OVERSIZED_RESPONSE" ]; then
-        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"antigravity-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting turn..."}}}}\n'
+        if [ -z "$BIBCODE_TEST_OVERSIZED_NO_CHUNK" ]; then
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"antigravity-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting turn..."}}}}\n'
+        fi
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","blob":"' "$id"
         dd if=/dev/zero bs=1024 count=8200 2>/dev/null | tr '\0' 'x'
         printf '"}}\n'
@@ -45424,6 +45455,460 @@ done
             supervisor.shutdown().await.expect("shutdown");
             engine.shutdown().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_response_without_prior_update_does_not_block_durable_delivery_followup() {
+        let temp = TempDir::new().expect("provider fixture directory");
+        let capture = temp.path().join("requests-durable.jsonl");
+        let once_marker = temp.path().join("oversized-once-durable");
+        let fixture = executable_fixture(&temp, "agy-fixture-dur", ANTIGRAVITY_FIXTURE);
+        let binary = executable_fixture(
+            &temp,
+            "agy",
+            &format!(
+                "#!/bin/sh\nif [ ! -e '{}' ]; then\n  : > '{}'\n  BIBCODE_TEST_OVERSIZED_RESPONSE=1 BIBCODE_TEST_OVERSIZED_NO_CHUNK=1 BIBCODE_TEST_REQUEST_CAPTURE='{}' exec '{}' \"$@\"\nelse\n  BIBCODE_TEST_REQUEST_CAPTURE='{}' exec '{}' \"$@\"\nfi\n",
+                once_marker.display(),
+                once_marker.display(),
+                capture.display(),
+                fixture.display(),
+                capture.display(),
+                fixture.display(),
+            ),
+        )
+        .to_string_lossy()
+        .into_owned();
+        std::fs::write(
+            temp.path().join("settings.json"),
+            serde_json::to_vec(&json!({
+                "providerInstances": {
+                    "antigravity": {
+                        "driver": "antigravity",
+                        "enabled": true,
+                        "config": { "binaryPath": binary }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let engine = supervisor_engine().await;
+        let thread_id = "t-dur-r5".to_owned();
+        for command in [
+            json!({"type":"project.create","commandId":"cmd-proj-dur","projectId":"p-dur","title":"Durable R5","workspaceRoot":temp.path(),"createdAt":"2026-07-16T00:00:00Z"}),
+            json!({"type":"thread.create","commandId":"cmd-thread-dur","threadId":thread_id,"projectId":"p-dur","title":"Durable R5 thread","kind":"workspace","modelSelection":{"instanceId":"antigravity","model":"auto"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null,"createdAt":"2026-07-16T00:00:00Z"}),
+        ] {
+            engine
+                .dispatch(serde_json::from_value(command).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let settings_root = temp.path().to_path_buf();
+        let supervisor = Arc::new(antigravity_supervisor(&engine, &temp).await);
+        let delivery_service = crate::production::turn_delivery::TurnDeliveryService::start(
+            engine.clone(),
+            supervisor.clone(),
+            settings_root.clone(),
+        );
+
+        let mut turn1_value = json!({
+            "type": "thread.turn.start",
+            "commandId": "cmd-dur-1",
+            "threadId": thread_id,
+            "message": { "messageId": "msg-dur-1", "role": "user", "text": "Oversized without chunk", "attachments": [] },
+            "modelSelection": { "instanceId": "antigravity", "model": "auto" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "createdAt": "2026-07-16T00:00:01Z",
+        });
+        let turn1_cmd: OrchestrationCommand = serde_json::from_value(turn1_value.clone()).unwrap();
+        super::freeze_delivery_route(&engine, &settings_root, &turn1_cmd, &mut turn1_value)
+            .await
+            .expect("freeze turn 1 route");
+        engine
+            .dispatch_with_admission(
+                turn1_cmd,
+                crate::orchestration::CommandAdmission {
+                    payload_digest: "digest-dur-1".to_owned(),
+                    attachment_refs: Vec::new(),
+                    provider_turn: Some(crate::orchestration::NewProviderTurnDelivery {
+                        state: crate::orchestration::TurnDeliveryState::Pending,
+                        mode: crate::orchestration::TurnDeliveryMode::Start,
+                        command_id: "cmd-dur-1".to_owned(),
+                        thread_id: thread_id.clone(),
+                        message_id: "msg-dur-1".to_owned(),
+                        provider_instance_id: "antigravity".to_owned(),
+                        provider_kind: "antigravity".to_owned(),
+                        provider_session_id: None,
+                        delivery_key: "key-dur-1".to_owned(),
+                        payload: turn1_value,
+                        created_at: "2026-07-16T00:00:01Z".to_owned(),
+                    }),
+                    agent_message: None,
+                },
+                || {},
+            )
+            .await
+            .expect("admit turn 1");
+        delivery_service.wake();
+
+        let row1 = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(row) = engine
+                    .repositories()
+                    .get_provider_turn_delivery("cmd-dur-1".to_owned())
+                    .await
+                    .unwrap()
+                    && !matches!(
+                        row.state,
+                        crate::orchestration::TurnDeliveryState::Pending
+                            | crate::orchestration::TurnDeliveryState::Sending
+                    )
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("turn 1 delivery settles");
+        assert_eq!(
+            row1.state,
+            crate::orchestration::TurnDeliveryState::Delivered,
+            "oversized prompt response must not leave an Uncertain blocking queue entry (got {:?}: {:?})",
+            row1.state,
+            row1.last_error
+        );
+
+        let failed_session = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(session) = engine
+                    .repositories()
+                    .get_thread_session(thread_id.clone())
+                    .await
+                    .unwrap()
+                    && session.status == "error"
+                    && session.last_error_reason.as_deref() == Some("line_too_long")
+                {
+                    return session;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("turn 1 persists line_too_long error");
+        assert_eq!(
+            failed_session.last_error_reason.as_deref(),
+            Some("line_too_long")
+        );
+
+        // Send turn 2 through the normal durable delivery queue: it must NOT be blocked behind turn 1.
+        let mut turn2_value = json!({
+            "type": "thread.turn.start",
+            "commandId": "cmd-dur-2",
+            "threadId": thread_id,
+            "message": { "messageId": "msg-dur-2", "role": "user", "text": "Continue after oversized", "attachments": [] },
+            "modelSelection": { "instanceId": "antigravity", "model": "auto" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "createdAt": "2026-07-16T00:00:02Z",
+        });
+        let turn2_cmd: OrchestrationCommand = serde_json::from_value(turn2_value.clone()).unwrap();
+        super::freeze_delivery_route(&engine, &settings_root, &turn2_cmd, &mut turn2_value)
+            .await
+            .expect("freeze turn 2 route");
+        engine
+            .dispatch_with_admission(
+                turn2_cmd,
+                crate::orchestration::CommandAdmission {
+                    payload_digest: "digest-dur-2".to_owned(),
+                    attachment_refs: Vec::new(),
+                    provider_turn: Some(crate::orchestration::NewProviderTurnDelivery {
+                        state: crate::orchestration::TurnDeliveryState::Pending,
+                        mode: crate::orchestration::TurnDeliveryMode::Start,
+                        command_id: "cmd-dur-2".to_owned(),
+                        thread_id: thread_id.clone(),
+                        message_id: "msg-dur-2".to_owned(),
+                        provider_instance_id: "antigravity".to_owned(),
+                        provider_kind: "antigravity".to_owned(),
+                        provider_session_id: None,
+                        delivery_key: "key-dur-2".to_owned(),
+                        payload: turn2_value,
+                        created_at: "2026-07-16T00:00:02Z".to_owned(),
+                    }),
+                    agent_message: None,
+                },
+                || {},
+            )
+            .await
+            .expect("admit turn 2");
+        delivery_service.wake();
+
+        let row2 = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(row) = engine
+                    .repositories()
+                    .get_provider_turn_delivery("cmd-dur-2".to_owned())
+                    .await
+                    .unwrap()
+                    && row.state == crate::orchestration::TurnDeliveryState::Delivered
+                {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("turn 2 delivered through durable worker");
+        assert_eq!(
+            row2.state,
+            crate::orchestration::TurnDeliveryState::Delivered
+        );
+
+        let recovered = timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(session) = engine
+                    .repositories()
+                    .get_thread_session(thread_id.clone())
+                    .await
+                    .unwrap()
+                    && session.status == "ready"
+                {
+                    return session;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("turn 2 completes and clears error");
+        assert_eq!(recovered.last_error_reason, None);
+        let methods = captured_methods(&capture);
+        assert!(
+            methods.iter().any(|m| m == "session/resume"),
+            "expected session/resume on durable follow-up, got {methods:?}"
+        );
+
+        // Also check CursorDriver::deliver on an oversized session/prompt response after chunks.
+        let cursor_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"cursor-agent","version":"1.0.0"}}}\n' "$id" ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"cursor-sess-oversized"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cursor-sess-oversized","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working..."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","blob":"' "$id"
+      dd if=/dev/zero bs=1024 count=8200 2>/dev/null | tr '\0' 'x'
+      printf '"}}\n' ;;
+  esac
+done
+"#;
+        let cursor_bin = executable_fixture(&temp, "cursor-oversized", cursor_script);
+        let mut cursor_req = native_launch(&temp, "cursor");
+        cursor_req.binary_path = cursor_bin.to_string_lossy().into_owned();
+        let cursor_driver = super::CursorDriver::spawn(
+            cursor_req,
+            super::AttachmentMaterializer::new(temp.path().join("attachments")),
+            super::ProcessAttributionRegistry::default(),
+        )
+        .await
+        .expect("cursor driver");
+        cursor_driver.start().await.expect("cursor start");
+        let cursor_outcome = cursor_driver
+            .deliver(
+                "oversized cursor turn".to_owned(),
+                Vec::new(),
+                "default".to_owned(),
+                "k-cur".to_owned(),
+            )
+            .await;
+        assert!(
+            matches!(
+                cursor_outcome,
+                super::ProviderDeliveryOutcome::Accepted { turn_id: Some(_) }
+            ),
+            "Cursor oversized prompt response must settle as Accepted (not Ambiguous), got {cursor_outcome:?}"
+        );
+        let _ = cursor_driver.shutdown().await;
+
+        delivery_service.shutdown().await;
+        supervisor.shutdown().await.expect("shutdown");
+        engine.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_fast_line_too_long_exit_before_accepted_publication_still_projects_error_banner()
+    {
+        let temp = TempDir::new().expect("provider fixture directory");
+        let grok_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"grok","version":"1.0.0"}}}\n' "$id" ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/create"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"grok-sess-fast-exit"}}\n' "$id" ;;
+    *'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","blob":"' "$id"
+      dd if=/dev/zero bs=1024 count=8200 2>/dev/null | tr '\0' 'x'
+      printf '"}}\n' ;;
+  esac
+done
+"#;
+        let grok_bin = executable_fixture(&temp, "grok-fast-exit", grok_script)
+            .to_string_lossy()
+            .into_owned();
+
+        // Spawn the real GrokDriver under a non-`provider_reports_its_turns` provider tag so the
+        // supervisor exercises the exact Grok turn.started/session.exited pump ordering while
+        // accepted-delivery publication is paused.
+        struct GrokTestFactory {
+            binary_path: String,
+            attachments_root: std::path::PathBuf,
+        }
+        impl super::ProviderDriverFactory for GrokTestFactory {
+            fn create(
+                &self,
+                mut request: super::ProviderLaunchRequest,
+            ) -> super::BoxRuntimeFuture<
+                '_,
+                Result<Arc<dyn super::ProviderDriver>, super::ProviderRuntimeError>,
+            > {
+                let binary_path = self.binary_path.clone();
+                let attachments_root = self.attachments_root.clone();
+                Box::pin(async move {
+                    request.binary_path = binary_path;
+                    let driver = super::GrokDriver::spawn(
+                        request,
+                        super::AttachmentMaterializer::new(attachments_root),
+                        super::ProcessAttributionRegistry::default(),
+                    )
+                    .await?;
+                    Ok(Arc::new(driver) as Arc<dyn super::ProviderDriver>)
+                })
+            }
+        }
+
+        let engine = supervisor_engine().await;
+        let thread_id = "t-grok-fast".to_owned();
+        for command in [
+            json!({"type":"project.create","commandId":"cmd-proj-grok","projectId":"p-grok","title":"Grok Fast Exit","workspaceRoot":temp.path(),"createdAt":"2026-07-16T00:00:00Z"}),
+            json!({"type":"thread.create","commandId":"cmd-thread-grok","threadId":thread_id,"projectId":"p-grok","title":"Grok Fast Exit thread","kind":"workspace","modelSelection":{"instanceId":"grok","model":"grok-code-fast-1"},"runtimeMode":"full-access","interactionMode":"default","branch":null,"worktreePath":null,"createdAt":"2026-07-16T00:00:00Z"}),
+        ] {
+            engine
+                .dispatch(serde_json::from_value(command).unwrap())
+                .await
+                .unwrap();
+        }
+
+        let gate = Arc::new(super::PublicationTestGate::default());
+        let supervisor = Arc::new(super::ProviderRuntimeSupervisor::start(
+            engine.clone(),
+            Arc::new(GrokTestFactory {
+                binary_path: grok_bin,
+                attachments_root: temp.path().join("attachments"),
+            }),
+            super::ActivityProjection::new(ActivityRepository::new(
+                engine.repositories().database().clone(),
+            )),
+            super::SupervisorOptions {
+                accepted_publication_test_hook: Some(super::AcceptedPublicationTestHook {
+                    before_publication: Some(gate.clone()),
+                    ..super::AcceptedPublicationTestHook::default()
+                }),
+                ..super::SupervisorOptions::default()
+            },
+        ));
+
+        let mut launch = native_launch(&temp, "grok-test-nonreporting");
+        launch.thread_id = thread_id.clone();
+        launch.model = Some("grok-code-fast-1".to_owned());
+        timeout(Duration::from_secs(10), supervisor.launch(launch))
+            .await
+            .expect("launch grok session timed out")
+            .expect("start grok session");
+
+        let cmd: OrchestrationCommand = serde_json::from_value(json!({
+            "type": "thread.turn.start",
+            "commandId": "cmd-grok-1",
+            "threadId": thread_id,
+            "message": { "messageId": "msg-grok-1", "role": "user", "text": "Trigger oversized response", "attachments": [] },
+            "modelSelection": { "instanceId": "grok", "model": "grok-code-fast-1" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "createdAt": "2026-07-16T00:00:01Z",
+        }))
+        .unwrap();
+        let delivery = supervisor
+            .deliver_turn(cmd, "k-grok-1".to_owned())
+            .await
+            .expect("deliver turn");
+
+        // Hold accepted-delivery publication while Grok answers with >8 MiB and emits session.exited.
+        timeout(Duration::from_secs(10), gate.entered.notified())
+            .await
+            .expect("accepted publication entered gate");
+
+        let errored = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(session) = engine
+                    .repositories()
+                    .get_thread_session(thread_id.clone())
+                    .await
+                    .unwrap()
+                    && session.status == "error"
+                    && session.last_error_reason.as_deref() == Some("line_too_long")
+                {
+                    return session;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+
+        // Always release the publication gate and shut down cleanly even if the assertion fails.
+        gate.release.notify_one();
+        let _ = timeout(Duration::from_secs(10), delivery.completion())
+            .await
+            .expect("deliver finishes");
+
+        let final_session = engine
+            .repositories()
+            .get_thread_session(thread_id.clone())
+            .await
+            .unwrap()
+            .expect("session exists");
+        supervisor.shutdown().await.expect("shutdown");
+        engine.shutdown().await;
+
+        let errored = errored.expect(
+            "Grok session must project line_too_long error even before accepted publication releases",
+        );
+        assert_eq!(errored.last_error_reason.as_deref(), Some("line_too_long"));
+        assert_eq!(final_session.status, "error");
+        assert_eq!(
+            final_session.last_error_reason.as_deref(),
+            Some("line_too_long")
+        );
+        assert!(
+            final_session.last_error.as_deref().is_some_and(|msg| {
+                msg.contains("8 MiB limit") && !msg.contains("lost its connection")
+            }),
+            "unexpected Grok error message: {:?}",
+            final_session.last_error
+        );
     }
 }
 

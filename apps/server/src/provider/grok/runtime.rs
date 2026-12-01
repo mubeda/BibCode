@@ -649,9 +649,10 @@ impl GrokSessionRuntime {
                 } else {
                     reason
                 };
+                let active_turn_id = self.inner.active_turn_id.lock().await.clone();
                 self.emit(
                     "session.exited",
-                    None,
+                    active_turn_id,
                     None,
                     json!({
                         "reason": exit_reason,

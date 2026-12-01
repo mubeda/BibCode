@@ -1782,17 +1782,17 @@ impl CursorSessionRuntime {
                         None => {}
                     }
                 }
-                let event_type = if status == "completed" {
-                    "item.completed"
-                } else {
-                    "item.updated"
+                let (event_type, projected_status) = match status {
+                    "completed" => ("item.completed", "completed"),
+                    "failed" => ("item.completed", "failed"),
+                    _ => ("item.updated", "inProgress"),
                 };
                 if let Some(ref active_turn) = turn_id
                     && let Some(sid) = self.inner.provider_session_id.lock().await.clone()
                 {
                     let mut settlements = lock(&self.inner.tool_settlements);
                     let key = (sid, active_turn.clone());
-                    if status == "completed" {
+                    if event_type == "item.completed" {
                         if let Some(settlement) = settlements.get_mut(&key) {
                             settlement.open_items.remove(tool_call_id);
                             settlement.skipped_tool_ids.remove(tool_call_id);
@@ -1824,7 +1824,7 @@ impl CursorSessionRuntime {
                     json!({
                         "itemType": "command_execution",
                         "itemId": tool_call_id,
-                        "status": if status == "completed" { "completed" } else { "inProgress" },
+                        "status": projected_status,
                         "detail": detail,
                     }),
                 )
@@ -4266,14 +4266,15 @@ mod tests {
             let open_tools = concat!(
                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-p\",\"title\":\"Pending tool\",\"status\":\"pending\"}}}\n",
                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-i\",\"title\":\"Running tool\",\"status\":\"in_progress\"}}}\n",
-                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"in_progress\"}}}\n"
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"in_progress\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-fail\",\"title\":\"Failing tool\",\"status\":\"in_progress\"}}}\n"
             );
             responses
                 .write_all(open_tools.as_bytes())
                 .await
                 .expect("open tools");
-            // Drain turn.started + 3 item.updated events.
-            for _ in 0..4 {
+            // Drain turn.started + 4 item.updated events.
+            for _ in 0..5 {
                 let _ = timeout(Duration::from_secs(2), async {
                     runtime.inner.events_rx.lock().await.recv().await
                 })
@@ -4287,9 +4288,10 @@ mod tests {
                 assert!(!silence_open.contains("tool-p"));
                 assert!(silence_open.contains("tool-i"));
                 assert!(silence_open.contains("tool-fin"));
+                assert!(silence_open.contains("tool-fail"));
             }
 
-            // Foreign session skip ignored; matching skips for tool-p and tool-fin warn without closing mid-turn.
+            // Foreign session skip ignored; matching skips for tool-p, tool-fin, and tool-fail warn without closing mid-turn.
             let foreign_skip = format!(
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"other-cursor-sess\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-i\",\"args\":\"{}\"}}}}}}\n",
                 "x".repeat(3000)
@@ -4302,8 +4304,12 @@ mod tests {
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fin\",\"args\":\"{}\"}}}}}}\n",
                 "z".repeat(3000)
             );
+            let skip_fail = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fail\",\"args\":\"{}\"}}}}}}\n",
+                "w".repeat(3000)
+            );
             responses
-                .write_all(format!("{foreign_skip}{skip_p}{skip_fin}").as_bytes())
+                .write_all(format!("{foreign_skip}{skip_p}{skip_fin}{skip_fail}").as_bytes())
                 .await
                 .expect("skips");
 
@@ -4327,10 +4333,18 @@ mod tests {
             .expect("some");
             assert_eq!(warn2.event_type, "runtime.warning");
             assert_eq!(warn2.payload["toolCallId"], "tool-fin");
+            let warn3 = timeout(Duration::from_secs(2), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("warn3")
+            .expect("some");
+            assert_eq!(warn3.event_type, "runtime.warning");
+            assert_eq!(warn3.payload["toolCallId"], "tool-fail");
 
-            // Real terminal completion for tool-fin + prompt completion.
+            // Real terminal completion for tool-fin, real terminal failure for tool-fail, + prompt completion.
             let finish = format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"completed\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"completed\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fail\",\"title\":\"Failing tool\",\"status\":\"failed\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
                 req["id"]
             );
             responses
@@ -4353,12 +4367,21 @@ mod tests {
                 }
             }
             receipt.completion().await.expect("turn 1 ok");
-            let completed_ids: Vec<&str> = tail
+            let completed: Vec<(&str, &str)> = tail
                 .iter()
                 .filter(|e| e.event_type == "item.completed")
-                .filter_map(|e| e.payload["itemId"].as_str())
+                .filter_map(|e| {
+                    Some((e.payload["itemId"].as_str()?, e.payload["status"].as_str()?))
+                })
                 .collect();
-            assert_eq!(completed_ids, vec!["tool-fin", "tool-p"]);
+            assert_eq!(
+                completed,
+                vec![
+                    ("tool-fin", "completed"),
+                    ("tool-fail", "failed"),
+                    ("tool-p", "completed"),
+                ]
+            );
         }
 
         // Turn 2: unknown toolCallId past 4 KiB settles ALL open pending/in_progress tools.
