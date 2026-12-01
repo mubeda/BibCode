@@ -3913,7 +3913,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 8. pairing_refused
+        // 8. pairing_refused (also verify exact WARN log count for {"type":"e2ee_auth","pairing":"nope"})
+        let log_offset_before_pairing = capture.text().len();
         let reply = send_e2ee_auth_and_recv(
             address,
             &host_key,
@@ -3924,14 +3925,67 @@ mod tests {
         assert_eq!(reply["code"], "unauthorized", "{reply}");
         assert!(reply.get("reason").is_none(), "{reply}");
         assert!(reply.get("expiredAt").is_none(), "{reply}");
-        let trace_id = reply["traceId"].as_str().expect("traceId").to_owned();
-        expected_events.push((trace_id, "pairing_refused", "pairing", false));
+        let pairing_trace_id = reply["traceId"].as_str().expect("traceId").to_owned();
+        expected_events.push((pairing_trace_id.clone(), "pairing_refused", "pairing", false));
+
+        let nope_log_offset = capture.text().len();
+        let nope_reply = send_e2ee_auth_and_recv(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "pairing": "nope" }),
+        )
+        .await;
+        assert_eq!(nope_reply["type"], "e2ee_error", "{nope_reply}");
+        assert_eq!(nope_reply["code"], "unauthorized", "{nope_reply}");
+        assert!(nope_reply.get("reason").is_none(), "{nope_reply}");
+        let nope_trace_id = nope_reply["traceId"].as_str().expect("traceId").to_owned();
+        expected_events.push((nope_trace_id.clone(), "pairing_refused", "pairing", false));
 
         server_task.abort();
         let _ = server_task.await;
         profiler_runtime.shutdown().await;
 
         let log_text = capture.text();
+        let nope_warnings: Vec<&str> = log_text[nope_log_offset..]
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            nope_warnings.len(),
+            1,
+            "refused E2EE pairing credential must emit exactly one WARN line, got:\n{}",
+            &log_text[nope_log_offset..]
+        );
+        assert!(
+            nope_warnings[0].contains("class=pairing_refused")
+                && nope_warnings[0].contains(&format!("trace_id={nope_trace_id}")),
+            "expected class=pairing_refused and trace_id={nope_trace_id}, got: {}",
+            nope_warnings[0]
+        );
+        let pairing_warnings: Vec<&str> = log_text[log_offset_before_pairing..nope_log_offset]
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            pairing_warnings.len(),
+            1,
+            "expected one WARN for bad_pairing_token, got:\n{}",
+            &log_text[log_offset_before_pairing..nope_log_offset]
+        );
+        assert!(
+            pairing_warnings[0].contains(&format!("trace_id={pairing_trace_id}")),
+            "missing trace_id on pairing WARN: {}",
+            pairing_warnings[0]
+        );
+        let all_warnings: Vec<&str> = log_text
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            all_warnings.len(),
+            expected_events.len(),
+            "expected exactly one WARN per rejected E2EE attempt:\n{log_text}"
+        );
         for (trace_id, class, _, _) in &expected_events {
             assert!(
                 log_text.lines().any(|line| {
