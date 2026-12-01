@@ -247,8 +247,23 @@ struct ProviderUsageState {
     next_refresh_generation: u128,
     provider_refresh_generations: BTreeMap<ProviderUsageProvider, u128>,
     provider_worker_abort_handles:
-        BTreeMap<ProviderUsageProvider, (u128, tokio::task::AbortHandle)>,
+        BTreeMap<ProviderUsageProvider, BTreeMap<u128, tokio::task::AbortHandle>>,
     refresh_started_at_ms: BTreeMap<u128, i64>,
+}
+
+impl ProviderUsageState {
+    fn remove_worker_abort_handle(
+        &mut self,
+        provider: ProviderUsageProvider,
+        refresh_generation: u128,
+    ) {
+        if let Some(handles) = self.provider_worker_abort_handles.get_mut(&provider) {
+            handles.remove(&refresh_generation);
+            if handles.is_empty() {
+                self.provider_worker_abort_handles.remove(&provider);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -312,8 +327,10 @@ impl ProviderUsageService {
             if access != crate::server_settings::ProviderUsageAccess::Allow {
                 state.snapshots.remove(&provider);
                 state.provider_refresh_generations.remove(&provider);
-                if let Some((_, handle)) = state.provider_worker_abort_handles.remove(&provider) {
-                    handle.abort();
+                if let Some(handles) = state.provider_worker_abort_handles.remove(&provider) {
+                    for (_, handle) in handles {
+                        handle.abort();
+                    }
                 }
             }
         }
@@ -544,7 +561,9 @@ impl ProviderUsageService {
                 });
                 state
                     .provider_worker_abort_handles
-                    .insert(provider, (refresh_generation, worker.abort_handle()));
+                    .entry(provider)
+                    .or_default()
+                    .insert(refresh_generation, worker.abort_handle());
                 workers.push(worker);
             }
             (refresh_generation, allowed, workers)
@@ -633,13 +652,7 @@ impl ProviderUsageService {
     ) -> ProviderUsageResult {
         let mut state = self.state.lock().await;
         for provider in allowed {
-            if state
-                .provider_worker_abort_handles
-                .get(provider)
-                .is_some_and(|(owner_generation, _)| *owner_generation == refresh_generation)
-            {
-                state.provider_worker_abort_handles.remove(provider);
-            }
+            state.remove_worker_abort_handle(*provider, refresh_generation);
         }
         for (requested_provider, snapshot) in next_snapshots {
             if snapshot.provider != requested_provider
@@ -671,13 +684,7 @@ impl ProviderUsageService {
             if state.provider_refresh_generations.get(provider) == Some(&refresh_generation) {
                 state.provider_refresh_generations.remove(provider);
             }
-            if state
-                .provider_worker_abort_handles
-                .get(provider)
-                .is_some_and(|(owner_generation, _)| *owner_generation == refresh_generation)
-            {
-                state.provider_worker_abort_handles.remove(provider);
-            }
+            state.remove_worker_abort_handle(*provider, refresh_generation);
         }
         drop_and_read_selected(state, self, requested_providers).await
     }
