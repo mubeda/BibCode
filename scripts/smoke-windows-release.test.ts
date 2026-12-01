@@ -17,8 +17,12 @@ import {
   parseWindowsReleaseSmokeArgs,
   queryWindowsEvent1000Crashes,
   requestCleanDesktopShutdown,
+  runWindowsReleaseSmoke,
+  runWindowsReleaseSmokeScenarios,
   snapshotAndRestoreDeepLinkHandler,
   verifyExecutableSha256,
+  type BoundedCdpDriver,
+  type CommandExecResult,
 } from "./smoke-windows-release.ts";
 
 const VALID_EXE = String.raw`C:\ci-build\target\release\bibcode-desktop.exe`;
@@ -765,6 +769,565 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       );
       await session.dispose();
       expect(killedTree).toBe(true);
+    });
+  });
+
+  describe("Task 3.2 smoke scenarios and capability gating", () => {
+    function makeScenarioCdpDriver(
+      options: {
+        readonly failAfterGenerate?: boolean;
+        readonly onGenerate?: () => void;
+        readonly onRevoke?: () => void;
+        readonly onWslToggle?: (enabled: boolean) => void;
+        readonly sshErrorMessage?: string;
+        readonly wslAvailable?: boolean;
+      } = {},
+    ) {
+      const actions: string[] = [];
+      let wslEnabled = false;
+      let offerGenerated = false;
+      const wslAvailable = options.wslAvailable ?? true;
+
+      const driver: BoundedCdpDriver = {
+        page: {} as never,
+        send: vi.fn(async () => ({})),
+        click: vi.fn(async (expr: string) => {
+          actions.push(`click:${expr}`);
+        }),
+        typeCharacter: vi.fn(async () => undefined),
+        pressKey: vi.fn(async (key: string) => {
+          actions.push(`pressKey:${key}`);
+        }),
+        close: vi.fn(),
+        waitFor: vi.fn(async (expr: string) => {
+          actions.push(`waitFor:${expr}`);
+          return Date.now();
+        }),
+        evaluate: vi.fn(async <T>(expr: string): Promise<T> => {
+          actions.push(`eval:${expr}`);
+          if (expr.includes("smokeStep")) {
+            // Return structured results matching what the script's browser helpers inspect.
+            if (expr.includes("openShareThisHost")) {
+              return {
+                settled: true,
+                addressOptions: ["192.168.1.50"],
+                exposureText: "Limited to this machine.",
+              } as T;
+            }
+            if (expr.includes("submitManualSsh")) {
+              return {
+                errorText:
+                  options.sshErrorMessage ??
+                  "Failed to connect SSH host: Connection refused (os error 10061)",
+                dialogClosed: false,
+              } as T;
+            }
+            if (expr.includes("discoverSshHosts")) {
+              return { settled: true, hostCount: 0 } as T;
+            }
+            if (expr.includes("generateWideOffer")) {
+              options.onGenerate?.();
+              offerGenerated = true;
+              if (options.failAfterGenerate) {
+                throw new Error("Simulated post-generate mint/UI verification failure");
+              }
+              return {
+                pairingCode: "bibcode://pair?code=TEST1234",
+                browserUrl: "http://192.168.1.50:3773/pair",
+              } as T;
+            }
+            if (expr.includes("revokeGeneratedOffer")) {
+              options.onRevoke?.();
+              offerGenerated = false;
+              return { revoked: true, offerVisible: offerGenerated } as T;
+            }
+            if (expr.includes("inspectWslSettings")) {
+              return {
+                settled: true,
+                available: wslAvailable,
+                selectedValue: wslEnabled ? "Ubuntu" : "Off",
+                statusText: wslAvailable ? "WSL backend" : "WSL backend unavailable",
+              } as T;
+            }
+            if (expr.includes("toggleWslOn")) {
+              wslEnabled = true;
+              options.onWslToggle?.(true);
+              return { enabled: true, distro: "Ubuntu" } as T;
+            }
+            if (expr.includes("toggleWslOff")) {
+              wslEnabled = false;
+              options.onWslToggle?.(false);
+              return { enabled: false } as T;
+            }
+          }
+          return true as T;
+        }),
+      };
+
+      return { driver, actions };
+    }
+
+    it("runs core non-gated flows without clicking Generate or toggling WSL and marks gated flows unavailable", async () => {
+      const { driver, actions } = makeScenarioCdpDriver();
+      const powerShell = vi.fn<() => CommandExecResult>(() => ({
+        status: 0,
+        stdout: "[]",
+        stderr: "",
+      }));
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        powerShell,
+      });
+
+      expect(result.hasFailures).toBe(false);
+      const byId = Object.fromEntries(result.scenarios.map((s) => [s.id, s]));
+      expect(byId["share-this-host"]?.status).toBe("passed");
+      expect(byId["native-ssh-initiation"]?.status).toBe("passed");
+      expect(byId["wsl-settings-inspect"]?.status).toBe("passed");
+      expect(byId["elevated-generate-firewall"]?.status).toBe("unavailable");
+      expect(byId["elevated-generate-firewall"]?.evidenceClass).toBe("unavailable");
+      expect(byId["elevated-generate-firewall"]?.unavailableReason).toMatch(/unavailable/i);
+      expect(byId["wsl-live-restart"]?.status).toBe("unavailable");
+      expect(byId["wsl-live-restart"]?.evidenceClass).toBe("unavailable");
+      expect(actions.some((entry) => entry.includes("generateWideOffer"))).toBe(false);
+      expect(actions.some((entry) => entry.includes("toggleWslOn"))).toBe(false);
+      expect(powerShell).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when --allow-elevated-firewall is run without elevation or with pre-existing rule", async () => {
+      const { driver } = makeScenarioCdpDriver();
+
+      await expect(
+        runWindowsReleaseSmokeScenarios(driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: true,
+          allowLiveWsl: false,
+          runWhoamiGroups: () => ({
+            status: 0,
+            stdout: "Mandatory Label\\Medium Mandatory Level  Label  S-1-16-8192",
+            stderr: "",
+          }),
+        }),
+      ).rejects.toThrow(/elevat/i);
+
+      await expect(
+        runWindowsReleaseSmokeScenarios(driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: true,
+          allowLiveWsl: false,
+          runWhoamiGroups: () => ({
+            status: 0,
+            stdout: "Mandatory Label\\High Mandatory Level  Label  S-1-16-12288",
+            stderr: "",
+          }),
+          powerShell: () => ({
+            status: 0,
+            stdout: JSON.stringify([
+              {
+                name: "{existing-rule}",
+                displayName: "BiBCode Remote Access",
+                direction: "Inbound",
+                action: "Allow",
+                enabled: "True",
+                profile: "Domain, Private",
+                protocol: "TCP",
+                program: String.raw`C:\Program Files\BiBCode\bibcode-desktop.exe`,
+              },
+            ]),
+            stderr: "",
+          }),
+        }),
+      ).rejects.toThrow(/already exists/i);
+    });
+
+    it("verifies elevated firewall Generate, rule fields, pre-revoke ownership, and scoped finally cleanup", async () => {
+      let currentRules: Array<Record<string, unknown>> = [];
+      const removedNames: string[] = [];
+      const { driver } = makeScenarioCdpDriver({
+        onGenerate: () => {
+          currentRules = [
+            {
+              name: "{smoke-rule-1}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: VALID_EXE,
+            },
+          ];
+        },
+        onRevoke: () => {
+          currentRules = [];
+        },
+      });
+
+      const ps = vi.fn((script: string, env: Readonly<Record<string, string>> = {}) => {
+        if (script.includes("Remove-NetFirewallRule")) {
+          const targetNames = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
+          for (const name of targetNames) {
+            if (name) removedNames.push(name);
+          }
+          currentRules = currentRules.filter((r) => !targetNames.has(String(r.name)));
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return { status: 0, stdout: JSON.stringify(currentRules), stderr: "" };
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({
+          status: 0,
+          stdout: "S-1-16-12288",
+          stderr: "",
+        }),
+        powerShell: ps,
+      });
+
+      expect(result.hasFailures).toBe(false);
+      expect(result.scenarios.find((s) => s.id === "elevated-generate-firewall")?.status).toBe(
+        "passed",
+      );
+
+      // Now simulate rule ownership hijacking between Generate and Revoke: pre-revoke check MUST refuse!
+      let hijackedRules: Array<Record<string, unknown>> = [];
+      const hijackDriver = makeScenarioCdpDriver({
+        onGenerate: () => {
+          hijackedRules = [
+            {
+              name: "{smoke-rule-2}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: VALID_EXE,
+            },
+          ];
+        },
+      });
+      let queryCalls = 0;
+      const hijackPs = vi.fn((script: string) => {
+        if (script.includes("Remove-NetFirewallRule")) {
+          throw new Error("Must not remove hijacked rule owned by another executable");
+        }
+        queryCalls += 1;
+        // Query 1: preflight absent; Query 2: post-generate verify; Query 3: pre-revoke ownership check!
+        if (queryCalls >= 3) {
+          hijackedRules = [
+            {
+              name: "{other-owner}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: String.raw`C:\other-build\bibcode-desktop.exe`,
+            },
+          ];
+        }
+        return { status: 0, stdout: JSON.stringify(hijackedRules), stderr: "" };
+      });
+
+      await expect(
+        runWindowsReleaseSmokeScenarios(hijackDriver.driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: true,
+          allowLiveWsl: false,
+          runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+          powerShell: hijackPs,
+        }),
+      ).rejects.toThrow(/ownership/i);
+
+      // Now simulate failure immediately after Generate: finally removes ONLY our canonical executable rule!
+      let postFailRules: Array<Record<string, unknown>> = [];
+      const failCleanupRemoved: string[] = [];
+      const failDriver = makeScenarioCdpDriver({
+        failAfterGenerate: true,
+        onGenerate: () => {
+          postFailRules = [
+            {
+              name: "{our-rule}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: VALID_EXE,
+            },
+            {
+              name: "{unrelated-rule}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: String.raw`C:\other-build\bibcode-desktop.exe`,
+            },
+          ];
+        },
+      });
+      const failPs = vi.fn((script: string, env: Readonly<Record<string, string>> = {}) => {
+        if (script.includes("Remove-NetFirewallRule")) {
+          const names = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
+          for (const name of names) {
+            if (name) failCleanupRemoved.push(name);
+          }
+          postFailRules = postFailRules.filter((r) => !names.has(String(r.name)));
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return { status: 0, stdout: JSON.stringify(postFailRules), stderr: "" };
+      });
+
+      await expect(
+        runWindowsReleaseSmokeScenarios(failDriver.driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: true,
+          allowLiveWsl: false,
+          runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+          powerShell: failPs,
+        }),
+      ).rejects.toThrow(/Simulated post-generate/);
+      expect(failCleanupRemoved).toEqual(["{our-rule}"]);
+      expect(postFailRules.map((r) => r.name)).toEqual(["{unrelated-rule}"]);
+    });
+
+    it("gates --allow-live-wsl on Windows-side Linux binary, wslpath, and isolated BIBCODE_HOME via wsl.exe -- env", async () => {
+      const toggledStates: boolean[] = [];
+      const missingBinaryDriver = makeScenarioCdpDriver({
+        onWslToggle: (enabled) => toggledStates.push(enabled),
+      });
+
+      // Missing Linux binary: must record unavailable WITHOUT toggling WSL!
+      const missingBinResult = await runWindowsReleaseSmokeScenarios(missingBinaryDriver.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        cwd: String.raw`C:\ci-build`,
+        env: {},
+        fileExists: () => false,
+        wslRunner: () => ({ status: 0, stdout: "* Ubuntu  Running  2\n", stderr: "" }),
+      });
+
+      expect(missingBinResult.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
+        "unavailable",
+      );
+      expect(
+        missingBinResult.scenarios.find((s) => s.id === "wsl-live-restart")?.unavailableReason,
+      ).toMatch(/Linux bibcode/i);
+      expect(toggledStates).toEqual([]);
+
+      // Unisolated BIBCODE_HOME in wsl.exe -d <distro> -- env: must record unavailable WITHOUT toggling!
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+      const unisolatedEnvResult = await runWindowsReleaseSmokeScenarios(
+        missingBinaryDriver.driver,
+        {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: true,
+          cwd: String.raw`C:\ci-build`,
+          env: {},
+          fileExists: (candidate) => candidate === linuxBin,
+          wslRunner: (args) => {
+            if (args[0] === "-l")
+              return {
+                status: 0,
+                stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n",
+                stderr: "",
+              };
+            if (args.includes("wslpath"))
+              return {
+                status: 0,
+                stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+                stderr: "",
+              };
+            if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+            if (args.includes("env"))
+              return { status: 0, stdout: "HOME=/home/test-user\n", stderr: "" };
+            return { status: 1, stdout: "", stderr: "unexpected" };
+          },
+        },
+      );
+      expect(unisolatedEnvResult.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
+        "unavailable",
+      );
+      expect(
+        unisolatedEnvResult.scenarios.find((s) => s.id === "wsl-live-restart")?.unavailableReason,
+      ).toMatch(/BIBCODE_HOME/i);
+      expect(toggledStates).toEqual([]);
+
+      // All prerequisites hold: toggles WSL on then off cleanly!
+      const liveDriver = makeScenarioCdpDriver({
+        onWslToggle: (enabled) => toggledStates.push(enabled),
+      });
+      const liveResult = await runWindowsReleaseSmokeScenarios(liveDriver.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        cwd: String.raw`C:\ci-build`,
+        env: {},
+        fileExists: (candidate) => candidate === linuxBin,
+        wslRunner: (args) => {
+          if (args[0] === "-l")
+            return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+          if (args.includes("wslpath"))
+            return {
+              status: 0,
+              stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+              stderr: "",
+            };
+          if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+          if (args.includes("env")) {
+            return {
+              status: 0,
+              stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-1\n",
+              stderr: "",
+            };
+          }
+          return { status: 1, stdout: "", stderr: "unexpected" };
+        },
+      });
+      expect(liveResult.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe("passed");
+      expect(toggledStates).toEqual([true, false]);
+    });
+
+    it("orchestrates lock, isolation, clean shutdown, Event 1000 verification, and report output", async () => {
+      const parentDir = makeTempDir("bibcode-e2e-parent-");
+      const lockDir = makeTempDir("bibcode-e2e-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+      const { driver } = makeScenarioCdpDriver();
+      const jsonOut = NodePath.join(parentDir, "smoke-report.json");
+      let regRestored = false;
+
+      const report = await runWindowsReleaseSmoke(
+        {
+          executable: exePath,
+          expectedSha256: sha,
+          bibcodeHomeParent: parentDir,
+          timeoutMs: 10_000,
+          allowElevatedFirewall: false,
+          allowLiveWsl: false,
+          jsonOut,
+        },
+        {
+          platform: "win32",
+          lockDir,
+          accountKey: "test-user",
+          assertNoRunning: () => undefined,
+          snapshotDeepLink: () => () => {
+            regRestored = true;
+          },
+          launchDesktop: async () => ({
+            pid: 9001,
+            cdpPort: 9444,
+            startedAtMs: 1_000,
+            target: {
+              id: "main",
+              type: "page",
+              title: "BiBCode",
+              url: "http://tauri.localhost/",
+              webSocketDebuggerUrl: "ws://127.0.0.1:9444/devtools/page/main",
+            },
+            driver,
+            getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+            waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+            shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+            dispose: async () => undefined,
+          }),
+          queryEvent1000: async () => [],
+        },
+      );
+
+      expect(report.passed).toBe(true);
+      expect(report.executableSha256).toBe(sha);
+      expect(report.cleanShutdown.passed).toBe(true);
+      expect(report.event1000CanonicalCrashCount).toBe(0);
+      expect(regRestored).toBe(true);
+      expect(NodeFS.existsSync(report.isolatedRunRoot)).toBe(false);
+      expect(NodeFS.existsSync(jsonOut)).toBe(true);
+
+      // Verify post-shutdown Event 1000 canonical-path crash fails the smoke run and still tears down cleanly.
+      let crashRestored = false;
+      const crashJsonOut = NodePath.join(parentDir, "smoke-crash-report.json");
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            jsonOut: crashJsonOut,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "test-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => {
+              crashRestored = true;
+            },
+            launchDesktop: async () => ({
+              pid: 9002,
+              cdpPort: 9445,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9445/devtools/page/main",
+              },
+              driver,
+              getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+              waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+              shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => [
+              {
+                timeCreatedIso: "2026-12-01T12:00:02.100Z",
+                timeCreatedMs: 2_100,
+                providerName: "Application Error",
+                exceptionCode: "0xc00000fd",
+                faultingProcessId: "0x232a",
+                faultingApplicationPath: exePath,
+                message:
+                  "Faulting application path: bibcode-desktop.exe, Exception code: 0xc00000fd",
+              },
+            ],
+          },
+        ),
+      ).rejects.toThrow(/Event 1000 canonical crashes=1/);
+      expect(crashRestored).toBe(true);
+      const writtenCrashReport = JSON.parse(NodeFS.readFileSync(crashJsonOut, "utf8")) as {
+        passed: boolean;
+        event1000CanonicalCrashCount: number;
+      };
+      expect(writtenCrashReport.passed).toBe(false);
+      expect(writtenCrashReport.event1000CanonicalCrashCount).toBe(1);
     });
   });
 });
