@@ -39,8 +39,11 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import {
   CONNECTION_DATABASE_DEADLINE_MS,
+  CONNECTION_DATABASE_HIDDEN_MAX_MS,
   CONNECTION_DATABASE_NAME,
   CONNECTION_DATABASE_VERSION,
+  getConnectionDatabaseTimeoutGeneration,
+  markConnectionDatabaseRecoveredFromCatalog,
   monitorConnectionDatabaseOpenRequest,
   reportConnectionDatabaseTimedOut,
   reportConnectionDatabaseUnavailable,
@@ -126,12 +129,58 @@ function catalogResetPersistenceError() {
   });
 }
 
+export type DeadlineStore = "open" | "catalog" | "shell" | "thread";
+export type DeadlineCriticality = "blocking" | "cache";
+export type DeadlineEventKind = "success" | "complete" | "error" | "abort";
+export type DiagnosticStorageOperation = "open" | "read" | "write" | "delete";
+export type DiagnosticVisibilityState = "visible" | "hidden" | "prerender" | "unknown";
+
 type DeadlineOperation = "open" | "read" | "write" | "compare" | "compare and set" | "remove";
 const WRITE_OPERATIONS: ReadonlySet<DeadlineOperation> = new Set([
   "write",
   "compare and set",
   "remove",
 ]);
+
+export function mapDeadlineOperation(operation: DeadlineOperation): DiagnosticStorageOperation {
+  switch (operation) {
+    case "open":
+      return "open";
+    case "read":
+    case "compare":
+      return "read";
+    case "write":
+    case "compare and set":
+      return "write";
+    case "remove":
+      return "delete";
+  }
+}
+
+function currentDocument(): Document | undefined {
+  return typeof document === "undefined" ? undefined : document;
+}
+
+function currentVisibilityState(): DiagnosticVisibilityState {
+  const doc = currentDocument();
+  if (doc === undefined) return "unknown";
+  const state = doc.visibilityState;
+  if (state === "visible" || state === "hidden" || state === "prerender") {
+    return state;
+  }
+  return "unknown";
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+interface WithDeadlineOptions {
+  readonly wasBlocked?: () => boolean;
+  readonly value?: unknown;
+}
 
 /**
  * Runs one IndexedDB request and fails it when it stays silent past the
@@ -140,40 +189,90 @@ const WRITE_OPERATIONS: ReadonlySet<DeadlineOperation> = new Set([
  * deadline aborts. `resume` returns false once the deadline settled the
  * request, so a late event is never reported a second time. A host timer is
  * used because callers run these requests inside uninterruptible regions.
+ *
+ * Cache-only operations (`criticality: "cache"`) fail locally without
+ * affecting global connection database health; blocking operations (`"open"`
+ * and non-quarantine `"catalog"`) report global timed-out health and allow
+ * subsequent blocking `"catalog"` successes on an established open handle to
+ * recover health to `ready`.
  */
 function withDeadline<A>(
   operation: DeadlineOperation,
+  store: DeadlineStore,
+  criticality: DeadlineCriticality,
   register: (
-    resume: (effect: Effect.Effect<A, ConnectionTransientError>) => boolean,
+    resume: (
+      effect: Effect.Effect<A, ConnectionTransientError>,
+      eventKind: DeadlineEventKind,
+    ) => boolean,
   ) => IDBTransaction | undefined,
-  wasBlocked: () => boolean = () => false,
+  options: WithDeadlineOptions = {},
 ) {
+  const wasBlocked = options.wasBlocked ?? (() => false);
   return Effect.callback<A, ConnectionTransientError>((resume) => {
+    const opStartedGeneration = getConnectionDatabaseTimeoutGeneration();
+    const startedAt = nowMs();
     let settled = false;
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    const transaction = register((effect) => {
+    let visibleTimer: ReturnType<typeof setTimeout> | undefined;
+    let capTimer: ReturnType<typeof setTimeout> | undefined;
+    let detachVisibility: (() => void) | undefined;
+
+    const cleanupTimers = () => {
+      if (visibleTimer !== undefined) {
+        clearTimeout(visibleTimer);
+        visibleTimer = undefined;
+      }
+      if (capTimer !== undefined) {
+        clearTimeout(capTimer);
+        capTimer = undefined;
+      }
+      detachVisibility?.();
+      detachVisibility = undefined;
+    };
+
+    const transaction = register((effect, eventKind) => {
       if (settled) return false;
       settled = true;
-      clearTimeout(deadline);
+      cleanupTimers();
+      if (
+        store === "catalog" &&
+        criticality === "blocking" &&
+        (eventKind === "success" || eventKind === "complete")
+      ) {
+        markConnectionDatabaseRecoveredFromCatalog(opStartedGeneration);
+      }
       resume(effect);
       return true;
     });
     if (settled) return;
-    // @effect-diagnostics-next-line globalTimersInEffect:off
-    deadline = setTimeout(() => {
+
+    const onTimeout = () => {
       if (settled) return;
       settled = true;
+      cleanupTimers();
       try {
         transaction?.abort();
       } catch {
         // The transaction already committed or finished.
       }
+      const elapsedMs = Math.max(0, Math.round(nowMs() - startedAt));
+      const visibilityState = currentVisibilityState();
       const seconds = CONNECTION_DATABASE_DEADLINE_MS / 1_000;
-      reportConnectionDatabaseTimedOut(
-        wasBlocked()
-          ? `The local connection store did not open within ${seconds} seconds, because another BiBCode tab or window holds an older version of it open.`
-          : `The local connection store did not answer within ${seconds} seconds (${operation}).`,
-      );
+      if (criticality === "blocking") {
+        reportConnectionDatabaseTimedOut(
+          wasBlocked()
+            ? `The local connection store did not open within ${seconds} seconds, because another BiBCode tab or window holds an older version of it open.`
+            : `The local connection store did not answer within ${seconds} seconds (${operation}).`,
+          store === "open" ? "open" : "catalog",
+        );
+      } else {
+        console.warn("Connection cache storage request missed deadline.", {
+          operation: mapDeadlineOperation(operation),
+          store,
+          elapsedMs,
+          visibilityState,
+        });
+      }
       const detail = `the local connection store did not answer within ${seconds} seconds`;
       resume(
         Effect.fail(
@@ -183,7 +282,57 @@ function withDeadline<A>(
           ),
         ),
       );
-    }, CONNECTION_DATABASE_DEADLINE_MS);
+    };
+
+    const doc = currentDocument();
+    if (doc === undefined) {
+      // @effect-diagnostics-next-line globalTimersInEffect:off
+      visibleTimer = setTimeout(onTimeout, CONNECTION_DATABASE_DEADLINE_MS);
+    } else {
+      let visibleElapsedMs = 0;
+      let visibleSince: number | null = null;
+
+      const scheduleVisibleTimer = (now: number) => {
+        if (visibleTimer !== undefined) {
+          clearTimeout(visibleTimer);
+          visibleTimer = undefined;
+        }
+        if (settled) return;
+        if (currentVisibilityState() === "visible") {
+          visibleSince = now;
+          const remaining = Math.max(0, CONNECTION_DATABASE_DEADLINE_MS - visibleElapsedMs);
+          if (remaining === 0) {
+            onTimeout();
+            return;
+          }
+          visibleTimer = setTimeout(onTimeout, remaining);
+        } else {
+          visibleSince = null;
+        }
+      };
+
+      const onVisibilityChange = () => {
+        if (settled) return;
+        const now = nowMs();
+        if (visibleSince !== null) {
+          visibleElapsedMs += Math.max(0, now - visibleSince);
+          visibleSince = null;
+        }
+        scheduleVisibleTimer(now);
+      };
+
+      // @effect-diagnostics-next-line globalTimersInEffect:off
+      capTimer = setTimeout(onTimeout, CONNECTION_DATABASE_HIDDEN_MAX_MS);
+      if (typeof doc.addEventListener === "function") {
+        doc.addEventListener("visibilitychange", onVisibilityChange);
+        detachVisibility = () => {
+          doc.removeEventListener?.("visibilitychange", onVisibilityChange);
+        };
+      }
+      scheduleVisibleTimer(startedAt);
+    }
+
+    return Effect.sync(cleanupTimers);
   });
 }
 
@@ -207,6 +356,8 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
   let blocked = false;
   return yield* withDeadline<IDBDatabase>(
     "open",
+    "open",
+    "blocking",
     (resume) => {
       if (typeof indexedDB === "undefined") {
         if (databaseName === CONNECTION_DATABASE_NAME) {
@@ -214,6 +365,7 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         }
         resume(
           Effect.fail(catalogError("open", "IndexedDB is unavailable in this browser context.")),
+          "error",
         );
         return undefined;
       }
@@ -236,7 +388,10 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         }
       });
       request.addEventListener("error", () => {
-        resume(Effect.fail(catalogError("open", request.error ?? "Unknown IndexedDB error")));
+        resume(
+          Effect.fail(catalogError("open", request.error ?? "Unknown IndexedDB error")),
+          "error",
+        );
       });
       request.addEventListener("success", () => {
         const database = request.result;
@@ -247,23 +402,31 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
           database.close();
         });
         // An open that answers after its deadline is closed, because the runtime already failed.
-        if (!resume(Effect.succeed(database))) database.close();
+        if (!resume(Effect.succeed(database), "success")) database.close();
       });
       return undefined;
     },
-    () => blocked,
+    { wasBlocked: () => blocked },
   );
 });
 
-function readDatabaseValue(database: IDBDatabase, storeName: string, key: IDBValidKey) {
-  return withDeadline<unknown>("read", (resume) => {
+function readDatabaseValue(
+  database: IDBDatabase,
+  storeName: "catalog" | "shell" | "thread",
+  key: IDBValidKey,
+  criticality: DeadlineCriticality,
+) {
+  return withDeadline<unknown>("read", storeName, criticality, (resume) => {
     const transaction = database.transaction(storeName, "readonly");
     const request = transaction.objectStore(storeName).get(key);
     request.addEventListener("error", () => {
-      resume(Effect.fail(catalogError("read", request.error ?? "Unknown IndexedDB read error")));
+      resume(
+        Effect.fail(catalogError("read", request.error ?? "Unknown IndexedDB read error")),
+        "error",
+      );
     });
     request.addEventListener("success", () => {
-      resume(Effect.succeed(request.result));
+      resume(Effect.succeed(request.result), "success");
     });
     return transaction;
   }).pipe(Effect.withSpan("web.connectionStorage.readDatabaseValue"));
@@ -271,84 +434,100 @@ function readDatabaseValue(database: IDBDatabase, storeName: string, key: IDBVal
 
 function writeDatabaseValue(
   database: IDBDatabase,
-  storeName: string,
+  storeName: "catalog" | "shell" | "thread",
   key: IDBValidKey,
   value: unknown,
 ) {
-  return withDeadline<void>("write", (resume) => {
-    const transaction = database.transaction(storeName, "readwrite");
-    transaction.addEventListener("error", () => {
-      resume(
-        Effect.fail(catalogError("write", transaction.error ?? "Unknown IndexedDB write error")),
-      );
-    });
-    transaction.addEventListener("complete", () => {
-      resume(Effect.void);
-    });
-    // An aborted transaction rolled back, so nothing was saved and the store still answers.
-    transaction.addEventListener("abort", () => {
-      resume(
-        Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
-      );
-    });
-    transaction.objectStore(storeName).put(value, key);
-    return transaction;
-  }).pipe(Effect.withSpan("web.connectionStorage.writeDatabaseValue"));
+  return withDeadline<void>(
+    "write",
+    storeName,
+    "cache",
+    (resume) => {
+      const transaction = database.transaction(storeName, "readwrite");
+      transaction.addEventListener("error", () => {
+        resume(
+          Effect.fail(catalogError("write", transaction.error ?? "Unknown IndexedDB write error")),
+          "error",
+        );
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void, "complete");
+      });
+      // An aborted transaction rolled back, so nothing was saved and the store still answers.
+      transaction.addEventListener("abort", () => {
+        resume(
+          Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
+          "abort",
+        );
+      });
+      transaction.objectStore(storeName).put(value, key);
+      return transaction;
+    },
+    { value },
+  ).pipe(Effect.withSpan("web.connectionStorage.writeDatabaseValue"));
 }
 
 function compareAndSetDatabaseValue(
   database: IDBDatabase,
-  storeName: string,
+  storeName: "catalog",
   key: IDBValidKey,
   expected: string | null,
   next: string,
 ) {
-  return withDeadline<boolean>("compare and set", (resume) => {
-    const transaction = database.transaction(storeName, "readwrite");
-    let matched = false;
-    transaction.addEventListener("error", () => {
-      resume(
-        Effect.fail(
-          catalogError(
-            "compare and set",
-            transaction.error ?? "Unknown IndexedDB transaction error",
+  return withDeadline<boolean>(
+    "compare and set",
+    storeName,
+    "blocking",
+    (resume) => {
+      const transaction = database.transaction(storeName, "readwrite");
+      let matched = false;
+      transaction.addEventListener("error", () => {
+        resume(
+          Effect.fail(
+            catalogError(
+              "compare and set",
+              transaction.error ?? "Unknown IndexedDB transaction error",
+            ),
           ),
-        ),
-      );
-    });
-    transaction.addEventListener("abort", () => {
-      resume(
-        Effect.fail(
-          catalogError(
-            "compare and set",
-            transaction.error ?? "Unknown IndexedDB transaction abort",
+          "error",
+        );
+      });
+      transaction.addEventListener("abort", () => {
+        resume(
+          Effect.fail(
+            catalogError(
+              "compare and set",
+              transaction.error ?? "Unknown IndexedDB transaction abort",
+            ),
           ),
-        ),
-      );
-    });
-    transaction.addEventListener("complete", () => {
-      resume(Effect.succeed(matched));
-    });
+          "abort",
+        );
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.succeed(matched), "complete");
+      });
 
-    const store = transaction.objectStore(storeName);
-    const request = store.get(key);
-    request.addEventListener("success", () => {
-      const current = typeof request.result === "string" ? request.result : null;
-      if (current !== expected) return;
-      matched = true;
-      store.put(next, key);
-    });
-    return transaction;
-  }).pipe(Effect.withSpan("web.connectionStorage.compareAndSetDatabaseValue"));
+      const store = transaction.objectStore(storeName);
+      const request = store.get(key);
+      request.addEventListener("success", () => {
+        const current = typeof request.result === "string" ? request.result : null;
+        if (current !== expected) return;
+        matched = true;
+        store.put(next, key);
+      });
+      return transaction;
+    },
+    { value: next },
+  ).pipe(Effect.withSpan("web.connectionStorage.compareAndSetDatabaseValue"));
 }
 
 function compareDatabaseValue(
   database: IDBDatabase,
-  storeName: string,
+  storeName: "catalog",
   key: IDBValidKey,
   expected: string | null,
 ) {
-  return withDeadline<boolean>("compare", (resume) => {
+  return withDeadline<boolean>("compare", storeName, "blocking", (resume) => {
     const transaction = database.transaction(storeName, "readwrite");
     let matched = false;
     transaction.addEventListener("error", () => {
@@ -356,6 +535,7 @@ function compareDatabaseValue(
         Effect.fail(
           catalogError("compare", transaction.error ?? "Unknown IndexedDB transaction error"),
         ),
+        "error",
       );
     });
     transaction.addEventListener("abort", () => {
@@ -363,10 +543,11 @@ function compareDatabaseValue(
         Effect.fail(
           catalogError("compare", transaction.error ?? "Unknown IndexedDB transaction abort"),
         ),
+        "abort",
       );
     });
     transaction.addEventListener("complete", () => {
-      resume(Effect.succeed(matched));
+      resume(Effect.succeed(matched), "complete");
     });
 
     const request = transaction.objectStore(storeName).get(key);
@@ -378,21 +559,27 @@ function compareDatabaseValue(
   }).pipe(Effect.withSpan("web.connectionStorage.compareDatabaseValue"));
 }
 
-function removeDatabaseValue(database: IDBDatabase, storeName: string, key: IDBValidKey) {
-  return withDeadline<void>("remove", (resume) => {
+function removeDatabaseValue(
+  database: IDBDatabase,
+  storeName: "shell" | "thread",
+  key: IDBValidKey,
+) {
+  return withDeadline<void>("remove", storeName, "cache", (resume) => {
     const transaction = database.transaction(storeName, "readwrite");
     transaction.addEventListener("error", () => {
       resume(
         Effect.fail(catalogError("remove", transaction.error ?? "Unknown IndexedDB remove error")),
+        "error",
       );
     });
     transaction.addEventListener("complete", () => {
-      resume(Effect.void);
+      resume(Effect.void, "complete");
     });
     // An aborted transaction rolled back, so nothing was saved and the store still answers.
     transaction.addEventListener("abort", () => {
       resume(
         Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
+        "abort",
       );
     });
     transaction.objectStore(storeName).delete(key);
@@ -400,27 +587,34 @@ function removeDatabaseValue(database: IDBDatabase, storeName: string, key: IDBV
   }).pipe(Effect.withSpan("web.connectionStorage.removeDatabaseValue"));
 }
 
-function removeDatabaseValuesInRange(database: IDBDatabase, storeName: string, range: IDBKeyRange) {
-  return withDeadline<void>("remove", (resume) => {
+function removeDatabaseValuesInRange(
+  database: IDBDatabase,
+  storeName: "shell" | "thread",
+  range: IDBKeyRange,
+) {
+  return withDeadline<void>("remove", storeName, "cache", (resume) => {
     const transaction = database.transaction(storeName, "readwrite");
     transaction.addEventListener("error", () => {
       resume(
         Effect.fail(catalogError("remove", transaction.error ?? "Unknown IndexedDB cursor error")),
+        "error",
       );
     });
     transaction.addEventListener("complete", () => {
-      resume(Effect.void);
+      resume(Effect.void, "complete");
     });
     // An aborted transaction rolled back, so nothing was saved and the store still answers.
     transaction.addEventListener("abort", () => {
       resume(
         Effect.fail(catalogError("save", "the transaction was aborted, so nothing was saved")),
+        "abort",
       );
     });
     const request = transaction.objectStore(storeName).openCursor(range);
     request.addEventListener("error", () => {
       resume(
         Effect.fail(catalogError("remove", request.error ?? "Unknown IndexedDB cursor error")),
+        "error",
       );
     });
     request.addEventListener("success", () => {
@@ -503,7 +697,7 @@ export function makeCatalogBackend(database: IDBDatabase): CatalogBackend {
   }
 
   return {
-    read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY).pipe(
+    read: readDatabaseValue(database, CATALOG_STORE_NAME, CATALOG_KEY, "blocking").pipe(
       Effect.map((value) => (typeof value === "string" ? value : null)),
     ),
     compare: (expected) =>
@@ -961,7 +1155,7 @@ export const connectionStorageLayer = Layer.effectContext(
     });
     const cacheStore = EnvironmentCacheStore.of({
       loadShell: (environmentId) =>
-        readDatabaseValue(database, SHELL_STORE_NAME, environmentId).pipe(
+        readDatabaseValue(database, SHELL_STORE_NAME, environmentId, "cache").pipe(
           Effect.flatMap((raw) => {
             if (typeof raw !== "string") {
               return Effect.succeed(Option.none());
@@ -1001,6 +1195,7 @@ export const connectionStorageLayer = Layer.effectContext(
           database,
           THREAD_STORE_NAME,
           threadCacheKey(environmentId, threadId),
+          "cache",
         ).pipe(
           Effect.flatMap((raw) => {
             if (typeof raw !== "string") {

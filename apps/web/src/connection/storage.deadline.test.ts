@@ -1,3 +1,12 @@
+import { EnvironmentCacheStore } from "@bibcode/client-runtime/platform";
+import {
+  EnvironmentId,
+  type OrchestrationShellSnapshot,
+  type OrchestrationThread,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@bibcode/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -6,13 +15,88 @@ import * as Layer from "effect/Layer";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
 import {
+  CONNECTION_DATABASE_HIDDEN_MAX_MS,
   deleteIncompatibleConnectionDatabase,
   getConnectionDatabaseHealth,
+  monitorConnectionDatabaseOpenRequest,
   resetConnectionDatabaseHealthForTest,
 } from "./databaseHealth";
 import { connectionStorageLayer, makeCatalogBackend } from "./storage";
 
 const DEADLINE_MS = 10_000;
+const environmentId = EnvironmentId.make("environment-1");
+const threadId = ThreadId.make("thread-1");
+const projectId = ProjectId.make("project-1");
+const nowIso = "2026-03-29T00:00:00.000Z";
+
+function shellSnapshot(): OrchestrationShellSnapshot {
+  return { snapshotSequence: 0, projects: [], threads: [], updatedAt: nowIso };
+}
+
+function orchestrationThread(): OrchestrationThread {
+  return {
+    id: threadId,
+    projectId,
+    title: "Demo Thread",
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    latestTurn: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    archivedAt: null,
+    deletedAt: null,
+    messages: [],
+    reasoning: [],
+    proposedPlans: [],
+    activities: [],
+    checkpoints: [],
+    session: null,
+  } as OrchestrationThread;
+}
+
+class FakeVisibilityDocument extends EventTarget {
+  visibilityState: DocumentVisibilityState;
+  private activeVisibilityListeners = 0;
+
+  constructor(initial: DocumentVisibilityState = "visible") {
+    super();
+    this.visibilityState = initial;
+  }
+
+  override addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (type === "visibilitychange" && listener !== null) {
+      this.activeVisibilityListeners += 1;
+    }
+    super.addEventListener(type, listener, options);
+  }
+
+  override removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions,
+  ): void {
+    if (type === "visibilitychange" && listener !== null) {
+      this.activeVisibilityListeners = Math.max(0, this.activeVisibilityListeners - 1);
+    }
+    super.removeEventListener(type, listener, options);
+  }
+
+  setVisibility(next: DocumentVisibilityState): void {
+    this.visibilityState = next;
+    this.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  get visibilityListenerCount(): number {
+    return this.activeVisibilityListeners;
+  }
+}
 
 /** An IndexedDB request or transaction that fires only what the test fires. */
 class SilentTarget extends EventTarget {
@@ -37,13 +121,38 @@ function silentDatabase() {
   const database = {
     addEventListener: () => undefined,
     close,
+    objectStoreNames: { contains: () => true },
+    createObjectStore: () => ({}),
     transaction: () => {
       const transaction = new SilentTarget();
       transactions.push(transaction);
-      return Object.assign(transaction, { objectStore: () => ({ get: request, put: request }) });
+      return Object.assign(transaction, {
+        objectStore: () => ({
+          get: request,
+          put: request,
+          delete: request,
+          openCursor: request,
+        }),
+      });
     },
   } as unknown as IDBDatabase;
   return { database, transactions, requests, close };
+}
+
+function installOpenDatabase(database: IDBDatabase) {
+  vi.stubGlobal("indexedDB", {
+    open: () => {
+      const request = new SilentTarget();
+      queueMicrotask(() => {
+        request.result = database;
+        request.fire("success");
+      });
+      return request;
+    },
+  });
+  vi.stubGlobal("IDBKeyRange", {
+    bound: (lower: string, upper: string) => ({ lower, upper }),
+  });
 }
 
 /** An `indexedDB` whose open request never fires an event on its own. */
@@ -73,7 +182,7 @@ function failureText(fiber: Fiber.Fiber<unknown, unknown>): string {
 const buildStorage = Effect.scoped(Layer.build(connectionStorageLayer));
 
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   vi.stubGlobal("window", {});
 });
 
@@ -227,5 +336,242 @@ describe("connection storage deadlines", () => {
       request.fire("success");
       expect(getConnectionDatabaseHealth()).toMatchObject({ timedOut: true });
     }),
+  );
+
+  it.effect(
+    "fails cache-only shell, thread, and catalog quarantine timeouts locally without setting global timed-out health",
+    () =>
+      Effect.gen(function* () {
+        const { database, transactions } = silentDatabase();
+        installOpenDatabase(database);
+
+        const cacheOps = [
+          Effect.flatMap(EnvironmentCacheStore, (cache) =>
+            cache.saveShell(environmentId, shellSnapshot()),
+          ),
+          Effect.flatMap(EnvironmentCacheStore, (cache) =>
+            cache.saveThread(environmentId, { thread: orchestrationThread(), resumeFrom: null }),
+          ),
+          Effect.flatMap(EnvironmentCacheStore, (cache) => cache.loadShell(environmentId)),
+          Effect.flatMap(EnvironmentCacheStore, (cache) =>
+            cache.loadThread(environmentId, threadId),
+          ),
+          Effect.flatMap(EnvironmentCacheStore, (cache) =>
+            cache.removeThread(environmentId, threadId),
+          ),
+          Effect.flatMap(EnvironmentCacheStore, (cache) => cache.clear(environmentId)),
+        ] as const;
+
+        for (const op of cacheOps) {
+          const fiber = yield* start(op.pipe(Effect.provide(connectionStorageLayer)));
+          yield* advance(DEADLINE_MS);
+          expect(failureText(fiber)).toContain("did not answer");
+          expect(getConnectionDatabaseHealth()).toEqual({ status: "ready", message: null });
+        }
+
+        const quarantine = yield* start(makeCatalogBackend(database).quarantine!("corrupt"));
+        yield* advance(DEADLINE_MS);
+        expect(failureText(quarantine)).toContain("outcome is unknown");
+        expect(transactions.at(-1)!.abort).toHaveBeenCalledOnce();
+        expect(getConnectionDatabaseHealth()).toEqual({ status: "ready", message: null });
+      }),
+  );
+
+  it.effect("closes a late open callback even past 60 seconds and keeps open timeout active", () =>
+    Effect.gen(function* () {
+      const requests = installSilentOpen();
+      const build = yield* start(buildStorage);
+      yield* advance(DEADLINE_MS);
+      failureText(build);
+      expect(getConnectionDatabaseHealth()).toMatchObject({
+        status: "unavailable",
+        timedOut: true,
+        timeoutSource: "open",
+      });
+
+      // Even 70 seconds after timeout (past the 60 s diagnostic window), late open still closes its handle.
+      yield* advance(70_000);
+      const late = silentDatabase();
+      requests[0]!.result = late.database;
+      requests[0]!.fire("success");
+
+      expect(late.close).toHaveBeenCalledOnce();
+      expect(getConnectionDatabaseHealth()).toMatchObject({
+        status: "unavailable",
+        timedOut: true,
+        timeoutSource: "open",
+      });
+    }),
+  );
+
+  it.effect(
+    "recovers catalog timeout only on a subsequent blocking catalog op on the open handle, ignoring stale, cache, and incompatible paths",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { database, requests, transactions } = silentDatabase();
+          installOpenDatabase(database);
+          const services = yield* Layer.build(connectionStorageLayer);
+          const cacheStore = services.mapUnsafe.get(EnvironmentCacheStore.key) as
+            | typeof EnvironmentCacheStore.Service
+            | undefined;
+          expect(cacheStore).toBeDefined();
+          const backend = makeCatalogBackend(database);
+
+          // Start a stale catalog read before the timeout occurs.
+          const staleRead = yield* start(backend.read);
+          const staleReq = requests[0]!;
+          yield* advance(2_000);
+
+          // Start another pre-timeout read at t=2s that will answer at t=10s (within its own deadline).
+          const preTimeoutRead = yield* start(backend.read);
+          const preTimeoutReq = requests[1]!;
+
+          yield* advance(8_000);
+          failureText(staleRead);
+          expect(getConnectionDatabaseHealth()).toMatchObject({
+            status: "unavailable",
+            timedOut: true,
+            timeoutSource: "catalog",
+          });
+
+          // preTimeoutRead started BEFORE the timeout and answers within its own deadline: must NOT recover!
+          preTimeoutReq.result = "stale-value";
+          preTimeoutReq.fire("success");
+          yield* advance(0);
+          expect(preTimeoutRead.pollUnsafe()).toEqual(Exit.succeed("stale-value"));
+          expect(getConnectionDatabaseHealth()).toMatchObject({
+            status: "unavailable",
+            timedOut: true,
+            timeoutSource: "catalog",
+          });
+
+          // A best-effort quarantine write completing after the timeout must NOT recover!
+          const quarantine = yield* start(backend.quarantine!("raw"));
+          yield* advance(0);
+          transactions.at(-1)!.fire("complete");
+          yield* advance(0);
+          expect(Exit.isSuccess(quarantine.pollUnsafe()!)).toBe(true);
+          expect(getConnectionDatabaseHealth()).toMatchObject({
+            status: "unavailable",
+            timedOut: true,
+            timeoutSource: "catalog",
+          });
+
+          // A shell cache read completing on the same open handle after the timeout must NOT recover!
+          const cacheRead = yield* start(cacheStore!.loadShell(environmentId));
+          yield* advance(0);
+          requests.at(-1)!.result = undefined;
+          requests.at(-1)!.fire("success");
+          yield* advance(0);
+          expect(Exit.isSuccess(cacheRead.pollUnsafe()!)).toBe(true);
+          expect(getConnectionDatabaseHealth()).toMatchObject({
+            status: "unavailable",
+            timedOut: true,
+            timeoutSource: "catalog",
+          });
+
+          // A subsequent blocking catalog op started AFTER the timeout DOES recover to ready.
+          const freshRead = yield* start(backend.read);
+          yield* advance(0);
+          requests.at(-1)!.result = "recovered";
+          requests.at(-1)!.fire("success");
+          yield* advance(0);
+          expect(freshRead.pollUnsafe()).toEqual(Exit.succeed("recovered"));
+          expect(getConnectionDatabaseHealth()).toEqual({ status: "ready", message: null });
+
+          // Incompatible state must NEVER be recovered by a subsequent catalog read.
+          const incompatibleOpen = new SilentTarget();
+          incompatibleOpen.error = new DOMException("newer", "VersionError");
+          monitorConnectionDatabaseOpenRequest(incompatibleOpen as unknown as IDBOpenDBRequest);
+          incompatibleOpen.fire("error");
+          expect(getConnectionDatabaseHealth().status).toBe("incompatible");
+
+          const postIncompatibleRead = yield* start(backend.read);
+          yield* advance(0);
+          requests.at(-1)!.result = "ignored";
+          requests.at(-1)!.fire("success");
+          yield* advance(0);
+          expect(postIncompatibleRead.pollUnsafe()).toEqual(Exit.succeed("ignored"));
+          expect(getConnectionDatabaseHealth().status).toBe("incompatible");
+          expect(staleReq).toBeDefined();
+        }),
+      ),
+  );
+
+  it.effect(
+    "pauses the 10-second deadline while hidden, enforces 10 visible seconds and the 5-minute wall-clock cap, and removes visibilitychange listeners",
+    () =>
+      Effect.gen(function* () {
+        const fakeDoc = new FakeVisibilityDocument("visible");
+        vi.stubGlobal("document", fakeDoc);
+
+        // (1) 2 s visible -> 20 s hidden -> visible -> finishes 1 s later => succeeds, 0 leaked listeners.
+        const { database, requests } = silentDatabase();
+        const backend = makeCatalogBackend(database);
+        const pausedRead = yield* start(backend.read);
+        expect(fakeDoc.visibilityListenerCount).toBe(1);
+
+        yield* advance(2_000);
+        fakeDoc.setVisibility("hidden");
+        yield* advance(20_000);
+        expect(pausedRead.pollUnsafe()).toBeUndefined();
+
+        fakeDoc.setVisibility("visible");
+        yield* advance(1_000);
+        requests[0]!.result = "after-hidden";
+        requests[0]!.fire("success");
+        yield* advance(0);
+        expect(pausedRead.pollUnsafe()).toEqual(Exit.succeed("after-hidden"));
+        expect(fakeDoc.visibilityListenerCount).toBe(0);
+        expect(getConnectionDatabaseHealth()).toEqual({ status: "ready", message: null });
+
+        // (2) 2 s visible -> 20 s hidden -> 8 s visible (= 10 s total visible) => fires deadline, 0 leaked listeners.
+        const cumulativeRead = yield* start(backend.read);
+        expect(fakeDoc.visibilityListenerCount).toBe(1);
+        yield* advance(2_000);
+        fakeDoc.setVisibility("hidden");
+        yield* advance(20_000);
+        fakeDoc.setVisibility("visible");
+        yield* advance(7_999);
+        expect(cumulativeRead.pollUnsafe()).toBeUndefined();
+        yield* advance(1);
+        expect(failureText(cumulativeRead)).toContain("did not answer");
+        expect(fakeDoc.visibilityListenerCount).toBe(0);
+        resetConnectionDatabaseHealthForTest();
+
+        // (3) Staying hidden past 5 minutes from request start triggers the safety cap, 0 leaked listeners.
+        fakeDoc.setVisibility("visible");
+        const cappedRead = yield* start(backend.read);
+        expect(fakeDoc.visibilityListenerCount).toBe(1);
+        yield* advance(2_000);
+        fakeDoc.setVisibility("hidden");
+        yield* advance(CONNECTION_DATABASE_HIDDEN_MAX_MS - 2_001);
+        expect(cappedRead.pollUnsafe()).toBeUndefined();
+        yield* advance(1);
+        expect(failureText(cappedRead)).toContain("did not answer");
+        expect(fakeDoc.visibilityListenerCount).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "falls back to plain 10-second wall-clock deadline when document is undefined (SSR)",
+    () =>
+      Effect.gen(function* () {
+        vi.stubGlobal("document", undefined);
+        const { database } = silentDatabase();
+        const read = yield* start(makeCatalogBackend(database).read);
+
+        yield* advance(DEADLINE_MS - 1);
+        expect(read.pollUnsafe()).toBeUndefined();
+        yield* advance(1);
+
+        expect(failureText(read)).toContain("did not answer");
+        expect(getConnectionDatabaseHealth()).toMatchObject({
+          status: "unavailable",
+          timedOut: true,
+          timeoutSource: "catalog",
+        });
+      }),
   );
 });
