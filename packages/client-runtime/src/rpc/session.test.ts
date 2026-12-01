@@ -1475,4 +1475,123 @@ describe("RpcSessionFactory", () => {
       }),
     ),
   );
+
+  it.effect("maps e2ee_error store_error to a retryable transient failure with traceId", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory();
+        const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+        const responder = createNkResponder({ staticPrivateKey: staticPrivate });
+        const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+        const session = yield* factory.connect({
+          ...PREPARED,
+          socketUrl: "wss://environment.example.test/ws-e2ee",
+          e2ee: { hostKey, auth: { kind: "bearer", credential: "stored-secret" } },
+        });
+        const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        const messageA = socket.sent[0] as Uint8Array;
+        responder.readMessageA(messageA);
+        socket.serverMessage(responder.writeMessageB(new Uint8Array(0)));
+        const transport = responder.split();
+        for (const record of splitIntoRecords(
+          new TextEncoder().encode(
+            encodeJson({
+              type: "e2ee_error",
+              code: "unauthorized",
+              reason: "store_error",
+              traceId: "tr-store-456",
+            }),
+          ),
+        )) {
+          socket.serverMessage(transport.send.encryptWithAd(new Uint8Array(0), record));
+        }
+        socket.close(1000, "");
+        const error = yield* Fiber.join(connected);
+        expect(error).toBeInstanceOf(ConnectionTransientError);
+        expect(error).toMatchObject({
+          reason: "store-error",
+          traceId: "tr-store-456",
+        });
+      }),
+    ),
+  );
+
+  it.effect(
+    "maps e2ee_error expired, unknown future reason, and legacy generic unauthorized cleanly",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cases = [
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "expired",
+                expiredAt: "2026-11-29T12:00:00.000Z",
+                traceId: "tr-123",
+              },
+              expectedRejectionReason: "expired",
+              expectedExpiredAt: "2026-11-29T12:00:00.000Z",
+              expectedTraceId: "tr-123",
+            },
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "future_server_reason",
+                traceId: "tr-future",
+              },
+              expectedRejectionReason: "future_server_reason",
+              expectedExpiredAt: undefined,
+              expectedTraceId: "tr-future",
+            },
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+              },
+              expectedRejectionReason: undefined,
+              expectedExpiredAt: undefined,
+              expectedTraceId: undefined,
+            },
+          ] as const;
+
+          for (const testCase of cases) {
+            const { factory, sockets } = yield* makeFactory();
+            const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+            const responder = createNkResponder({ staticPrivateKey: staticPrivate });
+            const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+            const session = yield* factory.connect({
+              ...PREPARED,
+              socketUrl: "wss://environment.example.test/ws-e2ee",
+              e2ee: { hostKey, auth: { kind: "bearer", credential: "stored-secret" } },
+            });
+            const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+            const socket = yield* awaitSocket(sockets);
+            socket.open();
+            const messageA = socket.sent[0] as Uint8Array;
+            responder.readMessageA(messageA);
+            socket.serverMessage(responder.writeMessageB(new Uint8Array(0)));
+            const transport = responder.split();
+            for (const record of splitIntoRecords(
+              new TextEncoder().encode(encodeJson(testCase.payload)),
+            )) {
+              socket.serverMessage(transport.send.encryptWithAd(new Uint8Array(0), record));
+            }
+            socket.close(1000, "");
+            const error = yield* Fiber.join(connected);
+            expect(error).toBeInstanceOf(ConnectionBlockedError);
+            if (error._tag !== "ConnectionBlockedError") {
+              throw new Error(`Expected ConnectionBlockedError, got ${error._tag}`);
+            }
+            expect(error.reason).toBe("authentication");
+            expect(error.rejectionReason).toBe(testCase.expectedRejectionReason);
+            expect(error.expiredAt).toBe(testCase.expectedExpiredAt);
+            expect(error.traceId).toBe(testCase.expectedTraceId);
+          }
+        }),
+      ),
+  );
 });

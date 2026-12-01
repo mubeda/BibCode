@@ -39,12 +39,30 @@ const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown
 
 export type E2eeFailureReason = "host-identity-mismatch" | "unauthorized" | "protocol" | "timeout";
 
+export interface E2eeProtocolErrorMetadata {
+  readonly rejectionReason?: string;
+  readonly expiredAt?: string;
+  readonly traceId?: string;
+}
+
 export class E2eeProtocolError extends Error {
   readonly reason: E2eeFailureReason;
+  readonly rejectionReason?: string;
+  readonly expiredAt?: string;
+  readonly traceId?: string;
 
-  constructor(reason: E2eeFailureReason, detail: string) {
+  constructor(reason: E2eeFailureReason, detail: string, metadata?: E2eeProtocolErrorMetadata) {
     super(detail);
     this.reason = reason;
+    if (metadata?.rejectionReason !== undefined) {
+      this.rejectionReason = metadata.rejectionReason;
+    }
+    if (metadata?.expiredAt !== undefined) {
+      this.expiredAt = metadata.expiredAt;
+    }
+    if (metadata?.traceId !== undefined) {
+      this.traceId = metadata.traceId;
+    }
   }
 }
 
@@ -113,8 +131,12 @@ export const makeE2eeSocket = (inner: Socket.Socket, options: E2eeSocketOptions)
       let phase: "handshake" | "auth" | "open" = "handshake";
       let transport: NkTransport | null = null;
 
-      const fail = (reason: E2eeFailureReason, detail: string) => {
-        const error = socketFailure(new E2eeProtocolError(reason, detail));
+      const fail = (
+        reason: E2eeFailureReason,
+        detail: string,
+        metadata?: E2eeProtocolErrorMetadata,
+      ) => {
+        const error = socketFailure(new E2eeProtocolError(reason, detail, metadata));
         Deferred.doneUnsafe(sessionTransport, Effect.fail(error));
         Deferred.doneUnsafe(authenticated, Effect.fail(error));
         return Effect.fail(error);
@@ -224,7 +246,13 @@ export const makeE2eeSocket = (inner: Socket.Socket, options: E2eeSocketOptions)
                 if (message === null) return undefined;
                 if (phase === "open") return deliver(message, assembler.lastMessageDeflated);
 
-                let parsed: { type?: string; code?: string };
+                let parsed: {
+                  type?: string;
+                  code?: string;
+                  reason?: unknown;
+                  expiredAt?: unknown;
+                  traceId?: unknown;
+                };
                 try {
                   const decoded = decodeJson(decoder.decode(message));
                   if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) {
@@ -259,9 +287,22 @@ export const makeE2eeSocket = (inner: Socket.Socket, options: E2eeSocketOptions)
                   return undefined;
                 }
                 if (parsed.type === "e2ee_error") {
+                  const nonEmptyString = (value: unknown): string | undefined => {
+                    if (typeof value !== "string") return undefined;
+                    const trimmed = value.trim();
+                    return trimmed.length > 0 ? trimmed : undefined;
+                  };
+                  const rejectionReason = nonEmptyString(parsed.reason);
+                  const expiredAt = nonEmptyString(parsed.expiredAt);
+                  const traceId = nonEmptyString(parsed.traceId);
                   return fail(
                     parsed.code === "unauthorized" ? "unauthorized" : "protocol",
                     `server rejected the E2EE session (${parsed.code ?? "unknown"})`,
+                    {
+                      ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+                      ...(expiredAt !== undefined ? { expiredAt } : {}),
+                      ...(traceId !== undefined ? { traceId } : {}),
+                    },
                   );
                 }
                 return fail("protocol", `unexpected control message ${parsed.type ?? "?"}`);

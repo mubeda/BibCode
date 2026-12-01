@@ -1996,6 +1996,128 @@ describe("connectionStorageLayer", () => {
     }).pipe(Effect.provide(connectionStorageLayer));
   });
 
+  it.effect(
+    "compareAndSwapCredential writes dual-slot fields and rejects stale tab or ack overwrites",
+    () => {
+      installFakeIndexedDb();
+      return Effect.gen(function* () {
+        const registrationStore = yield* ConnectionRegistrationStore;
+        const credentialStore = yield* CredentialStore.ConnectionCredentialStore;
+
+        yield* registrationStore.register(bearerRegistration());
+        const stagedOk = yield* credentialStore.compareAndSwapCredential(
+          connectionId,
+          (current) => current.token === "bearer-token",
+          (current) =>
+            new BearerConnectionCredential({
+              token: current.token,
+              expiresAt: "2026-12-05T00:00:00.000Z",
+              stagedBearerToken: "staged-token",
+              stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+            }),
+        );
+        expect(stagedOk).toBe(true);
+
+        // Promote staged token to active (simulating Tab A promotion).
+        const promotedOk = yield* credentialStore.compareAndSwapCredential(
+          connectionId,
+          (current) => current.stagedBearerToken === "staged-token",
+          new BearerConnectionCredential({
+            token: "staged-token",
+            expiresAt: "2026-12-30T00:00:00.000Z",
+          }),
+        );
+        expect(promotedOk).toBe(true);
+
+        // Delayed Tab B or stale ack still thinks active token is "bearer-token": CAS must refuse!
+        const staleTabWrite = yield* credentialStore.compareAndSwapCredential(
+          connectionId,
+          (current) => current.token === "bearer-token",
+          new BearerConnectionCredential({
+            token: "stale-overwrite",
+            expiresAt: "2026-12-01T00:00:00.000Z",
+          }),
+        );
+        expect(staleTabWrite).toBe(false);
+        expect(yield* credentialStore.get(connectionId)).toEqual(
+          Option.some(
+            new BearerConnectionCredential({
+              token: "staged-token",
+              expiresAt: "2026-12-30T00:00:00.000Z",
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(connectionStorageLayer));
+    },
+  );
+
+  it.effect(
+    "replaceConnection updates credential, expiry, and URLs in place while preserving alias and refusing concurrent deletion",
+    () => {
+      installFakeIndexedDb();
+      return Effect.gen(function* () {
+        const registrationStore = yield* ConnectionRegistrationStore;
+        const targetStore = yield* ConnectionTargetStore;
+        const profileStore = yield* ProfileStore.ConnectionProfileStore;
+        const credentialStore = yield* CredentialStore.ConnectionCredentialStore;
+
+        yield* registrationStore.register(bearerRegistration());
+        yield* registrationStore.relabel(environmentId, "Build Box");
+
+        const result = yield* registrationStore.replaceConnection({
+          environmentId,
+          expectedConnectionId: connectionId,
+          serverEnvironmentId: EnvironmentId.make("local"),
+          httpBaseUrl: "https://updated.example.test/",
+          wsBaseUrl: "wss://updated.example.test/",
+          hostKey: "pk-updated",
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          credential: new BearerConnectionCredential({
+            token: "repaired-token",
+            expiresAt: "2027-01-01T00:00:00.000Z",
+          }),
+        });
+        expect(result.replaced).toBe(true);
+        expect((yield* targetStore.list)[0]?.label).toBe("Build Box");
+        expect(yield* profileStore.get(connectionId)).toEqual(
+          Option.some(
+            new BearerConnectionProfile({
+              connectionId,
+              environmentId,
+              label: "Build Box",
+              httpBaseUrl: "https://updated.example.test/",
+              wsBaseUrl: "wss://updated.example.test/",
+              hostKey: "pk-updated",
+              expiresAt: "2027-01-01T00:00:00.000Z",
+            }),
+          ),
+        );
+        expect(yield* credentialStore.get(connectionId)).toEqual(
+          Option.some(
+            new BearerConnectionCredential({
+              token: "repaired-token",
+              expiresAt: "2027-01-01T00:00:00.000Z",
+            }),
+          ),
+        );
+
+        // Concurrent deletion refuses cleanly without recreating a deleted row.
+        yield* registrationStore.remove(bearerRegistration().target);
+        const afterDelete = yield* registrationStore.replaceConnection({
+          environmentId,
+          expectedConnectionId: connectionId,
+          httpBaseUrl: "https://other.example.test/",
+          wsBaseUrl: "wss://other.example.test/",
+          hostKey: "pk-other",
+          expiresAt: "2027-02-01T00:00:00.000Z",
+          credential: new BearerConnectionCredential({ token: "orphan" }),
+        });
+        expect(afterDelete.replaced).toBe(false);
+        expect(yield* targetStore.list).toEqual([]);
+      }).pipe(Effect.provide(connectionStorageLayer));
+    },
+  );
+
   it.effect("persists and restores shell and thread snapshots", () => {
     installFakeIndexedDb();
     return Effect.gen(function* () {

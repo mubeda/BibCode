@@ -10,8 +10,17 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import type { ConnectionCatalogEntry, ConnectionRegistration } from "../connection/catalog.ts";
-import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/model.ts";
+import type {
+  BearerConnectionProfile,
+  ConnectionCatalogEntry,
+  ConnectionCredential,
+  ConnectionRegistration,
+} from "../connection/catalog.ts";
+import type {
+  BearerConnectionTarget,
+  ConnectionTarget,
+  PersistedConnectionTarget,
+} from "../connection/model.ts";
 
 export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPersistenceError>()(
   "ConnectionPersistenceError",
@@ -19,6 +28,7 @@ export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPer
     operation: Schema.Literals([
       "list-targets",
       "register-connection",
+      "replace-connection",
       "remove-connection",
       "rename-connection",
       "load-shell",
@@ -47,12 +57,37 @@ export interface ConnectionRegistrationRemovalResult {
   readonly current: ConnectionCatalogEntry | null;
 }
 
+export interface ConnectionReplacement {
+  readonly environmentId: EnvironmentId;
+  readonly expectedConnectionId: string;
+  readonly serverEnvironmentId?: EnvironmentId | null;
+  readonly httpBaseUrl: string;
+  readonly wsBaseUrl: string;
+  readonly hostKey: string | null;
+  readonly expiresAt: string | null;
+  readonly credential: ConnectionCredential;
+  readonly expectedCredentialToken?: string;
+}
+
+export interface ConnectionReplacementResult {
+  readonly replaced: boolean;
+  readonly current: ConnectionCatalogEntry | null;
+  readonly previous: {
+    readonly target: BearerConnectionTarget;
+    readonly profile: BearerConnectionProfile;
+    readonly credential: ConnectionCredential | null;
+  } | null;
+}
+
 export class ConnectionRegistrationStore extends Context.Service<
   ConnectionRegistrationStore,
   {
     readonly register: (
       registration: ConnectionRegistration,
     ) => Effect.Effect<void, ConnectionPersistenceError>;
+    readonly replaceConnection: (
+      replacement: ConnectionReplacement,
+    ) => Effect.Effect<ConnectionReplacementResult, ConnectionPersistenceError>;
     readonly removeIfMatching: (
       registration: ConnectionRegistration,
     ) => Effect.Effect<ConnectionRegistrationRemovalResult, ConnectionPersistenceError>;

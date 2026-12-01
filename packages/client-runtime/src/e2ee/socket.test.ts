@@ -150,7 +150,8 @@ const findE2eeCause = (exit: Exit.Exit<unknown, unknown>): E2eeProtocolError | n
 };
 
 const responderScript = (options?: {
-  failAuth?: boolean;
+  failAuth?: boolean | Record<string, unknown>;
+  expiresAt?: string;
   messageBPayload?: Uint8Array;
   confirmInterleave?: boolean;
   interleaveControl?: boolean;
@@ -193,7 +194,11 @@ const responderScript = (options?: {
     const parsed = decoded as { type?: string; pairing?: string; bearer?: string };
     if (parsed.type === "e2ee_auth") {
       if (options?.failAuth) {
-        reply({ type: "e2ee_error", code: "unauthorized" });
+        reply(
+          typeof options.failAuth === "object"
+            ? { type: "e2ee_error", code: "unauthorized", ...options.failAuth }
+            : { type: "e2ee_error", code: "unauthorized" },
+        );
         close();
       } else if (parsed.pairing !== undefined) {
         reply({
@@ -202,10 +207,12 @@ const responderScript = (options?: {
           environmentId: "env-1",
           storageInstanceId: "3f2f6a52-6f5f-4f4e-9d38-0a1e2ac21d11",
           pairingConfirmationRequired: true,
+          ...(options?.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
         });
       } else {
         reply({
           type: "e2ee_authenticated",
+          ...(options?.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
           ...(options?.confirmInterleave === true ? { features: ["interleave-v1"] } : {}),
           ...(options?.deflateEcho !== undefined
             ? { features: ["interleave-v1", "deflate-v1"] }
@@ -853,5 +860,52 @@ describe("makeE2eeSocket", () => {
         yield* Fiber.interrupt(runFiber);
       }),
     ),
+  );
+
+  it.live("preserves structured rejection reason, expiredAt, and traceId on e2ee_error", () =>
+    Effect.gen(function* () {
+      const { hostKey, script } = responderScript({
+        failAuth: {
+          reason: "expired",
+          expiredAt: "2026-11-29T12:00:00.000Z",
+          traceId: "tr-expired-1",
+        },
+      });
+      const socket = makeE2eeSocket(makeScriptedInnerSocket(script), {
+        hostKey: Buffer.from(hostKey).toString("base64url"),
+        auth: { kind: "bearer", credential: "stored-1" },
+      });
+      const exit = yield* runString(socket, () => {}).pipe(Effect.exit);
+      const cause = findE2eeCause(exit);
+      expect(cause?.reason).toBe("unauthorized");
+      expect(cause?.rejectionReason).toBe("expired");
+      expect(cause?.expiredAt).toBe("2026-11-29T12:00:00.000Z");
+      expect(cause?.traceId).toBe("tr-expired-1");
+    }),
+  );
+
+  it.live("decodes optional expiresAt on e2ee_authenticated", () =>
+    Effect.gen(function* () {
+      const { hostKey, script } = responderScript({
+        expiresAt: "2026-12-30T12:00:00.000Z",
+      });
+      const authenticated: Array<E2eeAuthenticatedMessage> = [];
+      const socket = makeE2eeSocket(makeScriptedInnerSocket(script), {
+        hostKey: Buffer.from(hostKey).toString("base64url"),
+        auth: { kind: "bearer", credential: "stored-1" },
+        onAuthenticated: (message) => {
+          authenticated.push(message);
+        },
+      });
+      const opened = yield* Deferred.make<void>();
+      const fiber = yield* Effect.forkChild(
+        runString(socket, () => {}, {
+          onOpen: Deferred.succeed(opened, undefined).pipe(Effect.asVoid),
+        }),
+      );
+      yield* Deferred.await(opened);
+      yield* Fiber.interrupt(fiber);
+      expect(authenticated[0]?.expiresAt).toBe("2026-12-30T12:00:00.000Z");
+    }),
   );
 });

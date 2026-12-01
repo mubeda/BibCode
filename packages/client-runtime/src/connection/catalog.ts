@@ -1,4 +1,4 @@
-import { DesktopSshEnvironmentTargetSchema, EnvironmentId } from "@bibcode/contracts";
+import { DesktopSshEnvironmentTargetSchema, EnvironmentId, IsoDateTime } from "@bibcode/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -29,6 +29,11 @@ const SavedBearerHostKey = Schema.NullOr(Schema.String).pipe(
   Schema.withDecodingDefault(Effect.succeed(null)),
 );
 
+const SavedNullableIsoDateTime = Schema.NullOr(IsoDateTime).pipe(
+  Schema.withDecodingDefault(Effect.succeed(null)),
+  Schema.withConstructorDefault(Effect.succeed(null)),
+);
+
 export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnectionProfile>()(
   "BearerConnectionProfile",
   {
@@ -36,6 +41,7 @@ export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnection
     httpBaseUrl: Schema.String,
     wsBaseUrl: Schema.String,
     hostKey: SavedBearerHostKey,
+    expiresAt: SavedNullableIsoDateTime,
   },
 ) {}
 
@@ -59,6 +65,9 @@ export class BearerConnectionCredential extends Schema.TaggedClass<BearerConnect
   "BearerConnectionCredential",
   {
     token: Schema.String,
+    expiresAt: SavedNullableIsoDateTime,
+    stagedBearerToken: Schema.optionalKey(Schema.String),
+    stagedExpiresAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
   },
 ) {}
 

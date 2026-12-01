@@ -131,6 +131,14 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
         credentials.set(connectionId, credential);
         return true;
       }),
+    compareAndSwapCredential: (connectionId, predicate, next) =>
+      Effect.sync(() => {
+        if (!savedConnectionIds.has(connectionId)) return false;
+        const existing = credentials.get(connectionId);
+        if (existing === undefined || !predicate(existing)) return false;
+        credentials.set(connectionId, typeof next === "function" ? next(existing) : next);
+        return true;
+      }),
   });
   const remote = RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization.of({
     authorizeBearer:

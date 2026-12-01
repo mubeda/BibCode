@@ -15,6 +15,7 @@ import {
   removeConnectionFromCatalog,
   removeConnectionRegistrationFromCatalog,
   replaceCatalogValue,
+  replaceConnectionInCatalog,
   replaceSavedConnectionCredential,
 } from "@bibcode/client-runtime/platform";
 import { TokenStore } from "@bibcode/client-runtime/authorization";
@@ -99,6 +100,7 @@ function persistenceError(
   operation:
     | "list-targets"
     | "register-connection"
+    | "replace-connection"
     | "remove-connection"
     | "rename-connection"
     | "load-shell"
@@ -1047,6 +1049,29 @@ export const connectionStorageLayer = Layer.effectContext(
         catalog
           .update((document) => registerConnectionInCatalog(document, registration))
           .pipe(Effect.mapError((cause) => persistenceError("register-connection", cause))),
+      replaceConnection: (replacement) =>
+        catalog
+          .modify((document) => {
+            const result = replaceConnectionInCatalog(document, replacement);
+            return result.replaced
+              ? {
+                  mutation: { _tag: "Set", document: result.document },
+                  result: {
+                    replaced: true,
+                    current: result.current,
+                    previous: result.previous,
+                  },
+                }
+              : {
+                  mutation: { _tag: "Keep" },
+                  result: {
+                    replaced: false,
+                    current: result.current,
+                    previous: null,
+                  },
+                };
+          })
+          .pipe(Effect.mapError((cause) => persistenceError("replace-connection", cause))),
       removeIfMatching: (registration) =>
         catalog
           .modify((document) => {
@@ -1135,6 +1160,20 @@ export const connectionStorageLayer = Layer.effectContext(
           return next === null
             ? { mutation: { _tag: "Keep" }, result: false }
             : { mutation: { _tag: "Set", document: next }, result: true };
+        }),
+      compareAndSwapCredential: (connectionId, predicate, next) =>
+        catalog.modify((document) => {
+          const current = document.credentials.find(
+            (entry) => entry.connectionId === connectionId,
+          )?.credential;
+          if (current === undefined || !predicate(current)) {
+            return { mutation: { _tag: "Keep" }, result: false };
+          }
+          const resolvedNext = typeof next === "function" ? next(current) : next;
+          const updated = replaceSavedConnectionCredential(document, connectionId, resolvedNext);
+          return updated === null
+            ? { mutation: { _tag: "Keep" }, result: false }
+            : { mutation: { _tag: "Set", document: updated }, result: true };
         }),
     });
     const remoteTokenStore = TokenStore.make({

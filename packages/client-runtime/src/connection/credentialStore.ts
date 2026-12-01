@@ -26,6 +26,15 @@ export class ConnectionCredentialStore extends Context.Service<
       connectionId: string,
       credential: ConnectionCredential,
     ) => Effect.Effect<boolean, ConnectionAttemptError>;
+    /**
+     * Atomically updates a saved credential only while a saved environment owns
+     * `connectionId` and `predicate(current)` holds. Returns whether it wrote.
+     */
+    readonly compareAndSwapCredential: (
+      connectionId: string,
+      predicate: (current: ConnectionCredential) => boolean,
+      next: ConnectionCredential | ((current: ConnectionCredential) => ConnectionCredential),
+    ) => Effect.Effect<boolean, ConnectionAttemptError>;
   }
 >()("@bibcode/client-runtime/connection/credentialStore/ConnectionCredentialStore") {}
 

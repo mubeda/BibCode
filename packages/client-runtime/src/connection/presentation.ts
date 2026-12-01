@@ -27,6 +27,10 @@ export interface EnvironmentConnectionPresentation {
   readonly traceId: string | null;
   /** Progress copy for the current attempt; status text uses it instead of phase and error. */
   readonly notice?: string;
+  readonly reason?: string | null;
+  readonly expiredAt?: string | null;
+  readonly retryable?: boolean;
+  readonly canPairAgain?: boolean;
 }
 
 export interface EnvironmentPresentation {
@@ -81,8 +85,40 @@ export function connectionTransportSecurity(
   }
 }
 
+function isBearerRemoteTarget(entry: ConnectionCatalogEntry | undefined): boolean {
+  if (entry === undefined) return true;
+  return (
+    entry.target._tag === "BearerConnectionTarget" &&
+    !isDesktopLocalConnectionId(entry.target.connectionId)
+  );
+}
+
+function failureProjectionMetadata(
+  state: SupervisorConnectionState,
+  entry: ConnectionCatalogEntry | undefined,
+): Pick<EnvironmentConnectionPresentation, "reason" | "expiredAt" | "retryable" | "canPairAgain"> {
+  const failure = state.lastFailure;
+  if (failure === null) return {};
+  if (failure._tag === "ConnectionTransientError" && failure.reason === "store-error") {
+    return {
+      reason: "store_error",
+      retryable: true,
+      canPairAgain: false,
+    };
+  }
+  if (failure._tag === "ConnectionBlockedError" && failure.reason === "authentication") {
+    return {
+      reason: failure.rejectionReason ?? "unauthorized",
+      ...(failure.expiredAt !== undefined ? { expiredAt: failure.expiredAt } : {}),
+      canPairAgain: isBearerRemoteTarget(entry),
+    };
+  }
+  return {};
+}
+
 export function presentConnectionState(
   state: SupervisorConnectionState,
+  entry?: ConnectionCatalogEntry,
 ): EnvironmentConnectionPresentation {
   switch (state.phase) {
     case "available":
@@ -104,6 +140,7 @@ export function presentConnectionState(
         phase,
         error: state.lastFailure?.message ?? null,
         traceId: failureTraceId(state),
+        ...failureProjectionMetadata(state, entry),
       };
     }
     case "connected":
@@ -113,12 +150,14 @@ export function presentConnectionState(
         phase: "reconnecting",
         error: state.lastFailure?.message ?? null,
         traceId: failureTraceId(state),
+        ...failureProjectionMetadata(state, entry),
       };
     case "blocked":
       return {
         phase: "error",
         error: state.lastFailure?.message ?? null,
         traceId: failureTraceId(state),
+        ...failureProjectionMetadata(state, entry),
       };
   }
 }
@@ -161,8 +200,9 @@ export function connectionStatusText(connection: EnvironmentConnectionPresentati
 
 export function presentEnvironmentConnection(
   state: SupervisorConnectionState,
+  entry?: ConnectionCatalogEntry,
 ): EnvironmentConnectionPresentation {
-  return presentConnectionState(state);
+  return presentConnectionState(state, entry);
 }
 
 export function connectionCatalogDisplayUrl(entry: ConnectionCatalogEntry): string | null {

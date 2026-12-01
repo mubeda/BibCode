@@ -325,6 +325,79 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
             });
         }
       }),
+    replaceConnection: (replacement) =>
+      Effect.gen(function* () {
+        const currentTarget = (yield* Ref.get(storedTargets)).get(replacement.environmentId);
+        if (currentTarget === undefined) {
+          return { replaced: false, current: null, previous: null };
+        }
+        const currentProfile =
+          currentTarget._tag === "BearerConnectionTarget" ||
+          currentTarget._tag === "SshConnectionTarget"
+            ? (yield* Ref.get(storedProfiles)).get(currentTarget.connectionId)
+            : undefined;
+        const currentEntry = {
+          target: currentTarget,
+          profile: Option.fromUndefinedOr(currentProfile),
+        };
+        if (
+          currentTarget._tag !== "BearerConnectionTarget" ||
+          currentTarget.connectionId !== replacement.expectedConnectionId ||
+          currentProfile === undefined ||
+          currentProfile._tag !== "BearerConnectionProfile"
+        ) {
+          return { replaced: false, current: currentEntry, previous: null };
+        }
+        const currentCredential =
+          (yield* Ref.get(storedCredentials)).get(currentTarget.connectionId) ?? null;
+        if (
+          replacement.expectedCredentialToken !== undefined &&
+          (currentCredential === null ||
+            currentCredential._tag !== "BearerConnectionCredential" ||
+            currentCredential.token !== replacement.expectedCredentialToken)
+        ) {
+          return { replaced: false, current: currentEntry, previous: null };
+        }
+        const nextTarget = new BearerConnectionTarget({
+          ...currentTarget,
+          serverEnvironmentId:
+            replacement.serverEnvironmentId !== undefined
+              ? replacement.serverEnvironmentId
+              : currentTarget.serverEnvironmentId,
+        });
+        const nextProfile = new BearerConnectionProfile({
+          ...currentProfile,
+          label: currentTarget.label,
+          httpBaseUrl: replacement.httpBaseUrl,
+          wsBaseUrl: replacement.wsBaseUrl,
+          hostKey: replacement.hostKey,
+          expiresAt: replacement.expiresAt,
+        });
+        yield* Ref.update(storedTargets, (current) => {
+          const next = new Map(current);
+          next.set(replacement.environmentId, nextTarget);
+          return next;
+        });
+        yield* Ref.update(storedProfiles, (current) => {
+          const next = new Map(current);
+          next.set(currentTarget.connectionId, nextProfile);
+          return next;
+        });
+        yield* Ref.update(storedCredentials, (current) => {
+          const next = new Map(current);
+          next.set(currentTarget.connectionId, replacement.credential);
+          return next;
+        });
+        return {
+          replaced: true,
+          current: { target: nextTarget, profile: Option.some(nextProfile) },
+          previous: {
+            target: currentTarget,
+            profile: currentProfile,
+            credential: currentCredential,
+          },
+        };
+      }),
     removeIfMatching: (registration) =>
       Effect.gen(function* () {
         const stored = (yield* Ref.get(storedRegistrations)).get(registration.target.environmentId);
@@ -528,6 +601,17 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         return next;
       }),
     putIfSaved: () => Effect.die(new Error("SSH credential refresh is not used.")),
+    compareAndSwapCredential: (connectionId, predicate, next) =>
+      Ref.modify(storedCredentials, (current) => {
+        const existing = current.get(connectionId);
+        if (existing === undefined || !predicate(existing)) {
+          return [false, current] as const;
+        }
+        const resolved = typeof next === "function" ? next(existing) : next;
+        const nextMap = new Map(current);
+        nextMap.set(connectionId, resolved);
+        return [true, nextMap] as const;
+      }),
   });
   const tokenStore = TokenStore.RemoteDpopAccessTokenStore.of({
     get: (environmentId) =>

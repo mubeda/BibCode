@@ -112,6 +112,23 @@ function mapInitialConfigError(error: InitialConfigError): ConnectionAttemptErro
   }
 }
 
+function e2eeUnauthorizedDetail(rejectionReason: string | undefined): string {
+  switch (rejectionReason) {
+    case "expired":
+      return "The saved pairing credential has expired.";
+    case "revoked":
+      return "This device's pairing was revoked on the remote server.";
+    case "unknown_session":
+      return "The remote server no longer recognizes this pairing session.";
+    case "pending_delivery":
+      return "This pairing has not finished confirming on the remote server.";
+    case "claim_mismatch":
+      return "The remote server rejected this pairing credential.";
+    default:
+      return "The remote environment rejected the saved credential.";
+  }
+}
+
 function mapE2eeFailure(error: unknown): ConnectionAttemptError | null {
   const failure = e2eeFailureOf(error);
   if (failure === null) return null;
@@ -122,9 +139,22 @@ function mapE2eeFailure(error: unknown): ConnectionAttemptError | null {
         detail: "The remote host identity does not match the saved pairing.",
       });
     case "unauthorized":
+      if (failure.rejectionReason === "store_error") {
+        return new ConnectionTransientErrorClass({
+          reason: "store-error",
+          detail:
+            "The remote server encountered a temporary storage error while verifying your session.",
+          ...(failure.traceId !== undefined ? { traceId: failure.traceId } : {}),
+        });
+      }
       return new ConnectionBlockedError({
         reason: "authentication",
-        detail: "The remote environment rejected the saved credential.",
+        detail: e2eeUnauthorizedDetail(failure.rejectionReason),
+        ...(failure.rejectionReason !== undefined
+          ? { rejectionReason: failure.rejectionReason }
+          : {}),
+        ...(failure.expiredAt !== undefined ? { expiredAt: failure.expiredAt } : {}),
+        ...(failure.traceId !== undefined ? { traceId: failure.traceId } : {}),
       });
     case "timeout":
       return new ConnectionTransientErrorClass({

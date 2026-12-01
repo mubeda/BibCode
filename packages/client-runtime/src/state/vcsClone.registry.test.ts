@@ -158,6 +158,7 @@ function makeHarness() {
           Persistence.ConnectionRegistrationStore,
           Persistence.ConnectionRegistrationStore.of({
             register: unused("register"),
+            replaceConnection: unused("replaceConnection"),
             removeIfMatching: unused("removeIfMatching"),
             remove: unused("remove"),
             relabel: unused("relabel"),
@@ -198,6 +199,7 @@ function makeHarness() {
             put: unused("credential put"),
             remove: () => Effect.void,
             putIfSaved: unused("putIfSaved"),
+            compareAndSwapCredential: unused("compareAndSwapCredential"),
           }),
         ),
         Layer.succeed(

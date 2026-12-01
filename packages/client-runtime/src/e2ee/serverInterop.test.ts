@@ -129,9 +129,11 @@ describe.skipIf(serverBinary === undefined)(
         pending.sendMessage(
           JSON.stringify({ type: "e2ee_auth", bearer: authenticated.credential }),
         );
-        expect(JSON.parse(await pending.nextMessage())).toEqual({
+        expect(JSON.parse(await pending.nextMessage())).toMatchObject({
           type: "e2ee_error",
           code: "unauthorized",
+          reason: "pending_delivery",
+          traceId: expect.any(String),
         });
         pending.close();
 
@@ -154,7 +156,10 @@ describe.skipIf(serverBinary === undefined)(
 
       const second = await openEncrypted(server, hostKey);
       second.sendMessage(JSON.stringify({ type: "e2ee_auth", bearer: authenticated.credential }));
-      expect(JSON.parse(await second.nextMessage())).toEqual({ type: "e2ee_authenticated" });
+      expect(JSON.parse(await second.nextMessage())).toMatchObject({
+        type: "e2ee_authenticated",
+        expiresAt: expect.any(String),
+      });
       second.close();
     }, 30_000);
 
@@ -248,7 +253,10 @@ describe.skipIf(serverBinary === undefined)(
           other.sendMessage(
             JSON.stringify({ type: "e2ee_auth", bearer: authenticated.credential }),
           );
-          expect(JSON.parse(await other.nextMessage())).toEqual({ type: "e2ee_authenticated" });
+          expect(JSON.parse(await other.nextMessage())).toMatchObject({
+            type: "e2ee_authenticated",
+            expiresAt: expect.any(String),
+          });
           expect(
             await requestTestRpc(other, "1", "terminal.writeInput", {
               ...scope,
@@ -353,10 +361,13 @@ describe.skipIf(serverBinary === undefined)(
       const { hostKey } = await mintedPairing(server);
       const channel = await openEncrypted(server, hostKey);
       channel.sendMessage(JSON.stringify({ type: "e2ee_auth", pairing: "bogus" }));
-      expect(JSON.parse(await channel.nextMessage())).toEqual({
+      const rejected = JSON.parse(await channel.nextMessage()) as Record<string, unknown>;
+      expect(rejected).toMatchObject({
         type: "e2ee_error",
         code: "unauthorized",
+        traceId: expect.any(String),
       });
+      expect(rejected).not.toHaveProperty("reason");
       channel.close();
     }, 30_000);
   },
