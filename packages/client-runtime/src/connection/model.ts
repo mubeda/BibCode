@@ -133,6 +133,7 @@ export class ConnectionTransientError extends Schema.TaggedError<ConnectionTrans
     reason: ConnectionTransientReason,
     detail: Schema.String,
     traceId: Schema.optionalKey(Schema.String),
+    immediateReconnect: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {

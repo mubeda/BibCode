@@ -300,6 +300,34 @@ non-null bearer `hostKey` is `e2ee`, null is `unencrypted`, relay and SSH are
 direct profiles remain usable but surface re-pair guidance instead of silently
 claiming encrypted transport.
 
+`BearerConnectionProfile` and `BearerConnectionCredential` additively store
+nullable `expiresAt`, and `BearerConnectionCredential` additively stores optional
+`stagedBearerToken` and `stagedExpiresAt` for two-phase sliding renewal. All
+dual-slot credential transitions (`compareAndSwapCredential`) use compare-and-swap
+so a delayed tab or stale acknowledgement cannot overwrite a newer promoted or
+re-paired credential.
+
+When `e2ee_authenticated` reports an `expiresAt` with fewer than 15 days
+remaining and the server advertises `sessionRenewal`, `ConnectionDriver` runs
+`auth.renewSession` inside the pre-subscription configuring gate (after storage
+identity verification and before `gate.open`), stages the replacement token via
+CAS, and sends `auth.confirmSessionRenewal`. Because confirmation atomically
+promotes the replacement, revokes the superseded session, and closes the live
+socket, the driver requests an immediate zero-backoff reconnect in
+`EnvironmentSupervisor` and `ConnectionResolver` prepares the staged token first
+with the active token as `fallbackBearerCredential`. On reconnect, `RpcSessionFactory`
+deletes the staged slot only on signature-verified `revoked`, `unknown_session`,
+or `expired` rejections; on `pending_delivery` or transient failures it preserves
+both slots and falls back to the active token without auth-blocking.
+
+Structured `e2ee_error` frames carry optional `reason`, `expiredAt`, and
+`traceId`. A server `store_error` rejection maps to a retryable
+`ConnectionTransientError` (`reason: "store-error"`, projected with
+`retryable: true` and `canPairAgain: false`) rather than hard auth-blocking into
+Pair again, while bearer authentication rejections (`expired`, `revoked`,
+`unknown_session`, `claim_mismatch`, unknown future reasons, and legacy generic
+`unauthorized`) project `canPairAgain: true` for saved bearer remotes.
+
 ## Accepted storage identity
 
 The schema-v1 connection catalog additively stores accepted non-null storage

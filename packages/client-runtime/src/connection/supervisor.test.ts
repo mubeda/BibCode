@@ -1659,4 +1659,36 @@ describe("EnvironmentSupervisor", () => {
       expect((yield* SubscriptionRef.get(supervisor.state)).phase).toBe("blocked");
     }),
   );
+
+  it.effect("reconnects immediately without backoff when driver requests immediateReconnect", () =>
+    Effect.gen(function* () {
+      let attempt = 0;
+      const harness = yield* makeHarness({
+        prepare: () => {
+          attempt += 1;
+          if (attempt === 1) {
+            return Effect.fail(
+              new ConnectionTransientError({
+                reason: "connection-closed",
+                detail: "Session renewed; reconnecting with updated credential.",
+                immediateReconnect: true,
+              }),
+            );
+          }
+          return Effect.succeed(PREPARED_CONNECTION);
+        },
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        targetRef: yield* Ref.make<ConnectionTarget>(TARGET_ENTRY.target),
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      const connected = yield* eventuallyState(
+        supervisor.state,
+        (value) => value.phase === "connected",
+      );
+      expect(attempt).toBe(2);
+      expect(connected.attempt).toBe(1);
+      expect(connected.retryAt).toBeNull();
+    }),
+  );
 });

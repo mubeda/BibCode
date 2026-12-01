@@ -14,6 +14,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import {
+  BearerConnectionProfile,
   type ConnectionCatalogEntry,
   type ConnectionProfile,
   type ConnectionRegistration,
@@ -34,7 +35,11 @@ import {
   isPersistedConnectionTarget,
   withPersistedTargetLabel,
 } from "./model.ts";
-import { PLATFORM_ENVIRONMENT_NAME_MESSAGE, SERVER_NAME_REQUIRED_MESSAGE } from "./presentation.ts";
+import {
+  PLATFORM_ENVIRONMENT_NAME_MESSAGE,
+  SERVER_NAME_REQUIRED_MESSAGE,
+  isDesktopLocalConnectionId,
+} from "./presentation.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionDriver from "./driver.ts";
@@ -344,6 +349,37 @@ export const make = Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor.make(entry, {
             targetRef,
             initiallyDesired: desired,
+            onProfileExpiresAt: (expiresAt) =>
+              SubscriptionRef.get(entries).pipe(
+                Effect.flatMap((currentEntries) => {
+                  const currentEntry = currentEntries.get(environmentId);
+                  if (
+                    currentEntry === undefined ||
+                    currentEntry.target._tag !== "BearerConnectionTarget" ||
+                    isDesktopLocalConnectionId(currentEntry.target.connectionId) ||
+                    Option.isNone(currentEntry.profile) ||
+                    currentEntry.profile.value._tag !== "BearerConnectionProfile" ||
+                    currentEntry.profile.value.expiresAt === expiresAt
+                  ) {
+                    return Effect.void;
+                  }
+                  const updatedProfile = new BearerConnectionProfile({
+                    ...currentEntry.profile.value,
+                    expiresAt,
+                  });
+                  const updatedEntry: ConnectionCatalogEntry = {
+                    target: currentEntry.target,
+                    profile: Option.some(updatedProfile),
+                  };
+                  return SubscriptionRef.update(serviceScopes, (current) => {
+                    const lease = current.get(environmentId);
+                    if (lease === undefined) return current;
+                    const next = new Map(current);
+                    next.set(environmentId, { ...lease, entry: updatedEntry });
+                    return next;
+                  }).pipe(Effect.andThen(relabelEntryLocked(updatedEntry)));
+                }),
+              ),
           }).pipe(
             Effect.provideService(Connectivity.Connectivity, connectivity),
             Effect.provideService(ConnectionDriver.ConnectionDriver, driver),

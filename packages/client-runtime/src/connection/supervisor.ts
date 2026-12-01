@@ -138,6 +138,8 @@ export interface EnvironmentSupervisorOptions {
   readonly initiallyDesired: boolean;
   /** Registry-owned target metadata; label changes preserve this supervisor. */
   readonly targetRef: Ref.Ref<ConnectionTarget>;
+  /** Updates in-memory catalog profile expiry when an E2EE session authenticates. */
+  readonly onProfileExpiresAt?: (expiresAt: string) => Effect.Effect<void>;
 }
 
 function retryDelayMs(failureCount: number): number {
@@ -224,6 +226,7 @@ function labelDisconnectFailure(
   error: ConnectionAttemptError,
 ): ConnectionAttemptError {
   if (error._tag !== "ConnectionTransientError") return error;
+  if (error.immediateReconnect === true) return error;
   const label = target.label;
   switch (error.reason) {
     case "liveness-timeout":
@@ -698,6 +701,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (Option.getOrNull(yield* SubscriptionRef.get(session)) !== active.lease.session) {
       yield* SubscriptionRef.set(session, Option.some(active.lease.session));
     }
+    if (
+      active.lease.expiresAt !== undefined &&
+      active.lease.expiresAt !== null &&
+      options.onProfileExpiresAt !== undefined
+    ) {
+      yield* options.onProfileExpiresAt(active.lease.expiresAt);
+    }
     yield* setState({
       desired: true,
       network: currentIntent.network,
@@ -819,6 +829,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           retryAt: null,
         });
         yield* waitForSignal;
+        continue;
+      }
+
+      if (error.immediateReconnect === true) {
+        streak = NO_FAILURES;
         continue;
       }
 
