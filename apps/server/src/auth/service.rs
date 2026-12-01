@@ -11888,6 +11888,72 @@ mod tests {
         );
     }
 
+    async fn insert_active_session_fillers(
+        repositories: &Repositories,
+        auth: &AuthService,
+        filler_count: usize,
+    ) {
+        let now = now_ms();
+        let issued_iso = format_iso(now);
+        let expires_iso = format_iso(now + SESSION_TTL_MS);
+        repositories
+            .database()
+            .call({
+                let issued_iso = issued_iso.clone();
+                let expires_iso = expires_iso.clone();
+                move |connection| {
+                    let tx = connection.transaction()?;
+                    let mut stmt = tx.prepare(
+                        "INSERT INTO auth_sessions (
+                            session_id, subject, scopes, method, issued_at, expires_at, delivery_state
+                         ) VALUES (?, 'one-time-token', '[\"orchestration:read\"]',
+                            'bearer-access-token', ?, ?, 'active')",
+                    )?;
+                    for idx in 0..filler_count {
+                        stmt.execute(rusqlite::params![
+                            format!("cap-filler-{idx}"),
+                            issued_iso,
+                            expires_iso
+                        ])?;
+                    }
+                    drop(stmt);
+                    tx.commit()?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("fill SQLite sessions");
+        let mut state = auth.state.lock().await;
+        for idx in 0..filler_count {
+            let sid = format!("cap-filler-{idx}");
+            state.sessions.insert(
+                sid.clone(),
+                SessionRecord {
+                    session_id: sid,
+                    subject: "one-time-token".to_owned(),
+                    scopes: owned_scopes(STANDARD_SCOPES),
+                    method: "bearer-access-token".to_owned(),
+                    client: ClientMetadata::default(),
+                    issued_at_ms: now,
+                    expires_at_ms: now + SESSION_TTL_MS,
+                    revoked_at_ms: None,
+                    last_connected_at_ms: None,
+                    connected_count: 0,
+                    proof_key_thumbprint: None,
+                    transport: SessionTransport::Plain,
+                    reach: None,
+                    off_host: None,
+                    mcp_access: None,
+                    mcp_access_hand_back: None,
+                    mcp_resource: None,
+                    delivery_state: AuthSessionDeliveryState::Active,
+                    mcp_named_client: None,
+                    renews_session_id: None,
+                },
+            );
+        }
+    }
+
     #[tokio::test]
     async fn cross_server_renew_reuses_pending_renewal_when_at_max_active_sessions_capacity() {
         let shared = IndependentAuthRepositories::new().await;
@@ -11937,70 +12003,11 @@ mod tests {
             .expect("auth_b recognizes other");
 
         // Fill SQLite and server A's cache up to MAX_ACTIVE_SESSIONS (2 callers + 4094 fillers = 4096).
-        let now = now_ms();
-        let issued_iso = format_iso(now);
-        let expires_iso = format_iso(now + SESSION_TTL_MS);
-        let filler_count = MAX_ACTIVE_SESSIONS - 2;
-        shared
-            .first
-            .database()
-            .call({
-                let issued_iso = issued_iso.clone();
-                let expires_iso = expires_iso.clone();
-                move |connection| {
-                    let tx = connection.transaction()?;
-                    let mut stmt = tx.prepare(
-                        "INSERT INTO auth_sessions (
-                            session_id, subject, scopes, method, issued_at, expires_at, delivery_state
-                         ) VALUES (?, 'one-time-token', '[\"orchestration:read\"]',
-                            'bearer-access-token', ?, ?, 'active')",
-                    )?;
-                    for idx in 0..filler_count {
-                        stmt.execute(rusqlite::params![
-                            format!("cap-filler-{idx}"),
-                            issued_iso,
-                            expires_iso
-                        ])?;
-                    }
-                    drop(stmt);
-                    tx.commit()?;
-                    Ok(())
-                }
-            })
-            .await
-            .expect("fill SQLite sessions to MAX_ACTIVE_SESSIONS");
-        {
-            let mut state = auth_a.state.lock().await;
-            for idx in 0..filler_count {
-                let sid = format!("cap-filler-{idx}");
-                state.sessions.insert(
-                    sid.clone(),
-                    SessionRecord {
-                        session_id: sid,
-                        subject: "one-time-token".to_owned(),
-                        scopes: owned_scopes(STANDARD_SCOPES),
-                        method: "bearer-access-token".to_owned(),
-                        client: ClientMetadata::default(),
-                        issued_at_ms: now,
-                        expires_at_ms: now + SESSION_TTL_MS,
-                        revoked_at_ms: None,
-                        last_connected_at_ms: None,
-                        connected_count: 0,
-                        proof_key_thumbprint: None,
-                        transport: SessionTransport::Plain,
-                        reach: None,
-                        off_host: None,
-                        mcp_access: None,
-                        mcp_access_hand_back: None,
-                        mcp_resource: None,
-                        delivery_state: AuthSessionDeliveryState::Active,
-                        mcp_named_client: None,
-                        renews_session_id: None,
-                    },
-                );
-            }
-            assert_eq!(state.sessions.len(), MAX_ACTIVE_SESSIONS);
-        }
+        insert_active_session_fillers(&shared.first, &auth_a, MAX_ACTIVE_SESSIONS - 2).await;
+        assert_eq!(
+            auth_a.state.lock().await.sessions.len(),
+            MAX_ACTIVE_SESSIONS
+        );
 
         // Revoke one filler on server B (so SQLite drops to 4095 while server A's cache remains at 4096),
         // then mint caller's pending renewal on server B (bringing SQLite back to 4096).
@@ -12039,5 +12046,282 @@ mod tests {
         ));
 
         shared.close().await;
+    }
+
+    #[tokio::test]
+    async fn post_commit_fence_reread_failure_preserves_committed_confirm_and_cleans_up_caller() {
+        let (auth, repositories, _secrets) = mcp_test_service().await;
+        auth.test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+        let caller = mint_near_expiry_e2ee_session(&auth, &repositories, "Fence Read Fail").await;
+        let unrelated =
+            mint_near_expiry_e2ee_session(&auth, &repositories, "Unrelated Session").await;
+        let caller_id = caller.principal.session_id.clone();
+        let unrelated_id = unrelated.principal.session_id.clone();
+
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("renew");
+        let replacement_id = renewed.replacement_session_id.clone();
+
+        let confirming_shutdown = CancellationToken::new();
+        let confirming_guard = auth
+            .mark_connected_guard(&caller_id, confirming_shutdown.clone())
+            .await
+            .expect("connect confirming socket");
+        let other_shutdown = CancellationToken::new();
+        let _other_guard = auth
+            .mark_connected_guard(&caller_id, other_shutdown.clone())
+            .await
+            .expect("connect other socket");
+        let conn_id = confirming_guard.connection_id();
+
+        let (hold, reached, resume) = test_hold();
+        *auth
+            .test_hooks()
+            .after_confirm_renewal_commit
+            .lock()
+            .unwrap() = Some(hold);
+
+        let confirm_auth = auth.clone();
+        let cid = caller_id.clone();
+        let rid = replacement_id.clone();
+        let confirm_task = tokio::spawn(async move {
+            confirm_auth
+                .confirm_session_renewal(&cid, &rid, true, None, conn_id)
+                .await
+        });
+
+        reached.await.expect("confirm committed in SQLite");
+        let mut events = auth.subscribe_access();
+        assert!(
+            auth.revoke_client("admin-session", &unrelated_id)
+                .await
+                .expect("revoke unrelated session to move authority fence")
+        );
+        repositories.fail_auth_session_reads_for_test(true);
+
+        resume.send(()).expect("resume confirm");
+        let confirm_result = confirm_task.await.expect("confirm join");
+        assert!(
+            confirm_result.is_ok(),
+            "committed confirmation must return Ok(()) when post-commit fence re-read fails: {confirm_result:?}"
+        );
+        assert!(
+            !auth.state.lock().await.sessions.contains_key(&caller_id),
+            "caller session must be removed from cache even when post-commit re-read fails"
+        );
+        assert!(
+            !confirming_shutdown.is_cancelled(),
+            "confirming socket must remain protected to flush closing reply"
+        );
+        assert!(
+            other_shutdown.is_cancelled(),
+            "other live caller connections must be cancelled"
+        );
+
+        let mut saw_caller_removed = false;
+        while let Ok(event) = events.try_recv() {
+            if let AuthAccessChange::ClientRemoved { session_id } = event.change
+                && session_id == caller_id
+            {
+                saw_caller_removed = true;
+            }
+        }
+        assert!(
+            saw_caller_removed,
+            "ClientRemoved must still be emitted for the superseded caller"
+        );
+
+        repositories.fail_auth_session_reads_for_test(false);
+        let persisted_replacement = repositories
+            .get_auth_session(replacement_id.clone())
+            .await
+            .expect("read promoted replacement from SQLite")
+            .expect("promoted replacement exists in SQLite");
+        assert_eq!(
+            persisted_replacement.delivery_state,
+            AuthSessionDeliveryState::Active
+        );
+        assert!(persisted_replacement.revoked_at.is_none());
+        assert!(!persisted_replacement.is_pending_renewal());
+
+        let persisted_caller = repositories
+            .get_auth_session(caller_id.clone())
+            .await
+            .expect("read caller from SQLite")
+            .expect("caller row exists in SQLite");
+        assert!(persisted_caller.revoked_at.is_some());
+
+        confirming_guard.close().await;
+        assert!(
+            auth.confirming_renewal_connections
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_server_renew_creates_replacement_when_stale_cache_full_and_pending_revoked() {
+        let shared = IndependentAuthRepositories::new().await;
+        let secrets_a = tempfile::tempdir().expect("secret dir a");
+        let secrets_b = tempfile::tempdir().expect("secret dir b");
+        let store_a = SecretStore::new(secrets_a.path()).await.expect("store a");
+        let store_b = SecretStore::new(secrets_b.path()).await.expect("store b");
+        let config = ServerConfig::new(".");
+        let signing_secret = vec![29_u8; 32];
+
+        let auth_a = AuthService::new_with_persistence(
+            &config,
+            signing_secret.clone(),
+            store_a,
+            shared.first.clone(),
+        )
+        .await
+        .expect("auth a");
+        let auth_b = AuthService::new_with_persistence(
+            &config,
+            signing_secret,
+            store_b,
+            shared.second.clone(),
+        )
+        .await
+        .expect("auth b");
+        auth_a
+            .test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+        auth_b
+            .test_hooks()
+            .pause_watcher
+            .store(true, Ordering::Release);
+
+        let caller = mint_near_expiry_e2ee_session(&auth_a, &shared.first, "Stale Cache").await;
+        let caller_id = caller.principal.session_id.clone();
+
+        // Mint a pending replacement on server A so server A caches it, then fill both SQLite
+        // and server A's cache up to MAX_ACTIVE_SESSIONS (caller + pending + 4094 fillers = 4096).
+        let stale_pending = auth_a
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("server A mints initial pending renewal");
+        insert_active_session_fillers(&shared.first, &auth_a, MAX_ACTIVE_SESSIONS - 2).await;
+        assert_eq!(
+            auth_a.state.lock().await.sessions.len(),
+            MAX_ACTIVE_SESSIONS
+        );
+
+        // Server B revokes the pending replacement in SQLite while server A's watcher is paused,
+        // leaving SQLite at MAX_ACTIVE_SESSIONS - 1 (4095) and server A's stale cache at 4096.
+        assert!(
+            shared
+                .second
+                .revoke_auth_session(
+                    stale_pending.replacement_session_id.clone(),
+                    format_iso(now_ms()),
+                )
+                .await
+                .expect("server B revokes stale pending replacement")
+        );
+        assert!(
+            auth_a
+                .state
+                .lock()
+                .await
+                .sessions
+                .contains_key(&stale_pending.replacement_session_id),
+            "server A cache still holds the revoked pending entry"
+        );
+
+        let fresh = auth_a.renew_session(&caller_id, true, None).await.expect(
+            "server A must create fresh replacement when SQLite is below MAX_ACTIVE_SESSIONS",
+        );
+        assert_ne!(
+            fresh.replacement_session_id,
+            stale_pending.replacement_session_id
+        );
+
+        auth_a
+            .confirm_session_renewal(&caller_id, &fresh.replacement_session_id, true, None, None)
+            .await
+            .expect("confirm fresh replacement");
+        assert_eq!(
+            auth_b
+                .authenticate_e2ee_bearer(&fresh.credential)
+                .await
+                .expect("server B accepts fresh promoted replacement")
+                .session_id,
+            fresh.replacement_session_id
+        );
+
+        shared.close().await;
+    }
+
+    #[tokio::test]
+    async fn in_memory_confirm_session_renewal_emits_client_upserted_and_client_removed() {
+        let config = ServerConfig::new(".");
+        let auth = AuthService::new(&config, vec![31_u8; 32]);
+
+        let pairing = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("In-Memory Events".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                false,
+            )
+            .await
+            .expect("issue pairing");
+        let (caller, _) = auth
+            .exchange_pairing_bootstrap(&pairing.credential, ClientMetadata::default())
+            .await
+            .expect("exchange pairing");
+        let caller_id = caller.principal.session_id.clone();
+        let near_expiry_ms = now_ms() + 10 * 24 * 60 * 60 * 1_000;
+        auth.set_session_expiry_for_test(&caller_id, near_expiry_ms)
+            .await;
+
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("in-memory renew");
+        let replacement_id = renewed.replacement_session_id.clone();
+
+        let mut events = auth.subscribe_access();
+        auth.confirm_session_renewal(&caller_id, &replacement_id, true, None, None)
+            .await
+            .expect("in-memory confirm");
+
+        let mut saw_upserted = false;
+        let mut saw_removed = false;
+        while let Ok(event) = events.try_recv() {
+            match event.change {
+                AuthAccessChange::ClientUpserted(view) if view.session_id == replacement_id => {
+                    saw_upserted = true;
+                }
+                AuthAccessChange::ClientRemoved { session_id } if session_id == caller_id => {
+                    saw_removed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_upserted,
+            "in-memory confirmation must emit ClientUpserted for promoted replacement"
+        );
+        assert!(
+            saw_removed,
+            "in-memory confirmation must emit ClientRemoved for superseded caller"
+        );
+
+        let clients = auth.list_clients(&replacement_id).await;
+        assert!(
+            clients
+                .iter()
+                .any(|client| client.session_id == replacement_id)
+        );
+        assert!(!clients.iter().any(|client| client.session_id == caller_id));
     }
 }
