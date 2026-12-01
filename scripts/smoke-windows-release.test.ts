@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise Node filesystem/temp isolation for the Windows smoke script.
+// @effect-diagnostics globalDate:off - Tests mock CDP waitFor timestamps.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -790,7 +791,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
       const driver: BoundedCdpDriver = {
         page: {} as never,
-        send: vi.fn(async () => ({})),
+        send: vi.fn(async <T = unknown>() => ({}) as T) as BoundedCdpDriver["send"],
         click: vi.fn(async (expr: string) => {
           actions.push(`click:${expr}`);
         }),
@@ -803,7 +804,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           actions.push(`waitFor:${expr}`);
           return Date.now();
         }),
-        evaluate: vi.fn(async <T>(expr: string): Promise<T> => {
+        evaluate: vi.fn(async <T = unknown>(expr: string): Promise<T> => {
           actions.push(`eval:${expr}`);
           if (expr.includes("smokeStep")) {
             // Return structured results matching what the script's browser helpers inspect.
@@ -861,7 +862,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             }
           }
           return true as T;
-        }),
+        }) as BoundedCdpDriver["evaluate"],
       };
 
       return { driver, actions };
