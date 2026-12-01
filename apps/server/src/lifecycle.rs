@@ -296,10 +296,29 @@ impl ServerRuntime {
         let secret_store = SecretStore::new(state_directory.join("secrets"))
             .await
             .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
-        let signing_secret = secret_store
-            .get_or_create_random(SIGNING_KEY_NAME, SIGNING_KEY_BYTES)
+        let (signing_secret, signing_secret_created) = secret_store
+            .get_or_create_random_with_created_flag(SIGNING_KEY_NAME, SIGNING_KEY_BYTES)
             .await
             .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
+        let repositories = Repositories::new(database.clone());
+        if signing_secret_created {
+            match repositories.has_persisted_auth_sessions().await {
+                Ok(true) => {
+                    tracing::warn!(
+                        target: "bibcode_server::auth",
+                        "regenerated missing auth signing key while persisted auth_sessions exist; previously issued tokens cannot verify"
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "bibcode_server::auth",
+                        %error,
+                        "regenerated missing auth signing key and could not inspect persisted auth_sessions"
+                    );
+                }
+            }
+        }
         let asset_secret = secret_store
             .get_or_create_random(ASSET_KEY_NAME, ASSET_KEY_BYTES)
             .await
@@ -308,7 +327,7 @@ impl ServerRuntime {
             &config,
             signing_secret,
             secret_store,
-            Repositories::new(database.clone()),
+            repositories.clone(),
         )
         .await
         .map_err(|error| ServerError::AuthInitialize(format!("{error:?}")))?;
@@ -1809,5 +1828,166 @@ mod tests {
         )
         .expect("IPv6 startup access should build");
         assert_eq!(ipv6.connection_string, "http://localhost:3774");
+    }
+
+    #[tokio::test]
+    async fn startup_warns_when_signing_key_is_regenerated_with_persisted_sessions_and_not_on_clean_boot()
+     {
+        let Some(child) = crate::test_support::in_own_process(
+            "lifecycle::tests::startup_warns_when_signing_key_is_regenerated_with_persisted_sessions_and_not_on_clean_boot",
+        ) else {
+            return;
+        };
+        #[derive(Clone, Default)]
+        struct TraceCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        struct TraceCaptureWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for TraceCaptureWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("trace capture")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for TraceCapture {
+            type Writer = TraceCaptureWriter;
+
+            fn make_writer(&'writer self) -> Self::Writer {
+                TraceCaptureWriter(self.0.clone())
+            }
+        }
+
+        impl TraceCapture {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().expect("trace capture").clone())
+                    .expect("trace capture UTF-8")
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("temporary base directory");
+        let config = ServerConfig::new(temp.path()).with_bind("127.0.0.1", 0);
+        hermetic_providers::write_hermetic_settings(&config.state_dir(), serde_json::json!({}));
+
+        // 1. Clean first boot must NOT emit a signing-key regeneration warning.
+        let clean_capture = TraceCapture::default();
+        let clean_subscriber = tracing_subscriber::fmt()
+            .with_writer(clean_capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let clean_guard = tracing::subscriber::set_default(clean_subscriber);
+        let first = ServerRuntime::start(config.clone())
+            .await
+            .expect("clean first boot succeeds");
+        drop(clean_guard);
+        let clean_warnings = clean_capture.text();
+        assert!(
+            !clean_warnings.contains("signing key"),
+            "clean boot must not warn about regenerating a signing key: {clean_warnings}"
+        );
+
+        // Create one persisted auth_sessions row via normal bootstrap token exchange.
+        let startup = first.startup_access().expect("web mode startup access");
+        let exchange = reqwest::Client::new()
+            .post(format!("http://{}/oauth/token", first.local_addr()))
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                ),
+                ("subject_token", startup.credential.as_str()),
+                (
+                    "subject_token_type",
+                    "urn:bibcode:params:oauth:token-type:environment-bootstrap",
+                ),
+                (
+                    "requested_token_type",
+                    "urn:ietf:params:oauth:token-type:access_token",
+                ),
+            ])
+            .send()
+            .await
+            .expect("token exchange succeeds");
+        assert_eq!(exchange.status(), reqwest::StatusCode::OK);
+        first.shutdown();
+        first.join().await.expect("first server joins");
+
+        // 2. Delete only the signing key while persisted auth_sessions exist, then restart.
+        let signing_key_path = config
+            .state_dir()
+            .join("secrets")
+            .join(format!("{SIGNING_KEY_NAME}.bin"));
+        assert!(signing_key_path.exists(), "signing key file must exist");
+        std::fs::remove_file(&signing_key_path).expect("remove signing key");
+
+        let regen_capture = TraceCapture::default();
+        let regen_subscriber = tracing_subscriber::fmt()
+            .with_writer(regen_capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let regen_guard = tracing::subscriber::set_default(regen_subscriber);
+        let second = ServerRuntime::start(config.clone())
+            .await
+            .expect("restart with regenerated signing key succeeds");
+        drop(regen_guard);
+
+        let regenerated_key_bytes =
+            std::fs::read(&signing_key_path).expect("regenerated signing key file");
+        let regen_warnings = regen_capture.text();
+        let regen_lines: Vec<&str> = regen_warnings
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("signing key"))
+            .collect();
+        assert_eq!(
+            regen_lines.len(),
+            1,
+            "restart after losing signing key with persisted sessions must warn once: {regen_warnings}"
+        );
+        assert!(
+            regen_lines[0].contains("auth_sessions")
+                || regen_lines[0].contains("persisted sessions"),
+            "warning must name persisted sessions context: {}",
+            regen_lines[0]
+        );
+        let hex_key: String = regenerated_key_bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(
+            !regen_warnings.contains(&hex_key),
+            "signing key bytes must never appear in logs"
+        );
+        second.shutdown();
+        second.join().await.expect("second server joins");
+
+        // 3. Restarting again with the signing key present must NOT warn.
+        let steady_capture = TraceCapture::default();
+        let steady_subscriber = tracing_subscriber::fmt()
+            .with_writer(steady_capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let steady_guard = tracing::subscriber::set_default(steady_subscriber);
+        let third = ServerRuntime::start(config)
+            .await
+            .expect("steady restart succeeds");
+        drop(steady_guard);
+        let steady_warnings = steady_capture.text();
+        assert!(
+            !steady_warnings.contains("signing key"),
+            "steady restart with existing signing key must not warn: {steady_warnings}"
+        );
+        third.shutdown();
+        third.join().await.expect("third server joins");
+        child.complete();
     }
 }

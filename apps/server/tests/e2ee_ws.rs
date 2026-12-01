@@ -554,9 +554,14 @@ async fn off_host_pairing_requires_confirmation_even_without_a_client_flag() {
     let host_key = read_host_public_key(temp.path());
     let (mut pending, _pending_transport, pending_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credential).await;
-    assert_eq!(
-        pending_reply,
-        json!({ "type": "e2ee_error", "code": "unauthorized" })
+    assert_eq!(pending_reply["type"], "e2ee_error");
+    assert_eq!(pending_reply["code"], "unauthorized");
+    assert_eq!(pending_reply["reason"], "pending_delivery");
+    assert!(
+        pending_reply["traceId"]
+            .as_str()
+            .is_some_and(|trace_id| !trace_id.is_empty()),
+        "{pending_reply}"
     );
     let _ = pending.close(None).await;
 
@@ -664,9 +669,14 @@ async fn closing_before_confirm_revokes_the_pending_session() {
     let host_key = read_host_public_key(temp.path());
     let (mut reconnect, _reconnect_transport, reconnect_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credential).await;
-    assert_eq!(
-        reconnect_reply,
-        json!({ "type": "e2ee_error", "code": "unauthorized" })
+    assert_eq!(reconnect_reply["type"], "e2ee_error");
+    assert_eq!(reconnect_reply["code"], "unauthorized");
+    assert_eq!(reconnect_reply["reason"], "revoked");
+    assert!(
+        reconnect_reply["traceId"]
+            .as_str()
+            .is_some_and(|trace_id| !trace_id.is_empty()),
+        "{reconnect_reply}"
     );
     let _ = reconnect.close(None).await;
 }
@@ -856,9 +866,15 @@ async fn bad_pairing_token_gets_e2ee_error_unauthorized_and_stays_unconsumed() {
         br#"{"type":"e2ee_auth","pairing":"nope"}"#,
     )
     .await;
-    assert_eq!(
-        recv_encrypted_json(&mut bad_socket, &mut bad_transport).await,
-        json!({ "type": "e2ee_error", "code": "unauthorized" })
+    let bad_reply = recv_encrypted_json(&mut bad_socket, &mut bad_transport).await;
+    assert_eq!(bad_reply["type"], "e2ee_error");
+    assert_eq!(bad_reply["code"], "unauthorized");
+    assert!(bad_reply.get("reason").is_none(), "{bad_reply}");
+    assert!(
+        bad_reply["traceId"]
+            .as_str()
+            .is_some_and(|trace_id| !trace_id.is_empty()),
+        "{bad_reply}"
     );
     let _ = next_close_code(&mut bad_socket).await;
 
@@ -882,9 +898,15 @@ async fn bad_bearer_gets_e2ee_error_unauthorized() {
         br#"{"type":"e2ee_auth","bearer":"garbage"}"#,
     )
     .await;
-    assert_eq!(
-        recv_encrypted_json(&mut socket, &mut transport).await,
-        json!({ "type": "e2ee_error", "code": "unauthorized" })
+    let bad_reply = recv_encrypted_json(&mut socket, &mut transport).await;
+    assert_eq!(bad_reply["type"], "e2ee_error");
+    assert_eq!(bad_reply["code"], "unauthorized");
+    assert!(bad_reply.get("reason").is_none(), "{bad_reply}");
+    assert!(
+        bad_reply["traceId"]
+            .as_str()
+            .is_some_and(|trace_id| !trace_id.is_empty()),
+        "{bad_reply}"
     );
     let _ = next_close_code(&mut socket).await;
 }

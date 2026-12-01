@@ -81,6 +81,104 @@ fn is_valid_pairing_reach(value: &str) -> bool {
     PAIRING_REACH_VALUES.contains(&value)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum E2eeRejectionClass {
+    InvalidSignature,
+    Expired,
+    Revoked,
+    UnknownSession,
+    PendingDelivery,
+    ClaimMismatch,
+    StoreError,
+    PairingRefused,
+}
+
+impl E2eeRejectionClass {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidSignature => "invalid_signature",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::UnknownSession => "unknown_session",
+            Self::PendingDelivery => "pending_delivery",
+            Self::ClaimMismatch => "claim_mismatch",
+            Self::StoreError => "store_error",
+            Self::PairingRefused => "pairing_refused",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct E2eeAuthRejection {
+    pub(crate) class: E2eeRejectionClass,
+    pub(crate) expired_at_ms: Option<i64>,
+    pub(crate) reveal_wire_reason: bool,
+}
+
+enum SessionAuthFailure {
+    InvalidSignature,
+    ClaimMismatch { reveal_wire_reason: bool },
+    Expired { expired_at_ms: i64 },
+    Revoked,
+    UnknownSession,
+    PendingDelivery,
+    StoreError(String),
+}
+
+impl SessionAuthFailure {
+    fn into_auth_error(self) -> AuthError {
+        match self {
+            Self::StoreError(message) => AuthError::Internal(message),
+            Self::InvalidSignature
+            | Self::ClaimMismatch { .. }
+            | Self::Expired { .. }
+            | Self::Revoked
+            | Self::UnknownSession
+            | Self::PendingDelivery => AuthError::InvalidCredential,
+        }
+    }
+
+    fn into_e2ee_rejection(self) -> E2eeAuthRejection {
+        match self {
+            Self::InvalidSignature => E2eeAuthRejection {
+                class: E2eeRejectionClass::InvalidSignature,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            },
+            Self::ClaimMismatch { reveal_wire_reason } => E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason,
+            },
+            Self::Expired { expired_at_ms } => E2eeAuthRejection {
+                class: E2eeRejectionClass::Expired,
+                expired_at_ms: Some(expired_at_ms),
+                reveal_wire_reason: true,
+            },
+            Self::Revoked => E2eeAuthRejection {
+                class: E2eeRejectionClass::Revoked,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            },
+            Self::UnknownSession => E2eeAuthRejection {
+                class: E2eeRejectionClass::UnknownSession,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            },
+            Self::PendingDelivery => E2eeAuthRejection {
+                class: E2eeRejectionClass::PendingDelivery,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            },
+            Self::StoreError(_) => E2eeAuthRejection {
+                class: E2eeRejectionClass::StoreError,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AuthError {
     MissingCredential,
@@ -1163,33 +1261,128 @@ impl AuthService {
         Ok((credential.principal, credential.access))
     }
 
+    /// Authenticates an E2EE bearer credential and classifies any refusal with a
+    /// fixed non-secret rejection class. Wire rejection details (`reveal_wire_reason`)
+    /// are enabled only after HMAC passes on a minimal `{ kind, sub, exp }` envelope
+    /// with `kind == "session"` and `sub != MCP_CLIENT_SUBJECT`, excluding WebSocket
+    /// tickets and MCP OAuth tokens before any session database lookup.
+    pub(crate) async fn authenticate_e2ee_bearer(
+        &self,
+        token: &str,
+    ) -> Result<Principal, E2eeAuthRejection> {
+        #[derive(serde::Deserialize)]
+        struct MinimalTokenEnvelope {
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            sub: Option<String>,
+            #[serde(default)]
+            #[allow(
+                dead_code,
+                reason = "Part of the minimal signed envelope contract before full SessionClaims decode"
+            )]
+            exp: Option<i64>,
+        }
+
+        let envelope: MinimalTokenEnvelope = match self.signer.verify(token) {
+            Ok(envelope) => envelope,
+            Err(TokenError::Malformed | TokenError::InvalidSignature) => {
+                return Err(E2eeAuthRejection {
+                    class: E2eeRejectionClass::InvalidSignature,
+                    expired_at_ms: None,
+                    reveal_wire_reason: false,
+                });
+            }
+            Err(TokenError::InvalidPayload | TokenError::Encode(_)) => {
+                return Err(E2eeAuthRejection {
+                    class: E2eeRejectionClass::ClaimMismatch,
+                    expired_at_ms: None,
+                    reveal_wire_reason: false,
+                });
+            }
+        };
+
+        let reveal_wire_reason = envelope.kind.as_deref() == Some("session")
+            && envelope.sub.as_deref() != Some(MCP_CLIENT_SUBJECT);
+        if !reveal_wire_reason {
+            return Err(E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            });
+        }
+
+        let credential = self
+            .authenticate_session_record_classified(token, SessionTransport::E2ee)
+            .await
+            .map_err(SessionAuthFailure::into_e2ee_rejection)?;
+        if credential.principal.subject == MCP_CLIENT_SUBJECT {
+            return Err(E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            });
+        }
+        Ok(credential.principal)
+    }
+
     /// The principal of `token`, with what its session's cached record says about it.
     async fn authenticate_session_record(
         &self,
         token: &str,
         surface: SessionTransport,
     ) -> Result<McpClientCredential, AuthError> {
-        let claims: SessionClaims = self
-            .signer
-            .verify(token)
-            .map_err(map_token_error_to_credential)?;
+        self.authenticate_session_record_classified(token, surface)
+            .await
+            .map_err(SessionAuthFailure::into_auth_error)
+    }
+
+    async fn authenticate_session_record_classified(
+        &self,
+        token: &str,
+        surface: SessionTransport,
+    ) -> Result<McpClientCredential, SessionAuthFailure> {
+        let claims: SessionClaims = self.signer.verify(token).map_err(|error| match error {
+            TokenError::Malformed | TokenError::InvalidSignature => {
+                SessionAuthFailure::InvalidSignature
+            }
+            TokenError::InvalidPayload | TokenError::Encode(_) => {
+                SessionAuthFailure::ClaimMismatch {
+                    reveal_wire_reason: true,
+                }
+            }
+        })?;
         let observed_at = now_ms();
         if claims.v != 1
             || claims.kind != "session"
-            || claims.exp <= observed_at
             || claims.scopes.iter().any(|scope| !is_scope(scope))
             || !matches!(claims.tr.as_str(), "plain" | "e2ee")
             || (claims.tr == "e2ee" && surface == SessionTransport::Plain)
         {
-            return Err(AuthError::InvalidCredential);
+            return Err(SessionAuthFailure::ClaimMismatch {
+                reveal_wire_reason: claims.kind == "session" && claims.sub != MCP_CLIENT_SUBJECT,
+            });
         }
-        self.refresh_session_from_repository(&claims.sid, observed_at)
+        if claims.exp <= observed_at {
+            return Err(SessionAuthFailure::Expired {
+                expired_at_ms: claims.exp,
+            });
+        }
+        self.refresh_session_from_repository_classified(&claims.sid, observed_at)
             .await?;
         let state = self.state.lock().await;
         let record = state
             .sessions
             .get(&claims.sid)
-            .ok_or(AuthError::InvalidCredential)?;
+            .ok_or(SessionAuthFailure::UnknownSession)?;
+        if record.revoked_at_ms.is_some() {
+            return Err(SessionAuthFailure::Revoked);
+        }
+        if record.expires_at_ms <= observed_at {
+            return Err(SessionAuthFailure::Expired {
+                expired_at_ms: record.expires_at_ms,
+            });
+        }
         // A remote OAuth grant (slice R) outlives its one-hour access tokens: the grant's
         // expiry and the token's are checked separately, and a token never outlives its
         // grant. Every other session's token carries the session's own expiry.
@@ -1198,16 +1391,18 @@ impl AuthService {
         } else {
             record.expires_at_ms != claims.exp
         };
-        if record.revoked_at_ms.is_some()
-            || record.expires_at_ms <= observed_at
-            || token_expiry_mismatch
+        if token_expiry_mismatch
             || record.subject != claims.sub
             || record.method != claims.method
             || record.scopes != claims.scopes
             || (record.transport == SessionTransport::E2ee && claims.tr != "e2ee")
-            || record.delivery_state != AuthSessionDeliveryState::Active
         {
-            return Err(AuthError::InvalidCredential);
+            return Err(SessionAuthFailure::ClaimMismatch {
+                reveal_wire_reason: true,
+            });
+        }
+        if record.delivery_state != AuthSessionDeliveryState::Active {
+            return Err(SessionAuthFailure::PendingDelivery);
         }
         Ok(McpClientCredential {
             principal: Principal {
@@ -1376,6 +1571,16 @@ impl AuthService {
         session_id: &str,
         observed_at: i64,
     ) -> Result<(), AuthError> {
+        self.refresh_session_from_repository_classified(session_id, observed_at)
+            .await
+            .map_err(SessionAuthFailure::into_auth_error)
+    }
+
+    async fn refresh_session_from_repository_classified(
+        &self,
+        session_id: &str,
+        observed_at: i64,
+    ) -> Result<(), SessionAuthFailure> {
         let Some(repositories) = &self.repositories else {
             return Ok(());
         };
@@ -1388,18 +1593,38 @@ impl AuthService {
             let persisted = repositories
                 .get_auth_session(session_id.to_owned())
                 .await
-                .map_err(|error| AuthError::Internal(error.to_string()))?;
+                .map_err(|error| SessionAuthFailure::StoreError(error.to_string()))?;
             let Some(persisted) = persisted else {
                 self.remove_cached_session(session_id).await;
-                return Err(AuthError::InvalidCredential);
+                return Err(SessionAuthFailure::UnknownSession);
             };
-            if persisted.revoked_at.is_some()
-                || parse_timestamp_ms(&persisted.expires_at)? <= observed_at
-            {
+            if persisted.revoked_at.is_some() {
                 self.remove_cached_session(session_id).await;
-                return Err(AuthError::InvalidCredential);
+                return Err(SessionAuthFailure::Revoked);
             }
-            let refreshed = session_record_from_persisted(persisted)?;
+            let persisted_expires_at_ms =
+                parse_timestamp_ms(&persisted.expires_at).map_err(|error| match error {
+                    AuthError::Internal(message) => SessionAuthFailure::StoreError(message),
+                    _ => SessionAuthFailure::ClaimMismatch {
+                        reveal_wire_reason: true,
+                    },
+                })?;
+            if persisted_expires_at_ms <= observed_at {
+                self.remove_cached_session(session_id).await;
+                return Err(SessionAuthFailure::Expired {
+                    expired_at_ms: persisted_expires_at_ms,
+                });
+            }
+            let refreshed =
+                session_record_from_persisted(persisted).map_err(|error| match error {
+                    AuthError::InvalidCredential => SessionAuthFailure::ClaimMismatch {
+                        reveal_wire_reason: true,
+                    },
+                    AuthError::Internal(message) => SessionAuthFailure::StoreError(message),
+                    _ => SessionAuthFailure::ClaimMismatch {
+                        reveal_wire_reason: true,
+                    },
+                })?;
             #[cfg(test)]
             reach_hold(&self.test_hooks.after_refresh_read).await;
             #[cfg_attr(not(test), allow(unused_mut))]
@@ -6742,6 +6967,13 @@ mod tests {
             .await
             .expect("rows from a newer server");
 
+        let capture = TraceCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
         let restarted = AuthService::new_with_persistence(
             &config,
             vec![7_u8; 32],
@@ -6752,6 +6984,17 @@ mod tests {
         )
         .await
         .expect("a newer server's rows do not stop startup");
+        drop(guard);
+        let hydration_warnings = capture.text();
+        assert!(
+            hydration_warnings.lines().any(|line| {
+                line.contains("WARN")
+                    && line.contains(
+                        "skipping a persisted authorization row with a scope this server does not know",
+                    )
+            }),
+            "expected unknown-scope hydration warning, got: {hydration_warnings}"
+        );
 
         let clients = restarted.list_clients(&sessions[0]).await;
         assert!(
@@ -8876,5 +9119,264 @@ mod tests {
                     .unwrap()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn e2ee_bearer_classifier_distinguishes_all_classes_and_skips_db_for_tickets_and_mcp() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("in-memory database opens");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let secrets = tempfile::tempdir().expect("secrets dir");
+        let config = ServerConfig::new(".").with_bind("127.0.0.1", 3773);
+        let auth = AuthService::new_with_persistence(
+            &config,
+            vec![7_u8; 32],
+            SecretStore::new(secrets.path())
+                .await
+                .expect("secret store"),
+            repositories.clone(),
+        )
+        .await
+        .expect("auth service");
+
+        let pairing = auth
+            .issue_pairing(owned_scopes(STANDARD_SCOPES), Some("device".to_owned()))
+            .await
+            .unwrap();
+        let active = auth
+            .exchange_bootstrap(
+                &pairing.credential,
+                None,
+                ClientMetadata::default(),
+                None,
+                SessionTransport::E2ee,
+            )
+            .await
+            .unwrap();
+
+        let revoked_pairing = auth
+            .issue_pairing(owned_scopes(STANDARD_SCOPES), Some("revoked".to_owned()))
+            .await
+            .unwrap();
+        let revoked = auth
+            .exchange_bootstrap(
+                &revoked_pairing.credential,
+                None,
+                ClientMetadata::default(),
+                None,
+                SessionTransport::E2ee,
+            )
+            .await
+            .unwrap();
+        assert!(
+            auth.revoke_client("other", &revoked.principal.session_id)
+                .await
+                .unwrap()
+        );
+
+        let pending_share = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("pending".to_owned()),
+                "another-device".to_owned(),
+                true,
+            )
+            .await
+            .unwrap();
+        let (pending, _) = auth
+            .exchange_pairing_bootstrap(&pending_share.credential, ClientMetadata::default())
+            .await
+            .unwrap();
+
+        let (ws_ticket, _) = auth.issue_websocket_ticket(&active.principal).unwrap();
+        let (mcp_oauth_token, _) = super::super::oauth::test_remote_grant(
+            &auth,
+            "https://example.test",
+            "full-access",
+            "orchestration:read orchestration:operate",
+        )
+        .await;
+
+        let wrong_signer = TokenSigner::new(vec![9_u8; 32]);
+        let now = now_ms();
+        let wrong_key_token = wrong_signer
+            .issue(&SessionClaims {
+                v: 1,
+                kind: "session".to_owned(),
+                sid: active.principal.session_id.clone(),
+                sub: "paired".to_owned(),
+                scopes: owned_scopes(STANDARD_SCOPES),
+                method: "bearer-access-token".to_owned(),
+                jkt: None,
+                tr: "e2ee".to_owned(),
+                iat: now,
+                exp: now + 60_000,
+            })
+            .unwrap();
+        let expired_at_ms = now - 60_000;
+        let expired_token = auth
+            .signer
+            .issue(&SessionClaims {
+                v: 1,
+                kind: "session".to_owned(),
+                sid: active.principal.session_id.clone(),
+                sub: "paired".to_owned(),
+                scopes: owned_scopes(STANDARD_SCOPES),
+                method: "bearer-access-token".to_owned(),
+                jkt: None,
+                tr: "e2ee".to_owned(),
+                iat: expired_at_ms - 60_000,
+                exp: expired_at_ms,
+            })
+            .unwrap();
+        let unknown_session_token = auth
+            .signer
+            .issue(&SessionClaims {
+                v: 1,
+                kind: "session".to_owned(),
+                sid: "no-such-session".to_owned(),
+                sub: "paired".to_owned(),
+                scopes: owned_scopes(STANDARD_SCOPES),
+                method: "bearer-access-token".to_owned(),
+                jkt: None,
+                tr: "e2ee".to_owned(),
+                iat: now,
+                exp: now + 60_000,
+            })
+            .unwrap();
+        let mismatched_scope_token = auth
+            .signer
+            .issue(&SessionClaims {
+                v: 1,
+                kind: "session".to_owned(),
+                sid: active.principal.session_id.clone(),
+                sub: "paired".to_owned(),
+                scopes: vec!["future:scope".to_owned()],
+                method: "bearer-access-token".to_owned(),
+                jkt: None,
+                tr: "e2ee".to_owned(),
+                iat: now,
+                exp: now + 60_000,
+            })
+            .unwrap();
+
+        let reads_before_gate = repositories.auth_session_read_count_for_test();
+        assert_eq!(
+            auth.authenticate_e2ee_bearer("malformed")
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::InvalidSignature,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&wrong_key_token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::InvalidSignature,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&ws_ticket).await.unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&mcp_oauth_token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason: false,
+            }
+        );
+        assert_eq!(
+            repositories.auth_session_read_count_for_test(),
+            reads_before_gate,
+            "invalid signatures, WS tickets, and MCP OAuth tokens must perform zero DB lookups"
+        );
+
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&expired_token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::Expired,
+                expired_at_ms: Some(expired_at_ms),
+                reveal_wire_reason: true,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&revoked.token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::Revoked,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&unknown_session_token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::UnknownSession,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&pending.token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::PendingDelivery,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            }
+        );
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&mismatched_scope_token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::ClaimMismatch,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            }
+        );
+
+        repositories.fail_auth_session_reads_for_test(true);
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&active.token)
+                .await
+                .unwrap_err(),
+            E2eeAuthRejection {
+                class: E2eeRejectionClass::StoreError,
+                expired_at_ms: None,
+                reveal_wire_reason: true,
+            }
+        );
+        repositories.fail_auth_session_reads_for_test(false);
+
+        assert!(auth.authenticate_e2ee_bearer(&active.token).await.is_ok());
     }
 }

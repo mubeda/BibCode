@@ -236,8 +236,18 @@ impl SecretStore {
     }
 
     pub async fn get_or_create_random(&self, name: &str, bytes: usize) -> Result<Vec<u8>> {
+        self.get_or_create_random_with_created_flag(name, bytes)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    pub async fn get_or_create_random_with_created_flag(
+        &self,
+        name: &str,
+        bytes: usize,
+    ) -> Result<(Vec<u8>, bool)> {
         if let Some(existing) = self.get(name).await? {
-            return Ok(existing);
+            return Ok((existing, false));
         }
 
         let mut generated = vec![0_u8; bytes];
@@ -247,15 +257,15 @@ impl SecretStore {
         })?;
 
         match self.create(name, &generated).await {
-            Ok(()) => Ok(generated),
-            Err(error) if error.is_already_exists() => {
-                self.get(name)
-                    .await?
-                    .ok_or_else(|| SecretStoreError::ConcurrentRead {
-                        name: name.to_owned(),
-                        path: self.root.join(secret_filename(name)),
-                    })
-            }
+            Ok(()) => Ok((generated, true)),
+            Err(error) if error.is_already_exists() => self
+                .get(name)
+                .await?
+                .map(|existing| (existing, false))
+                .ok_or_else(|| SecretStoreError::ConcurrentRead {
+                    name: name.to_owned(),
+                    path: self.root.join(secret_filename(name)),
+                }),
             Err(error) => Err(error),
         }
     }
@@ -844,6 +854,58 @@ mod tests {
             store.get("session-signing-key").await.unwrap(),
             winner.map(Some).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn get_or_create_random_with_created_flag_distinguishes_new_and_existing() {
+        let (_temp_dir, store) = test_store().await;
+
+        let (first, created_first) = store
+            .get_or_create_random_with_created_flag("server-signing-key", 32)
+            .await
+            .unwrap();
+        assert!(created_first);
+        assert_eq!(first.len(), 32);
+
+        let (second, created_second) = store
+            .get_or_create_random_with_created_flag("server-signing-key", 32)
+            .await
+            .unwrap();
+        assert!(!created_second);
+        assert_eq!(second, first);
+    }
+
+    #[tokio::test]
+    async fn get_or_create_random_with_created_flag_marks_only_one_concurrent_winner_created() {
+        const CREATORS: usize = 8;
+
+        let (_temp_dir, store) = test_store().await;
+        let barrier = Arc::new(Barrier::new(CREATORS));
+        let mut tasks = JoinSet::new();
+
+        for _ in 0..CREATORS {
+            let store = SecretStore::new(&store.root).await.unwrap();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                store
+                    .get_or_create_random_with_created_flag("server-signing-key", 32)
+                    .await
+            });
+        }
+
+        let mut created_count = 0usize;
+        let mut values = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            let (value, created) = result.expect("creator task completed").unwrap();
+            if created {
+                created_count += 1;
+            }
+            values.push(value);
+        }
+
+        assert_eq!(created_count, 1);
+        assert!(values.iter().all(|value| value == &values[0]));
     }
 
     #[tokio::test]

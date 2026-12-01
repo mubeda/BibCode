@@ -685,6 +685,7 @@ fn event_fields(kind: &str) -> &'static [&'static str] {
             "lateAnswer",
             "lateElapsedMs",
         ],
+        "auth.e2ee_rejected" => &["class", "traceId", "authKind", "wireReasonDisclosed"],
         "server.stop" => &["stage", "durationMs", "slowSteps"],
         _ => &[],
     }
@@ -1452,5 +1453,35 @@ mod tests {
         assert!(projected.get("key").is_none());
         assert!(projected.get("threadId").is_none());
         assert!(projected.get("payload").is_none());
+    }
+
+    #[test]
+    fn auth_e2ee_rejected_projects_safe_fields_and_drops_sensitive_extras() {
+        let raw = json!({
+            "v": 1,
+            "ts": "2026-12-01T00:00:00Z",
+            "sid": "12345678",
+            "seq": 4,
+            "eventId": "12345678-4",
+            "kind": "auth.e2ee_rejected",
+            "source": "server",
+            "class": "expired",
+            "traceId": "trace-e2ee-1",
+            "authKind": "bearer",
+            "wireReasonDisclosed": true,
+            "token": "secret-bearer-token",
+            "pairing": "SECRET-PAIRING-CODE",
+            "signingKey": "secret-signing-key",
+            "sessionId": "secret-session-id",
+        });
+        let projected = project_event(&raw);
+        assert_eq!(projected["class"], "expired");
+        assert_eq!(projected["traceId"], "trace-e2ee-1");
+        assert_eq!(projected["authKind"], "bearer");
+        assert_eq!(projected["wireReasonDisclosed"], true);
+        assert!(projected.get("token").is_none());
+        assert!(projected.get("pairing").is_none());
+        assert!(projected.get("signingKey").is_none());
+        assert!(projected.get("sessionId").is_none());
     }
 }

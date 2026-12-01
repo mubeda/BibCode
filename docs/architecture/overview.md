@@ -2078,6 +2078,12 @@ it.
   accepted report is also written as a structured warning in the server log so
   diagnostics bundles collected after restart retain it even with the profiler
   off.
+- `auth.e2ee_rejected` is emitted while the profiler is enabled for each
+  rejected pairing bootstrap or bearer authentication on `/ws-e2ee`, carrying
+  only the fixed non-secret rejection `class`, correlation `traceId`, `authKind`,
+  and `wireReasonDisclosed` (never tokens, pairing codes, signing keys, session
+  IDs, or IP addresses). Every E2EE rejection is also logged at `warn` with its
+  fixed class and `trace_id`.
 - `delivery.failing` (#273) is recorded once for a message delivery that fails
   for good without reaching its provider: the provider refused its own
   configuration (`provider-configuration`, also when restart recovery meets

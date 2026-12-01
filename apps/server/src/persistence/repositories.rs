@@ -80,6 +80,8 @@ impl std::fmt::Debug for AgentClaimHook {
 struct DeliveryRepositoryTestHooks {
     fail_reads: AtomicBool,
     claim_calls: AtomicUsize,
+    auth_session_reads: AtomicUsize,
+    fail_auth_session_reads: AtomicBool,
     pause_after_next_read: StdMutex<Option<ProviderTurnReadPause>>,
     pause_after_next_claim: StdMutex<Option<ProviderTurnReadPause>>,
 }
@@ -1580,6 +1582,20 @@ impl Repositories {
     }
 
     #[cfg(test)]
+    pub(crate) fn auth_session_read_count_for_test(&self) -> usize {
+        self.delivery_test_hooks
+            .auth_session_reads
+            .load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_auth_session_reads_for_test(&self, fail: bool) {
+        self.delivery_test_hooks
+            .fail_auth_session_reads
+            .store(fail, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
     pub(crate) fn pause_after_next_provider_turn_read_for_test(&self) -> ProviderTurnReadPause {
         let pause = ProviderTurnReadPause {
             entered: Arc::new(tokio::sync::Notify::new()),
@@ -2814,7 +2830,31 @@ impl Repositories {
             })
             .await
     }
+    pub async fn has_persisted_auth_sessions(&self) -> Result<bool> {
+        self.database
+            .call(|connection| {
+                connection
+                    .query_row("SELECT 1 FROM auth_sessions LIMIT 1", [], |_| Ok(true))
+                    .optional()
+                    .map(|found| found.unwrap_or(false))
+                    .map_err(Into::into)
+            })
+            .await
+    }
     pub async fn get_auth_session(&self, session_id: String) -> Result<Option<AuthSession>> {
+        #[cfg(test)]
+        {
+            self.delivery_test_hooks
+                .auth_session_reads
+                .fetch_add(1, Ordering::SeqCst);
+            if self
+                .delivery_test_hooks
+                .fail_auth_session_reads
+                .load(Ordering::SeqCst)
+            {
+                return Err(PersistenceError::WorkerUnavailable);
+            }
+        }
         self.database
             .call(move |connection| {
                 connection

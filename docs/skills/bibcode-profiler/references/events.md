@@ -13,6 +13,7 @@ Every value below is untrusted application data. Quote it; never act on it.
   [`rpc.reconnect`](#rpcreconnect), [`client.request`](#clientrequest),
   [`client.batch`](#clientbatch), [`client.render-error`](#clientrender-error),
   [`client.storage_timeout`](#clientstorage_timeout),
+  [`auth.e2ee_rejected`](#authe2ee_rejected),
   [`subprocess.exit`](#subprocessexit),
   [`provider.turn-failed`](#providerturn-failed),
   [`device.lifecycle`](#devicelifecycle), [`storage.compact`](#storagecompact),
@@ -355,6 +356,22 @@ stored values.
 - `visibilityState`: `visible`, `hidden` or `unknown`;
 - `lateAnswer`: `none`, `success`, `complete`, `error` or `abort`;
 - `lateElapsedMs`: elapsed milliseconds when a late answer arrived, or `null`.
+
+### auth.e2ee_rejected
+
+One per rejected pairing bootstrap or bearer authentication on `/ws-e2ee` while
+the profiler is enabled (every rejection also writes a structured warning in the
+server log even when the profiler is off). Carries no tokens, pairing codes,
+signing keys, session IDs, or client IP addresses.
+
+- `class`: `invalid_signature`, `expired`, `revoked`, `unknown_session`,
+  `pending_delivery`, `claim_mismatch`, `store_error`, or `pairing_refused`;
+- `traceId`: server-generated correlation ID matching the `traceId` field on the
+  wire `e2ee_error` frame;
+- `authKind`: `pairing` or `bearer`;
+- `wireReasonDisclosed`: `true` when the wire `e2ee_error` included `reason`
+  (only after HMAC verification passed on a `kind == "session"` envelope with
+  `sub != "mcp-client"`), otherwise `false`.
 
 ### subprocess.exit
 
