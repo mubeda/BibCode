@@ -2754,6 +2754,7 @@ impl Repositories {
         renews_session_id: String,
         now: Timestamp,
         stale_issued_at_or_before: Timestamp,
+        max_active_sessions: usize,
     ) -> Result<FindOrCreatePendingRenewalOutcome> {
         if row.delivery_state != AuthSessionDeliveryState::PendingPairing {
             return Err(PersistenceError::CommitRejected);
@@ -2811,6 +2812,18 @@ impl Repositories {
                     return Ok(FindOrCreatePendingRenewalOutcome::Existing(Box::new(
                         existing,
                     )));
+                }
+                let active_count: i64 = transaction.query_row(
+                    "SELECT COUNT(*) FROM auth_sessions WHERE revoked_at IS NULL AND expires_at > ?",
+                    [&now],
+                    |row| row.get(0),
+                )?;
+                let max_active = i64::try_from(max_active_sessions).unwrap_or(i64::MAX);
+                if active_count >= max_active {
+                    if stale_revoked > 0 {
+                        transaction.commit()?;
+                    }
+                    return Ok(FindOrCreatePendingRenewalOutcome::CapacityExceeded);
                 }
                 insert_auth_session_on(&transaction, &row, None, Some(renews_session_id.as_str()))?;
                 let created = transaction.query_row(
@@ -4353,6 +4366,7 @@ pub enum FindOrCreatePendingRenewalOutcome {
     Existing(Box<AuthSession>),
     Created(Box<AuthSession>),
     CallerUnavailable,
+    CapacityExceeded,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewAuthPairingOffer {
@@ -6891,6 +6905,7 @@ mod timestamp_text_order_tests {
                 "session-caller".to_owned(),
                 "2026-07-20T00:01:00.000Z".to_owned(),
                 "2026-07-19T23:59:00.000Z".to_owned(),
+                16,
             )
             .await
             .expect("pending renewal insert");
@@ -6907,17 +6922,20 @@ mod timestamp_text_order_tests {
             issued_at: "2026-07-20T00:01:05.000Z".to_owned(),
             expires_at: "2026-08-19T00:01:05.000Z".to_owned(),
             delivery_state: AuthSessionDeliveryState::PendingPairing,
-            ..caller_row
+            ..caller_row.clone()
         };
+        // Even when active session count (3) reaches or exceeds max_active_sessions (3),
+        // finding an existing reusable pending renewal succeeds while minting a new one fails.
         let found_outcome = repositories
             .find_or_create_pending_renewal_auth_session(
                 duplicate_candidate,
                 "session-caller".to_owned(),
                 "2026-07-20T00:01:10.000Z".to_owned(),
                 "2026-07-19T23:59:10.000Z".to_owned(),
+                3,
             )
             .await
-            .expect("find existing pending renewal");
+            .expect("find existing pending renewal at capacity");
         let FindOrCreatePendingRenewalOutcome::Existing(found) = found_outcome else {
             panic!("expected existing pending renewal");
         };
@@ -6928,6 +6946,27 @@ mod timestamp_text_order_tests {
             AuthSessionDeliveryState::PendingPairing
         );
         assert!(found.is_pending_renewal());
+
+        let foreign_candidate = NewAuthSession {
+            session_id: "session-foreign-pending".to_owned(),
+            issued_at: "2026-07-20T00:01:12.000Z".to_owned(),
+            expires_at: "2026-08-19T00:01:12.000Z".to_owned(),
+            delivery_state: AuthSessionDeliveryState::PendingPairing,
+            ..caller_row
+        };
+        assert!(matches!(
+            repositories
+                .find_or_create_pending_renewal_auth_session(
+                    foreign_candidate,
+                    "session-foreign".to_owned(),
+                    "2026-07-20T00:01:15.000Z".to_owned(),
+                    "2026-07-19T23:59:15.000Z".to_owned(),
+                    3,
+                )
+                .await
+                .expect("capacity check for new pending renewal"),
+            FindOrCreatePendingRenewalOutcome::CapacityExceeded
+        ));
 
         // Cross-session confirmation is refused without mutating either row.
         assert!(matches!(
@@ -7040,6 +7079,7 @@ mod timestamp_text_order_tests {
                 "session-replacement".to_owned(),
                 "2026-07-20T00:01:30.000Z".to_owned(),
                 "2026-07-19T23:59:30.000Z".to_owned(),
+                16,
             )
             .await
             .expect("abandoned pending renewal");

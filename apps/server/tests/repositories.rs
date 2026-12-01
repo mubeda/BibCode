@@ -2860,23 +2860,27 @@ async fn concurrent_pending_renewals_and_superseded_revocations_are_serialized()
             "caller-0".to_owned(),
             T2.to_owned(),
             T0.to_owned(),
+            16,
         ),
         second.find_or_create_pending_renewal_auth_session(
             base_session("pending-b", AuthSessionDeliveryState::PendingPairing),
             "caller-0".to_owned(),
             T2.to_owned(),
             T0.to_owned(),
+            16,
         ),
     );
     let session_1 = match outcome_1.expect("first find_or_create") {
         FindOrCreatePendingRenewalOutcome::Created(row)
         | FindOrCreatePendingRenewalOutcome::Existing(row) => row,
-        FindOrCreatePendingRenewalOutcome::CallerUnavailable => panic!("caller available"),
+        FindOrCreatePendingRenewalOutcome::CallerUnavailable
+        | FindOrCreatePendingRenewalOutcome::CapacityExceeded => panic!("caller available"),
     };
     let session_2 = match outcome_2.expect("second find_or_create") {
         FindOrCreatePendingRenewalOutcome::Created(row)
         | FindOrCreatePendingRenewalOutcome::Existing(row) => row,
-        FindOrCreatePendingRenewalOutcome::CallerUnavailable => panic!("caller available"),
+        FindOrCreatePendingRenewalOutcome::CallerUnavailable
+        | FindOrCreatePendingRenewalOutcome::CapacityExceeded => panic!("caller available"),
     };
     assert_eq!(session_1.session_id, session_2.session_id);
     assert!(session_1.is_pending_renewal());
