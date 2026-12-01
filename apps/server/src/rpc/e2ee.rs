@@ -870,18 +870,32 @@ fn confirm_features(reply: &mut serde_json::Value, features: E2eeFeatures) {
     }
 }
 
-pub(crate) fn e2ee_authenticated_json(features: E2eeFeatures) -> Vec<u8> {
+pub(crate) fn e2ee_authenticated_json(expires_at: Option<&str>, features: E2eeFeatures) -> Vec<u8> {
     let mut reply = json!({ "type": "e2ee_authenticated" });
+    if let Some(expires_at) = expires_at {
+        reply
+            .as_object_mut()
+            .expect("static authenticated reply is an object")
+            .insert(
+                "expiresAt".to_owned(),
+                serde_json::Value::String(expires_at.to_owned()),
+            );
+    }
     confirm_features(&mut reply, features);
     serde_json::to_vec(&reply).expect("static JSON")
 }
 
 /// The pairing reply. `scopes` are the minted credential's (#202): a client that must hold
 /// only some scopes checks them before it keeps the credential. Servers before #202 omit them.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Explicit authenticated pairing wire payload builder"
+)]
 pub(crate) fn e2ee_authenticated_with_credential_json(
     credential: &str,
     environment_id: &str,
     storage_instance_id: Option<&str>,
+    expires_at: Option<&str>,
     scopes: &[String],
     pairing_confirmation_required: bool,
     features: E2eeFeatures,
@@ -899,6 +913,15 @@ pub(crate) fn e2ee_authenticated_with_credential_json(
             .insert(
                 "storageInstanceId".to_owned(),
                 serde_json::Value::String(storage_instance_id.to_owned()),
+            );
+    }
+    if let Some(expires_at) = expires_at {
+        reply
+            .as_object_mut()
+            .expect("static authenticated reply is an object")
+            .insert(
+                "expiresAt".to_owned(),
+                serde_json::Value::String(expires_at.to_owned()),
             );
     }
     if pairing_confirmation_required {
@@ -1213,17 +1236,26 @@ pub(crate) async fn run_e2ee_session(
             E2eeAccept::Authenticated {
                 principal,
                 minted: Some(minted),
-            } => e2ee_authenticated_with_credential_json(
-                &minted.credential,
-                &config.environment_id,
-                storage_instance_id.as_deref(),
-                &principal.scopes,
-                minted.delivery_guard.is_some(),
-                features,
-            ),
-            E2eeAccept::Authenticated { minted: None, .. } | E2eeAccept::Unauthenticated => {
-                e2ee_authenticated_json(features)
+            } => {
+                let expires_at = crate::auth::format_iso(principal.expires_at_ms);
+                e2ee_authenticated_with_credential_json(
+                    &minted.credential,
+                    &config.environment_id,
+                    storage_instance_id.as_deref(),
+                    Some(&expires_at),
+                    &principal.scopes,
+                    minted.delivery_guard.is_some(),
+                    features,
+                )
             }
+            E2eeAccept::Authenticated {
+                principal,
+                minted: None,
+            } => {
+                let expires_at = crate::auth::format_iso(principal.expires_at_ms);
+                e2ee_authenticated_json(Some(&expires_at), features)
+            }
+            E2eeAccept::Unauthenticated => e2ee_authenticated_json(None, features),
         };
         send_encrypted_frames(&mut ws_writer, &mut channel, &reply).await?;
         Ok::<_, E2eeSessionError>(EstablishOutcome::Accepted {
@@ -1576,6 +1608,9 @@ async fn run_established_e2ee<W, R>(
     let reader_stream = stream::unfold(inbound_rx, |mut receiver| async {
         receiver.recv().await.map(|item| (item, receiver))
     });
+    let auth_connection_id = connection_guard
+        .as_ref()
+        .and_then(|guard| guard.connection_id());
     // The session's writer task owns the socket sink and encrypts one record
     // at a time, so control records can overtake a large message.
     run_session_split_budgeted(
@@ -1590,7 +1625,8 @@ async fn run_established_e2ee<W, R>(
         registry,
         context
             .with_reach(reach)
-            .with_channel(crate::device::media::MediaChannel::E2ee),
+            .with_channel(crate::device::media::MediaChannel::E2ee)
+            .with_auth_connection_id(auth_connection_id),
         session_shutdown.clone(),
         Some(RpcOutboundBudget::new(
             E2EE_RESOURCE_BUDGET.global_outbound(),
@@ -2170,6 +2206,7 @@ mod tests {
                 "credential",
                 "environment",
                 None,
+                None,
                 &[],
                 true,
                 E2eeFeatures::default(),
@@ -2182,32 +2219,37 @@ mod tests {
                 "credential",
                 "environment",
                 Some("storage"),
+                Some("2026-08-01T00:00:00.000Z"),
                 &["diagnostics:read".to_owned()],
                 true,
                 E2eeFeatures::default(),
             ))
             .expect("present storage reply");
         assert_eq!(present["storageInstanceId"], "storage");
+        assert_eq!(present["expiresAt"], "2026-08-01T00:00:00.000Z");
         assert_eq!(present["scopes"], json!(["diagnostics:read"]));
     }
 
     #[test]
     fn authenticated_replies_confirm_interleave_only_when_requested() {
         let plain: serde_json::Value =
-            serde_json::from_slice(&e2ee_authenticated_json(E2eeFeatures::default()))
+            serde_json::from_slice(&e2ee_authenticated_json(None, E2eeFeatures::default()))
                 .expect("plain reply");
         assert!(plain.get("features").is_none());
-        let interleaved: serde_json::Value =
-            serde_json::from_slice(&e2ee_authenticated_json(E2eeFeatures {
+        let interleaved: serde_json::Value = serde_json::from_slice(&e2ee_authenticated_json(
+            None,
+            E2eeFeatures {
                 interleave: true,
                 deflate: false,
-            }))
-            .expect("interleaved reply");
+            },
+        ))
+        .expect("interleaved reply");
         assert_eq!(interleaved["features"], json!(["interleave-v1"]));
         let minted: serde_json::Value =
             serde_json::from_slice(&e2ee_authenticated_with_credential_json(
                 "credential",
                 "environment",
+                None,
                 None,
                 &[],
                 false,
@@ -2317,7 +2359,7 @@ mod tests {
             }
         );
         let reply: serde_json::Value =
-            serde_json::from_slice(&e2ee_authenticated_json(both)).expect("reply");
+            serde_json::from_slice(&e2ee_authenticated_json(None, both)).expect("reply");
         assert_eq!(reply["features"], json!(["interleave-v1", "deflate-v1"]));
         let switched_off = E2eeFeatures::agreed(
             &["interleave-v1".to_owned(), "deflate-v1".to_owned()],
@@ -3968,5 +4010,558 @@ mod tests {
             );
         }
         child.complete();
+    }
+
+    async fn connect_e2ee_and_auth(
+        address: std::net::SocketAddr,
+        host_key: &[u8],
+        auth_message: serde_json::Value,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        snow::TransportState,
+        serde_json::Value,
+    ) {
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws-e2ee"))
+            .await
+            .expect("connect /ws-e2ee");
+        let mut initiator = snow::Builder::new(crate::auth::NOISE_NK_PARAMS.parse().unwrap())
+            .remote_public_key(host_key)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut msg_a = vec![0_u8; MAX_E2EE_CIPHERTEXT_BYTES];
+        let len_a = initiator.write_message(&[], &mut msg_a).unwrap();
+        msg_a.truncate(len_a);
+        socket
+            .send(ClientMessage::Binary(msg_a.into()))
+            .await
+            .unwrap();
+        let Some(Ok(ClientMessage::Binary(msg_b))) = socket.next().await else {
+            panic!("expected binary message B");
+        };
+        let mut payload = vec![0_u8; MAX_E2EE_CIPHERTEXT_BYTES];
+        assert_eq!(initiator.read_message(&msg_b, &mut payload).unwrap(), 0);
+        let mut transport = initiator.into_transport_mode().unwrap();
+
+        let auth_bytes = serde_json::to_vec(&auth_message).unwrap();
+        let auth_record = record(E2EE_RECORD_FLAG_FINAL, &auth_bytes);
+        let mut auth_frame = vec![0_u8; auth_record.len() + NOISE_TAG_BYTES];
+        let len = transport
+            .write_message(&auth_record, &mut auth_frame)
+            .unwrap();
+        auth_frame.truncate(len);
+        socket
+            .send(ClientMessage::Binary(auth_frame.into()))
+            .await
+            .unwrap();
+
+        let reply_frame = loop {
+            match socket.next().await {
+                Some(Ok(ClientMessage::Binary(frame))) => break frame,
+                Some(Ok(ClientMessage::Ping(_))) => continue,
+                other => panic!("expected encrypted auth reply, got {other:?}"),
+            }
+        };
+        let mut reply_buf = vec![0_u8; MAX_E2EE_CIPHERTEXT_BYTES];
+        let reply_len = transport
+            .read_message(&reply_frame, &mut reply_buf)
+            .unwrap();
+        assert_eq!(reply_buf[0], E2EE_RECORD_FLAG_FINAL);
+        let reply = serde_json::from_slice(&reply_buf[1..reply_len]).expect("JSON e2ee reply");
+        (socket, transport, reply)
+    }
+
+    async fn send_e2ee_rpc(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        transport: &mut snow::TransportState,
+        request_id: &str,
+        tag: &str,
+        payload: serde_json::Value,
+    ) {
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let req = serde_json::to_vec(&json!({
+            "_tag": "Request",
+            "id": request_id,
+            "tag": tag,
+            "payload": payload,
+            "headers": [],
+        }))
+        .unwrap();
+        let req_record = record(E2EE_RECORD_FLAG_FINAL, &req);
+        let mut frame = vec![0_u8; req_record.len() + NOISE_TAG_BYTES];
+        let len = transport.write_message(&req_record, &mut frame).unwrap();
+        frame.truncate(len);
+        socket
+            .send(ClientMessage::Binary(frame.into()))
+            .await
+            .unwrap();
+    }
+
+    async fn recv_e2ee_json_or_close(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        transport: &mut snow::TransportState,
+    ) -> Option<serde_json::Value> {
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        loop {
+            match socket.next().await {
+                Some(Ok(ClientMessage::Binary(frame))) => {
+                    let mut buf = vec![0_u8; MAX_E2EE_CIPHERTEXT_BYTES];
+                    let len = transport.read_message(&frame, &mut buf).unwrap();
+                    assert_eq!(buf[0], E2EE_RECORD_FLAG_FINAL);
+                    return Some(serde_json::from_slice(&buf[1..len]).expect("JSON RPC message"));
+                }
+                Some(Ok(ClientMessage::Ping(_) | ClientMessage::Pong(_))) => continue,
+                Some(Ok(ClientMessage::Close(_))) | None | Some(Err(_)) => return None,
+                Some(Ok(other)) => panic!("unexpected WebSocket frame: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn e2ee_authenticated_acks_carry_expires_at_and_unauthenticated_omits_it() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = crate::persistence::Repositories::new(database.clone());
+        let secrets = tempfile::tempdir().expect("secret dir");
+        let secret_store = crate::auth::SecretStore::new(secrets.path())
+            .await
+            .expect("secret store");
+        let mut config = ServerConfig::new(".");
+        config.environment_id = "env-expiry-test".to_owned();
+        let config = Arc::new(config);
+        let auth =
+            AuthService::new_with_persistence(&config, vec![11_u8; 32], secret_store, repositories)
+                .await
+                .expect("auth service");
+        let host_key = auth.host_identity().public_key_bytes().to_vec();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let preauth = E2eePreauthAdmission::new();
+        let server_auth = auth.clone();
+        let server_config = Arc::clone(&config);
+        let server_task = tokio::spawn(async move {
+            use axum::{
+                Router,
+                extract::{ConnectInfo, State, ws::WebSocketUpgrade},
+                routing::get,
+            };
+
+            #[derive(Clone)]
+            struct TestState {
+                auth: AuthService,
+                config: Arc<ServerConfig>,
+                preauth: E2eePreauthAdmission,
+            }
+
+            async fn ws_handler(
+                ws: WebSocketUpgrade,
+                ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+                State(state): State<TestState>,
+            ) -> impl axum::response::IntoResponse {
+                ws.on_upgrade(move |socket| async move {
+                    run_e2ee_session(
+                        socket,
+                        peer.ip(),
+                        None,
+                        state.preauth,
+                        state.auth,
+                        RpcRegistry::empty(),
+                        state.config,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                })
+            }
+
+            let app = Router::new()
+                .route("/ws-e2ee", get(ws_handler))
+                .with_state(TestState {
+                    auth: server_auth,
+                    config: server_config,
+                    preauth,
+                })
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pairing = auth
+            .issue_pairing(
+                crate::auth::default_standard_scopes(),
+                Some("Expiry Device".to_owned()),
+            )
+            .await
+            .unwrap();
+        let (mut pairing_socket, _, pairing_reply) = connect_e2ee_and_auth(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "pairing": pairing.credential }),
+        )
+        .await;
+        assert_eq!(pairing_reply["type"], "e2ee_authenticated");
+        let minted_token = pairing_reply["credential"]
+            .as_str()
+            .expect("credential")
+            .to_owned();
+        let minted_expires_at = pairing_reply["expiresAt"]
+            .as_str()
+            .expect("pairing ack includes expiresAt")
+            .to_owned();
+        assert!(!minted_expires_at.is_empty());
+        let _ = pairing_socket.close(None).await;
+
+        let (mut bearer_socket, _, bearer_reply) = connect_e2ee_and_auth(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": minted_token }),
+        )
+        .await;
+        assert_eq!(bearer_reply["type"], "e2ee_authenticated");
+        assert_eq!(
+            bearer_reply["expiresAt"].as_str(),
+            Some(minted_expires_at.as_str()),
+            "bearer ack must include matching expiresAt"
+        );
+        let _ = bearer_socket.close(None).await;
+
+        // Unauthenticated server omits expiresAt cleanly.
+        let unauth_config = Arc::new(ServerConfig::new(".").with_unsafe_no_auth());
+        let unauth = AuthService::new(&unauth_config, vec![12_u8; 32]);
+        let unauth_host_key = unauth.host_identity().public_key_bytes().to_vec();
+        let unauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unauth_address = unauth_listener.local_addr().unwrap();
+        let unauth_preauth = E2eePreauthAdmission::new();
+        let unauth_task = tokio::spawn(async move {
+            use axum::{
+                Router,
+                extract::{ConnectInfo, State, ws::WebSocketUpgrade},
+                routing::get,
+            };
+
+            #[derive(Clone)]
+            struct UnauthState {
+                auth: AuthService,
+                config: Arc<ServerConfig>,
+                preauth: E2eePreauthAdmission,
+            }
+
+            async fn ws_handler(
+                ws: WebSocketUpgrade,
+                ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+                State(state): State<UnauthState>,
+            ) -> impl axum::response::IntoResponse {
+                ws.on_upgrade(move |socket| async move {
+                    run_e2ee_session(
+                        socket,
+                        peer.ip(),
+                        None,
+                        state.preauth,
+                        state.auth,
+                        RpcRegistry::empty(),
+                        state.config,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                })
+            }
+
+            let app = Router::new()
+                .route("/ws-e2ee", get(ws_handler))
+                .with_state(UnauthState {
+                    auth: unauth,
+                    config: unauth_config,
+                    preauth: unauth_preauth,
+                })
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let _ = axum::serve(unauth_listener, app).await;
+        });
+        let (mut unauth_socket, _, unauth_reply) = connect_e2ee_and_auth(
+            unauth_address,
+            &unauth_host_key,
+            json!({ "type": "e2ee_auth" }),
+        )
+        .await;
+        assert_eq!(unauth_reply["type"], "e2ee_authenticated");
+        assert!(unauth_reply.get("expiresAt").is_none());
+        let _ = unauth_socket.close(None).await;
+
+        server_task.abort();
+        unauth_task.abort();
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn e2ee_ws_sliding_renewal_promotes_and_closes_socket_after_reply() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = crate::persistence::Repositories::new(database.clone());
+        let secrets = tempfile::tempdir().expect("secret dir");
+        let secret_store = crate::auth::SecretStore::new(secrets.path())
+            .await
+            .expect("secret store");
+        let config = Arc::new(ServerConfig::new("."));
+        let auth = AuthService::new_with_persistence(
+            &config,
+            vec![13_u8; 32],
+            secret_store,
+            repositories.clone(),
+        )
+        .await
+        .expect("auth service");
+        let host_key = auth.host_identity().public_key_bytes().to_vec();
+
+        let pairing = auth
+            .issue_share_pairing(
+                crate::auth::default_standard_scopes(),
+                Some("Mobile".to_owned()),
+                "another-device".to_owned(),
+                false,
+            )
+            .await
+            .expect("pairing");
+        let (issued, _) = auth
+            .exchange_pairing_bootstrap(&pairing.credential, e2ee_client_metadata())
+            .await
+            .expect("exchange");
+        // Move expiry within < 15 days remaining so renewal is eligible (no access:* scope!).
+        let near_expiry_ms = crate::auth::now_ms() + 10 * 24 * 60 * 60 * 1_000;
+        let near_expiry_iso = crate::auth::format_iso(near_expiry_ms);
+        auth.set_session_expiry_for_test(&issued.principal.session_id, near_expiry_ms)
+            .await;
+        database
+            .call({
+                let sid = issued.principal.session_id.clone();
+                let exp = near_expiry_iso.clone();
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update expiry");
+        let active_token = auth
+            .resign_test_token(&issued.principal.session_id, near_expiry_ms)
+            .await;
+
+        let mut registry = RpcRegistry::empty();
+        crate::auth::register_rpc_handlers(&mut registry, auth.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let preauth = E2eePreauthAdmission::new();
+        let server_auth = auth.clone();
+        let server_config = Arc::clone(&config);
+        let server_task = tokio::spawn(async move {
+            use axum::{
+                Router,
+                extract::{ConnectInfo, State, ws::WebSocketUpgrade},
+                routing::get,
+            };
+
+            #[derive(Clone)]
+            struct TestState {
+                auth: AuthService,
+                config: Arc<ServerConfig>,
+                preauth: E2eePreauthAdmission,
+                registry: RpcRegistry,
+            }
+
+            async fn ws_handler(
+                ws: WebSocketUpgrade,
+                ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+                State(state): State<TestState>,
+            ) -> impl axum::response::IntoResponse {
+                ws.on_upgrade(move |socket| async move {
+                    run_e2ee_session(
+                        socket,
+                        peer.ip(),
+                        None,
+                        state.preauth,
+                        state.auth,
+                        state.registry,
+                        state.config,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                })
+            }
+
+            let app = Router::new()
+                .route("/ws-e2ee", get(ws_handler))
+                .with_state(TestState {
+                    auth: server_auth,
+                    config: server_config,
+                    preauth,
+                    registry,
+                })
+                .into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut socket, mut transport, ack) = connect_e2ee_and_auth(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": active_token }),
+        )
+        .await;
+        assert_eq!(ack["expiresAt"], near_expiry_iso);
+
+        send_e2ee_rpc(
+            &mut socket,
+            &mut transport,
+            "1",
+            "auth.renewSession",
+            json!({}),
+        )
+        .await;
+        let renew_reply = timeout(
+            Duration::from_secs(2),
+            recv_e2ee_json_or_close(&mut socket, &mut transport),
+        )
+        .await
+        .expect("renewSession timeout")
+        .expect("renewSession response");
+        assert_eq!(renew_reply["_tag"], "Exit");
+        assert_eq!(renew_reply["requestId"], "1");
+        assert_eq!(renew_reply["exit"]["_tag"], "Success", "{renew_reply}");
+        let replacement_id = renew_reply["exit"]["value"]["replacementSessionId"]
+            .as_str()
+            .expect("replacementSessionId")
+            .to_owned();
+        let staged_token = renew_reply["exit"]["value"]["credential"]
+            .as_str()
+            .expect("credential")
+            .to_owned();
+        let renewed_expires_at = renew_reply["exit"]["value"]["expiresAt"]
+            .as_str()
+            .expect("expiresAt")
+            .to_owned();
+
+        // Another session attempting to confirm A's replacement is rejected cleanly.
+        let pairing_b = auth
+            .issue_share_pairing(
+                crate::auth::default_standard_scopes(),
+                Some("Foreign".to_owned()),
+                "another-device".to_owned(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (issued_b, _) = auth
+            .exchange_pairing_bootstrap(&pairing_b.credential, e2ee_client_metadata())
+            .await
+            .unwrap();
+        let (mut socket_b, mut transport_b, _) = connect_e2ee_and_auth(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": issued_b.token }),
+        )
+        .await;
+        send_e2ee_rpc(
+            &mut socket_b,
+            &mut transport_b,
+            "9",
+            "auth.confirmSessionRenewal",
+            json!({ "replacementSessionId": replacement_id }),
+        )
+        .await;
+        let foreign_reply = timeout(
+            Duration::from_secs(2),
+            recv_e2ee_json_or_close(&mut socket_b, &mut transport_b),
+        )
+        .await
+        .expect("foreign confirm timeout")
+        .expect("foreign confirm response");
+        assert_eq!(foreign_reply["_tag"], "Exit");
+        assert_eq!(foreign_reply["exit"]["_tag"], "Failure");
+        assert_eq!(
+            foreign_reply["exit"]["cause"][0]["error"]["_tag"],
+            "AuthSessionRenewalError"
+        );
+        let _ = socket_b.close(None).await;
+
+        // Genuine caller confirms and receives Success, then the server closes its live E2EE socket.
+        send_e2ee_rpc(
+            &mut socket,
+            &mut transport,
+            "2",
+            "auth.confirmSessionRenewal",
+            json!({ "replacementSessionId": replacement_id }),
+        )
+        .await;
+        let confirm_reply = timeout(
+            Duration::from_secs(2),
+            recv_e2ee_json_or_close(&mut socket, &mut transport),
+        )
+        .await
+        .expect("confirmSessionRenewal timeout")
+        .expect("confirmSessionRenewal response");
+        assert_eq!(confirm_reply["_tag"], "Exit");
+        assert_eq!(confirm_reply["requestId"], "2");
+        assert_eq!(confirm_reply["exit"]["_tag"], "Success", "{confirm_reply}");
+
+        let after_confirm = timeout(
+            Duration::from_secs(2),
+            recv_e2ee_json_or_close(&mut socket, &mut transport),
+        )
+        .await
+        .expect("server must close caller socket promptly after confirm reply");
+        assert!(
+            after_confirm.is_none(),
+            "expected socket closure after confirmation reply, got {after_confirm:?}"
+        );
+
+        // Staged token authenticates cleanly with new expiresAt; superseded token gets revoked reason.
+        let (mut promoted_socket, _, promoted_ack) = connect_e2ee_and_auth(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": staged_token }),
+        )
+        .await;
+        assert_eq!(promoted_ack["type"], "e2ee_authenticated");
+        assert_eq!(promoted_ack["expiresAt"], renewed_expires_at);
+        let _ = promoted_socket.close(None).await;
+
+        let superseded_ack = send_e2ee_auth_and_recv(
+            address,
+            &host_key,
+            json!({ "type": "e2ee_auth", "bearer": active_token }),
+        )
+        .await;
+        assert_eq!(superseded_ack["type"], "e2ee_error");
+        assert_eq!(superseded_ack["code"], "unauthorized");
+        assert_eq!(superseded_ack["reason"], "revoked");
+
+        server_task.abort();
+        database.close().await;
     }
 }

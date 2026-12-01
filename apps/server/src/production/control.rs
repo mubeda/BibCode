@@ -3620,6 +3620,8 @@ fn environment_descriptor(
     capabilities["sendRequests"] = json!(true);
     capabilities["readOnlyCodexReviews"] = json!(true);
     capabilities["terminalSizeHandOver"] = json!(true);
+    capabilities["sessionRenewal"] = json!(true);
+    capabilities["usageAccess"] = json!(false);
     // A flag is advertised only when every method it promises is registered.
     capabilities["pipelinesReads"] =
         json!(crate::production::pipelines_rpc::pipelines_reads_registered());
@@ -10462,6 +10464,8 @@ done
             false
         );
         assert_eq!(descriptor["capabilities"]["attachmentStaging"], true);
+        assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({

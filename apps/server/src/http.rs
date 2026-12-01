@@ -762,6 +762,24 @@ struct EnvironmentCapabilities {
     /// `thread.checkpoint.revert` takes `mode: "conversationOnly"` and a sibling-changes
     /// token, and `orchestration.previewCheckpointRevert` exists (#279).
     conversation_only_rewind: bool,
+    session_renewal: bool,
+    usage_access: bool,
+}
+
+impl Default for EnvironmentCapabilities {
+    fn default() -> Self {
+        Self {
+            repository_identity: true,
+            remote_update_control: true,
+            remote_update_progress: true,
+            terminal_ordered_input: true,
+            terminal_size_ownership: true,
+            preview_tunnels: true,
+            conversation_only_rewind: true,
+            session_renewal: true,
+            usage_access: false,
+        }
+    }
 }
 
 async fn environment_descriptor(State(state): State<AppState>) -> Json<EnvironmentDescriptor> {
@@ -782,15 +800,7 @@ async fn environment_descriptor(State(state): State<AppState>) -> Json<Environme
         remote_update_support: config.remote_update_support,
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
         min_compatible_remote_protocol: MIN_COMPATIBLE_REMOTE_PROTOCOL,
-        capabilities: EnvironmentCapabilities {
-            repository_identity: true,
-            remote_update_control: true,
-            remote_update_progress: true,
-            terminal_ordered_input: true,
-            terminal_size_ownership: true,
-            preview_tunnels: true,
-            conversation_only_rewind: true,
-        },
+        capabilities: EnvironmentCapabilities::default(),
     })
 }
 
@@ -1786,5 +1796,31 @@ mod tests {
             internal_server_error().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn environment_descriptor_advertises_session_renewal_and_keeps_usage_access_off() {
+        let mut config = ServerConfig::new("unused-descriptor-root");
+        config.storage_instance_id = Some(crate::persistence::StorageInstanceId::from_uuid(
+            uuid::Uuid::nil(),
+        ));
+        let json = serde_json::to_value(EnvironmentDescriptor {
+            environment_id: config.environment_id.clone(),
+            label: config.environment_label.clone(),
+            platform: PlatformDescriptor {
+                os: platform_os(),
+                arch: platform_arch(),
+            },
+            server_version: config.server_version.clone(),
+            storage_instance_id: config.storage_instance_id.unwrap().to_string(),
+            boot_id: config.boot_id.map(|id| id.to_string()),
+            remote_update_support: config.remote_update_support,
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            min_compatible_remote_protocol: MIN_COMPATIBLE_REMOTE_PROTOCOL,
+            capabilities: EnvironmentCapabilities::default(),
+        })
+        .expect("serialize descriptor");
+        assert_eq!(json["capabilities"]["sessionRenewal"], true);
+        assert_eq!(json["capabilities"]["usageAccess"], false);
     }
 }

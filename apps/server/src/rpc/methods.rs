@@ -65,6 +65,8 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     read_unary("agentSessions.scan"),
     read_unary("assets.createUrl"),
     mutation_unary("auth.confirmPairing"),
+    mutation_unary("auth.confirmSessionRenewal"),
+    mutation_unary("auth.renewSession"),
     read_unary("cloud.getRelayClientStatus"),
     mutation_stream("cloud.installRelayClient"),
     mutation_unary("device.close"),

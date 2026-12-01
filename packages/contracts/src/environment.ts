@@ -125,6 +125,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   hostMetrics: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `sendRequests.*`: a person's request to a specific agent. */
   sendRequests: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** `auth.renewSession` and `auth.confirmSessionRenewal`: two-phase sliding renewal for E2EE paired sessions. */
+  sessionRenewal: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Per-environment consent setting controlling whether host provider usage metrics are readable (`server.getProviderUsage`). */
+  usageAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

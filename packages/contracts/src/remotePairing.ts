@@ -49,6 +49,7 @@ export const E2eeAuthenticatedMessage = Schema.Struct({
   credential: Schema.optionalKey(TrimmedNonEmptyString),
   environmentId: Schema.optionalKey(EnvironmentId),
   storageInstanceId: Schema.optionalKey(TrimmedNonEmptyString),
+  expiresAt: Schema.optionalKey(IsoDateTime),
   pairingConfirmationRequired: Schema.optionalKey(Schema.Literal(true)),
   /**
    * The minted credential's scopes (pairing replies from #202 on). Kept as strings, so a scope

@@ -35,12 +35,14 @@ use crate::persistence::{
     AuthAuthoritySnapshot as PersistedAuthAuthoritySnapshot,
     AuthPairingLink as PersistedPairingLink, AuthPairingOffer as PersistedPairingOffer,
     AuthSession as PersistedAuthSession, AuthSessionClient as PersistedAuthSessionClient,
-    AuthSessionDeliveryState, LiveMcpNamedClient, McpNamedClient, McpOAuthAuthorization,
-    McpOAuthCodeExchange, McpOAuthExchangeOutcome, McpOAuthRefreshOutcome, McpOAuthRefreshRotation,
-    NewAuthPairingOffer, NewAuthSession, PersistenceError, Repositories, RevokedAccess,
+    AuthSessionDeliveryState, ConfirmSessionRenewalOutcome, LiveMcpNamedClient, McpNamedClient,
+    McpOAuthAuthorization, McpOAuthCodeExchange, McpOAuthExchangeOutcome, McpOAuthRefreshOutcome,
+    McpOAuthRefreshRotation, NewAuthPairingOffer, NewAuthSession, PersistenceError, Repositories,
+    RevokedAccess,
 };
 
 const SESSION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+const SESSION_RENEWAL_WINDOW_MS: i64 = 15 * 24 * 60 * 60 * 1_000;
 /// Reads a session refresh makes before it keeps the cached record instead (#324).
 const MAX_REFRESH_READS: usize = 8;
 const DPOP_SESSION_TTL_MS: i64 = 60 * 60 * 1_000;
@@ -113,6 +115,36 @@ pub(crate) struct E2eeAuthRejection {
     pub(crate) class: E2eeRejectionClass,
     pub(crate) expired_at_ms: Option<i64>,
     pub(crate) reveal_wire_reason: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionRenewalResult {
+    pub(crate) replacement_session_id: String,
+    pub(crate) credential: String,
+    pub(crate) expires_at: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SessionRenewalError {
+    Ineligible(&'static str),
+    InvalidReplacement(&'static str),
+    StoreError(String),
+}
+
+impl SessionRenewalError {
+    pub(crate) fn into_rpc_error(self) -> serde_json::Value {
+        let (reason, message) = match self {
+            Self::Ineligible(message) => ("ineligible", message.to_owned()),
+            Self::InvalidReplacement(message) => ("invalid-replacement", message.to_owned()),
+            Self::StoreError(message) => ("store-error", message),
+        };
+        serde_json::json!({
+            "_tag": "AuthSessionRenewalError",
+            "reason": reason,
+            "message": message,
+        })
+    }
 }
 
 enum SessionAuthFailure {
@@ -260,6 +292,10 @@ pub(crate) struct AuthenticatedConnectionGuard {
 }
 
 impl AuthenticatedConnectionGuard {
+    pub(crate) fn connection_id(&self) -> Option<u64> {
+        self.connection_id
+    }
+
     pub(crate) async fn close(mut self) {
         self.disconnect().await;
     }
@@ -549,6 +585,7 @@ struct SessionRecord {
     delivery_state: AuthSessionDeliveryState,
     /// The named client (#280) this `mcp-client` session is a run of.
     mcp_named_client: Option<McpNamedClient>,
+    renews_session_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -907,7 +944,7 @@ impl AuthService {
         let mut sessions = state
             .sessions
             .values()
-            .filter(|session| session.revoked_at_ms.is_none() && session.expires_at_ms > now)
+            .filter(|session| session.is_visible_client_session(now))
             .map(|session| session.view(session.session_id == current_session_id))
             .collect::<Vec<_>>();
         sessions.sort_by_key(|session| !session.current);
@@ -1370,7 +1407,7 @@ impl AuthService {
         }
         self.refresh_session_from_repository_classified(&claims.sid, observed_at)
             .await?;
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         let record = state
             .sessions
             .get(&claims.sid)
@@ -1404,9 +1441,9 @@ impl AuthService {
         if record.delivery_state != AuthSessionDeliveryState::Active {
             return Err(SessionAuthFailure::PendingDelivery);
         }
-        Ok(McpClientCredential {
+        let credential = McpClientCredential {
             principal: Principal {
-                session_id: claims.sid,
+                session_id: claims.sid.clone(),
                 subject: claims.sub,
                 method: claims.method,
                 scopes: claims.scopes,
@@ -1421,7 +1458,17 @@ impl AuthService {
                 .mcp_named_client
                 .as_ref()
                 .map(|named| named.id.clone()),
-        })
+        };
+        if surface == SessionTransport::E2ee
+            && claims.tr == "e2ee"
+            && let Some(record) = state.sessions.get_mut(&claims.sid)
+            && record.transport == SessionTransport::Plain
+        {
+            // Persist-hydrated rows start as `Plain` until a genuine signed `"e2ee"` token
+            // re-establishes their E2EE provenance across server restarts (R5/R7).
+            record.transport = SessionTransport::E2ee;
+        }
+        Ok(credential)
     }
 
     pub async fn verify_dpop(
@@ -1532,6 +1579,24 @@ impl AuthService {
         } else {
             Err(AuthError::ScopeRequired(required_scope.to_owned()))
         }
+    }
+
+    pub(crate) async fn authorize_active_session(&self, session_id: &str) -> Result<(), AuthError> {
+        let observed_at = now_ms();
+        self.refresh_session_from_repository(session_id, observed_at)
+            .await?;
+        let state = self.state.lock().await;
+        let session = state
+            .sessions
+            .get(session_id)
+            .ok_or(AuthError::InvalidCredential)?;
+        if session.revoked_at_ms.is_some()
+            || session.expires_at_ms <= observed_at
+            || session.delivery_state != AuthSessionDeliveryState::Active
+        {
+            return Err(AuthError::InvalidCredential);
+        }
+        Ok(())
     }
 
     /// Expiry of `session_id` while it exists, is not revoked, and has not expired.
@@ -1646,7 +1711,17 @@ impl AuthService {
                 return Ok(());
             }
         };
-        let change = if let Some(current) = state.sessions.get(session_id) {
+        let change = if refreshed.is_hidden_pending_renewal() {
+            if let Some(current) = state.sessions.get(session_id) {
+                refreshed.connected_count = current.connected_count;
+                refreshed.proof_key_thumbprint = current.proof_key_thumbprint.clone();
+                refreshed.transport = current.transport;
+                if current.last_connected_at_ms > refreshed.last_connected_at_ms {
+                    refreshed.last_connected_at_ms = current.last_connected_at_ms;
+                }
+            }
+            None
+        } else if let Some(current) = state.sessions.get(session_id) {
             let previous_view = current.view(false);
             refreshed.connected_count = current.connected_count;
             refreshed.proof_key_thumbprint = current.proof_key_thumbprint.clone();
@@ -1654,7 +1729,7 @@ impl AuthService {
             if current.last_connected_at_ms > refreshed.last_connected_at_ms {
                 refreshed.last_connected_at_ms = current.last_connected_at_ms;
             }
-            (refreshed.view(false) != previous_view)
+            (current.is_hidden_pending_renewal() || refreshed.view(false) != previous_view)
                 .then(|| AuthAccessChange::ClientUpserted(Box::new(refreshed.view(false))))
         } else {
             Some(AuthAccessChange::ClientUpserted(Box::new(
@@ -1685,14 +1760,16 @@ impl AuthService {
                     || (session.expires_at_ms <= now
                         && !(renewable && session.mcp_resource.is_some()))
             })
-            .map(|(session_id, _)| session_id.clone())
+            .map(|(session_id, session)| (session_id.clone(), !session.is_hidden_pending_renewal()))
             .collect::<Vec<_>>();
         if dead.is_empty() {
             return;
         }
-        for session_id in dead {
+        for (session_id, visible) in dead {
             state.sessions.remove(&session_id);
-            self.emit_access_change(state, AuthAccessChange::ClientRemoved { session_id });
+            if visible {
+                self.emit_access_change(state, AuthAccessChange::ClientRemoved { session_id });
+            }
         }
         state.bump_authority_generation();
     }
@@ -2361,7 +2438,7 @@ impl AuthService {
         let mut sessions = state
             .sessions
             .values()
-            .filter(|session| session.revoked_at_ms.is_none() && session.expires_at_ms > now)
+            .filter(|session| session.is_visible_client_session(now))
             .map(|session| session.view(session.session_id == current_session_id))
             .collect::<Vec<_>>();
         sessions.sort_by_key(|session| !session.current);
@@ -2507,6 +2584,7 @@ impl AuthService {
             mcp_resource: Some(authorization.resource.clone()),
             delivery_state: AuthSessionDeliveryState::Active,
             mcp_named_client: None,
+            renews_session_id: None,
         };
         let outcome = repositories
             .exchange_mcp_oauth_code(
@@ -2850,6 +2928,348 @@ impl AuthService {
         Ok(true)
     }
 
+    pub(crate) async fn renew_session(
+        &self,
+        caller_session_id: &str,
+        caller_on_e2ee: bool,
+        caller_proof_key_thumbprint: Option<&str>,
+    ) -> Result<SessionRenewalResult, SessionRenewalError> {
+        let now = now_ms();
+        let _issuance = self.issuance.lock().await;
+        if !caller_on_e2ee {
+            return Err(SessionRenewalError::Ineligible(
+                "session renewal requires an authenticated E2EE connection",
+            ));
+        }
+        self.refresh_session_from_repository_classified(caller_session_id, now)
+            .await
+            .map_err(|failure| match failure {
+                SessionAuthFailure::StoreError(message) => SessionRenewalError::StoreError(message),
+                _ => SessionRenewalError::Ineligible("caller session is not active"),
+            })?;
+
+        let (subject, scopes, method, client, reach, off_host) = {
+            let state = self.state.lock().await;
+            let record = state
+                .sessions
+                .get(caller_session_id)
+                .ok_or(SessionRenewalError::Ineligible("caller session is unknown"))?;
+            if record.transport != SessionTransport::E2ee {
+                return Err(SessionRenewalError::Ineligible(
+                    "only E2EE sessions may be renewed",
+                ));
+            }
+            if record.proof_key_thumbprint.is_some()
+                || caller_proof_key_thumbprint.is_some()
+                || record.method == "dpop-access-token"
+            {
+                return Err(SessionRenewalError::Ineligible(
+                    "proof-key sessions cannot be renewed via bearer renewal",
+                ));
+            }
+            if !matches!(
+                record.method.as_str(),
+                "bearer-access-token" | "dpop-access-token"
+            ) {
+                return Err(SessionRenewalError::Ineligible(
+                    "only bearer sessions may be renewed",
+                ));
+            }
+            if record.subject == DESKTOP_BOOTSTRAP_SUBJECT || record.subject == MCP_CLIENT_SUBJECT {
+                return Err(SessionRenewalError::Ineligible(
+                    "this session subject is not eligible for sliding renewal",
+                ));
+            }
+            if record.delivery_state != AuthSessionDeliveryState::Active {
+                return Err(SessionRenewalError::Ineligible(
+                    "pending sessions cannot be renewed before confirmation",
+                ));
+            }
+            if record.revoked_at_ms.is_some() || record.expires_at_ms <= now {
+                return Err(SessionRenewalError::Ineligible(
+                    "caller session is revoked or expired",
+                ));
+            }
+            if record.expires_at_ms.saturating_sub(now) >= SESSION_RENEWAL_WINDOW_MS {
+                return Err(SessionRenewalError::Ineligible(
+                    "caller session is outside the renewal window",
+                ));
+            }
+            (
+                record.subject.clone(),
+                record.scopes.clone(),
+                record.method.clone(),
+                record.client.clone(),
+                record.reach.clone(),
+                record.off_host,
+            )
+        };
+
+        let existing = if let Some(repositories) = &self.repositories {
+            if let Some(persisted) = repositories
+                .find_pending_renewal_auth_session(caller_session_id.to_owned(), format_iso(now))
+                .await
+                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?
+            {
+                let mut record = session_record_from_persisted(persisted)
+                    .map_err(|error| SessionRenewalError::StoreError(format!("{error:?}")))?;
+                record.transport = SessionTransport::E2ee;
+                if record
+                    .issued_at_ms
+                    .saturating_add(PENDING_PAIRING_SWEEP_GRACE_MS)
+                    > now
+                {
+                    Some(record)
+                } else {
+                    let _ = repositories
+                        .revoke_pending_auth_sessions(
+                            format_iso(now),
+                            format_iso(now - PENDING_PAIRING_SWEEP_GRACE_MS),
+                        )
+                        .await
+                        .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let state = self.state.lock().await;
+            state
+                .sessions
+                .values()
+                .find(|session| {
+                    session.renews_session_id.as_deref() == Some(caller_session_id)
+                        && session.delivery_state == AuthSessionDeliveryState::PendingRenewal
+                        && session.revoked_at_ms.is_none()
+                        && session.expires_at_ms > now
+                        && session
+                            .issued_at_ms
+                            .saturating_add(PENDING_PAIRING_SWEEP_GRACE_MS)
+                            > now
+                })
+                .cloned()
+        };
+
+        if let Some(existing) = existing {
+            let token = self
+                .sign_renewal_token(&existing)
+                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
+            let replacement_id = existing.session_id.clone();
+            let expires_at = format_iso(existing.expires_at_ms);
+            let mut state = self.state.lock().await;
+            state.sessions.insert(replacement_id.clone(), existing);
+            state.bump_authority_generation();
+            return Ok(SessionRenewalResult {
+                replacement_session_id: replacement_id,
+                credential: token,
+                expires_at,
+            });
+        }
+
+        {
+            let mut state = self.state.lock().await;
+            self.prune_dead_sessions(&mut state, now);
+            if state.sessions.len() >= MAX_ACTIVE_SESSIONS {
+                return Err(SessionRenewalError::StoreError(
+                    "active session capacity exceeded".to_owned(),
+                ));
+            }
+        }
+
+        let replacement_id = Uuid::new_v4().to_string();
+        let expires_at_ms = now.saturating_add(SESSION_TTL_MS);
+        let replacement = SessionRecord {
+            session_id: replacement_id.clone(),
+            subject,
+            scopes,
+            method,
+            client,
+            issued_at_ms: now,
+            expires_at_ms,
+            revoked_at_ms: None,
+            last_connected_at_ms: None,
+            connected_count: 0,
+            proof_key_thumbprint: None,
+            transport: SessionTransport::E2ee,
+            reach,
+            off_host,
+            mcp_access: None,
+            mcp_access_hand_back: None,
+            mcp_resource: None,
+            delivery_state: AuthSessionDeliveryState::PendingRenewal,
+            mcp_named_client: None,
+            renews_session_id: Some(caller_session_id.to_owned()),
+        };
+        let token = self
+            .sign_renewal_token(&replacement)
+            .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
+        if let Some(repositories) = &self.repositories {
+            repositories
+                .create_pending_renewal_auth_session(
+                    persisted_auth_session(&replacement),
+                    caller_session_id.to_owned(),
+                )
+                .await
+                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?;
+        }
+        let mut state = self.state.lock().await;
+        state.sessions.insert(replacement_id.clone(), replacement);
+        state.bump_authority_generation();
+        drop(state);
+        self.ensure_authority_watcher();
+        Ok(SessionRenewalResult {
+            replacement_session_id: replacement_id,
+            credential: token,
+            expires_at: format_iso(expires_at_ms),
+        })
+    }
+
+    fn sign_renewal_token(&self, record: &SessionRecord) -> Result<String, TokenError> {
+        let claims = SessionClaims {
+            v: 1,
+            kind: "session".to_owned(),
+            sid: record.session_id.clone(),
+            sub: record.subject.clone(),
+            scopes: record.scopes.clone(),
+            method: record.method.clone(),
+            jkt: None,
+            tr: SessionTransport::E2ee.claim().to_owned(),
+            iat: record.issued_at_ms,
+            exp: record.expires_at_ms,
+        };
+        self.signer.issue(&claims)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resign_test_token(&self, session_id: &str, expires_at_ms: i64) -> String {
+        let state = self.state.lock().await;
+        let record = state.sessions.get(session_id).expect("test session exists");
+        let claims = SessionClaims {
+            v: 1,
+            kind: "session".to_owned(),
+            sid: record.session_id.clone(),
+            sub: record.subject.clone(),
+            scopes: record.scopes.clone(),
+            method: record.method.clone(),
+            jkt: record.proof_key_thumbprint.clone(),
+            tr: record.transport.claim().to_owned(),
+            iat: record.issued_at_ms,
+            exp: expires_at_ms,
+        };
+        self.signer.issue(&claims).expect("sign test token")
+    }
+
+    pub(crate) async fn confirm_session_renewal(
+        &self,
+        caller_session_id: &str,
+        replacement_session_id: &str,
+        caller_on_e2ee: bool,
+        caller_proof_key_thumbprint: Option<&str>,
+        caller_connection_id: Option<u64>,
+    ) -> Result<(), SessionRenewalError> {
+        let now = now_ms();
+        let _issuance = self.issuance.lock().await;
+        if !caller_on_e2ee {
+            return Err(SessionRenewalError::Ineligible(
+                "session renewal confirmation requires an E2EE connection",
+            ));
+        }
+        self.refresh_session_from_repository_classified(caller_session_id, now)
+            .await
+            .map_err(|failure| match failure {
+                SessionAuthFailure::StoreError(message) => SessionRenewalError::StoreError(message),
+                _ => SessionRenewalError::Ineligible("caller session is not active"),
+            })?;
+        {
+            let state = self.state.lock().await;
+            let caller = state
+                .sessions
+                .get(caller_session_id)
+                .ok_or(SessionRenewalError::Ineligible("caller session is unknown"))?;
+            if caller.transport != SessionTransport::E2ee
+                || caller.proof_key_thumbprint.is_some()
+                || caller_proof_key_thumbprint.is_some()
+                || caller.method != "bearer-access-token"
+                || caller.subject == DESKTOP_BOOTSTRAP_SUBJECT
+                || caller.subject == MCP_CLIENT_SUBJECT
+                || caller.delivery_state != AuthSessionDeliveryState::Active
+                || caller.revoked_at_ms.is_some()
+                || caller.expires_at_ms <= now
+            {
+                return Err(SessionRenewalError::Ineligible(
+                    "caller session is not eligible for sliding renewal",
+                ));
+            }
+        }
+
+        let promoted = if let Some(repositories) = &self.repositories {
+            match repositories
+                .confirm_session_renewal(
+                    caller_session_id.to_owned(),
+                    replacement_session_id.to_owned(),
+                    format_iso(now),
+                )
+                .await
+                .map_err(|error| SessionRenewalError::StoreError(error.to_string()))?
+            {
+                ConfirmSessionRenewalOutcome::Confirmed(persisted) => {
+                    let mut record = session_record_from_persisted(*persisted)
+                        .map_err(|error| SessionRenewalError::StoreError(format!("{error:?}")))?;
+                    record.transport = SessionTransport::E2ee;
+                    record
+                }
+                ConfirmSessionRenewalOutcome::CallerUnavailable => {
+                    return Err(SessionRenewalError::Ineligible(
+                        "caller session is no longer active",
+                    ));
+                }
+                ConfirmSessionRenewalOutcome::InvalidReplacement => {
+                    return Err(SessionRenewalError::InvalidReplacement(
+                        "replacement session is missing, expired, revoked, or bound to another session",
+                    ));
+                }
+            }
+        } else {
+            let mut state = self.state.lock().await;
+            let Some(replacement) = state.sessions.get_mut(replacement_session_id) else {
+                return Err(SessionRenewalError::InvalidReplacement(
+                    "replacement session is unknown",
+                ));
+            };
+            if replacement.renews_session_id.as_deref() != Some(caller_session_id)
+                || replacement.delivery_state != AuthSessionDeliveryState::PendingRenewal
+                || replacement.revoked_at_ms.is_some()
+                || replacement.expires_at_ms <= now
+            {
+                return Err(SessionRenewalError::InvalidReplacement(
+                    "replacement session is invalid or bound to another session",
+                ));
+            }
+            replacement.delivery_state = AuthSessionDeliveryState::Active;
+            replacement.transport = SessionTransport::E2ee;
+            replacement.clone()
+        };
+
+        let promoted_view = promoted.view(false);
+        let mut state = self.state.lock().await;
+        state.sessions.remove(caller_session_id);
+        cancel_other_live_connections(&mut state, caller_session_id, caller_connection_id);
+        state.sessions.insert(promoted.session_id.clone(), promoted);
+        state.bump_authority_generation();
+        self.emit_access_change(
+            &state,
+            AuthAccessChange::ClientUpserted(Box::new(promoted_view)),
+        );
+        self.emit_access_change(
+            &state,
+            AuthAccessChange::ClientRemoved {
+                session_id: caller_session_id.to_owned(),
+            },
+        );
+        Ok(())
+    }
+
     /// Revokes every active session the desktop bootstrap credential minted
     /// before a new exchange. The host has one WebView, and each of its loads
     /// or backend restarts exchanges the same reusable credential; without this
@@ -3190,6 +3610,7 @@ impl AuthService {
             mcp_resource: None,
             delivery_state,
             mcp_named_client,
+            renews_session_id: None,
         };
         {
             let mut state = self.state.lock().await;
@@ -3418,6 +3839,16 @@ impl AuthService {
 }
 
 impl SessionRecord {
+    fn is_hidden_pending_renewal(&self) -> bool {
+        self.delivery_state == AuthSessionDeliveryState::PendingRenewal
+    }
+
+    fn is_visible_client_session(&self, now_ms: i64) -> bool {
+        self.revoked_at_ms.is_none()
+            && self.expires_at_ms > now_ms
+            && !self.is_hidden_pending_renewal()
+    }
+
     fn principal(&self) -> Principal {
         Principal {
             session_id: self.session_id.clone(),
@@ -3474,14 +3905,45 @@ fn cancel_live_connections(state: &mut AuthState, session_id: &str) {
     }
 }
 
+fn cancel_other_live_connections(
+    state: &mut AuthState,
+    session_id: &str,
+    except_connection_id: Option<u64>,
+) {
+    let Some(connections) = state.live_connections.get_mut(session_id) else {
+        return;
+    };
+    let cancel_ids = connections
+        .keys()
+        .copied()
+        .filter(|connection_id| Some(*connection_id) != except_connection_id)
+        .collect::<Vec<_>>();
+    for connection_id in cancel_ids {
+        if let Some(shutdown) = connections.remove(&connection_id) {
+            shutdown.cancel();
+        }
+    }
+    if connections.is_empty() {
+        state.live_connections.remove(session_id);
+    }
+}
+
 // The send is synchronous and never waits on a receiver (a lagging one is overwritten), so
 // sending under the state lock cannot deadlock.
 fn emit_access_change_on(
-    _held: &AuthState,
+    held: &AuthState,
     events: &broadcast::Sender<AuthAccessEvent>,
     revision: &AtomicU64,
     change: AuthAccessChange,
 ) {
+    if let AuthAccessChange::ClientUpserted(view) = &change
+        && held
+            .sessions
+            .get(&view.session_id)
+            .is_some_and(SessionRecord::is_hidden_pending_renewal)
+    {
+        return;
+    }
     let revision = revision.fetch_add(1, Ordering::AcqRel) + 1;
     let _ = events.send(AuthAccessEvent { revision, change });
 }
@@ -3553,6 +4015,7 @@ async fn reconcile_authority_snapshot(
 
     let mut next_sessions = HashMap::with_capacity(sessions.len());
     for mut session in sessions {
+        let hidden = session.is_hidden_pending_renewal();
         if let Some(current) = state.sessions.get(&session.session_id) {
             let previous_view = current.view(false);
             session.connected_count = current.connected_count;
@@ -3561,12 +4024,14 @@ async fn reconcile_authority_snapshot(
             if current.last_connected_at_ms > session.last_connected_at_ms {
                 session.last_connected_at_ms = current.last_connected_at_ms;
             }
-            if session.view(false) != previous_view {
+            if !hidden
+                && (current.is_hidden_pending_renewal() || session.view(false) != previous_view)
+            {
                 changes.push(AuthAccessChange::ClientUpserted(Box::new(
                     session.view(false),
                 )));
             }
-        } else {
+        } else if !hidden {
             changes.push(AuthAccessChange::ClientUpserted(Box::new(
                 session.view(false),
             )));
@@ -3575,9 +4040,11 @@ async fn reconcile_authority_snapshot(
     }
     let removed_sessions = state
         .sessions
-        .keys()
-        .filter(|session_id| !next_sessions.contains_key(*session_id))
-        .cloned()
+        .iter()
+        .filter(|(session_id, current)| {
+            !next_sessions.contains_key(*session_id) && !current.is_hidden_pending_renewal()
+        })
+        .map(|(session_id, _)| session_id.clone())
         .collect::<Vec<_>>();
     for session_id in removed_sessions {
         cancel_live_connections(&mut state, &session_id);
@@ -3787,6 +4254,7 @@ fn session_record_from_persisted(row: PersistedAuthSession) -> Result<SessionRec
         mcp_resource: row.mcp_resource,
         delivery_state: row.delivery_state,
         mcp_named_client: row.mcp_named_client,
+        renews_session_id: row.renews_session_id,
     })
 }
 
@@ -7125,6 +7593,7 @@ mod tests {
                         mcp_resource: None,
                         delivery_state: AuthSessionDeliveryState::Active,
                         mcp_named_client: None,
+                        renews_session_id: None,
                     },
                 );
             }
@@ -9378,5 +9847,716 @@ mod tests {
         repositories.fail_auth_session_reads_for_test(false);
 
         assert!(auth.authenticate_e2ee_bearer(&active.token).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn renewal_refuses_ineligible_sessions_and_renews_idempotently_for_eligible_e2ee() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database.clone());
+        let secrets_dir = tempfile::tempdir().expect("secret dir");
+        let secret_store = SecretStore::new(secrets_dir.path())
+            .await
+            .expect("secret store");
+        let config = ServerConfig::new(".")
+            .with_bind("127.0.0.1", 3773)
+            .with_desktop("desktop-test-seed")
+            .expect("desktop config");
+        let auth = AuthService::new_with_persistence(
+            &config,
+            vec![7_u8; 32],
+            secret_store,
+            repositories.clone(),
+        )
+        .await
+        .expect("auth service");
+
+        // 1. Eligible on-host E2EE paired device holding STANDARD_SCOPES (no access:*) with < 15 days remaining.
+        let pairing = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("Workstation".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                false,
+            )
+            .await
+            .expect("issue pairing");
+        let (eligible, required) = auth
+            .exchange_pairing_bootstrap(&pairing.credential, ClientMetadata::default())
+            .await
+            .expect("exchange e2ee pairing");
+        assert!(!required);
+        let eligible_id = eligible.principal.session_id.clone();
+
+        // Refused when >= 15 days remain (default 30 days).
+        assert!(matches!(
+            auth.renew_session(&eligible_id, true, None).await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // Move expiry inside the < 15 day renewal window (e.g. 10 days remaining).
+        let now = now_ms();
+        let near_expiry = now + 10 * 24 * 60 * 60 * 1_000;
+        {
+            let mut state = auth.state.lock().await;
+            state
+                .sessions
+                .get_mut(&eligible_id)
+                .expect("eligible record")
+                .expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = eligible_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update expiry");
+
+        // Non-E2EE channel caller refused.
+        assert!(matches!(
+            auth.renew_session(&eligible_id, false, None).await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // Eligible E2EE caller succeeds and is idempotent (same replacement row re-signed).
+        let first = auth
+            .renew_session(&eligible_id, true, None)
+            .await
+            .expect("first renewal");
+        let second = auth
+            .renew_session(&eligible_id, true, None)
+            .await
+            .expect("idempotent second renewal");
+        assert_eq!(first.replacement_session_id, second.replacement_session_id);
+
+        let persisted = repositories
+            .get_auth_session(first.replacement_session_id.clone())
+            .await
+            .expect("read replacement")
+            .expect("replacement persisted");
+        assert_eq!(
+            persisted.renews_session_id.as_deref(),
+            Some(eligible_id.as_str())
+        );
+        assert_eq!(
+            persisted.delivery_state,
+            AuthSessionDeliveryState::PendingRenewal
+        );
+        assert_eq!(persisted.subject, "one-time-token");
+        assert_eq!(persisted.method, "bearer-access-token");
+        assert_eq!(persisted.off_host, Some(false));
+        assert_eq!(persisted.client.label.as_deref(), Some("Workstation"));
+        assert_eq!(
+            persisted.reach.as_deref(),
+            Some(PAIRING_REACH_ANOTHER_DEVICE)
+        );
+        assert_eq!(persisted.scopes, serde_json::json!(STANDARD_SCOPES));
+
+        // Pending replacement itself cannot be renewed and returns PendingDelivery if authenticated early.
+        assert!(matches!(
+            auth.renew_session(&first.replacement_session_id, true, None)
+                .await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+        assert_eq!(
+            auth.authenticate_e2ee_bearer(&first.credential)
+                .await
+                .unwrap_err()
+                .class,
+            E2eeRejectionClass::PendingDelivery
+        );
+
+        // 2. Excluded session types must all be refused even inside < 15d window:
+        // (a) Proof-key / DPoP session
+        let dpop_pairing = auth
+            .issue_pairing(owned_scopes(STANDARD_SCOPES), Some("DPoP".to_owned()))
+            .await
+            .expect("dpop pairing");
+        let dpop_session = auth
+            .exchange_bootstrap(
+                &dpop_pairing.credential,
+                None,
+                ClientMetadata::default(),
+                Some("jkt-proof-thumbprint".to_owned()),
+                SessionTransport::E2ee,
+            )
+            .await
+            .expect("dpop session");
+        {
+            let mut state = auth.state.lock().await;
+            state
+                .sessions
+                .get_mut(&dpop_session.principal.session_id)
+                .unwrap()
+                .expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = dpop_session.principal.session_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update dpop expiry");
+        assert!(matches!(
+            auth.renew_session(
+                &dpop_session.principal.session_id,
+                true,
+                Some("jkt-proof-thumbprint")
+            )
+            .await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // (b) desktop-bootstrap session
+        let bootstrap_session = auth
+            .exchange_bootstrap(
+                "desktop-test-seed",
+                None,
+                ClientMetadata::default(),
+                None,
+                SessionTransport::E2ee,
+            )
+            .await
+            .expect("bootstrap session");
+        {
+            let mut state = auth.state.lock().await;
+            state
+                .sessions
+                .get_mut(&bootstrap_session.principal.session_id)
+                .unwrap()
+                .expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = bootstrap_session.principal.session_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update bootstrap expiry");
+        assert!(matches!(
+            auth.renew_session(&bootstrap_session.principal.session_id, true, None)
+                .await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // (c) mcp-client session
+        let (mcp_token, _mcp_refresh) = crate::auth::oauth::test_remote_grant(
+            &auth,
+            "https://example.test",
+            "full-access",
+            "orchestration:read",
+        )
+        .await;
+        let mcp_session_id = auth
+            .signer
+            .verify::<SessionClaims>(&mcp_token)
+            .expect("verify mcp grant")
+            .sid;
+        {
+            let mut state = auth.state.lock().await;
+            state.sessions.get_mut(&mcp_session_id).unwrap().transport = SessionTransport::E2ee;
+            state
+                .sessions
+                .get_mut(&mcp_session_id)
+                .unwrap()
+                .expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = mcp_session_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update mcp expiry");
+        assert!(matches!(
+            auth.renew_session(&mcp_session_id, true, None).await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // (d) Plain-transport session
+        let plain_pairing = auth
+            .issue_pairing(owned_scopes(STANDARD_SCOPES), Some("Plain".to_owned()))
+            .await
+            .expect("plain pairing");
+        let plain_session = auth
+            .exchange_bootstrap(
+                &plain_pairing.credential,
+                None,
+                ClientMetadata::default(),
+                None,
+                SessionTransport::Plain,
+            )
+            .await
+            .expect("plain session");
+        {
+            let mut state = auth.state.lock().await;
+            state
+                .sessions
+                .get_mut(&plain_session.principal.session_id)
+                .unwrap()
+                .expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = plain_session.principal.session_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update plain expiry");
+        assert!(matches!(
+            auth.renew_session(&plain_session.principal.session_id, true, None)
+                .await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        // (e) Inactive PendingPairing session
+        let off_host = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("Unconfirmed".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                true,
+            )
+            .await
+            .expect("off-host pairing");
+        let (pending_pairing, _) = auth
+            .exchange_pairing_bootstrap(&off_host.credential, ClientMetadata::default())
+            .await
+            .expect("pending pairing");
+        {
+            let mut state = auth.state.lock().await;
+            state
+                .sessions
+                .get_mut(&pending_pairing.principal.session_id)
+                .unwrap()
+                .expires_at_ms = near_expiry;
+        }
+        assert!(matches!(
+            auth.renew_session(&pending_pairing.principal.session_id, true, None)
+                .await,
+            Err(SessionRenewalError::Ineligible(_))
+        ));
+
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_renewal_rows_are_filtered_from_snapshot_list_clients_refresh_and_watcher() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database.clone());
+        let secrets_dir = tempfile::tempdir().expect("secret dir");
+        let secret_store = SecretStore::new(secrets_dir.path())
+            .await
+            .expect("secret store");
+        let config = ServerConfig::new(".");
+        let auth = AuthService::new_with_persistence(
+            &config,
+            vec![7_u8; 32],
+            secret_store,
+            repositories.clone(),
+        )
+        .await
+        .expect("auth service");
+        auth.test_hooks()
+            .pause_watcher
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let pairing = auth
+            .issue_share_pairing(
+                owned_scopes(STANDARD_SCOPES),
+                Some("Laptop".to_owned()),
+                PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                false,
+            )
+            .await
+            .expect("pairing");
+        let (caller, _) = auth
+            .exchange_pairing_bootstrap(&pairing.credential, ClientMetadata::default())
+            .await
+            .expect("exchange");
+        let caller_id = caller.principal.session_id.clone();
+        let near_expiry = now_ms() + 10 * 24 * 60 * 60 * 1_000;
+        {
+            let mut state = auth.state.lock().await;
+            state.sessions.get_mut(&caller_id).unwrap().expires_at_ms = near_expiry;
+        }
+        database
+            .call({
+                let sid = caller_id.clone();
+                let exp = format_iso(near_expiry);
+                move |connection| {
+                    connection.execute(
+                        "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                        rusqlite::params![exp, sid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("update expiry");
+
+        let mut events = auth.access_events.subscribe();
+        let renewed = auth
+            .renew_session(&caller_id, true, None)
+            .await
+            .expect("mint pending renewal");
+        let replacement_id = renewed.replacement_session_id.clone();
+
+        // Must be absent from access_snapshot and list_clients.
+        let (_, _, snapshot_clients, _) = auth.access_snapshot(&caller_id).await;
+        assert!(
+            !snapshot_clients
+                .iter()
+                .any(|client| client.session_id == replacement_id)
+        );
+        let listed_clients = auth.list_clients(&caller_id).await;
+        assert!(
+            !listed_clients
+                .iter()
+                .any(|client| client.session_id == replacement_id)
+        );
+
+        // Must NOT emit ClientUpserted on mint OR on refresh path OR on watcher reconcile.
+        assert!(
+            events.try_recv().is_err(),
+            "minting pending renewal must not emit access event"
+        );
+
+        // Trigger refresh_session_from_repository_classified on the pending replacement (even after removing from cache).
+        {
+            auth.state.lock().await.sessions.remove(&replacement_id);
+        }
+        let refreshed_err = auth
+            .authenticate_e2ee_bearer(&renewed.credential)
+            .await
+            .unwrap_err();
+        assert_eq!(refreshed_err.class, E2eeRejectionClass::PendingDelivery);
+        while let Ok(event) = events.try_recv() {
+            if let AuthAccessChange::ClientUpserted(view) = event.change {
+                assert_ne!(
+                    view.session_id, replacement_id,
+                    "refresh path must not emit ClientUpserted for pending replacement"
+                );
+            }
+        }
+
+        // Trigger watcher reconcile_authority_snapshot directly while row is pending.
+        {
+            let mut state = auth.state.lock().await;
+            state.sessions.remove(&replacement_id);
+        }
+        let snapshot = repositories
+            .load_auth_authority_snapshot(format_iso(now_ms()))
+            .await
+            .expect("load snapshot");
+        let generation = auth.state.lock().await.authority_generation;
+        assert!(
+            reconcile_authority_snapshot(
+                &auth.state,
+                &auth.access_events,
+                &auth.access_revision,
+                snapshot,
+                generation,
+            )
+            .await
+            .expect("reconcile pending snapshot")
+        );
+        while let Ok(event) = events.try_recv() {
+            if let AuthAccessChange::ClientUpserted(view) = event.change {
+                assert_ne!(
+                    view.session_id, replacement_id,
+                    "watcher path must not emit ClientUpserted for pending replacement"
+                );
+            }
+        }
+        assert!(
+            !auth
+                .list_clients(&caller_id)
+                .await
+                .iter()
+                .any(|client| client.session_id == replacement_id)
+        );
+
+        // Confirming emits ClientUpserted for promoted row and ClientRemoved for superseded row.
+        auth.confirm_session_renewal(&caller_id, &replacement_id, true, None, None)
+            .await
+            .expect("confirm renewal");
+        let mut saw_promoted = false;
+        let mut saw_superseded_removed = false;
+        while let Ok(event) = events.try_recv() {
+            match event.change {
+                AuthAccessChange::ClientUpserted(view) if view.session_id == replacement_id => {
+                    saw_promoted = true;
+                }
+                AuthAccessChange::ClientRemoved { session_id } if session_id == caller_id => {
+                    saw_superseded_removed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_promoted,
+            "must emit ClientUpserted for promoted session"
+        );
+        assert!(
+            saw_superseded_removed,
+            "must emit ClientRemoved for superseded session"
+        );
+        let clients_after = auth.list_clients(&replacement_id).await;
+        assert_eq!(clients_after.len(), 1);
+        assert_eq!(clients_after[0].session_id, replacement_id);
+
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn confirmed_renewal_survives_restart_while_expired_pending_renewal_is_swept() {
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("in-memory sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database.clone());
+        let secrets_dir = tempfile::tempdir().expect("secret dir");
+        let config = ServerConfig::new(".");
+        let signing_secret = vec![9_u8; 32];
+
+        let (promoted_token, promoted_id, caller_id, orphan_id, orphan_token) = {
+            let secret_store = SecretStore::new(secrets_dir.path())
+                .await
+                .expect("secret store");
+            let auth = AuthService::new_with_persistence(
+                &config,
+                signing_secret.clone(),
+                secret_store,
+                repositories.clone(),
+            )
+            .await
+            .expect("auth service");
+            let pairing = auth
+                .issue_share_pairing(
+                    owned_scopes(STANDARD_SCOPES),
+                    Some("Restart Device".to_owned()),
+                    PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                    false,
+                )
+                .await
+                .expect("pairing");
+            let (caller, _) = auth
+                .exchange_pairing_bootstrap(&pairing.credential, ClientMetadata::default())
+                .await
+                .expect("exchange");
+            let caller_id = caller.principal.session_id.clone();
+            let near_expiry = now_ms() + 10 * 24 * 60 * 60 * 1_000;
+            {
+                let mut state = auth.state.lock().await;
+                state.sessions.get_mut(&caller_id).unwrap().expires_at_ms = near_expiry;
+            }
+            database
+                .call({
+                    let sid = caller_id.clone();
+                    let exp = format_iso(near_expiry);
+                    move |connection| {
+                        connection.execute(
+                            "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                            rusqlite::params![exp, sid],
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect("update expiry");
+            let renewed = auth
+                .renew_session(&caller_id, true, None)
+                .await
+                .expect("renew session");
+            auth.confirm_session_renewal(
+                &caller_id,
+                &renewed.replacement_session_id,
+                true,
+                None,
+                None,
+            )
+            .await
+            .expect("confirm renewal");
+
+            // Now mint a second pending renewal (on a second paired session) whose issued_at
+            // is past the 2-minute sweep grace window, leaving promoted replacement untouched.
+            let orphan_pairing = auth
+                .issue_share_pairing(
+                    owned_scopes(STANDARD_SCOPES),
+                    Some("Orphan Caller".to_owned()),
+                    PAIRING_REACH_ANOTHER_DEVICE.to_owned(),
+                    false,
+                )
+                .await
+                .expect("orphan caller pairing");
+            let (orphan_caller, _) = auth
+                .exchange_pairing_bootstrap(&orphan_pairing.credential, ClientMetadata::default())
+                .await
+                .expect("orphan caller exchange");
+            let orphan_caller_id = orphan_caller.principal.session_id.clone();
+            {
+                let mut state = auth.state.lock().await;
+                state
+                    .sessions
+                    .get_mut(&orphan_caller_id)
+                    .unwrap()
+                    .expires_at_ms = near_expiry;
+            }
+            database
+                .call({
+                    let sid = orphan_caller_id.clone();
+                    let exp = format_iso(near_expiry);
+                    move |connection| {
+                        connection.execute(
+                            "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ?",
+                            rusqlite::params![exp, sid],
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect("update orphan caller expiry");
+            let orphan = auth
+                .renew_session(&orphan_caller_id, true, None)
+                .await
+                .expect("orphan pending renewal");
+            let stale_issued_at = format_iso(now_ms() - PENDING_PAIRING_SWEEP_GRACE_MS - 10_000);
+            database
+                .call({
+                    let sid = orphan.replacement_session_id.clone();
+                    move |connection| {
+                        connection.execute(
+                            "UPDATE auth_sessions SET issued_at = ? WHERE session_id = ?",
+                            rusqlite::params![stale_issued_at, sid],
+                        )?;
+                        Ok(())
+                    }
+                })
+                .await
+                .expect("age orphan pending renewal");
+            (
+                renewed.credential,
+                renewed.replacement_session_id,
+                caller_id,
+                orphan.replacement_session_id,
+                orphan.credential,
+            )
+        };
+
+        // Restart AuthService on same DB and signing key: startup sweep must revoke orphan pending row
+        // while preserving the confirmed active replacement session.
+        let secret_store_restarted = SecretStore::new(secrets_dir.path())
+            .await
+            .expect("restarted secret store");
+        let restarted = AuthService::new_with_persistence(
+            &config,
+            signing_secret,
+            secret_store_restarted,
+            repositories.clone(),
+        )
+        .await
+        .expect("restarted auth service");
+
+        let principal = restarted
+            .authenticate_e2ee_bearer(&promoted_token)
+            .await
+            .expect("confirmed replacement survives restart");
+        assert_eq!(principal.session_id, promoted_id);
+        assert_eq!(
+            restarted
+                .authenticate_e2ee_bearer(&orphan_token)
+                .await
+                .unwrap_err()
+                .class,
+            E2eeRejectionClass::Revoked
+        );
+        assert!(
+            repositories
+                .get_auth_session(orphan_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        assert!(
+            repositories
+                .get_auth_session(caller_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        let clients = restarted.list_clients(&promoted_id).await;
+        assert!(
+            clients
+                .iter()
+                .any(|client| client.session_id == promoted_id)
+        );
+        assert!(!clients.iter().any(|client| client.session_id == caller_id));
+        assert!(!clients.iter().any(|client| client.session_id == orphan_id));
+
+        database.close().await;
     }
 }

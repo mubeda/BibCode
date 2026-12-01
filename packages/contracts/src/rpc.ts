@@ -82,6 +82,9 @@ import {
 import {
   AuthAccessStreamError,
   AuthAccessStreamEvent,
+  AuthConfirmSessionRenewalInput,
+  AuthRenewSessionResult,
+  AuthSessionRenewalError,
   EnvironmentAuthorizationError,
   EnvironmentRpcError,
 } from "./auth.ts";
@@ -553,6 +556,8 @@ export const WS_METHODS = {
   uploadsCancel: "uploads.cancel",
   // Authentication methods
   authConfirmPairing: "auth.confirmPairing",
+  authRenewSession: "auth.renewSession",
+  authConfirmSessionRenewal: "auth.confirmSessionRenewal",
 
   // Project registry methods
   projectsList: "projects.list",
@@ -802,6 +807,18 @@ export const WsAuthConfirmPairingRpc = Rpc.make(WS_METHODS.authConfirmPairing, {
   payload: AuthConfirmPairingEmpty,
   success: AuthConfirmPairingEmpty,
   error: EnvironmentAuthorizationError,
+});
+
+export const WsAuthRenewSessionRpc = Rpc.make(WS_METHODS.authRenewSession, {
+  payload: AuthConfirmPairingEmpty,
+  success: AuthRenewSessionResult,
+  error: Schema.Union([AuthSessionRenewalError, EnvironmentRpcError]),
+});
+
+export const WsAuthConfirmSessionRenewalRpc = Rpc.make(WS_METHODS.authConfirmSessionRenewal, {
+  payload: AuthConfirmSessionRenewalInput,
+  success: AuthConfirmPairingEmpty,
+  error: Schema.Union([AuthSessionRenewalError, EnvironmentRpcError]),
 });
 
 export const WsAgentSessionsScanRpc = Rpc.make(WS_METHODS.agentSessionsScan, {
@@ -2510,6 +2527,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsUploadsGetRpc,
   WsUploadsCancelRpc,
   WsAuthConfirmPairingRpc,
+  WsAuthRenewSessionRpc,
+  WsAuthConfirmSessionRenewalRpc,
   WsAgentSessionsScanRpc,
   WsAgentSessionsImportRpc,
   WsAgentSessionsListForThreadRpc,

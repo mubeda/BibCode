@@ -237,7 +237,9 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         // any other caller needs access:write. Locked from both directions by
         // confirm_pairing_policy_is_pending_capability_or_access_write and
         // the e2ee scope-bypass suite.
-        "auth.confirmPairing" => Some(SCOPE_ACCESS_WRITE),
+        "auth.confirmPairing" | "auth.confirmSessionRenewal" | "auth.renewSession" => {
+            Some(SCOPE_ACCESS_WRITE)
+        }
         // The desktop app relaying `bibcode diagnostics download` (#201). The scope is only
         // the floor: each handler also requires the desktop app's own session.
         "server.subscribeDiagnosticLogsRelay"
@@ -333,6 +335,14 @@ mod tests {
         );
         assert_eq!(
             required_scope("auth.confirmPairing"),
+            Some(SCOPE_ACCESS_WRITE)
+        );
+        assert_eq!(
+            required_scope("auth.renewSession"),
+            Some(SCOPE_ACCESS_WRITE)
+        );
+        assert_eq!(
+            required_scope("auth.confirmSessionRenewal"),
             Some(SCOPE_ACCESS_WRITE)
         );
         // Webhooks are access settings: an outside agent's credential reaches none of them.

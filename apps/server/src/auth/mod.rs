@@ -42,7 +42,7 @@ pub(crate) use service::McpAccessChange;
 pub(crate) use service::{
     AuthError, AuthService, AuthenticatedConnectionGuard, DESKTOP_BOOTSTRAP_SUBJECT,
     E2eeAuthRejection, E2eeRejectionClass, MCP_CLIENT_SUBJECT, McpStopHandler, McpStopOutcome,
-    SessionTransport, default_standard_scopes, diagnostics_scopes,
+    SessionRenewalError, SessionTransport, default_standard_scopes, diagnostics_scopes,
     issue_administrative_pairing_link, issue_mcp_pairing_link, issue_named_mcp_pairing_link,
     issue_offline_share_pairing,
 };

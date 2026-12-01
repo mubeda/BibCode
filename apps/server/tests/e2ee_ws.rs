@@ -572,7 +572,8 @@ async fn off_host_pairing_requires_confirmation_even_without_a_client_flag() {
     );
     let (mut confirmed, mut confirmed_transport, confirmed_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credential).await;
-    assert_eq!(confirmed_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(confirmed_reply["type"], "e2ee_authenticated");
+    assert!(confirmed_reply["expiresAt"].is_string());
     assert_get_config(&mut confirmed, &mut confirmed_transport).await;
 }
 
@@ -601,10 +602,9 @@ async fn bearer_form_reconnect_works_with_the_in_channel_credential() {
             .as_bytes(),
     )
     .await;
-    assert_eq!(
-        recv_encrypted_json(&mut socket, &mut transport).await,
-        json!({ "type": "e2ee_authenticated" })
-    );
+    let reconnect_bearer = recv_encrypted_json(&mut socket, &mut transport).await;
+    assert_eq!(reconnect_bearer["type"], "e2ee_authenticated");
+    assert!(reconnect_bearer["expiresAt"].is_string());
     assert_get_config(&mut socket, &mut transport).await;
 }
 
@@ -706,7 +706,8 @@ async fn confirmed_pairing_session_survives_disconnect_and_restart_cleanup() {
     let host_key = read_host_public_key(temp.path());
     let (mut reconnect, mut reconnect_transport, reconnect_reply) =
         open_authenticated_bearer_socket(&restarted, &host_key, &credential).await;
-    assert_eq!(reconnect_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(reconnect_reply["type"], "e2ee_authenticated");
+    assert!(reconnect_reply["expiresAt"].is_string());
     assert_get_config(&mut reconnect, &mut reconnect_transport).await;
 }
 
@@ -760,7 +761,8 @@ async fn cli_minted_offer_pairs_and_the_session_survives_a_restart() {
     let host_key = read_host_public_key(temp.path());
     let (mut reconnect, mut reconnect_transport, reconnect_reply) =
         open_authenticated_bearer_socket(&restarted, &host_key, &credential).await;
-    assert_eq!(reconnect_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(reconnect_reply["type"], "e2ee_authenticated");
+    assert!(reconnect_reply["expiresAt"].is_string());
     assert_get_config(&mut reconnect, &mut reconnect_transport).await;
 }
 
@@ -1182,7 +1184,8 @@ async fn established_capacity_is_partitioned_by_principal_and_released_on_close(
             Ipv4Addr::LOCALHOST,
         )
         .await;
-        assert_eq!(reply, json!({ "type": "e2ee_authenticated" }));
+        assert_eq!(reply["type"], "e2ee_authenticated");
+        assert!(reply["expiresAt"].is_string());
         first_principal_sockets.push((socket, transport));
     }
 
@@ -1204,7 +1207,8 @@ async fn established_capacity_is_partitioned_by_principal_and_released_on_close(
         Ipv4Addr::LOCALHOST,
     )
     .await;
-    assert_eq!(reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(reply["type"], "e2ee_authenticated");
+    assert!(reply["expiresAt"].is_string());
     second_socket
         .close(None)
         .await
@@ -1226,7 +1230,8 @@ async fn established_capacity_is_partitioned_by_principal_and_released_on_close(
                 Ipv4Addr::LOCALHOST,
             )
             .await;
-            if reply == json!({ "type": "e2ee_authenticated" }) {
+            if reply["type"] == "e2ee_authenticated" {
+                assert!(reply["expiresAt"].is_string());
                 break (socket, transport);
             }
             let _ = next_close_code(&mut socket).await;
@@ -1270,7 +1275,8 @@ async fn inbound_plaintext_capacity_backpressures_by_principal_and_releases_on_c
     let host_key = read_host_public_key(temp.path());
     let (mut first_partial, mut first_transport, first_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credentials[0]).await;
-    assert_eq!(first_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(first_reply["type"], "e2ee_authenticated");
+    assert!(first_reply["expiresAt"].is_string());
 
     send_encrypted_continuations(
         &mut first_partial,
@@ -1284,7 +1290,8 @@ async fn inbound_plaintext_capacity_backpressures_by_principal_and_releases_on_c
     // over a minute on a loaded runner, outlives the server's heartbeat silence limit.
     let (mut waiting, mut waiting_transport, waiting_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credentials[0]).await;
-    assert_eq!(waiting_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(waiting_reply["type"], "e2ee_authenticated");
+    assert!(waiting_reply["expiresAt"].is_string());
 
     send_encrypted(
         &mut waiting,
@@ -1312,7 +1319,8 @@ async fn inbound_plaintext_capacity_backpressures_by_principal_and_releases_on_c
 
     let (mut other_principal, mut other_transport, other_reply) =
         open_authenticated_bearer_socket(&handle, &host_key, &credentials[1]).await;
-    assert_eq!(other_reply, json!({ "type": "e2ee_authenticated" }));
+    assert_eq!(other_reply["type"], "e2ee_authenticated");
+    assert!(other_reply["expiresAt"].is_string());
     assert_get_config(&mut other_principal, &mut other_transport).await;
 
     first_partial

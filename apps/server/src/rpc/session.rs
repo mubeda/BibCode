@@ -88,6 +88,8 @@ pub(crate) struct RpcOutboundFrame {
     _budget: Option<RpcOutboundBytePermit>,
     /// When the frame entered the queue; the writer records how long it waited.
     queued_at: Instant,
+    /// Gracefully closes the socket right after flushing this frame.
+    close_after_write: bool,
 }
 
 enum RpcOutboundPayload {
@@ -110,11 +112,16 @@ impl RpcOutboundFrame {
             payload,
             _budget: self._budget,
             queued_at: self.queued_at,
+            close_after_write: self.close_after_write,
         })
     }
 
     pub(super) fn queued_at(&self) -> Instant {
         self.queued_at
+    }
+
+    pub(super) fn closes_after_write(&self) -> bool {
+        self.close_after_write
     }
 
     pub(crate) fn into_parts(self) -> (Message, Option<RpcOutboundBytePermit>) {
@@ -136,16 +143,19 @@ impl RpcOutboundFrame {
             payload: RpcOutboundPayload::Plain(message),
             _budget: None,
             queued_at: Instant::now(),
+            close_after_write: false,
         }
     }
 
     #[cfg(test)]
     pub(super) fn into_control(self) -> Result<Self, serde_json::Error> {
+        let close_after_write = self.close_after_write;
         let (message, budget) = self.into_wire()?.into_parts();
         Ok(Self {
             payload: RpcOutboundPayload::Control(message),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write,
         })
     }
 }
@@ -187,6 +197,7 @@ impl RpcResponseEnqueuePermit {
             payload: prepared.payload,
             _budget: self.budget,
             queued_at: Instant::now(),
+            close_after_write: false,
         });
     }
 }
@@ -249,6 +260,7 @@ impl RpcOutboundQueue {
                 payload,
                 _budget: budget,
                 queued_at: Instant::now(),
+                close_after_write: false,
             })
             .map_err(|_| ())
     }
@@ -257,6 +269,7 @@ impl RpcOutboundQueue {
 pub(crate) struct RpcUnaryResult {
     result: RpcResult,
     enqueue_guard: Option<Box<dyn RpcResponseEnqueueGuard>>,
+    close_after_write: bool,
 }
 
 impl RpcUnaryResult {
@@ -264,6 +277,15 @@ impl RpcUnaryResult {
         Self {
             result,
             enqueue_guard: None,
+            close_after_write: false,
+        }
+    }
+
+    pub(crate) fn closing_after_reply(result: RpcResult) -> Self {
+        Self {
+            result,
+            enqueue_guard: None,
+            close_after_write: true,
         }
     }
 
@@ -274,6 +296,7 @@ impl RpcUnaryResult {
         Self {
             result,
             enqueue_guard: Some(Box::new(enqueue_guard)),
+            close_after_write: false,
         }
     }
 }
@@ -284,6 +307,7 @@ pub(crate) struct RpcSessionContext {
     auth: Option<AuthService>,
     admission: Option<RpcPermit>,
     pairing_confirmation: Option<PairingConfirmationLatch>,
+    auth_connection_id: Option<u64>,
     connection: Arc<RpcConnectionLifetime>,
     /// How this connection reached the server; `None` without a socket (tests).
     reach: Option<ClientReach>,
@@ -392,6 +416,7 @@ impl RpcSessionContext {
             auth: Some(auth),
             admission: None,
             pairing_confirmation: None,
+            auth_connection_id: None,
             connection: Arc::default(),
             reach: None,
             channel: MediaChannel::Plain,
@@ -409,10 +434,22 @@ impl RpcSessionContext {
             auth: Some(auth),
             admission: None,
             pairing_confirmation: Some(pairing_confirmation),
+            auth_connection_id: None,
             connection: Arc::default(),
             reach: None,
             channel: MediaChannel::Plain,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_auth_connection_id(mut self, connection_id: Option<u64>) -> Self {
+        self.auth_connection_id = connection_id;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn auth_connection_id(&self) -> Option<u64> {
+        self.auth_connection_id
     }
 
     #[must_use]
@@ -522,6 +559,18 @@ impl RpcSessionContext {
 
     fn has_pending_pairing_capability_for(&self, method: &str) -> bool {
         self.pairing_confirmation.is_some() && method == "auth.confirmPairing"
+    }
+
+    fn has_self_renewal_capability_for(&self, method: &str) -> bool {
+        matches!(method, "auth.renewSession" | "auth.confirmSessionRenewal")
+            && self.channel == MediaChannel::E2ee
+            && self.pairing_confirmation.is_none()
+            && self.principal.as_ref().is_some_and(|principal| {
+                principal.subject != crate::auth::DESKTOP_BOOTSTRAP_SUBJECT
+                    && principal.subject != crate::auth::MCP_CLIENT_SUBJECT
+                    && principal.proof_key_thumbprint.is_none()
+                    && principal.method == "bearer-access-token"
+            })
     }
 
     pub(crate) async fn confirm_current_pairing(&self) -> bool {
@@ -754,6 +803,20 @@ impl RpcRegistry {
         let handler = Arc::new(move |request, context, cancellation| {
             let future = handler(request, context, cancellation);
             Box::pin(async move { RpcUnaryResult::plain(future.await) }) as UnaryFuture
+        });
+        self.register_unary_handler(name.into(), handler);
+    }
+
+    pub(crate) fn register_closing_unary_with_context<F, Fut>(
+        &mut self,
+        name: impl Into<String>,
+        handler: F,
+    ) where
+        F: Fn(RpcRequest, RpcSessionContext, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = RpcUnaryResult> + Send + 'static,
+    {
+        let handler = Arc::new(move |request, context, cancellation| {
+            Box::pin(handler(request, context, cancellation)) as UnaryFuture
         });
         self.register_unary_handler(name.into(), handler);
     }
@@ -1543,7 +1606,13 @@ async fn admit_request(
                 );
                 return None;
             }
-            authorized = auth.authorize_session(&principal.session_id, scope) => authorized,
+            authorized = async {
+                if context.has_self_renewal_capability_for(&request.tag) {
+                    auth.authorize_active_session(&principal.session_id).await
+                } else {
+                    auth.authorize_session(&principal.session_id, scope).await
+                }
+            } => authorized,
         };
         let refusal = match authorized {
             Ok(()) => None,
@@ -1633,6 +1702,7 @@ async fn run_unary(
     let RpcUnaryResult {
         result,
         enqueue_guard,
+        close_after_write,
     } = result;
     let response = match result {
         Ok(value) => ServerMessage::success(request_id.clone(), Some(value)),
@@ -1660,8 +1730,14 @@ async fn run_unary(
                 .await;
             }
         }
-    } else if let Err(failure) =
-        send_method_message(&outbound, &session_shutdown, response, Some(&method)).await
+    } else if let Err(failure) = send_unary_message(
+        &outbound,
+        &session_shutdown,
+        response,
+        Some(&method),
+        close_after_write,
+    )
+    .await
     {
         let _ = send_unbudgeted_server_message(
             &outbound,
@@ -1669,6 +1745,9 @@ async fn run_unary(
             ServerMessage::failure(request_id, failure.into_error(&method)),
         )
         .await;
+        if close_after_write {
+            session_shutdown.cancel();
+        }
     }
 }
 
@@ -1993,6 +2072,16 @@ async fn send_method_message(
     message: ServerMessage,
     method: Option<&str>,
 ) -> Result<(), SendFailure> {
+    send_unary_message(outbound, session_shutdown, message, method, false).await
+}
+
+async fn send_unary_message(
+    outbound: &RpcOutboundQueue,
+    session_shutdown: &CancellationToken,
+    message: ServerMessage,
+    method: Option<&str>,
+    close_after_write: bool,
+) -> Result<(), SendFailure> {
     let deadline = Instant::now() + OUTBOUND_SEND_TIMEOUT;
     let mut counted = None;
     let limit = outbound.message_limit();
@@ -2011,12 +2100,14 @@ async fn send_method_message(
             payload: RpcOutboundPayload::Encoded(Message::Text(encoded.into())),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write,
         }
     } else {
         RpcOutboundFrame {
             payload: RpcOutboundPayload::Plain(message),
             _budget: None,
             queued_at: Instant::now(),
+            close_after_write,
         }
     };
     admit_before(session_shutdown, deadline, outbound.sender.send(frame)).await?;
@@ -2093,6 +2184,7 @@ fn try_send_control_message(
             payload: RpcOutboundPayload::Control(Message::Text(encoded.into())),
             _budget: permit,
             queued_at: Instant::now(),
+            close_after_write: false,
         })
         .map_err(SendFailure::rejected)
 }
@@ -2118,6 +2210,7 @@ async fn send_unbudgeted_server_message(
             payload: RpcOutboundPayload::Control(Message::Text(encoded.into())),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write: false,
         };
         return admit_before(session_shutdown, deadline, outbound.sender.send(frame)).await;
     }

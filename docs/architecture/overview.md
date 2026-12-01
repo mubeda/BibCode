@@ -754,6 +754,12 @@ pending until the verified client persists local state and confirms the session.
 A refused pairing offer is logged at `warn` with its fixed reason text, and a
 refused pairing credential at `warn` with a fixed class only, never the offered
 input or the credential.
+E2EE authentication replies also include the session's `expiresAt` timestamp;
+when an eligible active bearer E2EE paired session has fewer than 15 days left,
+it can mint one `renews_session_id`-bound `pending-renewal` replacement via
+`auth.renewSession` (hidden from client lists and access streams until
+confirmed) and atomically promote the replacement while revoking the superseded
+session and closing the RPC socket via `auth.confirmSessionRenewal`.
 Desktop discovery advertises only usable IPv4 addresses until a dual-stack
 listener exists; public candidates are labeled, never defaulted, and require an
 explicit warning acknowledgement. Plain `/ws` caps individual frames at 16 MiB

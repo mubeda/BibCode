@@ -82,6 +82,7 @@ struct DeliveryRepositoryTestHooks {
     claim_calls: AtomicUsize,
     auth_session_reads: AtomicUsize,
     fail_auth_session_reads: AtomicBool,
+    fail_after_confirm_renewal_promote: AtomicBool,
     pause_after_next_read: StdMutex<Option<ProviderTurnReadPause>>,
     pause_after_next_claim: StdMutex<Option<ProviderTurnReadPause>>,
 }
@@ -2740,8 +2741,26 @@ impl Repositories {
             .call(move |connection| {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                insert_auth_session_on(&transaction, &row, None)?;
+                insert_auth_session_on(&transaction, &row, None, None)?;
                 bump_auth_authority_revision_on(&transaction)?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .await
+    }
+    pub async fn create_pending_renewal_auth_session(
+        &self,
+        row: NewAuthSession,
+        renews_session_id: String,
+    ) -> Result<()> {
+        if row.delivery_state != AuthSessionDeliveryState::PendingRenewal {
+            return Err(PersistenceError::CommitRejected);
+        }
+        self.database
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                insert_auth_session_on(&transaction, &row, None, Some(renews_session_id.as_str()))?;
                 transaction.commit()?;
                 Ok(())
             })
@@ -2768,7 +2787,7 @@ impl Repositories {
                 if fenced {
                     return Ok(None);
                 }
-                insert_auth_session_on(&transaction, &row, None)?;
+                insert_auth_session_on(&transaction, &row, None, None)?;
                 let mut access = (row.session_id.clone(), row.mcp_access.clone(), None);
                 // The run of a named client (#280) takes its link's identity. Ending an
                 // identity revokes its links, so the fence above refuses a run of an ended one.
@@ -3137,6 +3156,139 @@ impl Repositories {
             })
             .await
     }
+    pub async fn find_pending_renewal_auth_session(
+        &self,
+        renews_session_id: String,
+        now: Timestamp,
+    ) -> Result<Option<AuthSession>> {
+        self.database
+            .call(move |connection| {
+                connection
+                    .query_row(
+                        &(AUTH_SESSION_SELECT.to_owned()
+                            + " WHERE renews_session_id = ? AND delivery_state = ? \
+                                 AND revoked_at IS NULL AND expires_at > ? \
+                                 ORDER BY issued_at DESC, session_id DESC LIMIT 1"),
+                        params![
+                            renews_session_id,
+                            AuthSessionDeliveryState::PendingRenewal.as_str(),
+                            now
+                        ],
+                        decode_auth_session,
+                    )
+                    .optional()
+                    .map_err(Into::into)
+            })
+            .await
+    }
+    pub async fn confirm_session_renewal(
+        &self,
+        caller_session_id: String,
+        replacement_session_id: String,
+        now: Timestamp,
+    ) -> Result<ConfirmSessionRenewalOutcome> {
+        #[cfg(test)]
+        let fail_after_promote = Arc::clone(&self.delivery_test_hooks);
+        self.database
+            .call(move |connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let Some(caller) = transaction
+                    .query_row(
+                        &(AUTH_SESSION_SELECT.to_owned() + " WHERE session_id = ?"),
+                        [&caller_session_id],
+                        decode_auth_session,
+                    )
+                    .optional()?
+                else {
+                    return Ok(ConfirmSessionRenewalOutcome::CallerUnavailable);
+                };
+                if caller.revoked_at.is_some()
+                    || caller.expires_at <= now
+                    || caller.delivery_state != AuthSessionDeliveryState::Active
+                    || caller.subject == crate::auth::DESKTOP_BOOTSTRAP_SUBJECT
+                    || caller.subject == crate::auth::MCP_CLIENT_SUBJECT
+                {
+                    return Ok(ConfirmSessionRenewalOutcome::CallerUnavailable);
+                }
+                let Some(replacement) = transaction
+                    .query_row(
+                        &(AUTH_SESSION_SELECT.to_owned() + " WHERE session_id = ?"),
+                        [&replacement_session_id],
+                        decode_auth_session,
+                    )
+                    .optional()?
+                else {
+                    return Ok(ConfirmSessionRenewalOutcome::InvalidReplacement);
+                };
+                if replacement.renews_session_id.as_deref() != Some(caller_session_id.as_str())
+                    || replacement.delivery_state != AuthSessionDeliveryState::PendingRenewal
+                    || replacement.revoked_at.is_some()
+                    || replacement.expires_at <= now
+                {
+                    return Ok(ConfirmSessionRenewalOutcome::InvalidReplacement);
+                }
+
+                let promoted_id = transaction
+                    .query_row(
+                        "UPDATE auth_sessions SET delivery_state = ?
+                         WHERE session_id = ? AND renews_session_id = ?
+                           AND delivery_state = ? AND revoked_at IS NULL AND expires_at > ?
+                         RETURNING session_id",
+                        params![
+                            AuthSessionDeliveryState::Active.as_str(),
+                            replacement_session_id,
+                            caller_session_id,
+                            AuthSessionDeliveryState::PendingRenewal.as_str(),
+                            now
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if promoted_id.is_none() {
+                    return Ok(ConfirmSessionRenewalOutcome::InvalidReplacement);
+                }
+                #[cfg(test)]
+                if fail_after_promote
+                    .fail_after_confirm_renewal_promote
+                    .load(Ordering::Acquire)
+                {
+                    return Err(PersistenceError::CommitRejected);
+                }
+                let revoked_id = transaction
+                    .query_row(
+                        "UPDATE auth_sessions SET revoked_at = ?
+                         WHERE session_id = ? AND revoked_at IS NULL AND delivery_state = ?
+                         RETURNING session_id",
+                        params![
+                            now,
+                            caller_session_id,
+                            AuthSessionDeliveryState::Active.as_str()
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if revoked_id.is_none() {
+                    transaction.rollback()?;
+                    return Ok(ConfirmSessionRenewalOutcome::CallerUnavailable);
+                }
+                bump_auth_authority_revision_on(&transaction)?;
+                let promoted = transaction.query_row(
+                    &(AUTH_SESSION_SELECT.to_owned() + " WHERE session_id = ?"),
+                    [&replacement_session_id],
+                    decode_auth_session,
+                )?;
+                transaction.commit()?;
+                Ok(ConfirmSessionRenewalOutcome::Confirmed(Box::new(promoted)))
+            })
+            .await
+    }
+    #[cfg(test)]
+    pub(crate) fn fail_after_confirm_renewal_promote_for_test(&self, fail: bool) {
+        self.delivery_test_hooks
+            .fail_after_confirm_renewal_promote
+            .store(fail, Ordering::SeqCst);
+    }
     /// Revokes unconfirmed pairing sessions issued at or before the cutoff.
     /// The age gate keeps a sweep from racing a confirmation that is still in
     /// flight on a live connection.
@@ -3152,7 +3304,7 @@ impl Repositories {
                 let revoked = {
                     let mut statement = transaction.prepare(
                         "UPDATE auth_sessions SET revoked_at = ?
-                         WHERE revoked_at IS NULL AND delivery_state = ?
+                         WHERE revoked_at IS NULL AND delivery_state IN (?, ?)
                            AND issued_at <= ?
                          RETURNING session_id",
                     )?;
@@ -3161,6 +3313,7 @@ impl Repositories {
                             params![
                                 revoked_at,
                                 AuthSessionDeliveryState::PendingPairing.as_str(),
+                                AuthSessionDeliveryState::PendingRenewal.as_str(),
                                 issued_at_or_before
                             ],
                             |row| row.get(0),
@@ -3625,7 +3778,12 @@ impl Repositories {
                         None => McpOAuthExchangeOutcome::Refused,
                     });
                 }
-                insert_auth_session_on(&transaction, &exchange.session, Some(&exchange.resource))?;
+                insert_auth_session_on(
+                    &transaction,
+                    &exchange.session,
+                    Some(&exchange.resource),
+                    None,
+                )?;
                 transaction.execute(
                     "INSERT INTO mcp_oauth_refresh_tokens \
                      (token_hash, session_id, client_id, issued_at, used_at) \
@@ -4329,6 +4487,7 @@ pub struct AuthSessionClient {
 pub enum AuthSessionDeliveryState {
     Active,
     PendingPairing,
+    PendingRenewal,
 }
 
 impl AuthSessionDeliveryState {
@@ -4336,6 +4495,7 @@ impl AuthSessionDeliveryState {
         match self {
             Self::Active => "active",
             Self::PendingPairing => "pending-pairing",
+            Self::PendingRenewal => "pending-renewal",
         }
     }
 }
@@ -4345,11 +4505,19 @@ impl rusqlite::types::FromSql for AuthSessionDeliveryState {
         match value.as_str()? {
             "active" => Ok(Self::Active),
             "pending-pairing" => Ok(Self::PendingPairing),
+            "pending-renewal" => Ok(Self::PendingRenewal),
             value => Err(rusqlite::types::FromSqlError::Other(
                 format!("invalid auth session delivery state: {value}").into(),
             )),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfirmSessionRenewalOutcome {
+    Confirmed(Box<AuthSession>),
+    CallerUnavailable,
+    InvalidReplacement,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewAuthSession {
@@ -4392,6 +4560,9 @@ pub struct AuthSession {
     /// The named client (#280) whose run this `mcp-client` session is; `None` when unnamed.
     #[serde(default)]
     pub mcp_named_client: Option<McpNamedClient>,
+    /// Superseded session ID bound to this pending sliding renewal replacement.
+    #[serde(default)]
+    pub renews_session_id: Option<String>,
 }
 
 const PROJECT_SELECT: &str = "SELECT project_id, title, workspace_root, default_model_selection_json, scripts_json, worktree_discovery_json, (SELECT repository_key FROM project_worktree_repository_pins WHERE project_id = projection_projects.project_id), created_at, updated_at, deleted_at, repository_identity_json, code_review_prompt FROM projection_projects";
@@ -4415,7 +4586,7 @@ const PAIRING_SELECT: &str = "SELECT id, credential, method, scopes, subject, la
 const PAIRING_OFFER_SELECT: &str = "SELECT principal_id, idempotency_key, input_fingerprint, pairing_id, result_json, expires_at, cancelled_at FROM auth_pairing_offer_idempotency WHERE expires_at > ? ORDER BY expires_at, principal_id, idempotency_key";
 const PAIRING_OFFER_BY_KEY_SQL: &str = "SELECT principal_id, idempotency_key, input_fingerprint, pairing_id, result_json, expires_at, cancelled_at FROM auth_pairing_offer_idempotency WHERE expires_at > ? AND principal_id = ? AND idempotency_key = ?";
 const PAIRING_RETURNING_SQL: &str = "UPDATE auth_pairing_links SET consumed_at = ? WHERE credential = ? AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?) RETURNING id, credential, method, scopes, subject, label, proof_key_thumbprint, created_at, expires_at, consumed_at, revoked_at, reach, off_host, mcp_access, mcp_named_client_id, (SELECT name FROM mcp_named_clients WHERE client_id = auth_pairing_links.mcp_named_client_id)";
-const AUTH_SESSION_SELECT: &str = "SELECT session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at, revoked_at, reach, off_host, delivery_state, mcp_access, mcp_access_hand_back, mcp_resource, mcp_named_client_id, (SELECT name FROM mcp_named_clients WHERE client_id = auth_sessions.mcp_named_client_id) FROM auth_sessions";
+const AUTH_SESSION_SELECT: &str = "SELECT session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, last_connected_at, revoked_at, reach, off_host, delivery_state, mcp_access, mcp_access_hand_back, mcp_resource, mcp_named_client_id, (SELECT name FROM mcp_named_clients WHERE client_id = auth_sessions.mcp_named_client_id), renews_session_id FROM auth_sessions";
 
 const MCP_OAUTH_CLIENT_SELECT: &str = "SELECT client_id, client_name, redirect_uris_json, source_key, created_at, approved_at, last_used_at FROM mcp_oauth_clients";
 const MCP_OAUTH_AUTHORIZATION_SELECT: &str = "SELECT a.id, a.user_code, a.client_id, a.redirect_uri, a.code_challenge, a.state, a.resource, a.scopes, a.origin, a.source_key, a.status_cookie_hash, a.status, a.approved_access, a.approved_scopes, a.code_hash, a.code_expires_at, a.session_id, a.created_at, a.expires_at, c.client_name FROM mcp_oauth_authorizations AS a LEFT JOIN mcp_oauth_clients AS c ON c.client_id = a.client_id";
@@ -4663,8 +4834,9 @@ fn insert_auth_session_on(
     connection: &Connection,
     row: &NewAuthSession,
     mcp_resource: Option<&str>,
+    renews_session_id: Option<&str>,
 ) -> Result<()> {
-    connection.execute("INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, revoked_at, reach, off_host, delivery_state, mcp_access, mcp_resource) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)", params![row.session_id,row.subject,encode_json(&row.scopes)?,row.method,row.client.label,row.client.ip_address,row.client.user_agent,row.client.device_type,row.client.os,row.client.browser,row.issued_at,row.expires_at,row.reach,row.off_host,row.delivery_state.as_str(),row.mcp_access,mcp_resource])?;
+    connection.execute("INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, revoked_at, reach, off_host, delivery_state, mcp_access, mcp_resource, renews_session_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)", params![row.session_id,row.subject,encode_json(&row.scopes)?,row.method,row.client.label,row.client.ip_address,row.client.user_agent,row.client.device_type,row.client.os,row.client.browser,row.issued_at,row.expires_at,row.reach,row.off_host,row.delivery_state.as_str(),row.mcp_access,mcp_resource,renews_session_id])?;
     Ok(())
 }
 
@@ -5823,6 +5995,7 @@ fn decode_auth_session(row: &Row<'_>) -> rusqlite::Result<AuthSession> {
         delivery_state: row.get(16)?,
         mcp_resource: row.get(19)?,
         mcp_named_client: decode_named_client(row, 20)?,
+        renews_session_id: row.get(22)?,
     })
 }
 
@@ -6444,5 +6617,214 @@ mod timestamp_text_order_tests {
             .expect("get cleared")
             .expect("session row");
         assert_eq!(reloaded.last_error_reason, None);
+    }
+
+    #[tokio::test]
+    async fn session_renewal_confirmation_is_atomic_bound_and_swept_selectively() {
+        let database = Database::open_in_memory().await.expect("sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let caller_row = NewAuthSession {
+            session_id: "session-caller".to_owned(),
+            subject: "one-time-token".to_owned(),
+            scopes: serde_json::json!(["orchestration:read"]),
+            method: "bearer-access-token".to_owned(),
+            client: AuthSessionClient {
+                label: Some("Phone".to_owned()),
+                ip_address: None,
+                user_agent: None,
+                device_type: "mobile".to_owned(),
+                os: None,
+                browser: None,
+            },
+            issued_at: "2026-07-01T00:00:00.000Z".to_owned(),
+            expires_at: "2026-07-31T00:00:00.000Z".to_owned(),
+            reach: Some("another-device".to_owned()),
+            off_host: Some(true),
+            mcp_access: None,
+            delivery_state: AuthSessionDeliveryState::Active,
+        };
+        let other_row = NewAuthSession {
+            session_id: "session-foreign".to_owned(),
+            ..caller_row.clone()
+        };
+        repositories
+            .create_auth_session(caller_row.clone())
+            .await
+            .expect("caller insert");
+        repositories
+            .create_auth_session(other_row)
+            .await
+            .expect("foreign insert");
+
+        let replacement_row = NewAuthSession {
+            session_id: "session-replacement".to_owned(),
+            issued_at: "2026-07-20T00:00:00.000Z".to_owned(),
+            expires_at: "2026-08-19T00:00:00.000Z".to_owned(),
+            delivery_state: AuthSessionDeliveryState::PendingRenewal,
+            ..caller_row
+        };
+        repositories
+            .create_pending_renewal_auth_session(replacement_row, "session-caller".to_owned())
+            .await
+            .expect("pending renewal insert");
+
+        let found = repositories
+            .find_pending_renewal_auth_session(
+                "session-caller".to_owned(),
+                "2026-07-20T00:01:00.000Z".to_owned(),
+            )
+            .await
+            .expect("find pending")
+            .expect("pending renewal exists");
+        assert_eq!(found.session_id, "session-replacement");
+        assert_eq!(found.renews_session_id.as_deref(), Some("session-caller"));
+        assert_eq!(
+            found.delivery_state,
+            AuthSessionDeliveryState::PendingRenewal
+        );
+
+        // Cross-session confirmation is refused without mutating either row.
+        assert!(matches!(
+            repositories
+                .confirm_session_renewal(
+                    "session-foreign".to_owned(),
+                    "session-replacement".to_owned(),
+                    "2026-07-20T00:01:00.000Z".to_owned(),
+                )
+                .await
+                .expect("foreign confirm call"),
+            ConfirmSessionRenewalOutcome::InvalidReplacement
+        ));
+
+        // Injecting a failure between promoting replacement and revoking caller rolls back BOTH.
+        let revision_before = repositories
+            .auth_authority_revision()
+            .await
+            .expect("revision before");
+        repositories.fail_after_confirm_renewal_promote_for_test(true);
+        assert!(
+            repositories
+                .confirm_session_renewal(
+                    "session-caller".to_owned(),
+                    "session-replacement".to_owned(),
+                    "2026-07-20T00:01:00.000Z".to_owned(),
+                )
+                .await
+                .is_err(),
+            "injected failure must fail transaction"
+        );
+        repositories.fail_after_confirm_renewal_promote_for_test(false);
+        assert_eq!(
+            repositories
+                .auth_authority_revision()
+                .await
+                .expect("revision after rollback"),
+            revision_before
+        );
+        let rolled_back_replacement = repositories
+            .get_auth_session("session-replacement".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        let rolled_back_caller = repositories
+            .get_auth_session("session-caller".to_owned())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rolled_back_replacement.delivery_state,
+            AuthSessionDeliveryState::PendingRenewal
+        );
+        assert_eq!(rolled_back_caller.revoked_at, None);
+
+        // Atomic confirmation promotes replacement, revokes caller, and bumps revision.
+        let outcome = repositories
+            .confirm_session_renewal(
+                "session-caller".to_owned(),
+                "session-replacement".to_owned(),
+                "2026-07-20T00:01:00.000Z".to_owned(),
+            )
+            .await
+            .expect("atomic confirm");
+        assert!(matches!(
+            outcome,
+            ConfirmSessionRenewalOutcome::Confirmed(ref row)
+                if row.session_id == "session-replacement"
+                    && row.delivery_state == AuthSessionDeliveryState::Active
+        ));
+        assert_ne!(
+            repositories.auth_authority_revision().await.unwrap(),
+            revision_before
+        );
+        assert!(
+            repositories
+                .get_auth_session("session-caller".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+
+        // Sweep revokes an expired pending renewal without touching the active promoted row.
+        let abandoned = NewAuthSession {
+            session_id: "session-abandoned".to_owned(),
+            subject: "one-time-token".to_owned(),
+            scopes: serde_json::json!(["orchestration:read"]),
+            method: "bearer-access-token".to_owned(),
+            client: AuthSessionClient {
+                label: Some("Phone".to_owned()),
+                ip_address: None,
+                user_agent: None,
+                device_type: "mobile".to_owned(),
+                os: None,
+                browser: None,
+            },
+            issued_at: "2026-07-20T00:00:00.000Z".to_owned(),
+            expires_at: "2026-08-19T00:00:00.000Z".to_owned(),
+            reach: Some("another-device".to_owned()),
+            off_host: Some(true),
+            mcp_access: None,
+            delivery_state: AuthSessionDeliveryState::PendingRenewal,
+        };
+        repositories
+            .create_pending_renewal_auth_session(abandoned, "session-replacement".to_owned())
+            .await
+            .expect("abandoned pending renewal");
+        let swept = repositories
+            .revoke_pending_auth_sessions(
+                "2026-07-20T00:03:00.000Z".to_owned(),
+                "2026-07-20T00:01:00.000Z".to_owned(),
+            )
+            .await
+            .expect("pending sweep");
+        assert_eq!(swept, vec!["session-abandoned".to_owned()]);
+        assert_eq!(
+            repositories
+                .get_auth_session("session-replacement".to_owned())
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at,
+            None
+        );
+        assert!(matches!(
+            repositories
+                .confirm_session_renewal(
+                    "session-replacement".to_owned(),
+                    "session-abandoned".to_owned(),
+                    "2026-07-20T00:03:05.000Z".to_owned(),
+                )
+                .await
+                .expect("confirm swept row"),
+            ConfirmSessionRenewalOutcome::InvalidReplacement
+        ));
     }
 }

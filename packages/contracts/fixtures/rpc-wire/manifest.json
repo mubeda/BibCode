@@ -46,6 +46,14 @@
       "mode": "unary"
     },
     {
+      "name": "auth.confirmSessionRenewal",
+      "mode": "unary"
+    },
+    {
+      "name": "auth.renewSession",
+      "mode": "unary"
+    },
+    {
       "name": "cloud.getRelayClientStatus",
       "mode": "unary"
     },
@@ -955,6 +963,10 @@
     "typed-failures/assets__createUrl-02.json",
     "typed-failures/assets__createUrl-03.json",
     "typed-failures/auth__confirmPairing-00.json",
+    "typed-failures/auth__confirmSessionRenewal-00.json",
+    "typed-failures/auth__confirmSessionRenewal-01.json",
+    "typed-failures/auth__renewSession-00.json",
+    "typed-failures/auth__renewSession-01.json",
     "typed-failures/cloud__getRelayClientStatus-00.json",
     "typed-failures/cloud__getRelayClientStatus-01.json",
     "typed-failures/device__close-00.json",
@@ -1386,6 +1398,10 @@
     "typed-failures/assets__createUrl-02.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",
     "typed-failures/assets__createUrl-03.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/auth__confirmPairing-00.json": "dc314faff42f01158f72c6b6ac11308814faeee7a4f37bbc0612cbf1652c1eda",
+    "typed-failures/auth__confirmSessionRenewal-00.json": "483f306d108125c2af05607d3d92fa91cad7ccfff83bde77bac912b20da2c56e",
+    "typed-failures/auth__confirmSessionRenewal-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
+    "typed-failures/auth__renewSession-00.json": "483f306d108125c2af05607d3d92fa91cad7ccfff83bde77bac912b20da2c56e",
+    "typed-failures/auth__renewSession-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/cloud__getRelayClientStatus-00.json": "dc314faff42f01158f72c6b6ac11308814faeee7a4f37bbc0612cbf1652c1eda",
     "typed-failures/cloud__getRelayClientStatus-01.json": "dfe153df675ebc5cf07b6a2d483bfe18346fa23e4bbcd24940828aa1cc404308",
     "stream-shapes/cloud__installRelayClient-00.json": "5bd2b03bf2bc9f99428afbb1d13b97210e8173c1508953f51362bf7539528bed",
@@ -1706,12 +1722,12 @@
     "stream-shapes/subscribePreviewEvents-04.json": "0e8bac1a898590398b306a6611fd4676d2c1d122d5029999c62a462fdf938ea5",
     "stream-shapes/subscribePreviewEvents-05.json": "e90b7e4ce2b85d04010ece2f05878ca18fcfc97a7e00e6675717aea37f63da1c",
     "stream-shapes/subscribeProjectEntries-00.json": "fb0eccee51b5c2656e762ae9e52783c5c9a78ef4b3f7c46a9a1dcdfa609c8670",
-    "stream-shapes/subscribeServerConfig-00.json": "c2750ddca96dcd936f9787185858497c340367f7a77a76824905e2ddc111f6cd",
+    "stream-shapes/subscribeServerConfig-00.json": "1aaf15ce54b9208ec0780ec55dd7e4b3f6ef139e48a5ab9195ae8ed91acdab80",
     "stream-shapes/subscribeServerConfig-01.json": "630aff37bb077d82770c10ac3fed259e867d2ba2da1a26fe833f7728e716dd20",
     "stream-shapes/subscribeServerConfig-02.json": "800e8403e4a6bdc41fdc2335d07080b0c0e39951013686421aceeefcf1f564f0",
     "stream-shapes/subscribeServerConfig-03.json": "79e485d28e1c81f510f5dda49cc7f5f767762eb43373f8501c6c27f25e2fca6e",
-    "stream-shapes/subscribeServerLifecycle-00.json": "91de6e0720dfcb039d438dfbc6d0741ce67320f636b206e015403a97f52b1cfc",
-    "stream-shapes/subscribeServerLifecycle-01.json": "6108766047b5f77d1a4e387850316345f0fe915a834e0bb6c0fcf6cb1262b09c",
+    "stream-shapes/subscribeServerLifecycle-00.json": "f26804f72354fc0ab7d1825941f887db494734544cf636d192cf77f023b1c1c1",
+    "stream-shapes/subscribeServerLifecycle-01.json": "5ab698eb18a9a6fbc48d675c38ec42bb99fd5459dd13d9e560d996f97c8e4e2e",
     "stream-shapes/subscribeTerminalEvents-00.json": "2994f80689f0cbc3ee9a446d35074c45ba83e09f140a7f1f702f3a700e311bf2",
     "stream-shapes/subscribeTerminalEvents-01.json": "c65433f5ba3ebe8e6f7017398c99dff865f351e8c3b9708f4be20b73f8bdff81",
     "stream-shapes/subscribeTerminalEvents-02.json": "aaff8e749312754dd2a469d963a51326ab310fa0ad3989ffa1afb24e0ef85336",
@@ -2060,6 +2076,10 @@
     "typed-failures/assets__createUrl-02.json",
     "typed-failures/assets__createUrl-03.json",
     "typed-failures/auth__confirmPairing-00.json",
+    "typed-failures/auth__confirmSessionRenewal-00.json",
+    "typed-failures/auth__confirmSessionRenewal-01.json",
+    "typed-failures/auth__renewSession-00.json",
+    "typed-failures/auth__renewSession-01.json",
     "typed-failures/cloud__getRelayClientStatus-00.json",
     "typed-failures/cloud__getRelayClientStatus-01.json",
     "typed-failures/device__close-00.json",

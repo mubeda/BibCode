@@ -680,6 +680,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration::new(76, "AgentMessages", migration_076),
     Migration::new(77, "UserInputActivityPartialIndex", migration_077),
     Migration::new(78, "ProjectionThreadSessionLastErrorReason", migration_078),
+    Migration::new(79, "AuthSessionRenewalBinding", migration_079),
 ];
 
 impl Migration {
@@ -3154,6 +3155,21 @@ fn migration_078(transaction: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn migration_079(transaction: &Transaction<'_>) -> Result<()> {
+    if table_exists(transaction, "auth_sessions")? {
+        if !table_has_column(transaction, "auth_sessions", "renews_session_id")? {
+            transaction
+                .execute_batch("ALTER TABLE auth_sessions ADD COLUMN renews_session_id TEXT;")?;
+        }
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_auth_sessions_renews_session_id
+               ON auth_sessions(renews_session_id)
+              WHERE renews_session_id IS NOT NULL;",
+        )?;
+    }
+    Ok(())
+}
+
 fn migration_075(transaction: &Transaction<'_>) -> Result<()> {
     // A person's request to an agent: one row per request id. It keeps the sizes of the note
     // and attachments, never their text, and only the target's answer text. Guarded like the
@@ -3473,7 +3489,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         let (state, outcome) = connection.query_row(
@@ -3507,7 +3523,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let claimed: i64 = connection.query_row(
             "SELECT claimed_once FROM provider_turn_outbox WHERE command_id = 'retried'",
@@ -3544,7 +3560,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         connection.execute(
@@ -3587,7 +3603,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let bearer: Option<String> = connection.query_row(
             "SELECT bearer_secret FROM webhook_endpoints WHERE endpoint_id = 'w'",
@@ -3618,7 +3634,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [69, 70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let index_sql: String = connection.query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_projection_thread_messages_queued'",
@@ -3663,7 +3679,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let unnamed: (Option<String>, Option<String>) = connection.query_row(
             "SELECT (SELECT mcp_named_client_id FROM auth_pairing_links WHERE id = 'l'), (SELECT mcp_named_client_id FROM auth_sessions WHERE session_id = 's')",
@@ -3712,7 +3728,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [71, 72, 73, 74, 75, 76, 77, 78]
+            [71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let taken_over: Option<String> = connection.query_row(
             "SELECT taken_over_at FROM mcp_named_clients WHERE client_id = 'nc_1'",
@@ -3740,7 +3756,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [73, 74, 75, 76, 77, 78]
+            [73, 74, 75, 76, 77, 78, 79]
         );
         let prompt: String = connection.query_row(
             "SELECT code_review_prompt FROM projection_projects WHERE project_id = 'p'",
@@ -3769,7 +3785,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [74, 75, 76, 77, 78]
+            [74, 75, 76, 77, 78, 79]
         );
         let code_review: i64 = connection.query_row(
             "SELECT code_review FROM projection_threads WHERE thread_id = 't'",
@@ -3799,7 +3815,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [75, 76, 77, 78]
+            [75, 76, 77, 78, 79]
         );
         let columns = connection
             .prepare("PRAGMA table_info(send_requests)")?
@@ -3875,7 +3891,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [77, 78]
+            [77, 78, 79]
         );
         let index_sql: String = connection.query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_projection_thread_activities_user_input_thread'",
@@ -3901,7 +3917,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [76, 77, 78]
+            [76, 77, 78, 79]
         );
         let columns = connection
             .prepare("PRAGMA table_info(agent_messages)")?
@@ -4019,7 +4035,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [72, 73, 74, 75, 76, 77, 78]
+            [72, 73, 74, 75, 76, 77, 78, 79]
         );
         let columns = connection
             .prepare("PRAGMA table_info(worktree_creation_records)")?
@@ -4077,7 +4093,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let kinds: Option<String> = connection.query_row(
             "SELECT status_kinds_json FROM webhook_endpoints WHERE endpoint_id = 'w'",
@@ -4105,7 +4121,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78]
+            [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
         );
         let side_chat: i64 = connection.query_row(
             "SELECT side_chat FROM projection_threads WHERE thread_id = 't'",
@@ -4132,7 +4148,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         for table in [
@@ -4189,7 +4205,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         for (table, column) in [
@@ -4237,7 +4253,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-                76, 77, 78
+                76, 77, 78, 79
             ]
         );
         connection.execute(
@@ -4280,7 +4296,7 @@ mod tests {
 
         let applied = run_migrations(&mut connection, None)?;
 
-        assert_eq!(applied.last().map(|migration| migration.id), Some(78));
+        assert_eq!(applied.last().map(|migration| migration.id), Some(79));
         for table in [
             "projection_thread_messages",
             "projection_thread_activities",
@@ -5012,7 +5028,7 @@ mod tests {
             .map(|migration| migration.id)
             .collect::<Vec<_>>();
 
-        assert_eq!(ids, (1..=78).collect::<Vec<_>>());
+        assert_eq!(ids, (1..=79).collect::<Vec<_>>());
         assert_eq!(MIGRATIONS[0].name, "OrchestrationEvents");
         assert_eq!(MIGRATIONS[33].name, "ActivityProjection");
         assert_eq!(MIGRATIONS[34].name, "ActivityJournalEventKeyNamespace");
@@ -5097,6 +5113,7 @@ mod tests {
                 (76, "AgentMessages"),
                 (77, "UserInputActivityPartialIndex"),
                 (78, "ProjectionThreadSessionLastErrorReason"),
+                (79, "AuthSessionRenewalBinding"),
             ],
         );
         assert_eq!(
@@ -5247,7 +5264,7 @@ mod tests {
         assert_eq!(first[15].id, 16);
 
         let second = run_migrations(&mut connection, None)?;
-        assert_eq!(second.len(), 62);
+        assert_eq!(second.len(), 63);
         assert_eq!(second[0].id, 17);
         assert_eq!(second[35].id, 52);
         assert_eq!(second[36].id, 53);
@@ -5367,7 +5384,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
-                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         let policy = connection.query_row(
@@ -5407,7 +5424,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         let pin = connection.query_row(
@@ -5438,7 +5455,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
-                63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         let pin = connection.query_row(
@@ -5581,7 +5598,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
             ]
         );
         assert_eq!(
@@ -5611,7 +5628,7 @@ mod tests {
         )?;
 
         let applied = run_migrations(&mut connection, None)?;
-        assert_eq!(applied.len(), 45);
+        assert_eq!(applied.len(), 46);
         assert_eq!(applied[0].id, 34);
         assert_eq!(applied[1].id, 35);
         assert_eq!(applied[2].id, 36);
@@ -5776,7 +5793,10 @@ mod tests {
             [],
         )?;
         let applied = run_migrations(&mut connection, None)?;
-        assert_eq!(applied.iter().map(|m| m.id).collect::<Vec<_>>(), vec![78]);
+        assert_eq!(
+            applied.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![78, 79]
+        );
         let has_col: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projection_thread_sessions') WHERE name = 'last_error_reason')",
             [],
@@ -5807,7 +5827,53 @@ mod tests {
         let applied_bare = run_migrations(&mut bare, None)?;
         assert_eq!(
             applied_bare.iter().map(|m| m.id).collect::<Vec<_>>(),
-            vec![78]
+            vec![78, 79]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_79_adds_renews_session_id_and_partial_index() -> rusqlite::Result<()> {
+        let mut connection = rusqlite::Connection::open_in_memory()?;
+        run_migrations(&mut connection, Some(78))?;
+        connection.execute(
+            "INSERT INTO auth_sessions (
+               session_id, subject, scopes, method, issued_at, expires_at
+             ) VALUES (
+               'session-pre79', 'paired-device', '[\"orchestration:read\"]',
+               'bearer-access-token', '2026-07-01T00:00:00Z', '2026-07-31T00:00:00Z'
+             )",
+            [],
+        )?;
+
+        let applied = run_migrations(&mut connection, None)?;
+        assert_eq!(applied.iter().map(|m| m.id).collect::<Vec<_>>(), vec![79]);
+        let has_col: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 'renews_session_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(has_col);
+        let existing_renews: Option<String> = connection.query_row(
+            "SELECT renews_session_id FROM auth_sessions WHERE session_id = 'session-pre79'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(existing_renews, None);
+        let has_index: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_auth_sessions_renews_session_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(has_index);
+
+        let mut bare = rusqlite::Connection::open_in_memory()?;
+        run_migrations(&mut bare, Some(78))?;
+        bare.execute_batch("DROP TABLE auth_sessions;")?;
+        let applied_bare = run_migrations(&mut bare, None)?;
+        assert_eq!(
+            applied_bare.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![79]
         );
         Ok(())
     }

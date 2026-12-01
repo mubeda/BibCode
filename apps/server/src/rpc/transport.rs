@@ -563,12 +563,12 @@ pub(crate) async fn run_writer<S>(
 ) where
     S: Sink<Message> + Unpin,
 {
-    let result: Result<(), TransportError> = async {
+    let result: Result<bool, TransportError> = async {
         let mut service_snapshot = true;
         loop {
             if service_snapshot {
                 tokio::select! {
-                    () = shutdown.cancelled() => return Ok(()),
+                    () = shutdown.cancelled() => return Ok(false),
                     result = write_queued_control(
                         &mut sink,
                         &framing,
@@ -581,10 +581,10 @@ pub(crate) async fn run_writer<S>(
             }
             let step = tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return Ok(()),
+                () = shutdown.cancelled() => return Ok(false),
                 frame = data.recv() => match frame {
                     Some(frame) => WriterStep::Data(frame),
-                    None => return Ok(()),
+                    None => return Ok(false),
                 },
                 () = liveness.wake_writer.notified() => {
                     // A requested heartbeat Ping joins the next finite snapshot.
@@ -596,6 +596,8 @@ pub(crate) async fn run_writer<S>(
             // After an idle control write, select ready data immediately.
             // After data, another finite snapshot is allowed.
             service_snapshot = matches!(&step, WriterStep::Data(_));
+            let close_after_write =
+                matches!(&step, WriterStep::Data(frame) if frame.closes_after_write());
             let write = async {
                 match step {
                     WriterStep::Control(message) => {
@@ -628,16 +630,22 @@ pub(crate) async fn run_writer<S>(
                 }
             };
             tokio::select! {
-                () = shutdown.cancelled() => return Ok(()),
+                () = shutdown.cancelled() => return Ok(false),
                 result = write => result?,
             }
             liveness.record_outbound();
+            if close_after_write {
+                return Ok(true);
+            }
         }
     }
     .await;
     match result {
-        Ok(()) => {
+        Ok(close_session) => {
             let _ = timeout(GRACEFUL_CLOSE_TIMEOUT, sink.close()).await;
+            if close_session {
+                shutdown.cancel();
+            }
         }
         Err(error) => {
             tracing::debug!(?error, "RPC writer gave up; ending the session");

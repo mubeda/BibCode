@@ -50,6 +50,41 @@ const ASSET_KEY_BYTES: usize = 32;
 pub struct ServerRuntime;
 
 fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
+    let capabilities = serde_json::json!({
+        "repositoryIdentity": true,
+        "remoteUpdateControl": true,
+        "remoteUpdateProgress": true,
+        "terminalOrderedInput": true,
+        "terminalPasteAssembly": true,
+        "terminalSizeOwnership": true,
+        "terminalUserInputClaim": true,
+        "terminalSizeHandOver": true,
+        "terminalImagePaste": true,
+        "pullRequestCreateOptions": true,
+        "vcsCloneReattach": true,
+        "attachmentStaging": true,
+        "profiler": true,
+        "diagnosticLogs": true,
+        "storageTimeoutDiagnostics": true,
+        "devicePreviews": true,
+        "deviceCatalogRefresh": true,
+        "cliSessionHistory": true,
+        "previewTunnels": true,
+        "reviewDiffTools": true,
+        "webhookQuestionEvents": true,
+        "webhookBearerToken": true,
+        "webhookStatusKinds": true,
+        "agentMessaging": true,
+        "sideChats": true,
+        "codeReviews": true,
+        "hostMetrics": true,
+        "sendRequests": true,
+        "readOnlyCodexReviews": true,
+        "conversationOnlyRewind": true,
+        "threadDeleteOnlyIfUnused": true,
+        "sessionRenewal": true,
+        "usageAccess": false,
+    });
     serde_json::json!({
         "environmentId": config.environment_id,
         "label": config.environment_label,
@@ -63,39 +98,7 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
         "remoteUpdateSupport": config.remote_update_support,
         "remoteProtocolVersion": crate::http::REMOTE_PROTOCOL_VERSION,
         "minCompatibleRemoteProtocol": crate::http::MIN_COMPATIBLE_REMOTE_PROTOCOL,
-        "capabilities": {
-            "repositoryIdentity": true,
-            "remoteUpdateControl": true,
-            "remoteUpdateProgress": true,
-            "terminalOrderedInput": true,
-            "terminalPasteAssembly": true,
-            "terminalSizeOwnership": true,
-            "terminalUserInputClaim": true,
-            "terminalSizeHandOver": true,
-            "terminalImagePaste": true,
-            "pullRequestCreateOptions": true,
-            "vcsCloneReattach": true,
-            "attachmentStaging": true,
-            "profiler": true,
-            "diagnosticLogs": true,
-            "storageTimeoutDiagnostics": true,
-            "devicePreviews": true,
-            "deviceCatalogRefresh": true,
-            "cliSessionHistory": true,
-            "previewTunnels": true,
-            "reviewDiffTools": true,
-            "webhookQuestionEvents": true,
-            "webhookBearerToken": true,
-            "webhookStatusKinds": true,
-            "agentMessaging": true,
-            "sideChats": true,
-            "codeReviews": true,
-            "hostMetrics": true,
-            "sendRequests": true,
-            "readOnlyCodexReviews": true,
-            "conversationOnlyRewind": true,
-            "threadDeleteOnlyIfUnused": true,
-        },
+        "capabilities": capabilities,
     })
 }
 
@@ -1455,6 +1458,8 @@ mod tests {
         // A client lists terminal sessions in History only on servers that have
         // `agentSessions.listForThread` and `agentSessions.openInPanel` (#141).
         assert_eq!(descriptor["capabilities"]["cliSessionHistory"], true);
+        assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({
@@ -1654,12 +1659,14 @@ mod tests {
             .json::<serde_json::Value>()
             .await
             .expect("environment descriptor should decode");
-        assert!(descriptor["capabilities"].get("worktreeCatalog").is_none());
+        assert_eq!(descriptor["capabilities"].get("worktreeCatalog"), None);
         assert!(
             descriptor["capabilities"]
                 .get("worktreeCatalogRefreshReason")
                 .is_none()
         );
+        assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], false);
         let token = client
             .post(format!("http://{}/oauth/token", production.local_addr()))
             .form(&[

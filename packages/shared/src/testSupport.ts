@@ -55,6 +55,8 @@ export function makeTestExecutionEnvironmentCapabilities(
     threadDeleteOnlyIfUnused: false,
     hostMetrics: false,
     sendRequests: false,
+    sessionRenewal: false,
+    usageAccess: false,
     ...overrides,
   };
 }
