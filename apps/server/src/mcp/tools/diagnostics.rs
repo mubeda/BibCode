@@ -675,6 +675,16 @@ fn event_fields(kind: &str) -> &'static [&'static str] {
         "panic" => &["thread", "location", "frames", "version", "os", "arch"],
         "finding" => &["id", "fingerprint", "kindOf"],
         "telemetry.dropped" => &["count"],
+        "client.storage_timeout" => &[
+            "reportId",
+            "operation",
+            "store",
+            "valueBytes",
+            "elapsedMs",
+            "visibilityState",
+            "lateAnswer",
+            "lateElapsedMs",
+        ],
         "server.stop" => &["stage", "durationMs", "slowSteps"],
         _ => &[],
     }
@@ -1406,5 +1416,41 @@ mod tests {
             ]
         );
         assert_eq!(content["stack"]["crashingThread"]["frames"][0]["line"], 7);
+    }
+
+    #[test]
+    fn client_storage_timeout_projects_safe_fields_and_drops_sensitive_extras() {
+        let raw = json!({
+            "v": 1,
+            "ts": "2026-12-01T00:00:00Z",
+            "sid": "12345678",
+            "seq": 3,
+            "eventId": "12345678-3",
+            "kind": "client.storage_timeout",
+            "source": "server",
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 49152,
+            "elapsedMs": 10042,
+            "visibilityState": "visible",
+            "lateAnswer": "abort",
+            "lateElapsedMs": 12050,
+            "key": "secret-idb-key",
+            "threadId": "secret-thread-id",
+            "payload": "secret-body",
+        });
+        let projected = project_event(&raw);
+        assert_eq!(projected["reportId"], "0123456789abcdef");
+        assert_eq!(projected["operation"], "write");
+        assert_eq!(projected["store"], "thread");
+        assert_eq!(projected["valueBytes"], 49152);
+        assert_eq!(projected["elapsedMs"], 10042);
+        assert_eq!(projected["visibilityState"], "visible");
+        assert_eq!(projected["lateAnswer"], "abort");
+        assert_eq!(projected["lateElapsedMs"], 12050);
+        assert!(projected.get("key").is_none());
+        assert!(projected.get("threadId").is_none());
+        assert!(projected.get("payload").is_none());
     }
 }

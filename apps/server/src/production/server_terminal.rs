@@ -726,10 +726,10 @@ fn register_diagnostics_rpcs(registry: &mut RpcRegistry, services: &ServerTermin
             async move { ingest_client_batch(request.payload, &environment_id) }
         },
     );
-    registry.register_unary(
+    registry.register_unary_with_context(
         "diagnostics.reportStorageTimeout",
-        |_request, _cancellation| async move {
-            Ok(json!({ "accepted": false, "rateLimited": false }))
+        move |request, context, _cancellation| async move {
+            handle_report_storage_timeout(&request.payload, &context)
         },
     );
 
@@ -1849,6 +1849,135 @@ struct ConsumeCodexRateLimitResetInput {
 
 fn decode_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<T, Value> {
     serde_json::from_value(payload.clone()).map_err(|error| invalid_request(&error.to_string()))
+}
+
+const MAX_STORAGE_TIMEOUT_VALUE_BYTES: u64 = 256_000_000;
+const MAX_STORAGE_TIMEOUT_ELAPSED_MS: u64 = 3_600_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageTimeoutReportInput {
+    #[serde(rename = "reportId")]
+    report_id: String,
+    operation: String,
+    store: String,
+    #[serde(rename = "valueBytes")]
+    value_bytes: Option<u64>,
+    #[serde(rename = "elapsedMs")]
+    elapsed_ms: u64,
+    #[serde(rename = "visibilityState")]
+    visibility_state: String,
+    #[serde(rename = "lateAnswer")]
+    late_answer: String,
+    #[serde(default, rename = "lateElapsedMs")]
+    late_elapsed_ms: Option<u64>,
+}
+
+fn handle_report_storage_timeout(
+    payload: &Value,
+    context: &crate::rpc::RpcSessionContext,
+) -> Result<Value, Value> {
+    let input: StorageTimeoutReportInput = decode_payload(payload)?;
+    if input.report_id.len() != 16
+        || !input
+            .report_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid_request(
+            "reportId must be 16 lowercase hexadecimal characters",
+        ));
+    }
+    let operation = match input.operation.as_str() {
+        "open" => "open",
+        "read" => "read",
+        "write" => "write",
+        "delete" => "delete",
+        _ => {
+            return Err(invalid_request(
+                "operation must be open, read, write, or delete",
+            ));
+        }
+    };
+    let store = match input.store.as_str() {
+        "open" => "open",
+        "catalog" => "catalog",
+        "shell" => "shell",
+        "thread" => "thread",
+        _ => {
+            return Err(invalid_request(
+                "store must be open, catalog, shell, or thread",
+            ));
+        }
+    };
+    let visibility_state = match input.visibility_state.as_str() {
+        "visible" => "visible",
+        "hidden" => "hidden",
+        "unknown" => "unknown",
+        _ => {
+            return Err(invalid_request(
+                "visibilityState must be visible, hidden, or unknown",
+            ));
+        }
+    };
+    let late_answer = match input.late_answer.as_str() {
+        "none" => "none",
+        "success" => "success",
+        "complete" => "complete",
+        "error" => "error",
+        "abort" => "abort",
+        _ => {
+            return Err(invalid_request(
+                "lateAnswer must be none, success, complete, error, or abort",
+            ));
+        }
+    };
+    if let Some(value_bytes) = input.value_bytes
+        && value_bytes > MAX_STORAGE_TIMEOUT_VALUE_BYTES
+    {
+        return Err(invalid_request("valueBytes exceeds maximum bound"));
+    }
+    if input.elapsed_ms > MAX_STORAGE_TIMEOUT_ELAPSED_MS {
+        return Err(invalid_request("elapsedMs exceeds maximum bound"));
+    }
+    if let Some(late_elapsed_ms) = input.late_elapsed_ms
+        && late_elapsed_ms > MAX_STORAGE_TIMEOUT_ELAPSED_MS
+    {
+        return Err(invalid_request("lateElapsedMs exceeds maximum bound"));
+    }
+
+    if !context.check_storage_timeout_rate_limit() {
+        return Ok(json!({ "accepted": false, "rateLimited": true }));
+    }
+
+    tracing::warn!(
+        report_id = %input.report_id,
+        operation,
+        store,
+        value_bytes = ?input.value_bytes,
+        elapsed_ms = input.elapsed_ms,
+        visibility_state,
+        late_answer,
+        late_elapsed_ms = ?input.late_elapsed_ms,
+        "client IndexedDB storage request missed deadline"
+    );
+    if crate::diagnostics::profiler::is_enabled() {
+        crate::diagnostics::profiler::emit(
+            "client.storage_timeout",
+            json!({
+                "reportId": input.report_id,
+                "operation": operation,
+                "store": store,
+                "valueBytes": input.value_bytes,
+                "elapsedMs": input.elapsed_ms,
+                "visibilityState": visibility_state,
+                "lateAnswer": late_answer,
+                "lateElapsedMs": input.late_elapsed_ms,
+            }),
+        );
+    }
+
+    Ok(json!({ "accepted": true, "rateLimited": false }))
 }
 
 fn decode_process_identity(pid: u32, process_key: &str) -> Result<ProcessIdentity, Value> {

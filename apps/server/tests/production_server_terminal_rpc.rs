@@ -3029,3 +3029,304 @@ async fn host_metrics_stream_ends_when_the_client_leaves() {
         std::panic::resume_unwind(panic);
     }
 }
+
+#[tokio::test]
+async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_survives_restart_into_bundle()
+ {
+    use std::io::Read as _;
+    const DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap-storage-timeout-test";
+    const TOKEN_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+    const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+    const BOOTSTRAP_TOKEN_TYPE: &str = "urn:bibcode:params:oauth:token-type:environment-bootstrap";
+
+    async fn exchange(client: &reqwest::Client, base: &str, credential: &str) -> String {
+        let resp = client
+            .post(format!("{base}/oauth/token"))
+            .form(&[
+                ("grant_type", TOKEN_GRANT_TYPE),
+                ("subject_token", credential),
+                ("subject_token_type", BOOTSTRAP_TOKEN_TYPE),
+                ("requested_token_type", ACCESS_TOKEN_TYPE),
+            ])
+            .send()
+            .await
+            .expect("oauth token exchange");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.expect("oauth json");
+        body["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned()
+    }
+
+    let temp = TempDir::new().expect("temporary directory");
+    hermetic_providers::write_hermetic_settings(&temp.path().join("userdata"), json!({}));
+
+    let config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_desktop(DESKTOP_BOOTSTRAP)
+        .expect("desktop config");
+    let handle = ServerRuntime::start(config)
+        .await
+        .expect("production server starts");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", handle.local_addr());
+    let admin_access = exchange(&client, &base, DESKTOP_BOOTSTRAP).await;
+
+    let issue_scoped_socket = |scopes: Value, label: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        let admin_access = admin_access.clone();
+        let addr = handle.local_addr();
+        async move {
+            let pairing: Value = client
+                .post(format!("{base}/api/auth/pairing-token"))
+                .bearer_auth(&admin_access)
+                .json(&json!({ "label": label, "scopes": scopes }))
+                .send()
+                .await
+                .expect("pairing")
+                .json()
+                .await
+                .expect("pairing json");
+            let scoped_access = exchange(
+                &client,
+                &base,
+                pairing["credential"].as_str().expect("credential"),
+            )
+            .await;
+            let ticket: Value = client
+                .post(format!("{base}/api/auth/websocket-ticket"))
+                .bearer_auth(&scoped_access)
+                .send()
+                .await
+                .expect("ws ticket")
+                .json()
+                .await
+                .expect("ws ticket json");
+            let (socket, _) = connect_async(format!(
+                "ws://{addr}/ws?wsTicket={}",
+                ticket["ticket"].as_str().expect("ticket")
+            ))
+            .await
+            .expect("scoped websocket");
+            socket
+        }
+    };
+
+    // 1. Under-scoped token (`terminal:operate`) is refused with EnvironmentAuthorizationError.
+    let mut underscoped = Some(
+        issue_scoped_socket(json!(["terminal:operate"]), "Under-scoped storage timeout").await,
+    );
+    let denied = request(
+        underscoped.as_mut().unwrap(),
+        "1",
+        "diagnostics.reportStorageTimeout",
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 4096,
+            "elapsedMs": 10020,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+    )
+    .await;
+    assert_error_tag(denied, "EnvironmentAuthorizationError");
+    close_socket(&mut underscoped).await;
+
+    // 2. Read-only `orchestration:read` token is accepted; invalid inputs are rejected.
+    let mut conn1 =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Read-only client 1").await);
+    let mut conn2 =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Read-only client 2").await);
+
+    let invalid_cases = [
+        json!({
+            "reportId": "NOT-HEX-16-CHARS",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "drop_table",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 300_000_000,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+            "extraSecret": "DO_NOT_LOG_SECRET",
+        }),
+    ];
+    for (idx, payload) in invalid_cases.into_iter().enumerate() {
+        assert_error_tag(
+            request(
+                conn1.as_mut().unwrap(),
+                &format!("{}", 100 + idx),
+                "diagnostics.reportStorageTimeout",
+                payload,
+            )
+            .await,
+            "RpcRequestInvalid",
+        );
+    }
+
+    // 3. Per-connection 20/min limiter on conn1; 21st returns rateLimited=true and does not log;
+    // conn2 keeps its own independent 20/min budget.
+    let accepted_marker = "aabbccdd00112233";
+    let dropped_marker = "ffeeddcc99887766";
+    let conn2_marker = "1122334455667788";
+    for idx in 0..20 {
+        let report_id = if idx == 0 {
+            accepted_marker.to_owned()
+        } else {
+            format!("00000000000000{idx:02x}")
+        };
+        let reply = success_value(
+            request(
+                conn1.as_mut().unwrap(),
+                &format!("{}", 200 + idx),
+                "diagnostics.reportStorageTimeout",
+                json!({
+                    "reportId": report_id,
+                    "operation": "write",
+                    "store": "thread",
+                    "valueBytes": 49152,
+                    "elapsedMs": 10050,
+                    "visibilityState": "visible",
+                    "lateAnswer": "abort",
+                    "lateElapsedMs": 12050,
+                }),
+            )
+            .await,
+        );
+        assert_eq!(reply, json!({ "accepted": true, "rateLimited": false }));
+    }
+    let limited = success_value(
+        request(
+            conn1.as_mut().unwrap(),
+            "300",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": dropped_marker,
+                "operation": "write",
+                "store": "thread",
+                "valueBytes": 1024,
+                "elapsedMs": 10010,
+                "visibilityState": "visible",
+                "lateAnswer": "none",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(limited, json!({ "accepted": false, "rateLimited": true }));
+
+    let conn2_reply = success_value(
+        request(
+            conn2.as_mut().unwrap(),
+            "400",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": conn2_marker,
+                "operation": "open",
+                "store": "open",
+                "valueBytes": null,
+                "elapsedMs": 10015,
+                "visibilityState": "hidden",
+                "lateAnswer": "success",
+                "lateElapsedMs": 13015,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        conn2_reply,
+        json!({ "accepted": true, "rateLimited": false })
+    );
+
+    close_socket(&mut conn1).await;
+    close_socket(&mut conn2).await;
+    handle.shutdown();
+    handle.join().await.expect("first server joins");
+
+    // 4. Restart the server on the same data root with Profiler OFF, export the diagnostics bundle
+    // ZIP, and verify the persisted server warning logs survived restart without sensitive extras.
+    let restart_config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_desktop(DESKTOP_BOOTSTRAP)
+        .expect("restart config");
+    let restarted = ServerRuntime::start(restart_config)
+        .await
+        .expect("restarted server starts");
+    let restarted_base = format!("http://{}", restarted.local_addr());
+    let restarted_admin_access = exchange(&client, &restarted_base, DESKTOP_BOOTSTRAP).await;
+    let bundle_response = client
+        .post(format!("{restarted_base}/api/diagnostics/logs.zip"))
+        .bearer_auth(&restarted_admin_access)
+        .json(&json!({ "frontendLog": "" }))
+        .send()
+        .await
+        .expect("download bundle zip");
+    assert_eq!(bundle_response.status(), reqwest::StatusCode::OK);
+    let zip_bytes = bundle_response.bytes().await.expect("zip bytes");
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).expect("valid bundle zip");
+    let mut combined_logs = String::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).expect("zip entry");
+        if entry.name().expect("zip entry name").ends_with(".log") {
+            let mut text = String::new();
+            let _ = entry.read_to_string(&mut text);
+            combined_logs.push_str(&text);
+        }
+    }
+    assert!(
+        combined_logs.contains(accepted_marker),
+        "expected accepted reportId {accepted_marker} in exported bundle logs: {combined_logs}"
+    );
+    assert!(
+        combined_logs.contains(conn2_marker),
+        "expected conn2 reportId {conn2_marker} in exported bundle logs: {combined_logs}"
+    );
+    assert!(
+        combined_logs.contains("operation=\"write\"")
+            && combined_logs.contains("store=\"thread\"")
+            && combined_logs.contains("late_answer=\"abort\""),
+        "expected structured storage timeout fields in bundle logs: {combined_logs}"
+    );
+    assert!(
+        !combined_logs.contains(dropped_marker),
+        "rate-limited reportId {dropped_marker} must not appear in server logs"
+    );
+    assert!(
+        !combined_logs.contains("DO_NOT_LOG_SECRET"),
+        "rejected extra field must never appear in server logs"
+    );
+
+    restarted.shutdown();
+    restarted.join().await.expect("restarted server joins");
+}

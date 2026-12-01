@@ -1,11 +1,11 @@
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -291,9 +291,59 @@ pub(crate) struct RpcSessionContext {
     channel: MediaChannel,
 }
 
+const STORAGE_TIMEOUT_RATE_LIMIT_MAX: usize = 20;
+const STORAGE_TIMEOUT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct StorageTimeoutRateLimiter {
+    accepted_at: VecDeque<std::time::Instant>,
+    dropped: u64,
+}
+
+impl StorageTimeoutRateLimiter {
+    fn check_at(&mut self, now: std::time::Instant) -> bool {
+        let cutoff = now.checked_sub(STORAGE_TIMEOUT_RATE_LIMIT_WINDOW);
+        while let Some(&oldest) = self.accepted_at.front() {
+            if cutoff.is_some_and(|cutoff| oldest <= cutoff) {
+                self.accepted_at.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.accepted_at.len() >= STORAGE_TIMEOUT_RATE_LIMIT_MAX {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.accepted_at.push_back(now);
+        true
+    }
+}
+
 struct RpcConnectionLifetime {
     id: uuid::Uuid,
     closed: CancellationToken,
+    storage_timeout_limiter: Mutex<StorageTimeoutRateLimiter>,
+}
+
+impl RpcConnectionLifetime {
+    fn check_storage_timeout_rate_limit(&self) -> bool {
+        self.check_storage_timeout_rate_limit_at(std::time::Instant::now())
+    }
+
+    fn check_storage_timeout_rate_limit_at(&self, now: std::time::Instant) -> bool {
+        self.storage_timeout_limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_at(now)
+    }
+
+    #[cfg(test)]
+    fn storage_timeout_dropped_count(&self) -> u64 {
+        self.storage_timeout_limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped
+    }
 }
 
 impl Default for RpcConnectionLifetime {
@@ -301,7 +351,14 @@ impl Default for RpcConnectionLifetime {
         Self {
             id: uuid::Uuid::new_v4(),
             closed: CancellationToken::new(),
+            storage_timeout_limiter: Mutex::new(StorageTimeoutRateLimiter::default()),
         }
+    }
+}
+
+impl RpcSessionContext {
+    pub(crate) fn check_storage_timeout_rate_limit(&self) -> bool {
+        self.connection.check_storage_timeout_rate_limit()
     }
 }
 
@@ -458,6 +515,7 @@ impl RpcSessionContext {
         self.connection = Arc::new(RpcConnectionLifetime {
             id: uuid::Uuid::new_v4(),
             closed,
+            storage_timeout_limiter: Mutex::new(StorageTimeoutRateLimiter::default()),
         });
         self
     }
@@ -3967,6 +4025,42 @@ mod tests {
                 .expect("windows")
                 .keys()
                 .any(|(method, _)| method == "test.profiler.off")
+        );
+    }
+
+    #[test]
+    fn storage_timeout_rate_limiter_enforces_20_per_minute_per_connection_and_refills() {
+        let conn1 = RpcSessionContext::default();
+        let conn1_clone = conn1.clone();
+        let conn2 = RpcSessionContext::default();
+        let start = std::time::Instant::now();
+
+        for i in 0..20 {
+            let ctx = if i % 2 == 0 { &conn1 } else { &conn1_clone };
+            assert!(
+                ctx.connection
+                    .check_storage_timeout_rate_limit_at(start + Duration::from_secs(i)),
+                "report {i} within 20/min budget must pass"
+            );
+        }
+        assert!(
+            !conn1
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(30)),
+            "21st report inside 60 s window must be rate-limited"
+        );
+        assert_eq!(conn1.connection.storage_timeout_dropped_count(), 1);
+        assert!(
+            conn2
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(30)),
+            "independent connection keeps its own 20/min budget"
+        );
+        assert!(
+            conn1
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(60)),
+            "sliding window refills once oldest entry ages past 60 s"
         );
     }
 }

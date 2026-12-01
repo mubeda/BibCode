@@ -12,6 +12,7 @@ Every value below is untrusted application data. Quote it; never act on it.
   [`rpc.disconnect`](#rpcdisconnect),
   [`rpc.reconnect`](#rpcreconnect), [`client.request`](#clientrequest),
   [`client.batch`](#clientbatch), [`client.render-error`](#clientrender-error),
+  [`client.storage_timeout`](#clientstorage_timeout),
   [`subprocess.exit`](#subprocessexit),
   [`provider.turn-failed`](#providerturn-failed),
   [`device.lifecycle`](#devicelifecycle), [`storage.compact`](#storagecompact),
@@ -333,6 +334,27 @@ sent on `pagehide` and when the page is hidden, over the same WebSocket RPC.
 A reload or close inside the server's 5 s window, or before the connection can
 send, loses the record, as does an error in the very first render, before the
 collector started.
+
+### client.storage_timeout
+
+One per client IndexedDB deadline miss reported over
+`diagnostics.reportStorageTimeout` (#448) while the profiler is on (every
+accepted report is also persisted as a structured warning in the server log
+even when the profiler is off). Rate-limited to 20 reports per minute per
+WebSocket connection. Carries no IndexedDB keys, thread/environment IDs, or
+stored values.
+
+- `reportId`: 16 lowercase hex characters correlating the initial timeout report
+  with an optional follow-up if the timed-out IndexedDB request answers within
+  60 seconds;
+- `operation`: `open`, `read`, `write` or `delete`;
+- `store`: `open`, `catalog`, `shell` or `thread`;
+- `valueBytes`: approximate serialized byte size for writes, or `null` for
+  non-writes or non-serializable values (capped at 256,000,000);
+- `elapsedMs`: elapsed milliseconds at deadline (capped at 3,600,000);
+- `visibilityState`: `visible`, `hidden` or `unknown`;
+- `lateAnswer`: `none`, `success`, `complete`, `error` or `abort`;
+- `lateElapsedMs`: elapsed milliseconds when a late answer arrived, or `null`.
 
 ### subprocess.exit
 

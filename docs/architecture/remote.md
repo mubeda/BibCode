@@ -1872,7 +1872,11 @@ client then sends it no profiler RPC, ignores the `enableProfiler: true` it may
 echo back, and shows the switch disabled with "This server's BiBCode version has
 no profiler. Update the server to record." Such a server answers an unknown
 method by failing every request on the connection, so this gate keeps a newer
-client usable against it.
+client usable against it. The client likewise gates content-free IndexedDB
+deadline diagnostics (`diagnostics.reportStorageTimeout`, requiring
+`orchestration:read` and rate-limited to 20 reports/minute per WebSocket
+connection) on `capabilities.storageTimeoutDiagnostics` (#448), so older servers
+never receive the method.
 
 A client connected to several environments measures its requests and its own
 responsiveness, and reports them only to environments whose profiler is on:

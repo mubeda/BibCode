@@ -2070,6 +2070,14 @@ it.
   repeats by type, code, route and component names: the packaged bundle
   minifies component names, so the route keeps crashes apart. The error screen
   runs its own collector, because it replaces the tree that ran the first one.
+- `client.storage_timeout` is emitted while the profiler is enabled for each
+  accepted content-free client IndexedDB deadline report received via
+  `diagnostics.reportStorageTimeout` (#448), carrying only `reportId`,
+  `operation`, `store`, `valueBytes`, `elapsedMs`, `visibilityState`,
+  `lateAnswer`, and `lateElapsedMs` (never keys, IDs, or values). Every
+  accepted report is also written as a structured warning in the server log so
+  diagnostics bundles collected after restart retain it even with the profiler
+  off.
 - `delivery.failing` (#273) is recorded once for a message delivery that fails
   for good without reaching its provider: the provider refused its own
   configuration (`provider-configuration`, also when restart recovery meets

@@ -218,9 +218,10 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "sendRequests.getTerminalOutput" => {
             Some(SCOPE_ORCHESTRATION_OPERATE)
         }
-        "sendRequests.getAnswer" | "sendRequests.getHandoffText" | "sendRequests.subscribe" => {
-            Some(SCOPE_ORCHESTRATION_READ)
-        }
+        "diagnostics.reportStorageTimeout"
+        | "sendRequests.getAnswer"
+        | "sendRequests.getHandoffText"
+        | "sendRequests.subscribe" => Some(SCOPE_ORCHESTRATION_READ),
         // Connect an agent (#139): a person's own tool configuration, which an outside
         // agent's credential can neither read nor change.
         "mcpClients.getRegistrations" => Some(SCOPE_ACCESS_READ),
@@ -504,6 +505,11 @@ mod tests {
             required_scope("vcs.cancelClone"),
             Some(SCOPE_ORCHESTRATION_OPERATE),
             "cancelling a clone needs the same scope as starting one"
+        );
+        assert_eq!(
+            required_scope("diagnostics.reportStorageTimeout"),
+            Some(SCOPE_ORCHESTRATION_READ),
+            "content-free storage timeout reports are allowed for read-only paired clients"
         );
         assert_eq!(required_scope("unknown.method"), None);
     }
