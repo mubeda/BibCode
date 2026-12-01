@@ -4373,6 +4373,7 @@ mod mutation_invalidation_tests {
                     active_turn_id: (status == "running").then(|| "turn-running".to_owned()),
                     last_error: None,
                     last_error_class: None,
+                    last_error_reason: None,
                     updated_at: "2026-08-23T00:00:02Z".to_owned(),
                 })
                 .await

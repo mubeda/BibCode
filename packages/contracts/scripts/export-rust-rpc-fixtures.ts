@@ -974,6 +974,25 @@ const queueEvents = {
       },
     },
   },
+  "session-line-too-long": {
+    type: "thread.session-set",
+    payload: {
+      threadId: "thread-1",
+      session: {
+        threadId: "thread-1",
+        status: "error",
+        providerName: "antigravity",
+        providerInstanceId: "antigravity",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError:
+          "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.",
+        lastErrorClass: "transport_error",
+        lastErrorReason: "line_too_long",
+        updatedAt: queueCommandFields.createdAt,
+      },
+    },
+  },
   "steer-requested": {
     type: "thread.turn-steer-requested",
     payload: {

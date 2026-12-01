@@ -1748,9 +1748,9 @@ impl Repositories {
 
     pub async fn upsert_thread_session(&self, row: ProjectionThreadSession) -> Result<()> {
         self.database.call(move |connection| { connection.execute(
-            "INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (thread_id) DO UPDATE SET status=excluded.status, provider_name=excluded.provider_name, provider_instance_id=excluded.provider_instance_id, runtime_mode=excluded.runtime_mode, active_turn_id=excluded.active_turn_id, last_error=excluded.last_error, last_error_class=excluded.last_error_class, updated_at=excluded.updated_at",
-            params![row.thread_id,row.status,row.provider_name,row.provider_instance_id,row.runtime_mode,row.active_turn_id,row.last_error,row.last_error_class,row.updated_at])?; Ok(()) }).await
+            "INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, last_error_reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (thread_id) DO UPDATE SET status=excluded.status, provider_name=excluded.provider_name, provider_instance_id=excluded.provider_instance_id, runtime_mode=excluded.runtime_mode, active_turn_id=excluded.active_turn_id, last_error=excluded.last_error, last_error_class=excluded.last_error_class, last_error_reason=excluded.last_error_reason, updated_at=excluded.updated_at",
+            params![row.thread_id,row.status,row.provider_name,row.provider_instance_id,row.runtime_mode,row.active_turn_id,row.last_error,row.last_error_class,row.last_error_reason,row.updated_at])?; Ok(()) }).await
     }
     pub async fn get_thread_session(
         &self,
@@ -1806,7 +1806,7 @@ impl Repositories {
                 .join(", ");
             collect(
                 connection,
-                &format!("SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, updated_at FROM projection_thread_sessions WHERE status IN ({placeholders}) ORDER BY updated_at ASC, thread_id ASC"),
+                &format!("SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, last_error_reason, updated_at FROM projection_thread_sessions WHERE status IN ({placeholders}) ORDER BY updated_at ASC, thread_id ASC"),
                 rusqlite::params_from_iter(statuses),
                 decode_thread_session,
             )
@@ -3917,6 +3917,7 @@ pub struct ProjectionThreadSession {
     pub active_turn_id: Option<String>,
     pub last_error: Option<String>,
     pub last_error_class: Option<String>,
+    pub last_error_reason: Option<String>,
     pub updated_at: Timestamp,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4365,7 +4366,7 @@ const ACTIVITY_SELECT: &str = "SELECT activity_id, thread_id, turn_id, tone, kin
 /// stream from the index instead of going through a temporary sort, which spills their
 /// payloads to a temporary file once they outgrow the page cache.
 const ACTIVITY_LIST_ORDER: &str = " ORDER BY sequence ASC, created_at ASC, activity_id ASC";
-const THREAD_SESSION_SELECT: &str = "SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, updated_at FROM projection_thread_sessions";
+const THREAD_SESSION_SELECT: &str = "SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, last_error_reason, updated_at FROM projection_thread_sessions";
 const PROJECTION_STATE_LIST: &str = "SELECT projector, last_applied_sequence, updated_at FROM projection_state ORDER BY projector ASC";
 const PROVIDER_TURN_DELIVERY_SELECT: &str = "SELECT command_id, thread_id, message_id, provider_instance_id, provider_kind, provider_session_id, delivery_key, payload_json, state, attempts, last_error, created_at, updated_at, mode, held FROM provider_turn_outbox";
 const TURN_SELECT: &str = "SELECT thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json FROM projection_turns";
@@ -5606,7 +5607,8 @@ fn decode_thread_session(row: &Row<'_>) -> rusqlite::Result<ProjectionThreadSess
         active_turn_id: row.get(5)?,
         last_error: row.get(6)?,
         last_error_class: row.get(7)?,
-        updated_at: row.get(8)?,
+        last_error_reason: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 fn decode_pending_approval(row: &Row<'_>) -> rusqlite::Result<ProjectionPendingApproval> {
@@ -6339,5 +6341,68 @@ mod timestamp_text_order_tests {
             kept, 1,
             "the live session's refresh token was deleted early"
         );
+    }
+
+    #[tokio::test]
+    async fn thread_session_repository_round_trips_and_clears_last_error_reason() {
+        let database = Database::open_in_memory().await.expect("sqlite");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let row = ProjectionThreadSession {
+            thread_id: "thread-reason".to_owned(),
+            status: "error".to_owned(),
+            provider_name: Some("antigravity".to_owned()),
+            provider_instance_id: Some("antigravity".to_owned()),
+            runtime_mode: "full-access".to_owned(),
+            active_turn_id: None,
+            last_error: Some("oversized".to_owned()),
+            last_error_class: Some("transport_error".to_owned()),
+            last_error_reason: Some("line_too_long".to_owned()),
+            updated_at: "2026-07-16T00:00:00Z".to_owned(),
+        };
+        repositories
+            .upsert_thread_session(row.clone())
+            .await
+            .expect("upsert with reason");
+        let loaded = repositories
+            .get_thread_session("thread-reason".to_owned())
+            .await
+            .expect("get")
+            .expect("session row");
+        assert_eq!(loaded.last_error_reason.as_deref(), Some("line_too_long"));
+        let listed = repositories
+            .list_thread_sessions_by_status(vec!["error".to_owned()])
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].last_error_reason.as_deref(),
+            Some("line_too_long")
+        );
+
+        let cleared = ProjectionThreadSession {
+            status: "ready".to_owned(),
+            last_error: None,
+            last_error_class: None,
+            last_error_reason: None,
+            updated_at: "2026-07-16T00:00:01Z".to_owned(),
+            ..row
+        };
+        repositories
+            .upsert_thread_session(cleared)
+            .await
+            .expect("clear reason");
+        let reloaded = repositories
+            .get_thread_session("thread-reason".to_owned())
+            .await
+            .expect("get cleared")
+            .expect("session row");
+        assert_eq!(reloaded.last_error_reason, None);
     }
 }

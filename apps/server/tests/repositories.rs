@@ -1258,6 +1258,7 @@ async fn thread_sessions_by_status_filter_and_order_complete_rows() {
             active_turn_id: Some(format!("turn-{thread_id}")),
             last_error: Some("previous failure".into()),
             last_error_class: Some("transport_error".into()),
+            last_error_reason: None,
             updated_at: updated_at.into(),
         };
         repositories
@@ -1450,6 +1451,7 @@ async fn conversation_projection_repositories_round_trip_order_and_delete() {
         active_turn_id: None,
         last_error: None,
         last_error_class: None,
+        last_error_reason: None,
         updated_at: T1.to_owned(),
     };
     repositories
@@ -2769,6 +2771,7 @@ async fn active_work_counts_running_sessions_and_every_queued_message() {
                 active_turn_id: None,
                 last_error: None,
                 last_error_class: None,
+                last_error_reason: None,
                 updated_at: T0.into(),
             })
             .await

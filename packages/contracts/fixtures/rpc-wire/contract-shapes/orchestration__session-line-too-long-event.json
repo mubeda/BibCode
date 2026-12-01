@@ -1,0 +1,36 @@
+{
+  "_tag": "Exit",
+  "requestId": "900719925474099312345",
+  "exit": {
+    "_tag": "Success",
+    "value": [
+      {
+        "sequence": 1,
+        "eventId": "queue-event-1",
+        "aggregateKind": "thread",
+        "aggregateId": "thread-1",
+        "occurredAt": "2026-09-22T12:00:00.000Z",
+        "commandId": "queue-command-1",
+        "causationEventId": null,
+        "correlationId": null,
+        "metadata": {},
+        "type": "thread.session-set",
+        "payload": {
+          "threadId": "thread-1",
+          "session": {
+            "threadId": "thread-1",
+            "status": "error",
+            "providerName": "antigravity",
+            "providerInstanceId": "antigravity",
+            "runtimeMode": "full-access",
+            "activeTurnId": null,
+            "lastError": "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.",
+            "lastErrorClass": "transport_error",
+            "lastErrorReason": "line_too_long",
+            "updatedAt": "2026-09-22T12:00:00.000Z"
+          }
+        }
+      }
+    ]
+  }
+}

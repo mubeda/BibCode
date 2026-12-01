@@ -246,6 +246,7 @@ fn session_row(thread_id: &str, running: bool) -> ProjectionThreadSession {
         active_turn_id: None,
         last_error: None,
         last_error_class: None,
+        last_error_reason: None,
         updated_at: LONG_AGO.to_owned(),
     }
 }

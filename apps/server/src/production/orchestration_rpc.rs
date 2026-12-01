@@ -3284,7 +3284,7 @@ fn thread_shell_with_records(
             }))
     ;
     let session = session.map(|session| {
-        json!({
+        let mut payload = json!({
             "threadId": session.thread_id,
             "status": session.status,
             "providerName": session.provider_name,
@@ -3294,7 +3294,11 @@ fn thread_shell_with_records(
             "lastError": session.last_error,
             "lastErrorClass": session.last_error_class,
             "updatedAt": session.updated_at,
-        })
+        });
+        if let Some(reason) = &session.last_error_reason {
+            payload["lastErrorReason"] = json!(reason);
+        }
+        payload
     });
     let mut shell = json!({
         "id": thread.thread_id,
@@ -4253,6 +4257,7 @@ mod tests {
                     active_turn_id: Some("turn-run".to_owned()),
                     last_error: None,
                     last_error_class: None,
+                    last_error_reason: None,
                     updated_at: CREATED_AT.to_owned(),
                 })
                 .await
@@ -4504,6 +4509,7 @@ mod tests {
                     active_turn_id: None,
                     last_error: None,
                     last_error_class: None,
+                    last_error_reason: None,
                     updated_at: CREATED_AT.to_owned(),
                 })
                 .await
@@ -4654,6 +4660,7 @@ mod tests {
             active_turn_id: None,
             last_error: None,
             last_error_class: None,
+            last_error_reason: None,
             updated_at: CREATED_AT.to_owned(),
         }];
         snapshot.proposed_plans = vec![crate::persistence::ProjectionThreadProposedPlan {
@@ -9779,6 +9786,7 @@ mod tests {
                 active_turn_id: None,
                 last_error: None,
                 last_error_class: None,
+                last_error_reason: None,
                 updated_at: CREATED_AT.to_owned(),
             })
             .await
@@ -10867,6 +10875,7 @@ mod tests {
                         active_turn_id: live.then(|| "turn-live".to_owned()),
                         last_error: None,
                         last_error_class: None,
+                        last_error_reason: None,
                         updated_at: CREATED_AT.to_owned(),
                     })
                     .await
@@ -12641,5 +12650,84 @@ mod turn_diff_tests {
         assert_eq!(checkpoint(4)["diffAvailable"], false);
         assert_eq!(checkpoint(4)["files"], json!([]));
         assert!(checkpoint(2).get("diffAvailable").is_none());
+    }
+
+    #[tokio::test]
+    async fn thread_shell_and_detail_emit_last_error_reason_when_present_and_omit_when_none() {
+        let engine = engine().await;
+        let (_directory, thread_id) = project_thread(&engine).await;
+        let thread_id = thread_id.as_str();
+        engine
+            .dispatch(OrchestrationCommand::ThreadSessionSet {
+                command_id: "s-reason".to_owned(),
+                thread_id: thread_id.to_owned(),
+                session: crate::orchestration::engine::SessionInput {
+                    thread_id: thread_id.to_owned(),
+                    status: "error".to_owned(),
+                    provider_name: Some("antigravity".to_owned()),
+                    provider_instance_id: Some("antigravity".to_owned()),
+                    runtime_mode: "full-access".to_owned(),
+                    active_turn_id: None,
+                    last_error: Some("The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.".to_owned()),
+                    last_error_class: Some("transport_error".to_owned()),
+                    last_error_reason: Some("line_too_long".to_owned()),
+                    updated_at: "2026-07-16T00:00:01Z".to_owned(),
+                },
+                compaction_id: None,
+                context_limit: None,
+                created_at: "2026-07-16T00:00:01Z".to_owned(),
+            })
+            .await
+            .expect("session set with reason");
+
+        let detail = thread_snapshot(&engine, thread_id).await.expect("detail");
+        assert_eq!(
+            detail["thread"]["session"]["lastErrorReason"],
+            "line_too_long"
+        );
+        let shell = shell_snapshot(&engine, false).await.expect("shell");
+        let shell_thread = shell["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == thread_id)
+            .expect("shell thread");
+        assert_eq!(shell_thread["session"]["lastErrorReason"], "line_too_long");
+
+        // Clearing the reason omits `"lastErrorReason"` from wire JSON so existing fixtures remain valid.
+        engine
+            .dispatch(OrchestrationCommand::ThreadSessionSet {
+                command_id: "s-clear".to_owned(),
+                thread_id: thread_id.to_owned(),
+                session: crate::orchestration::engine::SessionInput {
+                    thread_id: thread_id.to_owned(),
+                    status: "ready".to_owned(),
+                    provider_name: Some("antigravity".to_owned()),
+                    provider_instance_id: Some("antigravity".to_owned()),
+                    runtime_mode: "full-access".to_owned(),
+                    active_turn_id: None,
+                    last_error: None,
+                    last_error_class: None,
+                    last_error_reason: None,
+                    updated_at: "2026-07-16T00:00:02Z".to_owned(),
+                },
+                compaction_id: None,
+                context_limit: None,
+                created_at: "2026-07-16T00:00:02Z".to_owned(),
+            })
+            .await
+            .expect("session clear");
+        let detail_cleared = thread_snapshot(&engine, thread_id)
+            .await
+            .expect("detail cleared");
+        assert!(
+            detail_cleared["thread"]["session"]
+                .as_object()
+                .unwrap()
+                .get("lastErrorReason")
+                .is_none(),
+            "lastErrorReason must be omitted from wire JSON when None: {}",
+            detail_cleared["thread"]["session"]
+        );
     }
 }

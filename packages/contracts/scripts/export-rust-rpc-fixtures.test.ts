@@ -111,7 +111,10 @@ describe("RPC wire fixture exporter", () => {
       "projects.list",
       "projects.remove",
     ]);
-    expect(manifest.fixtures).toHaveLength(568);
+    expect(manifest.fixtures).toHaveLength(569);
+    expect(manifest.fixtures).toContain(
+      "contract-shapes/orchestration__session-line-too-long-event.json",
+    );
     expect(manifest.fixtures).toContain(
       "contract-shapes/orchestration__thread__delete-only-if-unused-request.json",
     );
