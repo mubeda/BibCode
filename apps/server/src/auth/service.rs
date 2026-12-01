@@ -1162,7 +1162,7 @@ impl AuthService {
         credential: &str,
         client: ClientMetadata,
     ) -> Result<(IssuedSession, bool), AuthError> {
-        let grant = self.consume_grant(credential, None).await?;
+        let grant = self.consume_grant_inner(credential, None, false).await?;
         let confirmation_required = matches!(grant.off_host, Some(true));
         let delivery_state = if confirmation_required {
             AuthSessionDeliveryState::PendingPairing
@@ -3446,9 +3446,9 @@ impl AuthService {
             .expect("new authenticated connection guard is armed"))
     }
 
-    /// Moves `session_id`'s expiry to `expires_at_ms`, as if it had been issued so; only the
-    /// device media socket's tests use it.
-    #[cfg(all(test, unix))]
+    /// Moves `session_id`'s expiry to `expires_at_ms`, as if it had been issued so; only tests
+    /// use it.
+    #[cfg(test)]
     pub(crate) async fn set_session_expiry_for_test(&self, session_id: &str, expires_at_ms: i64) {
         if let Some(session) = self.state.lock().await.sessions.get_mut(session_id) {
             session.expires_at_ms = expires_at_ms;
@@ -3705,6 +3705,16 @@ impl AuthService {
         credential: &str,
         proof_key_thumbprint: Option<&str>,
     ) -> Result<Grant, AuthError> {
+        self.consume_grant_inner(credential, proof_key_thumbprint, true)
+            .await
+    }
+
+    async fn consume_grant_inner(
+        &self,
+        credential: &str,
+        proof_key_thumbprint: Option<&str>,
+        log_refusal: bool,
+    ) -> Result<Grant, AuthError> {
         let now = now_ms();
         if let Some(desktop) = &self.desktop_bootstrap
             && constant_time_text_equal(&desktop.credential, credential)
@@ -3722,7 +3732,9 @@ impl AuthService {
                     mcp_named_client: None,
                 })
             } else {
-                log_pairing_refusal("desktop_bootstrap_expired");
+                if log_refusal {
+                    log_pairing_refusal("desktop_bootstrap_expired");
+                }
                 Err(AuthError::InvalidCredential)
             };
         }
@@ -3739,31 +3751,33 @@ impl AuthService {
                 .await
                 .map_err(|error| AuthError::Internal(error.to_string()))?;
             let Some(consumed) = consumed else {
-                // The update refuses every cause alike; one read of the kept row names it. An
-                // unauthenticated caller can trigger this, so it stays a single query.
-                let class = if credential.trim().is_empty() {
-                    "empty"
-                } else {
-                    match repositories
-                        .get_auth_pairing_link_by_credential(credential.to_owned())
-                        .await
-                    {
-                        Ok(link) => pairing_rejection_class(
-                            credential,
-                            link.as_ref().map(|link| RefusedPairing {
-                                revoked: link.revoked_at.is_some(),
-                                consumed: link.consumed_at.is_some(),
-                                // The same text comparison as the update's `expires_at > ?`.
-                                expired: link.expires_at <= now_iso,
-                                proof_key_thumbprint: link.proof_key_thumbprint.as_deref(),
-                            }),
-                            proof_key_thumbprint,
-                        )
-                        .unwrap_or("unclassified"),
-                        Err(_) => "unclassified",
-                    }
-                };
-                log_pairing_refusal(class);
+                if log_refusal {
+                    // The update refuses every cause alike; one read of the kept row names it. An
+                    // unauthenticated caller can trigger this, so it stays a single query.
+                    let class = if credential.trim().is_empty() {
+                        "empty"
+                    } else {
+                        match repositories
+                            .get_auth_pairing_link_by_credential(credential.to_owned())
+                            .await
+                        {
+                            Ok(link) => pairing_rejection_class(
+                                credential,
+                                link.as_ref().map(|link| RefusedPairing {
+                                    revoked: link.revoked_at.is_some(),
+                                    consumed: link.consumed_at.is_some(),
+                                    // The same text comparison as the update's `expires_at > ?`.
+                                    expired: link.expires_at <= now_iso,
+                                    proof_key_thumbprint: link.proof_key_thumbprint.as_deref(),
+                                }),
+                                proof_key_thumbprint,
+                            )
+                            .unwrap_or("unclassified"),
+                            Err(_) => "unclassified",
+                        }
+                    };
+                    log_pairing_refusal(class);
+                }
                 return Err(AuthError::InvalidCredential);
             };
             let pairing = pairing_record_from_persisted(consumed)?;
@@ -3796,11 +3810,13 @@ impl AuthService {
             .values_mut()
             .find(|pairing| pairing.credential == credential)
         else {
-            // Revoked records are removed and the rest are pruned, so a gone record is `unknown`.
-            log_pairing_refusal(
-                pairing_rejection_class(credential, None, proof_key_thumbprint)
-                    .unwrap_or("unclassified"),
-            );
+            if log_refusal {
+                // Revoked records are removed and the rest are pruned, so a gone record is `unknown`.
+                log_pairing_refusal(
+                    pairing_rejection_class(credential, None, proof_key_thumbprint)
+                        .unwrap_or("unclassified"),
+                );
+            }
             return Err(AuthError::InvalidCredential);
         };
         if let Some(class) = pairing_rejection_class(
@@ -3813,7 +3829,9 @@ impl AuthService {
             }),
             proof_key_thumbprint,
         ) {
-            log_pairing_refusal(class);
+            if log_refusal {
+                log_pairing_refusal(class);
+            }
             return Err(AuthError::InvalidCredential);
         }
         pairing.consumed_at_ms = Some(now);
