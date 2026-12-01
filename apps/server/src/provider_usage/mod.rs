@@ -3405,4 +3405,104 @@ done"#,
         );
         assert!(after_reallow.providers[0].session.is_none());
     }
+
+    #[tokio::test]
+    async fn revoking_claude_aborts_all_overlapping_forced_refresh_workers() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let active = Arc::new(AtomicUsize::new(0));
+        let post_wait_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let service = ProviderUsageService::with_usage_access_consent(
+            vec![ProviderUsageFetcher {
+                provider: ProviderUsageProvider::Claude,
+                fetch: Arc::new({
+                    let active = active.clone();
+                    let post_wait_calls = post_wait_calls.clone();
+                    let entered_tx = entered_tx.clone();
+                    let release = release.clone();
+                    move || {
+                        let active = active.clone();
+                        let post_wait_calls = post_wait_calls.clone();
+                        let entered_tx = entered_tx.clone();
+                        let release = release.clone();
+                        Box::pin(async move {
+                            let _active = ActiveFetchGuard::enter(active);
+                            entered_tx.send(()).expect("signal claude fetch start");
+                            release.notified().await;
+                            post_wait_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(snapshot_with_session(
+                                ProviderUsageProvider::Claude,
+                                now,
+                                99,
+                            ))
+                        })
+                    }
+                }),
+            }],
+            Arc::new(move || now),
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        );
+
+        let first = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .refresh_forced(Some(vec![ProviderUsageProvider::Claude]))
+                    .await
+            }
+        });
+        entered_rx.recv().await.expect("first worker entered");
+
+        let second = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .refresh_forced(Some(vec![ProviderUsageProvider::Claude]))
+                    .await
+            }
+        });
+        entered_rx.recv().await.expect("second worker entered");
+        assert_eq!(active.load(Ordering::SeqCst), 2);
+
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Allow,
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if active.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both overlapping Claude workers must abort immediately on revocation");
+
+        release.notify_waiters();
+        let (first_res, second_res) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("overlapping refresh callers complete after abort");
+        assert_eq!(
+            first_res.expect("first join").providers[0].status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(
+            second_res.expect("second join").providers[0].status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(post_wait_calls.load(Ordering::SeqCst), 0);
+        let state = service.state.lock().await;
+        assert!(
+            state.provider_worker_abort_handles.is_empty(),
+            "abort handles map must be empty after revocation and worker completion"
+        );
+    }
 }
