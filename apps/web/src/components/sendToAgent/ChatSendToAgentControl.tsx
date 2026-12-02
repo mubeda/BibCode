@@ -16,6 +16,7 @@ import { memo, useCallback, useMemo, type ReactNode } from "react";
 import { useProjects, useThreadMessages, useThreadShell } from "~/state/entities";
 import { useEnvironment } from "~/state/environments";
 import {
+  filterRevokedProviderUsage,
   resolveEffectiveUsageAccess,
   useFallbackUsageAccess,
   useInvalidateUsageOnConsentRevoke,
@@ -76,8 +77,14 @@ function LiveSendInputsReader(props: {
   const usageQuery = useEnvironmentQuery(
     serverEnvironment.providerUsage({ environmentId, input: {} }),
   );
-  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, usageQuery.refresh);
-  const usage = usageQuery.data ?? null;
+  const rawUsage = usageQuery.data ?? null;
+  useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    usageQuery.revalidate,
+    rawUsage,
+  );
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage);
   const source = useMemo(() => ({ ...props.base, messages }), [messages, props.base]);
   const hintFor = useCallback(
     (row: AgentRow) =>

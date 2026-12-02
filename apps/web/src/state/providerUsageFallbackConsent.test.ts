@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
-import { EnvironmentId } from "@bibcode/contracts";
+import { EnvironmentId, type ServerProviderUsageResult } from "@bibcode/contracts";
+import * as DateTime from "effect/DateTime";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -8,9 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   __resetProviderUsageFallbackConsentForTests,
   fallbackUsageAccessStorageKey,
+  filterRevokedProviderUsage,
   getFallbackUsageAccess,
+  isRevokedUsageSnapshot,
+  markUsageSnapshotRevoked,
   setFallbackUsageAccess,
   useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
 } from "./providerUsageFallbackConsent";
 
 const ENV_ID = EnvironmentId.make("legacy-env");
@@ -118,5 +123,94 @@ describe("providerUsageFallbackConsent", () => {
 
     expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "allow", codex: "deny" });
     expect(JSON.parse(container.textContent ?? "{}")).toEqual({ claude: "allow", codex: "deny" });
+  });
+
+  it("records revoked usage watermarks per provider and suppresses stale snapshots across rapid revoke -> re-allow", async () => {
+    const t1 = DateTime.makeUnsafe("2026-11-10T11:58:00.000Z");
+    const t2 = DateTime.makeUnsafe("2026-11-10T11:59:00.000Z");
+    const baseResult: ServerProviderUsageResult = {
+      readAt: t1,
+      isFetching: false,
+      providers: [
+        {
+          provider: "claude",
+          status: "ok",
+          session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+          weekly: null,
+          fableWeekly: null,
+          windowGroups: [],
+          planType: null,
+          rateLimitResetCredits: null,
+          updatedAt: t1,
+          error: null,
+          metadata: {},
+        },
+        {
+          provider: "codex",
+          status: "ok",
+          session: { usedPercent: 25, windowMinutes: 300, resetsAt: null, resetDescription: null },
+          weekly: null,
+          fableWeekly: null,
+          windowGroups: [],
+          planType: null,
+          rateLimitResetCredits: null,
+          updatedAt: t1,
+          error: null,
+          metadata: {},
+        },
+      ],
+    };
+
+    // Unrevoked result preserves exact object identity.
+    expect(filterRevokedProviderUsage(ENV_ID, baseResult)).toBe(baseResult);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(false);
+
+    markUsageSnapshotRevoked(ENV_ID, "claude", t1, t1);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(true);
+    expect(isRevokedUsageSnapshot(ENV_ID, "codex", t1, t1)).toBe(false);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t2, t2)).toBe(false);
+
+    const filtered = filterRevokedProviderUsage(ENV_ID, baseResult);
+    expect(filtered?.providers.map((entry) => entry.provider)).toEqual(["codex"]);
+
+    // Hook path clears watermark once fresh result T2 or null arrives, and supports synchronous fallback double-flip.
+    __resetProviderUsageFallbackConsentForTests();
+    const invalidate = vi.fn();
+    let currentUsage: ServerProviderUsageResult | null = baseResult;
+    setFallbackUsageAccess(ENV_ID, "claude", "allow");
+
+    function HookProbe() {
+      const access = useFallbackUsageAccess(ENV_ID);
+      useInvalidateUsageOnConsentRevoke(ENV_ID, access, invalidate, currentUsage);
+      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage);
+      return createElement("pre", null, JSON.stringify(visible?.providers.map((p) => p.provider)));
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
+
+    // Rapid synchronous allow -> deny -> allow within one act still suppresses pre-revocation T1.
+    act(() => {
+      setFallbackUsageAccess(ENV_ID, "claude", "deny");
+      setFallbackUsageAccess(ENV_ID, "claude", "allow");
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["codex"]);
+
+    // Fresh result T2 clears the revoked watermark and restores identity pass-through.
+    currentUsage = {
+      ...baseResult,
+      readAt: t2,
+      providers: baseResult.providers.map((entry) => ({ ...entry, updatedAt: t2 })),
+    };
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(false);
   });
 });

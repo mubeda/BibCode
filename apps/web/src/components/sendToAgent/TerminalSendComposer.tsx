@@ -29,6 +29,7 @@ import { useSendToAgentStore } from "~/sendToAgentStore";
 import { useProjects, useThreadShell } from "~/state/entities";
 import { useEnvironment } from "~/state/environments";
 import {
+  filterRevokedProviderUsage,
   resolveEffectiveUsageAccess,
   useFallbackUsageAccess,
   useInvalidateUsageOnConsentRevoke,
@@ -187,8 +188,14 @@ function LiveTerminalInputsReader(props: {
   const usageQuery = useEnvironmentQuery(
     serverEnvironment.providerUsage({ environmentId, input: {} }),
   );
-  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, usageQuery.refresh);
-  const usage = usageQuery.data ?? null;
+  const rawUsage = usageQuery.data ?? null;
+  useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    usageQuery.revalidate,
+    rawUsage,
+  );
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage);
   const hintFor = useCallback(
     (row: AgentRow) =>
       resolveOutOfTokensHint({ row, usage, effectiveUsageAccess, now: new Date() }),

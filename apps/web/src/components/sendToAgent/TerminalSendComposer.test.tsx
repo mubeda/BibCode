@@ -730,8 +730,19 @@ describe("TerminalSendComposer", () => {
     expect(h.usageQueryRevalidate).toHaveBeenCalledTimes(1);
     expect(h.usageQueryRefresh).not.toHaveBeenCalled();
 
-    // Older server fallback consent: allow -> deny drops hint and invalidates cache immediately.
+    // Older server fallback consent: once a fresh read settles, allow -> deny drops hint and revalidates cache immediately.
     h.usageQueryRevalidate.mockClear();
+    const refreshedAt = DateTime.makeUnsafe(Date.now() + 1_000);
+    h.usageData = {
+      ...(h.usageData as Record<string, unknown>),
+      readAt: refreshedAt,
+      providers: [
+        {
+          ...(h.usageData as { providers: Array<Record<string, unknown>> }).providers[0]!,
+          updatedAt: refreshedAt,
+        },
+      ],
+    };
     h.environment = {
       serverConfig: {
         environment: { capabilities: { usageAccess: false } },
