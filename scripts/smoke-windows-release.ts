@@ -1314,7 +1314,11 @@ export function sendWindowsWmClose(
 
 export function killWindowsProcessTree(
   pid: number,
-  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
+  options: {
+    readonly timeoutMs?: number;
+    readonly spawnSync?: SpawnSyncRunner;
+    readonly isPidExited?: () => boolean;
+  } = {},
 ): void {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   try {
@@ -3055,10 +3059,10 @@ export interface SmokeSignalSource {
   off(event: "SIGINT" | "SIGTERM", listener: () => void): unknown;
 }
 
-class SmokeInterruptedError extends WindowsReleaseSmokeError {
+export class SmokeInterruptedError extends WindowsReleaseSmokeError {
   readonly signal: "SIGINT" | "SIGTERM";
-  constructor(signal: "SIGINT" | "SIGTERM") {
-    super(`Windows release smoke interrupted by ${signal}.`);
+  constructor(signal: "SIGINT" | "SIGTERM", message?: string, options?: ErrorOptions) {
+    super(message ?? `Windows release smoke interrupted by ${signal}.`, options);
     this.signal = signal;
   }
 }
@@ -3127,6 +3131,7 @@ export async function runWindowsReleaseSmoke(
     readonly fileExists?: (path: string) => boolean;
     readonly isPidAlive?: (pid: number) => boolean;
     readonly signalSource?: SmokeSignalSource;
+    readonly spawnSync?: SpawnSyncRunner;
     readonly fs?: SmokePathFs;
     readonly pathStyle?: SmokePathStyle;
   } = {},
@@ -3145,14 +3150,24 @@ export async function runWindowsReleaseSmoke(
   const foregroundPowerShell: PowerShellRunner =
     options.powerShell ??
     ((script, env) =>
-      runWindowsPowerShell(script, env, { timeoutMs: remainingForegroundTimeoutMs() }));
+      runWindowsPowerShell(script, env, {
+        timeoutMs: remainingForegroundTimeoutMs(),
+        ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+      }));
   const foregroundWhoami =
     options.runWhoamiGroups ??
-    (() => runWhoamiGroupsDefault({ timeoutMs: remainingForegroundTimeoutMs() }));
+    (() =>
+      runWhoamiGroupsDefault({
+        timeoutMs: remainingForegroundTimeoutMs(),
+        ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+      }));
   const foregroundWsl =
     options.wslRunner ??
     ((wslArgs: ReadonlyArray<string>, wslEnv?: Readonly<Record<string, string | undefined>>) =>
-      runWslDefault(wslArgs, wslEnv, { timeoutMs: remainingForegroundTimeoutMs() }));
+      runWslDefault(wslArgs, wslEnv, {
+        timeoutMs: remainingForegroundTimeoutMs(),
+        ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+      }));
 
   const lock = acquireSmokeAccountLock({
     ...(options.lockDir ? { lockDir: options.lockDir } : {}),
@@ -3454,11 +3469,15 @@ export async function runWindowsReleaseSmoke(
 export async function runWindowsReleaseSmokeMain(
   isMain: boolean,
   argv: ReadonlyArray<string> = process.argv.slice(2),
+  deps: {
+    readonly runSmoke?: typeof runWindowsReleaseSmoke;
+  } = {},
 ): Promise<boolean> {
   if (!isMain) return false;
   try {
     const args = parseWindowsReleaseSmokeArgs(argv);
-    const report = await runWindowsReleaseSmoke(args);
+    const runSmoke = deps.runSmoke ?? runWindowsReleaseSmoke;
+    const report = await runSmoke(args);
     console.log(JSON.stringify(report, null, 2));
     process.exitCode = report.passed ? 0 : 1;
   } catch (error) {
