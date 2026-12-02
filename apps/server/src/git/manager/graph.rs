@@ -1234,12 +1234,9 @@ fn is_compare_ref_name(name: &str) -> bool {
                 || character.is_whitespace()
                 || matches!(character, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
         })
-        && name.split('/').all(|part| {
-            !part.is_empty()
-                && !part.starts_with('.')
-                && !part.ends_with('.')
-                && !part.ends_with(".lock")
-        })
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 pub(crate) fn valid_compare_ref(value: &str) -> bool {
@@ -1265,21 +1262,16 @@ pub(crate) async fn resolve_compare_ref(
     reference: &str,
     cancellation: &CancellationToken,
 ) -> Result<Option<String>, GitCommandError> {
-    let candidates: Vec<String> = if valid_object_id(reference) {
-        vec![
-            reference.to_owned(),
-            format!("refs/heads/{reference}"),
-            format!("refs/remotes/{reference}"),
-        ]
-    } else if reference == "HEAD" || reference.starts_with("refs/") {
-        vec![reference.to_owned()]
-    } else {
-        vec![
-            format!("refs/heads/{reference}"),
-            format!("refs/remotes/{reference}"),
-            reference.to_owned(),
-        ]
-    };
+    let candidates: Vec<String> =
+        if valid_object_id(reference) || reference == "HEAD" || reference.starts_with("refs/") {
+            vec![reference.to_owned()]
+        } else {
+            vec![
+                format!("refs/heads/{reference}"),
+                format!("refs/remotes/{reference}"),
+                reference.to_owned(),
+            ]
+        };
     for candidate in candidates {
         let output = repository
             .git_manager_resolve_merge_tip(cwd, &candidate, cancellation)
@@ -3037,5 +3029,16 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
                 "expected {rejected:?} to be rejected by valid_compare_ref"
             );
         }
+    }
+
+    #[test]
+    fn valid_compare_ref_allows_intermediate_trailing_dot_segments_only() {
+        assert!(valid_compare_ref("feature./topic"));
+        assert!(valid_compare_ref("refs/heads/feature./topic"));
+        assert!(valid_compare_ref("refs/remotes/origin/feature./topic"));
+        assert!(!valid_compare_ref("feature."));
+        assert!(!valid_compare_ref("refs/heads/feature."));
+        assert!(!valid_compare_ref("feature/.topic"));
+        assert!(!valid_compare_ref("refs/heads/feature/.topic"));
     }
 }

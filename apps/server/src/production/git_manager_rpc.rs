@@ -3828,6 +3828,62 @@ mod tests {
             assert_eq!(error["code"], "invalid-request", "for {rejected}");
         }
     }
+
+    #[tokio::test]
+    async fn range_diff_returns_range_ref_not_found_for_missing_object_id_even_with_same_named_branch()
+     {
+        let repo = TempDir::new().expect("repo");
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Git Manager Test"]);
+        git(root, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(root.join("base.txt"), "base\n").expect("write base");
+        git(root, &["add", "base.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+
+        let missing_sha = "deadbeef".repeat(5);
+        git(root, &["checkout", "-q", "-b", &missing_sha]);
+        fs::write(root.join("base.txt"), "shadow branch\n").expect("write shadow");
+        git(root, &["add", "base.txt"]);
+        git(root, &["commit", "-q", "-m", "shadow branch commit"]);
+        git(root, &["checkout", "-q", "main"]);
+
+        let range_error = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": root,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": "main",
+                            "headRef": missing_sha,
+                            "path": "base.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("missing 40-char SHA must not fall back to branch lookup");
+        assert_eq!(range_error["code"], "range-ref-not-found");
+
+        let compare_error = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": root,
+                        "baseBranch": "main",
+                        "targetBranch": missing_sha
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("missing 40-char SHA must not fall back in compareBranch either");
+        assert_eq!(compare_error["code"], "branch-not-found");
+    }
 }
 
 #[cfg(test)]

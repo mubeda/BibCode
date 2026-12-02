@@ -4176,18 +4176,42 @@ impl GitRepository {
                 .await
             {
                 Ok(()) => {
-                    if let Some(base_ref) = base_ref_name {
-                        self.run(
-                            "GitVcsDriver.createWorktree.configureBaseRef",
-                            cwd,
-                            &[
-                                "config".into(),
-                                format!("branch.{candidate}.bibcode-base-ref"),
-                                base_ref.into(),
-                            ],
-                            cancellation,
-                        )
-                        .await?;
+                    let post_checkout = async {
+                        if let Some(base_ref) = base_ref_name {
+                            self.run(
+                                "GitVcsDriver.createWorktree.configureBaseRef",
+                                cwd,
+                                &[
+                                    "config".into(),
+                                    format!("branch.{candidate}.bibcode-base-ref"),
+                                    base_ref.into(),
+                                ],
+                                cancellation,
+                            )
+                            .await?;
+                        }
+                        Ok::<(), GitCommandError>(())
+                    };
+                    if let Err(mut error) = post_checkout.await {
+                        if let Err(cleanup_error) =
+                            self.cleanup_owned_worktree(cwd, &owned_path).await
+                        {
+                            error.detail = format!(
+                                "{}\nOwned worktree cleanup also failed: {}",
+                                error.detail, cleanup_error.detail
+                            )
+                            .into();
+                        }
+                        if let Err(rollback_error) =
+                            self.rollback_created_branch(cwd, &candidate).await
+                        {
+                            error.detail = format!(
+                                "{}\nWorktree branch rollback also failed: {}",
+                                error.detail, rollback_error.detail
+                            )
+                            .into();
+                        }
+                        return Err(error);
                     }
                     let canonical_path = tokio::fs::canonicalize(owned_path.path())
                         .await
@@ -14053,6 +14077,88 @@ mod worktree_ownership_tests {
                 &["rev-parse", "HEAD"]
             ),
             remote_sha
+        );
+    }
+
+    #[tokio::test]
+    async fn suffixed_worktree_rolls_back_worktree_and_branch_when_configure_base_ref_fails() {
+        struct FailingConfigureBaseRefRunner;
+
+        impl GitProcessRunner for FailingConfigureBaseRefRunner {
+            fn run<'a>(
+                &'a self,
+                request: ProcessRequest,
+                cancellation: &'a CancellationToken,
+            ) -> super::BoxGitProcessFuture<'a> {
+                if request.operation == "GitVcsDriver.createWorktree.configureBaseRef" {
+                    let stderr = "simulated config write failure";
+                    return Box::pin(async move {
+                        Err(super::ProcessError::NonZeroExit {
+                            operation: request.operation,
+                            exit_code: 4,
+                            stdout_length: 0,
+                            stderr_length: stderr.len(),
+                            stdout: "".into(),
+                            stderr: stderr.into(),
+                        })
+                    });
+                }
+                Box::pin(async move { super::ProcessRunner.run(request, cancellation).await })
+            }
+        }
+
+        let repo = repository();
+        let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["branch", "topic"]);
+
+        git(repo.path(), &["checkout", "-q", "--detach"]);
+        fs::write(repo.path().join("remote.txt"), "from remote\n").expect("remote file");
+        git(repo.path(), &["add", "remote.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "remote tip"]);
+        let remote_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(base_sha, remote_sha);
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/topic", &remote_sha],
+        );
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        let parent = tempfile::tempdir().expect("worktree parent");
+        let worktree_path = parent.path().join("wt-suffixed-rollback");
+        let worktree_repo =
+            GitRepository::with_runner_for_test(Arc::new(FailingConfigureBaseRefRunner));
+        worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(worktree_path.clone()),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("configureBaseRef failure must fail create_worktree");
+
+        assert!(
+            !worktree_path.exists(),
+            "failed suffixed worktree directory must be removed"
+        );
+        assert!(
+            !git(repo.path(), &["worktree", "list", "--porcelain"])
+                .replace('\\', "/")
+                .contains(&display_path(&worktree_path)),
+            "failed suffixed worktree must not stay registered"
+        );
+        assert!(
+            git(repo.path(), &["branch", "--list", "topic-2"]).is_empty(),
+            "newly created suffixed branch topic-2 must be deleted on metadata failure"
+        );
+        assert_eq!(
+            git(repo.path(), &["branch", "--list", "topic"]),
+            "topic",
+            "pre-existing topic branch must remain untouched"
         );
     }
 }
