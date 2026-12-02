@@ -32,6 +32,7 @@ import { useActiveEnvironmentId } from "../../state/entities";
 import { useEnvironment, usePrimaryLocalEnvironmentForSelected } from "../../state/environments";
 import {
   consumePendingForcedProviderUsageRefresh,
+  filterRevokedProviderUsage,
   resolveEffectiveUsageAccess,
   setFallbackUsageAccess,
   useFallbackUsageAccess,
@@ -218,6 +219,15 @@ function pageWindowActivity(): StatusBarWindowActivity | null {
     : { window, document };
 }
 
+function isStatusBarWindowActive(
+  activity: StatusBarWindowActivity | null = pageWindowActivity(),
+): boolean {
+  return (
+    activity === null ||
+    (activity.document.visibilityState === "visible" && activity.document.hasFocus())
+  );
+}
+
 /**
  * Refreshes now and then every `intervalMs` while the window is visible and focused. A
  * hidden or unfocused window polls nothing (#168); it refreshes once when it is used again.
@@ -234,9 +244,7 @@ export function startStatusBarUsageAutoRefresh({
   readonly activity?: StatusBarWindowActivity | null;
   readonly refreshOnStart?: boolean;
 }): () => void {
-  const isActive = () =>
-    activity === null ||
-    (activity.document.visibilityState === "visible" && activity.document.hasFocus());
+  const isActive = () => isStatusBarWindowActive(activity);
   let intervalId: ReturnType<typeof globalThis.setInterval> | null = null;
   const poll = () => {
     if (intervalId !== null) return;
@@ -435,9 +443,20 @@ function ProviderUsageConsentControl({
       const ok = await onDecide(provider, decision);
       if (ok) {
         setOpen(false);
-        if (pendingDecisionRef.current !== null && pendingDecisionRef.current.hadFocus) {
-          pendingDecisionRef.current = null;
-          onRestoreFocus?.(provider, decision, candidates);
+        const pending = pendingDecisionRef.current;
+        if (pending !== null && pending.hadFocus) {
+          if (!(triggerRef.current?.isConnected ?? false)) {
+            pendingDecisionRef.current = null;
+            onRestoreFocus?.(provider, decision, candidates);
+          } else if (
+            triggerRef.current !== null &&
+            ownerDoc !== undefined &&
+            (ownerDoc.activeElement === null ||
+              ownerDoc.activeElement === ownerDoc.body ||
+              (popupRef.current?.contains(ownerDoc.activeElement) ?? false))
+          ) {
+            triggerRef.current.focus({ preventScroll: true });
+          }
         }
       } else {
         pendingDecisionRef.current = null;
@@ -457,7 +476,11 @@ function ProviderUsageConsentControl({
       onOpenChange={(nextOpen) => {
         if (!isSubmitting) {
           setOpen(nextOpen);
-          if (!nextOpen) setError(null);
+          if (nextOpen) {
+            pendingDecisionRef.current = null;
+          } else {
+            setError(null);
+          }
         }
       }}
     >
@@ -633,9 +656,10 @@ export function AppStatusBarView({
   } as const;
   return (
     <div
-      className={`${STATUS_BAR_CLASS_NAME} justify-between`}
+      className={`${STATUS_BAR_CLASS_NAME} justify-between outline-none`}
       data-status-bar=""
       data-testid="app-status-bar"
+      tabIndex={-1}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
         {(["claude", "codex"] as const).map((provider) => {
@@ -739,7 +763,7 @@ export function AppStatusBar() {
   const resourceAutoRefreshEnvironmentRef = useRef<EnvironmentId | null>(null);
   const refreshFlightsRef = useRef(new Map<EnvironmentId, Promise<void>>());
   const manualRefreshPendingRef = useRef(new Set<EnvironmentId>());
-  const skipImmediateAutoRefreshForRef = useRef<EnvironmentId | null>(null);
+  const skipImmediateAutoRefreshProvidersRef = useRef(new Set<string>());
   const pendingAllowProvidersRef = useRef(new Set<string>());
   const consentRefreshedProvidersRef = useRef(new Set<string>());
   const previousAutoRefreshStateRef = useRef<{
@@ -882,6 +906,7 @@ export function AppStatusBar() {
   const supportsUsageAccess =
     environment?.serverConfig?.environment.capabilities.usageAccess === true;
   const refreshUsageQuery = usage.refresh;
+  const revalidateUsageQuery = usage.revalidate;
   const handleUsageConsentDecision = async (
     provider: UsageConsentProvider,
     decision: "allow" | "deny",
@@ -891,7 +916,7 @@ export function AppStatusBar() {
     if (decision === "allow") {
       pendingAllowProvidersRef.current.add(grantKey);
       if (autoRefreshEnvironmentRef.current !== environmentId) {
-        skipImmediateAutoRefreshForRef.current = environmentId;
+        skipImmediateAutoRefreshProvidersRef.current.add(grantKey);
       }
     }
     try {
@@ -905,9 +930,7 @@ export function AppStatusBar() {
           },
         });
         if (result._tag === "Failure") {
-          if (skipImmediateAutoRefreshForRef.current === environmentId) {
-            skipImmediateAutoRefreshForRef.current = null;
-          }
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
           return false;
         }
       } else {
@@ -922,6 +945,10 @@ export function AppStatusBar() {
         ) {
           previousAutoRefreshStateRef.current.providers.add(provider);
           previousAutoRefreshStateRef.current.access[provider] = "allow";
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
+        } else if (autoRefreshEnvironmentRef.current === environmentId) {
+          consentRefreshedProvidersRef.current.add(grantKey);
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
         } else {
           consentRefreshedProvidersRef.current.add(grantKey);
         }
@@ -942,13 +969,11 @@ export function AppStatusBar() {
           refreshUsageQuery();
         }
       } else {
-        refreshUsageQuery();
+        revalidateUsageQuery();
       }
       return true;
     } catch (error) {
-      if (skipImmediateAutoRefreshForRef.current === environmentId) {
-        skipImmediateAutoRefreshForRef.current = null;
-      }
+      skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
       throw error;
     } finally {
       if (decision === "allow") {
@@ -1011,7 +1036,7 @@ export function AppStatusBar() {
       resourceAutoRefreshEnvironmentRef.current = null;
       refreshFlightsRef.current.clear();
       manualRefreshPendingRef.current.clear();
-      skipImmediateAutoRefreshForRef.current = null;
+      skipImmediateAutoRefreshProvidersRef.current.clear();
       pendingAllowProvidersRef.current.clear();
       consentRefreshedProvidersRef.current.clear();
       previousAutoRefreshStateRef.current = null;
@@ -1042,7 +1067,7 @@ export function AppStatusBar() {
           // Background refreshes report through the query layer once committed.
         })
         .finally(() => {
-          refreshUsageQuery();
+          revalidateUsageQuery();
         });
     };
 
@@ -1051,18 +1076,15 @@ export function AppStatusBar() {
       autoRefreshCleanupRef.current = null;
       autoRefreshEnvironmentRef.current = null;
       previousAutoRefreshStateRef.current = null;
-      const keepSkipImmediate =
-        environmentId !== null &&
-        skipImmediateAutoRefreshForRef.current === environmentId &&
-        (["claude", "codex"] as const).some((provider) => {
-          const key = providerGrantKey(environmentId, provider);
-          return (
-            pendingAllowProvidersRef.current.has(key) ||
-            consentRefreshedProvidersRef.current.has(key)
-          );
-        });
-      if (!keepSkipImmediate) {
-        skipImmediateAutoRefreshForRef.current = null;
+      for (const key of Array.from(skipImmediateAutoRefreshProvidersRef.current)) {
+        const keepKey =
+          environmentId !== null &&
+          key.startsWith(`${environmentId}:`) &&
+          (pendingAllowProvidersRef.current.has(key) ||
+            consentRefreshedProvidersRef.current.has(key));
+        if (!keepKey) {
+          skipImmediateAutoRefreshProvidersRef.current.delete(key);
+        }
       }
       return;
     }
@@ -1073,8 +1095,10 @@ export function AppStatusBar() {
     );
 
     if (autoRefreshEnvironmentRef.current === environmentId) {
-      if (skipImmediateAutoRefreshForRef.current === environmentId) {
-        skipImmediateAutoRefreshForRef.current = null;
+      for (const provider of nonPendingProviders) {
+        skipImmediateAutoRefreshProvidersRef.current.delete(
+          providerGrantKey(environmentId, provider),
+        );
       }
       const prevState = previousAutoRefreshStateRef.current;
       if (prevState !== null && prevState.environmentId === environmentId) {
@@ -1091,14 +1115,16 @@ export function AppStatusBar() {
           const alreadyRefreshed = consentRefreshedProvidersRef.current.delete(key);
           const requestedForced = consumePendingForcedProviderUsageRefresh(environmentId, provider);
           if (alreadyRefreshed) continue;
-          if (prevState.access[provider] !== "allow" || requestedForced) {
+          if (requestedForced) {
             forcedAdded.push(provider);
           } else {
             softAdded.push(provider);
           }
         }
         dispatchAddedRefresh(environmentId, forcedAdded, true);
-        dispatchAddedRefresh(environmentId, softAdded, false);
+        if (isStatusBarWindowActive()) {
+          dispatchAddedRefresh(environmentId, softAdded, false);
+        }
       }
       previousAutoRefreshStateRef.current = {
         environmentId,
@@ -1110,25 +1136,31 @@ export function AppStatusBar() {
 
     autoRefreshCleanupRef.current?.();
     autoRefreshEnvironmentRef.current = environmentId;
-    const skipImmediate = skipImmediateAutoRefreshForRef.current === environmentId;
-    if (skipImmediate) {
-      skipImmediateAutoRefreshForRef.current = null;
-    }
     for (const provider of nonPendingProviders) {
       consentRefreshedProvidersRef.current.delete(providerGrantKey(environmentId, provider));
     }
-    const forcedOnStart: UsageConsentProvider[] = [];
-    const softOnStart: UsageConsentProvider[] = [];
-    if (!skipImmediate) {
-      for (const provider of nonPendingProviders) {
-        if (consumePendingForcedProviderUsageRefresh(environmentId, provider)) {
-          forcedOnStart.push(provider);
-        } else {
-          softOnStart.push(provider);
-        }
+    const skippedProviders: UsageConsentProvider[] = [];
+    const immediateProviders: UsageConsentProvider[] = [];
+    for (const provider of nonPendingProviders) {
+      const key = providerGrantKey(environmentId, provider);
+      if (skipImmediateAutoRefreshProvidersRef.current.delete(key)) {
+        skippedProviders.push(provider);
+      } else {
+        immediateProviders.push(provider);
       }
     }
-    const useSplitStartRefresh = !skipImmediate && forcedOnStart.length > 0;
+    const forcedOnStart: UsageConsentProvider[] = [];
+    const softOnStart: UsageConsentProvider[] = [];
+    for (const provider of immediateProviders) {
+      if (consumePendingForcedProviderUsageRefresh(environmentId, provider)) {
+        forcedOnStart.push(provider);
+      } else {
+        softOnStart.push(provider);
+      }
+    }
+    const hasImmediateStart = immediateProviders.length > 0;
+    const useSplitStartRefresh =
+      hasImmediateStart && (forcedOnStart.length > 0 || skippedProviders.length > 0);
     if (useSplitStartRefresh) {
       dispatchAddedRefresh(environmentId, forcedOnStart, true);
       dispatchAddedRefresh(environmentId, softOnStart, false);
@@ -1140,7 +1172,7 @@ export function AppStatusBar() {
     };
     autoRefreshCleanupRef.current = startStatusBarUsageAutoRefresh({
       refresh: () => refreshRef.current(),
-      refreshOnStart: !skipImmediate && !useSplitStartRefresh,
+      refreshOnStart: hasImmediateStart && !useSplitStartRefresh,
     });
   }, [
     claudeUsageAccess,
@@ -1148,7 +1180,7 @@ export function AppStatusBar() {
     environmentId,
     polledProviders,
     refreshProviderUsage,
-    refreshUsageQuery,
+    revalidateUsageQuery,
     shouldAutoRefreshUsage,
   ]);
 
@@ -1198,11 +1230,19 @@ export function AppStatusBar() {
     polledProvidersRef.current = polledProviders;
   }, [polledProviders]);
 
+  const rawUsage = visibleProviderUsage(usage.data, usage.emission, resetUsage);
+  const displayedUsage = filterRevokedProviderUsage(environmentId, rawUsage);
+
   const effectiveUsageAccess = useMemo(
     () => ({ claude: claudeUsageAccess, codex: codexUsageAccess }),
     [claudeUsageAccess, codexUsageAccess],
   );
-  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, refreshUsageQuery);
+  useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    revalidateUsageQuery,
+    rawUsage,
+  );
 
   const scheduleConsentFocusRestore = useCallback(
     (
@@ -1257,6 +1297,9 @@ export function AppStatusBar() {
           candidate.focus({ preventScroll: true });
           if (ownerDoc.activeElement === candidate) return;
         }
+        if (statusBar.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) === null) {
+          statusBar.focus({ preventScroll: true });
+        }
       });
     },
     [],
@@ -1272,7 +1315,7 @@ export function AppStatusBar() {
   return (
     <div ref={containerRef}>
       <AppStatusBarView
-        usage={visibleProviderUsage(usage.data, usage.emission, resetUsage)}
+        usage={displayedUsage}
         diagnostics={{
           diagnostics: diagnostics.data,
           queryError: notConnectedReason ?? diagnostics.error,

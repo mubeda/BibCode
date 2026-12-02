@@ -1506,6 +1506,18 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     mountedHarness.usageQuery.refresh.mockClear();
     mountedHarness.usageQuery.revalidate.mockClear();
     setupEnvironment({
+      id: "env-other-deny",
+      claude: "deny",
+      codex: "deny",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    await mountStatusBar();
+    expect(mountedHarness.usageQuery.revalidate).not.toHaveBeenCalled();
+    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
+
+    // Switching to an older environment with Claude allowed starts polling; once settled,
+    // a cross-window storage event revoking Claude revalidates immediately.
+    setupEnvironment({
       id: "env-other-legacy",
       usageAccessSupported: false,
       statusBarItems: ["claude", "codex", "resource-usage"],
@@ -1516,10 +1528,12 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     localStorage.setItem(storageKey, allowPayload);
     setFallbackUsageAccess(legacyId, "claude", "allow");
     await mountStatusBar();
-    expect(mountedHarness.usageQuery.revalidate).not.toHaveBeenCalled();
-    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    mountedHarness.usageQuery.refresh.mockClear();
+    mountedHarness.usageQuery.revalidate.mockClear();
 
-    // Cross-window storage event revokes Claude on the older server -> revalidates immediately.
     const askPayload = JSON.stringify({ claude: "ask", codex: "ask" });
     localStorage.setItem(storageKey, askPayload);
     await act(async () => {
