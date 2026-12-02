@@ -122,7 +122,9 @@ export function getFallbackUsageAccess(
     const storage = getSafeStorage();
     if (storage !== null) {
       try {
-        resolved = parseStoredConsent(storage.getItem(fallbackUsageAccessStorageKey(environmentId)));
+        resolved = parseStoredConsent(
+          storage.getItem(fallbackUsageAccessStorageKey(environmentId)),
+        );
       } catch {
         resolved = null;
       }

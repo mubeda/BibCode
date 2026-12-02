@@ -78,10 +78,9 @@ describe("providerUsageFallbackConsent", () => {
     const key = fallbackUsageAccessStorageKey(ENV_ID);
     localStorage.setItem(key, JSON.stringify({ claude: "allow", codex: "ask" }));
 
-    let latestConsent = getFallbackUsageAccess(ENV_ID);
     function Probe() {
-      latestConsent = useFallbackUsageAccess(ENV_ID);
-      return null;
+      const consent = useFallbackUsageAccess(ENV_ID);
+      return createElement("pre", null, JSON.stringify(consent));
     }
 
     container = document.createElement("div");
@@ -99,7 +98,7 @@ describe("providerUsageFallbackConsent", () => {
         setFallbackUsageAccess(ENV_ID, "claude", "deny");
       });
       expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "deny", codex: "ask" });
-      expect(latestConsent).toEqual({ claude: "deny", codex: "ask" });
+      expect(JSON.parse(container.textContent ?? "{}")).toEqual({ claude: "deny", codex: "ask" });
     } finally {
       setItemSpy.mockRestore();
     }
@@ -118,6 +117,6 @@ describe("providerUsageFallbackConsent", () => {
     });
 
     expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "allow", codex: "deny" });
-    expect(latestConsent).toEqual({ claude: "allow", codex: "deny" });
+    expect(JSON.parse(container.textContent ?? "{}")).toEqual({ claude: "allow", codex: "deny" });
   });
 });

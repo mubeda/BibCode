@@ -113,10 +113,7 @@ const providerUsageResetCacheAtom = Atom.family((_environmentId: EnvironmentId) 
   Atom.make<ProviderUsageResetOverlay | null>(null),
 );
 
-function providerGrantKey(
-  environmentId: EnvironmentId,
-  provider: UsageConsentProvider,
-): string {
+function providerGrantKey(environmentId: EnvironmentId, provider: UsageConsentProvider): string {
   return `${environmentId}:${provider}`;
 }
 
@@ -1092,10 +1089,7 @@ export function AppStatusBar() {
           if (prevState.providers.has(provider)) continue;
           const key = providerGrantKey(environmentId, provider);
           const alreadyRefreshed = consentRefreshedProvidersRef.current.delete(key);
-          const requestedForced = consumePendingForcedProviderUsageRefresh(
-            environmentId,
-            provider,
-          );
+          const requestedForced = consumePendingForcedProviderUsageRefresh(environmentId, provider);
           if (alreadyRefreshed) continue;
           if (prevState.access[provider] !== "allow" || requestedForced) {
             forcedAdded.push(provider);
