@@ -1283,6 +1283,7 @@ mod tests {
         // git command timeout. A slow one is a slowness worth reporting.
         assert!(!is_long_running("worktree.adopt"));
         assert!(!is_long_running("gitManager.previewMerge"));
+        assert!(!is_long_running("gitManager.getReflog"));
         assert!(is_long_running("gitManager.searchCommits"));
         assert!(is_long_running("worktree.removeUnadopted"));
         // A local, bounded read: a slow one is worth reporting.

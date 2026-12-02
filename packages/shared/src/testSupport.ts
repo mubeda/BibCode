@@ -28,6 +28,8 @@ export function makeTestExecutionEnvironmentCapabilities(
     gitManagerRewriteOperations: false,
     gitManagerTagOperations: false,
     gitManagerWorktreeLifecycle: false,
+    gitManagerStashKeepIndex: false,
+    gitManagerReflog: false,
     gitManagerLiveSignal: false,
     gitManagerPullRequests: false,
     gitPullRequestBranchSelection: false,

@@ -420,6 +420,8 @@ pub enum GitManagerOperationRequest {
         paths: Vec<String>,
         #[serde(default)]
         include_untracked: bool,
+        #[serde(default)]
+        keep_index: bool,
     },
     StashApply {
         cwd: PathBuf,
@@ -491,6 +493,12 @@ pub enum GitManagerOperationRequest {
         project_id: String,
         sha: String,
         mode: GitManagerResetMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_dirty: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_pushed: Option<bool>,
     },
     Continue {
         cwd: PathBuf,
@@ -1853,6 +1861,7 @@ async fn execute_operation_steps(
             message,
             paths,
             include_untracked,
+            keep_index,
             ..
         } => {
             if message.is_empty() || message.trim() != message {
@@ -1875,6 +1884,7 @@ async fn execute_operation_steps(
                 message,
                 paths,
                 *include_untracked,
+                *keep_index,
                 cancellation,
             )
             .await
@@ -2083,8 +2093,53 @@ async fn execute_operation_steps(
                     .await,
             )?
         }
-        GitManagerOperationRequest::Reset { cwd, sha, mode, .. } => {
+        GitManagerOperationRequest::Reset {
+            cwd,
+            sha,
+            mode,
+            expected_head_sha,
+            allow_dirty,
+            allow_pushed,
+            ..
+        } => {
             validate_revision(operation, sha)?;
+            if expected_head_sha.is_some() || allow_dirty.is_some() || allow_pushed.is_some() {
+                if let Some(expected_head_sha) = expected_head_sha.as_deref() {
+                    let live_head_sha = snapshot
+                        .local_branches
+                        .iter()
+                        .find(|branch| branch.current)
+                        .map(|branch| branch.tip_sha.as_str())
+                        .or(snapshot.detached_sha.as_deref());
+                    if live_head_sha != Some(expected_head_sha) {
+                        return Err(operation_error(
+                            operation,
+                            "head-moved",
+                            "HEAD changed before reset started. Refresh and review the target commit again.",
+                        ));
+                    }
+                }
+                if *allow_dirty == Some(false) && snapshot.is_dirty {
+                    return Err(operation_error(
+                        operation,
+                        "dirty-worktree-reset-blocked",
+                        "Working tree has uncommitted changes. Confirm handling dirty changes before resetting.",
+                    ));
+                }
+                if *allow_pushed == Some(false) {
+                    let rewinds =
+                        super::reflog::target_rewinds_pushed(repository, cwd, sha, cancellation)
+                            .await
+                            .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+                    if rewinds == Some(true) {
+                        return Err(operation_error(
+                            operation,
+                            "pushed-history-reset-blocked",
+                            "Resetting to this commit rewinds history already pushed to the upstream branch. Confirm rewinding pushed history to continue.",
+                        ));
+                    }
+                }
+            }
             one_output(
                 operation,
                 repository
@@ -8713,5 +8768,253 @@ mod transfer_gate_tests {
         .await
         .expect_err("primary worktree cannot be locked");
         assert_eq!(main_error.code, "protected-target");
+    }
+
+    #[tokio::test]
+    async fn stash_push_keep_index_preserves_staged_entries_and_refuses_empty_message() {
+        let harness = harness().await;
+        // `HeldNetworkRunner` intercepts any git invocation containing the arg `"push"`,
+        // including `git stash push`; run this local stash test with the real `GitRepository`.
+        let repository = Arc::new(GitRepository::default());
+        std::fs::write(harness.cwd.join("README.md"), "base\n").expect("base readme");
+        git(&harness.cwd, &["add", "README.md"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "add readme"]);
+        std::fs::write(harness.cwd.join("staged.txt"), "staged content\n").expect("staged");
+        std::fs::write(harness.cwd.join("README.md"), "unstaged edit\n").expect("unstaged");
+        git(&harness.cwd, &["add", "staged.txt"]);
+
+        // Empty message still refused even with keepIndex: true.
+        let empty_err = run_branch_or_sync_operation(
+            repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "",
+                "paths": [],
+                "keepIndex": true,
+            }))
+            .expect("empty stash request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("empty stash message must be refused");
+        assert_eq!(empty_err.code, "invalid-request");
+
+        // keepIndex: true preserves staged.txt in the Git index while stashing unstaged edit.
+        run_branch_or_sync_operation(
+            repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "keep staged work",
+                "paths": [],
+                "keepIndex": true,
+            }))
+            .expect("keep-index stash request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("stash-push with keepIndex succeeds");
+
+        let staged_names = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff --cached");
+        assert_eq!(
+            String::from_utf8_lossy(&staged_names.stdout).trim(),
+            "staged.txt",
+            "staged index entries must stay staged with keepIndex"
+        );
+        let unstaged_names = Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff");
+        assert_eq!(
+            String::from_utf8_lossy(&unstaged_names.stdout).trim(),
+            "",
+            "unstaged working tree changes must be stashed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_enforces_confirmation_bound_guards_and_preserves_legacy_when_absent() {
+        let harness = harness().await;
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let remote_root = tempfile::tempdir().expect("remote tempdir");
+        let remote_dir = remote_root.path().join("origin.git");
+        std::fs::create_dir_all(&remote_dir).expect("remote dir");
+        run_git(&remote_dir, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(
+            &harness.cwd,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                remote_dir.to_str().expect("remote path"),
+            ],
+        );
+
+        let c1 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        std::fs::write(harness.cwd.join("README.md"), "pushed 2\n").expect("c2");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "pushed 2"]);
+        let c2 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        run_git(&harness.cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        std::fs::write(harness.cwd.join("README.md"), "local 3\n").expect("c3");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "local 3"]);
+        let c3 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+
+        // 1. Stale expectedHeadSha fails with "head-moved" and no blocked code.
+        let head_moved = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c2,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("stale head reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("stale expectedHeadSha must refuse with head-moved");
+        assert_eq!(head_moved.code, "head-moved");
+        assert!(head_moved.blocked.is_none());
+
+        // 2. Dirty worktree with allowDirty: false fails with "dirty-worktree-reset-blocked".
+        std::fs::write(harness.cwd.join("dirty.txt"), "dirty\n").expect("dirty file");
+        let dirty_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("dirty reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty tree with allowDirty: false must refuse");
+        assert_eq!(dirty_err.code, "dirty-worktree-reset-blocked");
+        assert!(dirty_err.blocked.is_none());
+        std::fs::remove_file(harness.cwd.join("dirty.txt")).expect("clean dirty file");
+
+        // 3. Target strictly behind merge-base(HEAD, upstream) with allowPushed: false fails.
+        let pushed_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c1,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("pushed reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("rewinding pushed history with allowPushed: false must refuse");
+        assert_eq!(pushed_err.code, "pushed-history-reset-blocked");
+        assert!(pushed_err.blocked.is_none());
+
+        // 4. Resetting back to upstream tip c2 with allowPushed: false succeeds (local-only!).
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("local reset to upstream tip"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reset to upstream tip only affects local commits");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), c2);
+
+        // 5. Legacy reset with all guard fields absent preserves legacy behavior even when dirty & pushed.
+        std::fs::write(harness.cwd.join("legacy-dirty.txt"), "dirty\n").expect("legacy dirty");
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c1,
+                "mode": "soft",
+            }))
+            .expect("legacy reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("legacy reset without guard fields preserves previous behavior");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), c1);
     }
 }

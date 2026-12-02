@@ -3738,6 +3738,8 @@ fn environment_descriptor(
     capabilities["gitManagerSetUpstream"] = json!(true);
     capabilities["gitManagerBranchCompare"] = json!(true);
     capabilities["gitManagerWorktreeLifecycle"] = json!(true);
+    capabilities["gitManagerStashKeepIndex"] = json!(true);
+    capabilities["gitManagerReflog"] = json!(true);
     capabilities["terminalUserInputClaim"] = json!(true);
     capabilities["terminalPasteAssembly"] = json!(true);
     capabilities["agentMessaging"] = json!(true);
@@ -10531,6 +10533,8 @@ done
             "gitManagerRewriteOperations",
             "gitManagerTagOperations",
             "gitManagerWorktreeLifecycle",
+            "gitManagerStashKeepIndex",
+            "gitManagerReflog",
             "gitManagerLiveSignal",
             "gitManagerPullRequests",
             "gitPullRequestBranchSelection",

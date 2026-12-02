@@ -300,6 +300,11 @@ export const GitManagerOperationRequest = Schema.Union([
      * instead of finishing. Older clients omit it.
      */
     includeUntracked: Schema.optional(Schema.Boolean),
+    /**
+     * Preserve staged entries in the index (`--keep-index`). Strictly gated behind
+     * `gitManagerStashKeepIndex` because older servers ignore unknown fields.
+     */
+    keepIndex: Schema.optional(Schema.Boolean),
   }),
   Schema.TaggedStruct("stash-apply", GitManagerStashSelectionBase),
   Schema.TaggedStruct("stash-pop", GitManagerStashSelectionBase),
@@ -350,6 +355,9 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     sha: TrimmedNonEmptyStringSchema,
     mode: Schema.Literals(["hard", "soft", "mixed"]),
+    expectedHeadSha: Schema.optional(TrimmedNonEmptyStringSchema),
+    allowDirty: Schema.optional(Schema.Boolean),
+    allowPushed: Schema.optional(Schema.Boolean),
   }),
   Schema.TaggedStruct("continue", {
     ...GitManagerOperationBase.fields,
@@ -490,6 +498,44 @@ export const GitManagerCompareBranchResult = Schema.Struct({
   files: Schema.Array(GitManagerChangedFile),
 });
 export type GitManagerCompareBranchResult = typeof GitManagerCompareBranchResult.Type;
+
+export const GitManagerGetReflogInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(200))),
+});
+export type GitManagerGetReflogInput = typeof GitManagerGetReflogInput.Type;
+
+export const GitManagerReflogEntryKind = Schema.Literals([
+  "commit",
+  "checkout",
+  "merge",
+  "rebase",
+  "reset",
+  "pull",
+  "cherry-pick",
+  "revert",
+  "branch",
+  "other",
+]);
+export type GitManagerReflogEntryKind = typeof GitManagerReflogEntryKind.Type;
+
+export const GitManagerReflogEntry = Schema.Struct({
+  sha: TrimmedNonEmptyStringSchema,
+  shortSha: TrimmedNonEmptyStringSchema,
+  previousHeadSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  selector: TrimmedNonEmptyStringSchema,
+  kind: GitManagerReflogEntryKind,
+  message: Schema.String,
+  timestamp: NonNegativeInt,
+  rewindsPushed: Schema.NullOr(Schema.Boolean),
+});
+export type GitManagerReflogEntry = typeof GitManagerReflogEntry.Type;
+
+export const GitManagerReflogSnapshot = Schema.Struct({
+  headSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  entries: Schema.Array(GitManagerReflogEntry),
+});
+export type GitManagerReflogSnapshot = typeof GitManagerReflogSnapshot.Type;
 
 export const GitManagerGetDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,

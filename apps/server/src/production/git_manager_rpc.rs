@@ -31,6 +31,7 @@ use crate::{
             patch::{
                 ParsedFileDiff, diff_generation, parse_working_tree_diff, raw_diff_generation,
             },
+            reflog::{self, GitManagerReflogError},
             refs::{
                 GitManagerImageBlobError, GitManagerRefsError, GitManagerRefsSnapshot,
                 build_refs_snapshot, read_image_blob,
@@ -71,6 +72,7 @@ pub const GIT_MANAGER_UNARY_METHODS: &[&str] = &[
     "gitManager.discardPartial",
     "gitManager.getCommits",
     "gitManager.getDiff",
+    "gitManager.getReflog",
     "gitManager.getRefs",
     "gitManager.getRemoteTags",
     "gitManager.getStashes",
@@ -671,6 +673,14 @@ impl ConfiguredGitManagerRpcServices {
                 let input: GitManagerGetDiffInput = decode(request.payload, &request.tag)?;
                 get_diff(&self.repository, input, &cancellation).await
             }
+            "gitManager.getReflog" => {
+                let input: GitManagerGetReflogInput = decode(request.payload, &request.tag)?;
+                encode_result(
+                    reflog::get_reflog(&self.repository, &input.cwd, input.limit, &cancellation)
+                        .await
+                        .map_err(|error| reflog_error(&request.tag, error)),
+                )
+            }
             "gitManager.getStashes" => {
                 let input: GitManagerCwdInput = decode(request.payload, &request.tag)?;
                 encode_result(
@@ -1255,6 +1265,7 @@ pub fn register_git_manager_rpc(
                 | "gitManager.searchCommits"
                 | "gitManager.compareBranch"
                 | "gitManager.getDiff"
+                | "gitManager.getReflog"
                 | "gitManager.getStashes"
                 | "gitManager.getRemoteTags"
                 | "gitManager.previewMerge"
@@ -1279,6 +1290,7 @@ pub fn register_git_manager_rpc(
         "gitManager.searchCommits",
         "gitManager.compareBranch",
         "gitManager.getDiff",
+        "gitManager.getReflog",
         "gitManager.getStashes",
         "gitManager.getRemoteTags",
         "gitManager.previewMerge",
@@ -1457,6 +1469,13 @@ struct GitManagerCompareBranchInput {
     base_branch: String,
     target_branch: String,
     commit_limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GitManagerGetReflogInput {
+    cwd: PathBuf,
+    limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2369,6 +2388,26 @@ fn stash_error(operation: &str, error: GitManagerStashError) -> Value {
             operation,
             "git-command-failed",
             "Git could not complete the requested stash read.",
+        ),
+    }
+}
+
+fn reflog_error(operation: &str, error: GitManagerReflogError) -> Value {
+    match error {
+        GitManagerReflogError::NotARepository => operation_error(
+            operation,
+            "not-a-git-repository",
+            "The selected path is not a Git repository.",
+        ),
+        GitManagerReflogError::Malformed => operation_error(
+            operation,
+            "malformed-git-output",
+            "Git returned malformed reflog output.",
+        ),
+        GitManagerReflogError::Git(_) => operation_error(
+            operation,
+            "git-command-failed",
+            "Git could not complete the requested reflog read.",
         ),
     }
 }
@@ -4302,6 +4341,63 @@ mod tests {
             }
             assert!(finished, "{tag} finished");
         }
+    }
+
+    #[tokio::test]
+    async fn get_reflog_rpc_is_registered_bounded_and_scoped() {
+        assert!(GIT_MANAGER_UNARY_METHODS.contains(&"gitManager.getReflog"));
+        assert_eq!(
+            crate::auth::required_scope("gitManager.getReflog"),
+            Some(crate::auth::SCOPE_ORCHESTRATION_READ)
+        );
+        assert!(!crate::diagnostics::profiler::latency::is_long_running(
+            "gitManager.getReflog"
+        ));
+
+        let root = TempDir::new().expect("tempdir");
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).expect("repo dir");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "user.email", "user@example.test"]);
+
+        let services = GitManagerRpcServices;
+        let unborn = services
+            .handle_read_unary(
+                request("gitManager.getReflog", json!({ "cwd": repo })),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unborn reflog rpc");
+        assert_eq!(unborn, json!({ "headSha": null, "entries": [] }));
+
+        fs::write(repo.join("README.md"), "one\n").expect("one");
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "first commit"]);
+        let head = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .expect("head")
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        let populated = services
+            .handle_read_unary(
+                request("gitManager.getReflog", json!({ "cwd": repo, "limit": 50 })),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("populated reflog rpc");
+        assert_eq!(populated["headSha"], head);
+        let entries = populated["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["selector"], "HEAD@{0}");
+        assert_eq!(entries[0]["kind"], "commit");
+        assert_eq!(entries[0]["rewindsPushed"], Value::Null);
     }
 }
 

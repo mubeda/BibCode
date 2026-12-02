@@ -89,6 +89,7 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     mutation_unary("gitManager.discardPartial"),
     read_unary("gitManager.getCommits"),
     read_unary("gitManager.getDiff"),
+    read_unary("gitManager.getReflog"),
     read_unary("gitManager.getRefs"),
     read_unary("gitManager.getRemoteTags"),
     read_unary("gitManager.getStashes"),

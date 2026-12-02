@@ -8,6 +8,7 @@ pub mod in_progress;
 pub mod merge;
 pub mod operations;
 pub mod patch;
+pub mod reflog;
 pub mod refs;
 pub mod rewrite;
 pub mod stash;
@@ -449,6 +450,7 @@ mod telemetry {
                 cwd,
                 "saved work",
                 &["tracked.txt".to_owned()],
+                false,
                 false,
                 &cancellation,
             )

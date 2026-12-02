@@ -291,16 +291,25 @@ fn filter_patch_for_path(patch: &str, path: &str) -> String {
 
 /// Saves the working tree in a new stash entry. `include_untracked` adds
 /// untracked files (`--include-untracked`); ignored files are never stashed.
+/// `keep_index` preserves staged entries in the Git index (`--keep-index`).
 pub async fn push(
     repository: &GitRepository,
     cwd: &Path,
     message: &str,
     paths: &[String],
     include_untracked: bool,
+    keep_index: bool,
     cancellation: &CancellationToken,
 ) -> Result<Vec<ProcessOutput>, GitCommandError> {
     repository
-        .git_manager_stash_push(cwd, message, paths, include_untracked, cancellation)
+        .git_manager_stash_push(
+            cwd,
+            message,
+            paths,
+            include_untracked,
+            keep_index,
+            cancellation,
+        )
         .await
 }
 
@@ -501,6 +510,7 @@ mod tests {
                 "saved",
                 &[],
                 include_untracked,
+                false,
                 &cancellation,
             )
             .await

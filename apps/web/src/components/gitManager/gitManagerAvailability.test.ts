@@ -15,7 +15,9 @@ import {
   GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
   GIT_MANAGER_PULL_REQUESTS_DISABLED_REASON,
   GIT_MANAGER_REWRITE_DISABLED_REASON,
+  GIT_MANAGER_REFLOG_DISABLED_REASON,
   GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
+  GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON,
   GIT_MANAGER_STASH_MERGE_DISABLED_REASON,
   GIT_MANAGER_TAG_DISABLED_REASON,
   GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
@@ -131,6 +133,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       setUpstream: GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
       branchCompare: GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
       worktreeLifecycle: GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
+      stashKeepIndex: GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON,
+      reflog: GIT_MANAGER_REFLOG_DISABLED_REASON,
     });
   });
 
@@ -146,6 +150,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
           gitManagerSetUpstream: true,
           gitManagerBranchCompare: true,
           gitManagerWorktreeLifecycle: true,
+          gitManagerStashKeepIndex: true,
+          gitManagerReflog: true,
         }),
       },
     } as ServerConfig;
@@ -162,6 +168,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       setUpstream: null,
       branchCompare: null,
       worktreeLifecycle: null,
+      stashKeepIndex: null,
+      reflog: null,
     });
   });
 });

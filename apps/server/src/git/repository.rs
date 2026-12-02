@@ -5511,6 +5511,7 @@ impl GitRepository {
         message: &str,
         paths: &[String],
         include_untracked: bool,
+        keep_index: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<ProcessOutput>, GitCommandError> {
         let mut outputs = Vec::new();
@@ -5529,6 +5530,9 @@ impl GitRepository {
         if include_untracked {
             // Untracked files only; `--all` would also sweep ignored files.
             args.push("--include-untracked".into());
+        }
+        if keep_index {
+            args.push("--keep-index".into());
         }
         args.extend(["-m".into(), message.into()]);
         outputs.push(
@@ -5899,6 +5903,198 @@ impl GitRepository {
             cwd,
             &["reset".to_owned(), format!("--{mode}"), sha.to_owned()],
             true,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_is_inside_work_tree(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.isInsideWorkTree",
+                cwd,
+                &strings(&["rev-parse", "--is-inside-work-tree"]),
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && output.stdout.trim() == "true")
+    }
+
+    pub(crate) async fn git_manager_reflog_head_sha(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        self.git_manager_rev_parse_commit(cwd, "HEAD", cancellation)
+            .await
+    }
+
+    pub(crate) async fn git_manager_rev_parse_commit(
+        &self,
+        cwd: &Path,
+        revision: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let target = format!("{revision}^{{commit}}");
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revParse",
+                cwd,
+                &[
+                    "rev-parse".to_owned(),
+                    "--verify".to_owned(),
+                    "--quiet".to_owned(),
+                    target,
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let sha = output.stdout.trim();
+        Ok((!sha.is_empty()).then(|| sha.to_owned()))
+    }
+
+    pub(crate) async fn git_manager_merge_base(
+        &self,
+        cwd: &Path,
+        left: &str,
+        right: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.mergeBase",
+                cwd,
+                &["merge-base".to_owned(), left.to_owned(), right.to_owned()],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let sha = output.stdout.trim();
+        Ok((!sha.is_empty()).then(|| sha.to_owned()))
+    }
+
+    pub(crate) async fn git_manager_reflog_is_ancestor(
+        &self,
+        cwd: &Path,
+        ancestor: &str,
+        descendant: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.isAncestor",
+                cwd,
+                &[
+                    "merge-base".to_owned(),
+                    "--is-ancestor".to_owned(),
+                    ancestor.to_owned(),
+                    descendant.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        match output.exit_code {
+            0 => Ok(Some(true)),
+            1 => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn git_manager_rev_list_bounded(
+        &self,
+        cwd: &Path,
+        rev_range: &str,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revList",
+                cwd,
+                &[
+                    "rev-list".to_owned(),
+                    format!("--max-count={max_count}"),
+                    rev_range.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) async fn git_manager_reflog(
+        &self,
+        cwd: &Path,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec![
+            "log".to_owned(),
+            "-g".to_owned(),
+            "--date=unix".to_owned(),
+            "-n".to_owned(),
+            max_count.to_string(),
+            "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%s%x1f%ct%x00".to_owned(),
+            "HEAD".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.getReflog",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: true,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
             cancellation,
         )
         .await

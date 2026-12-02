@@ -176,6 +176,15 @@ export function createGitManagerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.gitManagerGetDiff,
       staleTimeMs: 5_000,
     }),
+    // Reflog is read only while the Reflog tab (or Undo picker) is active.
+    getReflog: refreshOnDegradedFocus(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:git-manager:get-reflog",
+        tag: WS_METHODS.gitManagerGetReflog,
+        staleTimeMs: 5_000,
+        idleTtlMs: 0,
+      }),
+    ),
     // The Stashes panel reads the list only while it is open. Dropping the query
     // when it closes keeps a reconnect from re-reading a list nobody shows.
     getStashes: refreshOnDegradedFocus(

@@ -29,6 +29,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "gitManager.searchCommits"
         | "gitManager.compareBranch"
         | "gitManager.getDiff"
+        | "gitManager.getReflog"
         | "gitManager.getRefs"
         | "gitManager.getRemoteTags"
         | "gitManager.getStashes"
@@ -431,6 +432,7 @@ mod tests {
             "gitManager.searchCommits",
             "gitManager.compareBranch",
             "gitManager.getDiff",
+            "gitManager.getReflog",
             "gitManager.getRefs",
             "gitManager.getRemoteTags",
             "gitManager.getStashes",
