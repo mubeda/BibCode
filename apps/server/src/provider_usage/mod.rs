@@ -3512,4 +3512,78 @@ done"#,
             "abort handles map must be empty after revocation and worker completion"
         );
     }
+
+    #[tokio::test]
+    async fn revoking_codex_aborts_in_flight_rate_limit_reset_and_returns_usage_access_denied() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let active = Arc::new(AtomicUsize::new(0));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let service = ProviderUsageService::with_usage_access_consent(
+            Vec::new(),
+            Arc::new(move || now),
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let active = active.clone();
+            let post_calls = post_calls.clone();
+            let entered_tx = entered_tx.clone();
+            let release = release.clone();
+            move |_| {
+                let active = active.clone();
+                let post_calls = post_calls.clone();
+                let entered_tx = entered_tx.clone();
+                let release = release.clone();
+                async move {
+                    let _active = ActiveFetchGuard::enter(active);
+                    if let Some(tx) = entered_tx.lock().expect("entered tx").take() {
+                        let _ = tx.send(());
+                    }
+                    release.notified().await;
+                    post_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(CodexRateLimitResetOutcome::Reset)
+                }
+            }
+        });
+
+        let reset_task = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-in-flight").await }
+        });
+        entered_rx.await.expect("reset consumer entered");
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Allow,
+                codex: crate::server_settings::ProviderUsageAccess::Deny,
+            })
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if active.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight Codex reset consumer must abort immediately on revocation");
+
+        release.notify_waiters();
+        let result = tokio::time::timeout(Duration::from_secs(1), reset_task)
+            .await
+            .expect("reset task completes after abort")
+            .expect("reset task must not panic on abort");
+        let err = result.expect_err("revoked Codex reset must fail with UsageAccessDenied");
+        assert_eq!(
+            err.code,
+            Some(ProviderUsageResetErrorCode::UsageAccessDenied)
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    }
 }
