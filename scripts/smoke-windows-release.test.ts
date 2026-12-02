@@ -1,7 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise Node filesystem/temp isolation for the Windows smoke script.
 // @effect-diagnostics globalDate:off - Tests mock CDP waitFor timestamps.
+// @effect-diagnostics globalTimers:off - Tests schedule bounded async signal and DOM transitions.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -131,6 +133,32 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const recovered = acquireSmokeAccountLock({ lockDir, accountKey: "test-user" });
       expect(NodeFS.existsSync(recovered.lockPath)).toBe(true);
       recovered.release();
+
+      // Active PID lock (even via injected liveness check) must fail closed.
+      const activeLock = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "test-user",
+        pid: 4242,
+      });
+      expect(() =>
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: "test-user",
+          isPidAlive: () => true,
+        }),
+      ).toThrow(/lock/i);
+      activeLock.release();
+
+      // Unparseable lock file must fail closed instead of deleting a potentially active lock.
+      const corruptPath = NodePath.join(lockDir, "bibcode-windows-release-smoke-corrupt.lock");
+      NodeFS.writeFileSync(corruptPath, "{not-json", "utf8");
+      expect(() =>
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: "corrupt",
+          isPidAlive: () => false,
+        }),
+      ).toThrow(/lock/i);
     });
   });
 
@@ -250,17 +278,22 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const dir = makeTempDir("bibcode-reg-");
       const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
       const calls: Array<ReadonlyArray<string>> = [];
+      const powerShell = vi.fn(() => ({
+        status: 0,
+        stdout: '{"exists":true}',
+        stderr: "",
+      }));
       const runReg = vi.fn((args: ReadonlyArray<string>) => {
         calls.push(args);
         if (args[0] === "export") {
           NodeFS.writeFileSync(args[2]!, "Windows Registry Editor Version 5.00\r\n");
         }
-        return { status: 0, stdout: "HKEY_CURRENT_USER\\Software\\Classes\\bibcode", stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
       });
 
-      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
-      expect(calls[0]).toEqual(["query", String.raw`HKCU\Software\Classes\bibcode`]);
-      expect(calls[1]).toEqual([
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg, powerShell });
+      expect(powerShell).toHaveBeenCalledTimes(1);
+      expect(calls[0]).toEqual([
         "export",
         String.raw`HKCU\Software\Classes\bibcode`,
         snapshotPath,
@@ -268,8 +301,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       ]);
 
       restore();
-      expect(calls[2]).toEqual(["delete", String.raw`HKCU\Software\Classes\bibcode`, "/f"]);
-      expect(calls[3]).toEqual(["import", snapshotPath]);
+      expect(calls[1]).toEqual(["delete", String.raw`HKCU\Software\Classes\bibcode`, "/f"]);
+      expect(calls[2]).toEqual(["import", snapshotPath]);
       expect(NodeFS.existsSync(snapshotPath)).toBe(false);
     });
 
@@ -277,33 +310,33 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const dir = makeTempDir("bibcode-reg-absent-");
       const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
       const calls: Array<ReadonlyArray<string>> = [];
+      const powerShell = vi.fn(() => ({
+        status: 0,
+        stdout: '{"exists":false}',
+        stderr: "",
+      }));
       const runReg = vi.fn((args: ReadonlyArray<string>) => {
         calls.push(args);
-        if (args[0] === "query") {
-          return {
-            status: 1,
-            stdout: "",
-            stderr: "ERROR: The system was unable to find the specified registry key or value.",
-          };
-        }
         return { status: 0, stdout: "", stderr: "" };
       });
 
-      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg, powerShell });
       restore();
 
-      expect(calls).toEqual([
-        ["query", String.raw`HKCU\Software\Classes\bibcode`],
-        ["delete", String.raw`HKCU\Software\Classes\bibcode`, "/f"],
-      ]);
+      expect(calls).toEqual([["delete", String.raw`HKCU\Software\Classes\bibcode`, "/f"]]);
     });
 
-    it("fails closed if reg query fails with an unexpected error", () => {
+    it("fails closed if registry existence check fails with an access error", () => {
       const dir = makeTempDir("bibcode-reg-err-");
       expect(() =>
         snapshotAndRestoreDeepLinkHandler({
           snapshotPath: NodePath.join(dir, "bibcode-deeplink.reg"),
-          runReg: () => ({ status: 5, stdout: "", stderr: "ERROR: Access is denied." }),
+          powerShell: () => ({
+            status: 1,
+            stdout: "",
+            stderr: "Exception calling OpenSubKey: Requested registry access is not allowed.",
+          }),
+          runReg: () => ({ status: 0, stdout: "", stderr: "" }),
         }),
       ).toThrow(WindowsReleaseSmokeError);
     });
@@ -312,6 +345,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const dir = makeTempDir("bibcode-reg-preserve-");
       const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
       let failImport = true;
+      const powerShell = vi.fn(() => ({
+        status: 0,
+        stdout: '{"exists":true}',
+        stderr: "",
+      }));
       const runReg = vi.fn((args: ReadonlyArray<string>) => {
         if (args[0] === "export") {
           NodeFS.writeFileSync(args[2]!, "Windows Registry Editor Version 5.00\r\n");
@@ -320,10 +358,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         if (args[0] === "import" && failImport) {
           return { status: 1, stdout: "", stderr: "ERROR: Error accessing the registry." };
         }
-        return { status: 0, stdout: "HKEY_CURRENT_USER\\Software\\Classes\\bibcode", stderr: "" };
+        return { status: 0, stdout: "", stderr: "" };
       });
 
-      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg, powerShell });
       expect(NodeFS.existsSync(snapshotPath)).toBe(true);
 
       expect(() => restore()).toThrow(snapshotPath);
@@ -337,8 +375,13 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
     it("handles localized non-English missing-key messages without failing restore or initial check", () => {
       const dir = makeTempDir("bibcode-reg-locale-");
       const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
+      const powerShell = vi.fn(() => ({
+        status: 0,
+        stdout: '{"exists":false}',
+        stderr: "",
+      }));
       const runReg = vi.fn((args: ReadonlyArray<string>) => {
-        if (args[0] === "query" || args[0] === "delete") {
+        if (args[0] === "delete") {
           return {
             status: 1,
             stdout: "",
@@ -349,8 +392,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         return { status: 0, stdout: "", stderr: "" };
       });
 
-      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg, powerShell });
       expect(() => restore()).not.toThrow();
+      expect(powerShell).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -1106,16 +1150,20 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         return { status: 0, stdout: JSON.stringify(hijackedRules), stderr: "" };
       });
 
-      await expect(
-        runWindowsReleaseSmokeScenarios(hijackDriver.driver, {
-          executable: VALID_EXE,
-          executableSha256: "a".repeat(64),
-          allowElevatedFirewall: true,
-          allowLiveWsl: false,
-          runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
-          powerShell: hijackPs,
-        }),
-      ).rejects.toThrow(/ownership/i);
+      const hijackResult = await runWindowsReleaseSmokeScenarios(hijackDriver.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+        powerShell: hijackPs,
+      });
+      expect(hijackResult.hasFailures).toBe(true);
+      const hijackScenario = hijackResult.scenarios.find(
+        (s) => s.id === "elevated-generate-firewall",
+      );
+      expect(hijackScenario?.status).toBe("failed");
+      expect(hijackScenario?.error).toMatch(/ownership/i);
 
       // Now simulate failure immediately after Generate: finally removes ONLY our canonical executable rule!
       let postFailRules: Array<Record<string, unknown>> = [];
@@ -1159,16 +1207,18 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         return { status: 0, stdout: JSON.stringify(postFailRules), stderr: "" };
       });
 
-      await expect(
-        runWindowsReleaseSmokeScenarios(failDriver.driver, {
-          executable: VALID_EXE,
-          executableSha256: "a".repeat(64),
-          allowElevatedFirewall: true,
-          allowLiveWsl: false,
-          runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
-          powerShell: failPs,
-        }),
-      ).rejects.toThrow(/Simulated post-generate/);
+      const failResult = await runWindowsReleaseSmokeScenarios(failDriver.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+        powerShell: failPs,
+      });
+      expect(failResult.hasFailures).toBe(true);
+      const failScenario = failResult.scenarios.find((s) => s.id === "elevated-generate-firewall");
+      expect(failScenario?.status).toBe("failed");
+      expect(failScenario?.error).toMatch(/Simulated post-generate/);
       expect(failCleanupRemoved).toEqual(["{our-rule}"]);
       expect(postFailRules.map((r) => r.name)).toEqual(["{unrelated-rule}"]);
     });
@@ -1645,6 +1695,130 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(report2.passed).toBe(false);
       expect(report2.cleanShutdown.passed).toBe(false);
       expect(report2.event1000CanonicalCrashCount).toBe(1);
+    });
+
+    it("stops subsequent scenarios immediately when CDP or desktop process dies", async () => {
+      const evaluatedSteps: string[] = [];
+      const deadDriver: BoundedCdpDriver = {
+        page: {} as never,
+        send: vi.fn(),
+        click: vi.fn(),
+        typeCharacter: vi.fn(),
+        pressKey: vi.fn(),
+        close: vi.fn(),
+        waitFor: vi.fn(),
+        evaluate: vi.fn(async (expr: string) => {
+          evaluatedSteps.push(expr);
+          if (expr.includes("openShareThisHost")) {
+            throw new Error("CDP connection closed");
+          }
+          return true as never;
+        }),
+      };
+
+      const result = await runWindowsReleaseSmokeScenarios(deadDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+      });
+
+      expect(result.hasFailures).toBe(true);
+      expect(result.scenarios).toHaveLength(1);
+      expect(result.scenarios[0]?.id).toBe("share-this-host");
+      expect(result.scenarios[0]?.status).toBe("failed");
+      expect(evaluatedSteps).toHaveLength(1);
+    });
+
+    it("runs full teardown and releases lock on SIGINT or SIGTERM interruption", async () => {
+      const parentDir = makeTempDir("bibcode-sig-parent-");
+      const lockDir = makeTempDir("bibcode-sig-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      for (const sig of ["SIGINT", "SIGTERM"] as const) {
+        const signals = new NodeEvents.EventEmitter();
+        let disposed = false;
+        let restored = false;
+        let runRoot = "";
+
+        const hangingDriver: BoundedCdpDriver = {
+          page: {} as never,
+          send: vi.fn(),
+          click: vi.fn(),
+          typeCharacter: vi.fn(),
+          pressKey: vi.fn(),
+          close: vi.fn(),
+          waitFor: vi.fn(),
+          evaluate: vi.fn(
+            <T = unknown>() =>
+              new Promise<T>(() => {
+                setTimeout(() => signals.emit(sig), 15);
+              }),
+          ) as BoundedCdpDriver["evaluate"],
+        };
+
+        await expect(
+          runWindowsReleaseSmoke(
+            {
+              executable: exePath,
+              expectedSha256: sha,
+              bibcodeHomeParent: parentDir,
+              timeoutMs: 10_000,
+              allowElevatedFirewall: false,
+              allowLiveWsl: false,
+            },
+            {
+              platform: "win32",
+              lockDir,
+              accountKey: `sig-${sig.toLowerCase()}`,
+              assertNoRunning: () => undefined,
+              snapshotDeepLink: () => () => {
+                restored = true;
+              },
+              signalSource: signals,
+              launchDesktop: async (paths) => {
+                runRoot = paths.runRoot;
+                return {
+                  pid: 9020,
+                  cdpPort: 9449,
+                  startedAtMs: 1_000,
+                  target: {
+                    id: "main",
+                    type: "page",
+                    title: "BiBCode",
+                    url: "http://tauri.localhost/",
+                    webSocketDebuggerUrl: "ws://127.0.0.1:9449/devtools/page/main",
+                  },
+                  driver: hangingDriver,
+                  getExitInfo: () => ({
+                    exited: false,
+                    code: null,
+                    signal: null,
+                    exitedAtMs: null,
+                  }),
+                  waitForExit: async () => new Promise(() => undefined),
+                  shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+                  dispose: async () => {
+                    disposed = true;
+                  },
+                };
+              },
+            },
+          ),
+        ).rejects.toThrow(new RegExp(`interrupted by ${sig}`, "i"));
+
+        expect(disposed).toBe(true);
+        expect(restored).toBe(true);
+        expect(NodeFS.existsSync(runRoot)).toBe(false);
+        expect(signals.listenerCount(sig)).toBe(0);
+        const relock = acquireSmokeAccountLock({
+          lockDir,
+          accountKey: `sig-${sig.toLowerCase()}`,
+        });
+        relock.release();
+      }
     });
   });
 });
