@@ -11,6 +11,7 @@ import {
   PeStackDecodeError,
   decodeX64Instruction,
   findCoveringPdataBeginAddress,
+  findCoveringPdataCandidate,
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
@@ -3476,6 +3477,28 @@ describe("ARM64 PE stack decoding", () => {
     expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x40)).toBeUndefined();
     expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x50)).toBeUndefined();
     expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x70)).toBeUndefined();
+
+    expect(findCoveringPdataCandidate(x64Image, SYNTHETIC_PE_TEXT_RVA + 0x10)).toEqual({
+      beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x10,
+      malformed: false,
+    });
+    expect(findCoveringPdataCandidate(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x14)).toEqual({
+      beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x10,
+      malformed: false,
+    });
+    expect(findCoveringPdataCandidate(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x40)).toBeUndefined();
+    expect(findCoveringPdataCandidate(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x50)).toEqual({
+      beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x50,
+      malformed: true,
+    });
+    expect(findCoveringPdataCandidate(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x58)).toEqual({
+      beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x50,
+      malformed: true,
+    });
+    expect(findCoveringPdataCandidate(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x70)).toEqual({
+      beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x70,
+      malformed: true,
+    });
   });
 
   it("allows normal mov sp, x29; ldp x29, x30, [sp], #16; ret epilogues alongside reachable br x9 while rejecting clobbers reaching br or FP restore (R9 Claude #1, Codex #7)", () => {
@@ -3536,7 +3559,10 @@ describe("ARM64 PE stack decoding", () => {
     fnUnreachClobberFpInsns.copy(text, fnUnreachClobberFpRva - chkstkRva);
 
     const xdatas = [
-      packArm64Xdata({ functionLengthBytes: fnClaude1PosInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({
+        functionLengthBytes: fnClaude1PosInsns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
       packArm64Xdata({ functionLengthBytes: fnCodex7PosInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
       packArm64Xdata({
         functionLengthBytes: fnReachClobberBrInsns.length,
@@ -3548,12 +3574,7 @@ describe("ARM64 PE stack decoding", () => {
       }),
     ];
     let xOff = 0;
-    const rvas = [
-      fnClaude1PosRva,
-      fnCodex7PosRva,
-      fnReachClobberBrRva,
-      fnUnreachClobberFpRva,
-    ];
+    const rvas = [fnClaude1PosRva, fnCodex7PosRva, fnReachClobberBrRva, fnUnreachClobberFpRva];
     const pdataEntries = rvas.map((rva, idx) => {
       const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
       xOff += xdatas[idx]!.length;

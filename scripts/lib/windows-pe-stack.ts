@@ -423,15 +423,21 @@ function findCandidatePdataEntryIndex(entries: readonly PePdataEntry[], rva: num
   return candidateIndex;
 }
 
-export function findCoveringPdataBeginAddress(
+export interface CoveringPdataCandidate {
+  readonly beginAddress: number;
+  readonly malformed: boolean;
+}
+
+export function findCoveringPdataCandidate(
   image: ParsedPeImage,
   rva: number,
-): number | undefined {
-  const candidateIndex = findCandidatePdataEntryIndex(image.pdataEntries, rva);
+): CoveringPdataCandidate | undefined {
+  const entries = image.pdataEntries;
+  const candidateIndex = findCandidatePdataEntryIndex(entries, rva);
   if (candidateIndex < 0) {
     return undefined;
   }
-  const entry = image.pdataEntries[candidateIndex]!;
+  const entry = entries[candidateIndex]!;
   let endAddress: number;
   if (image.arch === "x64") {
     endAddress = entry.endAddress ?? entry.beginAddress;
@@ -439,11 +445,14 @@ export function findCoveringPdataBeginAddress(
     endAddress = entry.endAddress;
   } else {
     const flag = entry.unwindInfo & 0x3;
-    if (flag !== 0) {
-      return undefined;
-    }
-    const xdataHeader = image.sliceRva(entry.unwindInfo, 4);
-    if (!xdataHeader) {
+    const xdataHeader = flag === 0 ? image.sliceRva(entry.unwindInfo, 4) : undefined;
+    if (flag !== 0 || !xdataHeader) {
+      if (
+        rva >= entry.beginAddress &&
+        (candidateIndex + 1 >= entries.length || rva < entries[candidateIndex + 1]!.beginAddress)
+      ) {
+        return { beginAddress: entry.beginAddress, malformed: true };
+      }
       return undefined;
     }
     const funcLenBytes = (xdataHeader.readUInt32LE(0) & 0x3ffff) * 4;
@@ -452,7 +461,15 @@ export function findCoveringPdataBeginAddress(
   if (rva < entry.beginAddress || rva >= endAddress) {
     return undefined;
   }
-  return entry.beginAddress;
+  return { beginAddress: entry.beginAddress, malformed: false };
+}
+
+export function findCoveringPdataBeginAddress(
+  image: ParsedPeImage,
+  rva: number,
+): number | undefined {
+  const candidate = findCoveringPdataCandidate(image, rva);
+  return candidate && !candidate.malformed ? candidate.beginAddress : undefined;
 }
 
 function findPdataEntryForRva(
@@ -2041,6 +2058,26 @@ function arm64InsnCanSkipForX15BackwardWalk(insn: number): boolean {
   return false;
 }
 
+function isArm64StackX29Restore(insn: number): boolean {
+  const u = insn >>> 0;
+  // 64-bit LDP (post-index, pre-index, signed-offset, or LDNP) from [sp, ...] loading x29
+  if (
+    (u & 0xfe400000) >>> 0 === 0xa8400000 &&
+    ((u >>> 5) & 0x1f) === 31 &&
+    ((u & 0x1f) === 29 || ((u >>> 10) & 0x1f) === 29)
+  ) {
+    return true;
+  }
+  // 64-bit LDR (unsigned offset, unscaled, post-index, or pre-index) from [sp, ...] loading x29
+  if ((u & 0xffc003ff) >>> 0 === 0xf94003fd) {
+    return true;
+  }
+  if ((u & 0xffe003ff) >>> 0 === 0xf84003fd && (u & 0x00000c00) !== 0x00000800) {
+    return true;
+  }
+  return false;
+}
+
 function arm64InsnWritesX29(insn: number): boolean {
   const u = insn >>> 0;
   // Pure mov sp, x29 reads x29 and writes sp (Rd=31).
@@ -2521,15 +2558,22 @@ function scanArm64ChkstkProbe(
   }
   reachableIndirectBranchOffsets.sort((a, b) => a - b);
 
+  for (let i = 0; i < clobberQueue.length; i += 1) {
+    const curr = clobberQueue[i]!;
+    for (const succ of succsByOffset.get(curr) ?? []) {
+      if (!x29ClobberedIn.has(succ)) {
+        x29ClobberedIn.add(succ);
+        clobberQueue.push(succ);
+      }
+    }
+  }
+
   if (reachableIndirectBranchOffsets.length > 0) {
     const indirectBranchRva = beginAddress + reachableIndirectBranchOffsets[0]!;
-    let anyPostPrologX29Write = false;
     let anyPostPrologFpRestore = false;
+    const unreachableX29WriteOffsets: number[] = [];
     for (let off = effectivePrologLen; off + 4 <= funcBytes.length; off += 4) {
       const insn = funcBytes.readUInt32LE(off);
-      if (arm64InsnWritesX29(insn)) {
-        anyPostPrologX29Write = true;
-      }
       if (isArm64FpRelativeSpRestore(insn)) {
         anyPostPrologFpRestore = true;
       }
@@ -2543,13 +2587,54 @@ function scanArm64ChkstkProbe(
           { symbolName, rva: beginAddress + off },
         );
       }
+      if (!reachableFromProlog.has(off) && arm64InsnWritesX29(insn)) {
+        unreachableX29WriteOffsets.push(off);
+      }
     }
-    if (anyPostPrologX29Write && anyPostPrologFpRestore) {
+    if (
+      anyPostPrologFpRestore &&
+      reachableIndirectBranchOffsets.some((brOff) => x29ClobberedIn.has(brOff))
+    ) {
       throw new PeStackDecodeError(
         "UNRESOLVED_CHKSTK_PROBE",
-        `ARM64 function ${symbolName} contains x29 write and FP-relative SP restore alongside unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)}`,
+        `ARM64 function ${symbolName} contains reachable x29 write flowing to indirect branch at RVA 0x${indirectBranchRva.toString(16)} with FP-relative SP restore`,
         { symbolName, rva: indirectBranchRva },
       );
+    }
+    for (const x29Off of unreachableX29WriteOffsets) {
+      const insn = funcBytes.readUInt32LE(x29Off);
+      if (anyPostPrologFpRestore && !isArm64StackX29Restore(insn)) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_CHKSTK_PROBE",
+          `ARM64 function ${symbolName} contains unreachable non-epilogue x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} alongside indirect branch at RVA 0x${indirectBranchRva.toString(16)} and FP-relative SP restore`,
+          { symbolName, rva: beginAddress + x29Off },
+        );
+      }
+      const x29Visited = new Set<number>([x29Off]);
+      const x29Queue: number[] = [];
+      for (const succ of succsByOffset.get(x29Off) ?? []) {
+        if (!x29Visited.has(succ)) {
+          x29Visited.add(succ);
+          x29Queue.push(succ);
+        }
+      }
+      for (let i = 0; i < x29Queue.length; i += 1) {
+        const curr = x29Queue[i]!;
+        const currInsn = funcBytes.readUInt32LE(curr);
+        if (isArm64FpRelativeSpRestore(currInsn) || indirectBranchOffsets.has(curr)) {
+          throw new PeStackDecodeError(
+            "UNRESOLVED_CHKSTK_PROBE",
+            `ARM64 function ${symbolName} contains unreachable x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} reaching FP-relative SP restore or indirect branch at RVA 0x${(beginAddress + curr).toString(16)}`,
+            { symbolName, rva: beginAddress + x29Off },
+          );
+        }
+        for (const succ of succsByOffset.get(curr) ?? []) {
+          if (!x29Visited.has(succ)) {
+            x29Visited.add(succ);
+            x29Queue.push(succ);
+          }
+        }
+      }
     }
   }
 
@@ -2580,15 +2665,6 @@ function scanArm64ChkstkProbe(
     sumAllProbes += probe;
   }
 
-  for (let i = 0; i < clobberQueue.length; i += 1) {
-    const curr = clobberQueue[i]!;
-    for (const succ of succsByOffset.get(curr) ?? []) {
-      if (!x29ClobberedIn.has(succ)) {
-        x29ClobberedIn.add(succ);
-        clobberQueue.push(succ);
-      }
-    }
-  }
   const maxAcyclicLive = sumAllProbes + sumAllPostPrologImmAllocs;
 
   // Worklist fixpoint across ALL CFG edges (forward and backward), restore-aware for FP-relative SP restores, add/sub sp, and post-index restores.
@@ -2790,6 +2866,14 @@ function arm64InsnModifiesSp(insn: number): boolean {
   }
   // LDR / STR pre-index or post-index writeback on Rn=31 (SP)
   if ((insn & 0x3b200400) >>> 0 === 0x38000400 && ((insn >>> 5) & 0x1f) === 31) {
+    return true;
+  }
+  // Advanced SIMD load/store multiple structures (post-indexed) with Rn=31 (SP)
+  if ((insn & 0xbf800000) >>> 0 === 0x0c800000 && ((insn >>> 5) & 0x1f) === 31) {
+    return true;
+  }
+  // Advanced SIMD load/store single structure (post-indexed) with Rn=31 (SP)
+  if ((insn & 0xbf800000) >>> 0 === 0x0d800000 && ((insn >>> 5) & 0x1f) === 31) {
     return true;
   }
   return false;
