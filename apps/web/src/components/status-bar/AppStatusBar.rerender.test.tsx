@@ -104,6 +104,7 @@ vi.mock("../../hooks/useSettings", () => ({
       statusBarUsageMode: "detailed",
       usagePercentageDisplay: "remaining",
     }),
+  useClientSettingsHydrated: () => true,
   useUpdateClientSettings: () => vi.fn(),
 }));
 

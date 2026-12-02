@@ -137,6 +137,7 @@ vi.mock("../../state/use-atom-command", () => ({
 vi.mock("../../hooks/useSettings", () => ({
   useClientSettings: (selector: (settings: typeof harness.clientSettings) => unknown) =>
     selector(harness.clientSettings),
+  useClientSettingsHydrated: () => true,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => harness.navigate,

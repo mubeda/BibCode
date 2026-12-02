@@ -25,7 +25,7 @@ import {
   useSyncExternalStore,
 } from "react";
 
-import { useClientSettings } from "../../hooks/useSettings";
+import { useClientSettings, useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useHasSlowRpcAckRequests } from "../../rpc/requestLatencyState";
 import { useActiveEnvironmentId } from "../../state/entities";
 import { useEnvironment, usePrimaryLocalEnvironmentForSelected } from "../../state/environments";
@@ -645,6 +645,7 @@ export function AppStatusBar() {
   const [manualRefreshPending, setManualRefreshPending] = useState<ReadonlySet<EnvironmentId>>(
     () => new Set(),
   );
+  const clientSettingsHydrated = useClientSettingsHydrated();
   const {
     showClaudeUsage,
     showCodexUsage,
@@ -652,6 +653,8 @@ export function AppStatusBar() {
     statusBarUsageMode,
     usagePercentageDisplay,
   } = useClientSettings(selectStatusBarClientSettings, equalStatusBarClientSettings);
+  const effectiveShowClaudeUsage = clientSettingsHydrated && showClaudeUsage;
+  const effectiveShowCodexUsage = clientSettingsHydrated && showCodexUsage;
   const capabilities = environment?.serverConfig?.environment.capabilities;
   const serverSettings = environment?.serverConfig?.settings;
   const claudeUsageAccess = resolveEffectiveUsageAccess(
@@ -670,10 +673,10 @@ export function AppStatusBar() {
   );
   const polledProviders = useMemo<readonly UsageConsentProvider[]>(() => {
     const providers: UsageConsentProvider[] = [];
-    if (showClaudeUsage && claudeUsageAccess === "allow") providers.push("claude");
-    if (showCodexUsage && codexUsageAccess === "allow") providers.push("codex");
+    if (effectiveShowClaudeUsage && claudeUsageAccess === "allow") providers.push("claude");
+    if (effectiveShowCodexUsage && codexUsageAccess === "allow") providers.push("codex");
     return providers;
-  }, [claudeUsageAccess, codexUsageAccess, showClaudeUsage, showCodexUsage]);
+  }, [claudeUsageAccess, codexUsageAccess, effectiveShowClaudeUsage, effectiveShowCodexUsage]);
   const usageAtom =
     environmentId === null ? null : serverEnvironment.providerUsage({ environmentId, input: {} });
   const usage = useEnvironmentQuery(usageAtom);
@@ -963,8 +966,8 @@ export function AppStatusBar() {
         isRefreshing={isUsageRefreshing}
         isRefreshDisabled={isUsageRefreshing}
         iconOnly={iconOnly}
-        showClaudeUsage={showClaudeUsage}
-        showCodexUsage={showCodexUsage}
+        showClaudeUsage={effectiveShowClaudeUsage}
+        showCodexUsage={effectiveShowCodexUsage}
         claudeUsageAccess={claudeUsageAccess}
         codexUsageAccess={codexUsageAccess}
         canPromptUsageConsent={canPromptUsageConsent}
