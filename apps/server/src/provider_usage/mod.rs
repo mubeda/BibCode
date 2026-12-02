@@ -3841,4 +3841,141 @@ done"#,
         .await
         .expect("codex_reset_abort_handles must become empty after lock release");
     }
+
+    #[tokio::test]
+    async fn concurrent_codex_reset_waits_for_first_post_reset_forced_refresh_before_second_redemption()
+     {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let first_fetch_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_redemption_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (first_fetch_entered_tx, first_fetch_entered_rx) = tokio::sync::oneshot::channel();
+        let first_fetch_entered_tx = Arc::new(std::sync::Mutex::new(Some(first_fetch_entered_tx)));
+        let first_fetch_release = Arc::new(tokio::sync::Notify::new());
+        let second_fetch_release = Arc::new(tokio::sync::Notify::new());
+
+        let service = ProviderUsageService::new(
+            vec![test_fetcher({
+                let fetch_calls = fetch_calls.clone();
+                let first_fetch_completed = first_fetch_completed.clone();
+                let first_fetch_entered_tx = first_fetch_entered_tx.clone();
+                let first_fetch_release = first_fetch_release.clone();
+                let second_fetch_release = second_fetch_release.clone();
+                move || {
+                    let call = fetch_calls.fetch_add(1, Ordering::SeqCst);
+                    let first_fetch_completed = first_fetch_completed.clone();
+                    let first_fetch_entered_tx = first_fetch_entered_tx.clone();
+                    let first_fetch_release = first_fetch_release.clone();
+                    let second_fetch_release = second_fetch_release.clone();
+                    async move {
+                        match call {
+                            0 => Ok(codex_snapshot_with_credits(now, 2)),
+                            1 => {
+                                if let Some(tx) =
+                                    first_fetch_entered_tx.lock().expect("entered tx").take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                first_fetch_release.notified().await;
+                                first_fetch_completed.store(true, Ordering::SeqCst);
+                                Ok(codex_snapshot_with_credits(now, 1))
+                            }
+                            _ => {
+                                if !first_fetch_completed.load(Ordering::SeqCst) {
+                                    second_fetch_release.notified().await;
+                                }
+                                Ok(codex_snapshot_with_credits(now, 0))
+                            }
+                        }
+                    }
+                }
+            })],
+            Arc::new(move || now),
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let second_redemption_entered = second_redemption_entered.clone();
+            move |request_id| {
+                let second_redemption_entered = second_redemption_entered.clone();
+                async move {
+                    if request_id == "req-2" {
+                        second_redemption_entered.store(true, Ordering::SeqCst);
+                    }
+                    Ok(CodexRateLimitResetOutcome::Reset)
+                }
+            }
+        });
+
+        let seeded = service
+            .refresh(Some(vec![ProviderUsageProvider::Codex]))
+            .await;
+        assert_eq!(
+            seeded
+                .providers
+                .iter()
+                .find(|provider| provider.provider == ProviderUsageProvider::Codex)
+                .and_then(|provider| provider.rate_limit_reset_credits.as_ref())
+                .map(|credits| credits.available_count),
+            Some(2)
+        );
+
+        let first = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-1").await }
+        });
+        first_fetch_entered_rx
+            .await
+            .expect("first forced fetch entered");
+
+        let second = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-2").await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert!(
+            !second_redemption_entered.load(Ordering::SeqCst),
+            "second reset must not start redemption before first reset's forced refresh completes"
+        );
+        assert_eq!(
+            fetch_calls.load(Ordering::SeqCst),
+            2,
+            "second reset must not start forced fetch before first reset's forced refresh completes"
+        );
+
+        first_fetch_release.notify_waiters();
+        let first_result = tokio::time::timeout(Duration::from_secs(1), first)
+            .await
+            .expect("first reset completes")
+            .expect("first reset task must not panic")
+            .expect("first reset succeeds");
+        assert_eq!(
+            first_result
+                .usage
+                .providers
+                .iter()
+                .find(|provider| provider.provider == ProviderUsageProvider::Codex)
+                .and_then(|provider| provider.rate_limit_reset_credits.as_ref())
+                .map(|credits| credits.available_count),
+            Some(1),
+            "first reset RPC must return post-redemption credit count (1, not stale 2)"
+        );
+
+        second_fetch_release.notify_waiters();
+        let second_result = tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("second reset completes")
+            .expect("second reset task must not panic")
+            .expect("second reset succeeds");
+        assert_eq!(
+            second_result
+                .usage
+                .providers
+                .iter()
+                .find(|provider| provider.provider == ProviderUsageProvider::Codex)
+                .and_then(|provider| provider.rate_limit_reset_credits.as_ref())
+                .map(|credits| credits.available_count),
+            Some(0)
+        );
+        assert_eq!(fetch_calls.load(Ordering::SeqCst), 3);
+    }
 }

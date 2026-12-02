@@ -1998,4 +1998,348 @@ mod tests {
             assert_eq!(auth.access_token, "private-access-token");
         });
     }
+
+    #[test]
+    fn revoking_codex_while_blocking_auth_read_is_queued_on_current_thread_never_opens_auth_json() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("current-thread single blocking thread runtime");
+
+        runtime.block_on(async {
+            let (pool_busy_tx, pool_busy_rx) = tokio::sync::oneshot::channel();
+            let (pool_release_tx, pool_release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = pool_busy_tx.send(());
+                let _ = pool_release_rx.recv();
+            });
+            pool_busy_rx.await.expect("blocking pool saturated");
+
+            let post_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/backend-api/wham/rate-limit-reset-credits/consume",
+                post({
+                    let post_calls = post_calls.clone();
+                    move || {
+                        post_calls.fetch_add(1, Ordering::SeqCst);
+                        async { Json(json!({"code": "reset"})) }
+                    }
+                }),
+            );
+            let (base, server) = spawn_server(app).await;
+            let temporary = tempfile::tempdir().expect("temporary Codex home");
+            write_auth(temporary.path(), Some("private-account-id"));
+
+            let open_calls = Arc::new(AtomicUsize::new(0));
+            let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (blocking_done_tx, blocking_done_rx) = tokio::sync::oneshot::channel();
+            let blocking_done_tx = Arc::new(Mutex::new(Some(blocking_done_tx)));
+            let inner_reader = blocking_auth_reader(Arc::new({
+                let open_calls = open_calls.clone();
+                move |path| {
+                    open_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read(path)
+                }
+            }));
+            let auth_reader: AuthReader = Arc::new({
+                let inner_reader = inner_reader.clone();
+                let queued_tx = queued_tx.clone();
+                let blocking_done_tx = blocking_done_tx.clone();
+                move |path, permit| {
+                    let fut = inner_reader(path, permit);
+                    if let Some(tx) = queued_tx.lock().expect("queued tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let blocking_done_tx = blocking_done_tx.clone();
+                    Box::pin(async move {
+                        let result = fut.await;
+                        if let Some(tx) = blocking_done_tx.lock().expect("done tx").take() {
+                            let _ = tx.send(());
+                        }
+                        result
+                    })
+                }
+            });
+
+            let endpoints = CodexBackendEndpoints::for_base(&base);
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                Vec::new(),
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings::all_allowed(),
+            )
+            .with_codex_rate_limit_reset_consumer({
+                let codex_home = temporary.path().to_path_buf();
+                let endpoints = endpoints.clone();
+                let auth_reader = auth_reader.clone();
+                move |request_id| {
+                    let codex_home = codex_home.clone();
+                    let endpoints = endpoints.clone();
+                    let auth_reader = auth_reader.clone();
+                    async move {
+                        consume_codex_rate_limit_reset_credit_with_auth_reader(
+                            &codex_home,
+                            &endpoints,
+                            Duration::from_secs(5),
+                            &request_id,
+                            auth_reader,
+                        )
+                        .await
+                    }
+                }
+            });
+
+            let reset = tokio::spawn({
+                let service = service.clone();
+                async move { service.consume_codex_rate_limit_reset("req-queued").await }
+            });
+            queued_rx.await.expect("blocking auth read queued");
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Allow,
+                    codex: crate::server_settings::ProviderUsageAccess::Deny,
+                })
+                .await;
+
+            // Release the single blocking thread BEFORE yielding back to the async runtime.
+            let _ = pool_release_tx.send(());
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(
+                open_calls.load(Ordering::SeqCst),
+                0,
+                "queued blocking auth read must not open auth.json when released before runtime yields"
+            );
+
+            blocker.await.expect("pool blocker finishes");
+            blocking_done_rx
+                .await
+                .expect("queued blocking closure finishes after pool release");
+            let err = tokio::time::timeout(Duration::from_secs(1), reset)
+                .await
+                .expect("revoked reset returns")
+                .expect("reset task does not panic")
+                .expect_err("revoked reset returns error");
+            assert_eq!(
+                err.code,
+                Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+            );
+            assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings::all_allowed())
+                .await;
+            let reallowed = service
+                .consume_codex_rate_limit_reset("req-reallowed")
+                .await
+                .expect("re-allowed reset succeeds cleanly");
+            assert_eq!(
+                reallowed.outcome,
+                crate::provider_usage::CodexRateLimitResetOutcome::Reset
+            );
+            assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn revoking_codex_while_blocking_refresh_auth_read_is_queued_on_current_thread_never_opens_auth_json()
+     {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("current-thread single blocking thread runtime");
+
+        runtime.block_on(async {
+            let (pool_busy_tx, pool_busy_rx) = tokio::sync::oneshot::channel();
+            let (pool_release_tx, pool_release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = pool_busy_tx.send(());
+                let _ = pool_release_rx.recv();
+            });
+            pool_busy_rx.await.expect("blocking pool saturated");
+
+            let usage_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/backend-api/wham/usage",
+                get({
+                    let usage_calls = usage_calls.clone();
+                    move || {
+                        usage_calls.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Json(json!({
+                                "plan_type": "Plus",
+                                "rate_limit": {
+                                    "primary_window": {"used_percent": 15}
+                                }
+                            }))
+                        }
+                    }
+                }),
+            );
+            let (base, server) = spawn_server(app).await;
+            let temporary = tempfile::tempdir().expect("temporary Codex home");
+            write_auth(temporary.path(), Some("private-account-id"));
+
+            let open_calls = Arc::new(AtomicUsize::new(0));
+            let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (blocking_done_tx, blocking_done_rx) = tokio::sync::oneshot::channel();
+            let blocking_done_tx = Arc::new(Mutex::new(Some(blocking_done_tx)));
+            let inner_reader = blocking_auth_reader(Arc::new({
+                let open_calls = open_calls.clone();
+                move |path| {
+                    open_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read(path)
+                }
+            }));
+            let auth_reader: AuthReader = Arc::new({
+                let inner_reader = inner_reader.clone();
+                let queued_tx = queued_tx.clone();
+                let blocking_done_tx = blocking_done_tx.clone();
+                move |path, permit| {
+                    let fut = inner_reader(path, permit);
+                    if let Some(tx) = queued_tx.lock().expect("queued tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let blocking_done_tx = blocking_done_tx.clone();
+                    Box::pin(async move {
+                        let result = fut.await;
+                        if let Some(tx) = blocking_done_tx.lock().expect("done tx").take() {
+                            let _ = tx.send(());
+                        }
+                        result
+                    })
+                }
+            });
+
+            let endpoints = CodexBackendEndpoints::for_base(&base);
+            let codex_home = temporary.path().to_path_buf();
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                vec![crate::provider_usage::ProviderUsageFetcher {
+                    provider: crate::provider_usage::ProviderUsageProvider::Codex,
+                    fetch: Arc::new({
+                        let codex_home = codex_home.clone();
+                        let endpoints = endpoints.clone();
+                        let auth_reader = auth_reader.clone();
+                        move || {
+                            let codex_home = codex_home.clone();
+                            let endpoints = endpoints.clone();
+                            let auth_reader = auth_reader.clone();
+                            Box::pin(async move {
+                                match fetch_codex_backend_usage_with_auth_reader(
+                                    &codex_home,
+                                    &endpoints,
+                                    Duration::from_secs(5),
+                                    auth_reader,
+                                )
+                                .await
+                                {
+                                    CodexBackendFetch::Success(usage) => {
+                                        Ok(crate::provider_usage::ProviderUsageSnapshot {
+                                            provider:
+                                                crate::provider_usage::ProviderUsageProvider::Codex,
+                                            status: crate::provider_usage::ProviderUsageStatus::Ok,
+                                            session: usage.session,
+                                            weekly: usage.weekly,
+                                            fable_weekly: None,
+                                            window_groups: Vec::new(),
+                                            plan_type: Some(usage.plan_type),
+                                            rate_limit_reset_credits: usage
+                                                .rate_limit_reset_credits,
+                                            updated_at: time::OffsetDateTime::now_utc(),
+                                            error: None,
+                                            metadata: Default::default(),
+                                            usage_access: None,
+                                        })
+                                    }
+                                    CodexBackendFetch::Fallback(reason) => {
+                                        Err(crate::provider_usage::ProviderUsageFetchError::new(
+                                            reason.to_string(),
+                                        ))
+                                    }
+                                }
+                            })
+                        }
+                    }),
+                }],
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings::all_allowed(),
+            );
+
+            let refresh = tokio::spawn({
+                let service = service.clone();
+                async move {
+                    service
+                        .refresh(Some(vec![
+                            crate::provider_usage::ProviderUsageProvider::Codex,
+                        ]))
+                        .await
+                }
+            });
+            queued_rx.await.expect("blocking auth read queued");
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Allow,
+                    codex: crate::server_settings::ProviderUsageAccess::Deny,
+                })
+                .await;
+
+            // Release the single blocking thread BEFORE yielding back to the async runtime.
+            let _ = pool_release_tx.send(());
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(
+                open_calls.load(Ordering::SeqCst),
+                0,
+                "queued blocking refresh auth read must not open auth.json when released before runtime yields"
+            );
+
+            blocker.await.expect("pool blocker finishes");
+            blocking_done_rx
+                .await
+                .expect("queued blocking closure finishes after pool release");
+            let result = tokio::time::timeout(Duration::from_secs(1), refresh)
+                .await
+                .expect("revoked refresh completes")
+                .expect("refresh task does not panic");
+            let codex = result
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.provider == crate::provider_usage::ProviderUsageProvider::Codex
+                })
+                .expect("codex snapshot");
+            assert_eq!(
+                codex.status,
+                crate::provider_usage::ProviderUsageStatus::Unavailable
+            );
+            assert_eq!(usage_calls.load(Ordering::SeqCst), 0);
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings::all_allowed())
+                .await;
+            let refreshed = service
+                .refresh_forced(Some(vec![
+                    crate::provider_usage::ProviderUsageProvider::Codex,
+                ]))
+                .await;
+            let codex = refreshed
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.provider == crate::provider_usage::ProviderUsageProvider::Codex
+                })
+                .expect("codex snapshot");
+            assert_eq!(codex.status, crate::provider_usage::ProviderUsageStatus::Ok);
+            assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+            server.abort();
+        });
+    }
 }
