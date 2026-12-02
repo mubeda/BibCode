@@ -1061,8 +1061,11 @@ pub fn desktop_bridge_get_local_environment_bootstraps(
 pub async fn desktop_bridge_get_project_data_statuses(
     backend: State<'_, BackendSupervisor>,
 ) -> Result<Value, String> {
-    serde_json::to_value(data_safety::get_project_data_statuses(backend.inner()).await?)
-        .map_err(|error| format!("Could not encode project-data status: {error}"))
+    crate::box_desktop_command(async move {
+        serde_json::to_value(data_safety::get_project_data_statuses(backend.inner()).await?)
+            .map_err(|error| format!("Could not encode project-data status: {error}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1071,10 +1074,13 @@ pub async fn desktop_bridge_restore_project_data(
     environment_id: String,
     backup_id: String,
 ) -> Result<Value, String> {
-    serde_json::to_value(
-        data_safety::restore_project_data(backend.inner(), &environment_id, &backup_id).await?,
-    )
-    .map_err(|error| format!("Could not encode project-data recovery: {error}"))
+    crate::box_desktop_command(async move {
+        serde_json::to_value(
+            data_safety::restore_project_data(backend.inner(), &environment_id, &backup_id).await?,
+        )
+        .map_err(|error| format!("Could not encode project-data recovery: {error}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1082,10 +1088,13 @@ pub async fn desktop_bridge_start_empty_project_data(
     backend: State<'_, BackendSupervisor>,
     environment_id: String,
 ) -> Result<Value, String> {
-    serde_json::to_value(
-        data_safety::start_empty_project_data(backend.inner(), &environment_id).await?,
-    )
-    .map_err(|error| format!("Could not encode project-data recovery: {error}"))
+    crate::box_desktop_command(async move {
+        serde_json::to_value(
+            data_safety::start_empty_project_data(backend.inner(), &environment_id).await?,
+        )
+        .map_err(|error| format!("Could not encode project-data recovery: {error}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1093,9 +1102,12 @@ pub async fn desktop_bridge_retry_project_data(
     backend: State<'_, BackendSupervisor>,
     environment_id: String,
 ) -> Result<(), String> {
-    data_safety::retry_project_data(backend.inner(), &environment_id)
-        .await
-        .map_err(|error| error.to_string())
+    crate::box_desktop_command(async move {
+        data_safety::retry_project_data(backend.inner(), &environment_id)
+            .await
+            .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 fn ensure_app_restart_allowed(
@@ -1136,10 +1148,13 @@ pub async fn desktop_bridge_open_project_data_path(
     backend: State<'_, BackendSupervisor>,
     environment_id: String,
 ) -> Result<(), String> {
-    let root = data_safety::project_data_root(backend.inner(), &environment_id).await?;
-    app.opener()
-        .open_path(root, None::<&str>)
-        .map_err(|error| format!("Could not open the project-data folder: {error}"))
+    crate::box_desktop_command(async move {
+        let root = data_safety::project_data_root(backend.inner(), &environment_id).await?;
+        app.opener()
+            .open_path(root, None::<&str>)
+            .map_err(|error| format!("Could not open the project-data folder: {error}"))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1148,34 +1163,37 @@ pub async fn desktop_bridge_export_project_data_diagnostics(
     backend: State<'_, BackendSupervisor>,
     environment_id: String,
 ) -> Result<String, String> {
-    let diagnostics =
-        data_safety::project_data_diagnostics(backend.inner(), &environment_id).await?;
-    let directory = state_dir(&app)?.join("diagnostics");
-    fs::create_dir_all(&directory)
-        .map_err(|error| format!("Could not create the diagnostics directory: {error}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("Could not protect the diagnostics directory: {error}"))?;
-    }
-    let path = directory.join(format!("project-data-{}.json", uuid::Uuid::new_v4()));
-    let bytes = serde_json::to_vec_pretty(&diagnostics)
-        .map_err(|error| format!("Could not encode project-data diagnostics: {error}"))?;
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&path)
-        .map_err(|error| format!("Could not create project-data diagnostics: {error}"))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("Could not write project-data diagnostics: {error}"))?;
-    Ok(path.to_string_lossy().into_owned())
+    crate::box_desktop_command(async move {
+        let diagnostics =
+            data_safety::project_data_diagnostics(backend.inner(), &environment_id).await?;
+        let directory = state_dir(&app)?.join("diagnostics");
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("Could not create the diagnostics directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("Could not protect the diagnostics directory: {error}"))?;
+        }
+        let path = directory.join(format!("project-data-{}.json", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(&diagnostics)
+            .map_err(|error| format!("Could not encode project-data diagnostics: {error}"))?;
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|error| format!("Could not create project-data diagnostics: {error}"))?;
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("Could not write project-data diagnostics: {error}"))?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1270,12 +1288,15 @@ pub fn desktop_bridge_clear_connection_catalog(
 pub async fn desktop_bridge_fetch_environment_descriptor(
     http_base_url: String,
 ) -> Result<Value, String> {
-    remote_get_json(
-        "fetch-environment-descriptor",
-        http_base_url,
-        "/.well-known/bibcode/environment",
-        None,
-    )
+    crate::box_desktop_command(async move {
+        remote_get_json(
+            "fetch-environment-descriptor",
+            http_base_url,
+            "/.well-known/bibcode/environment",
+            None,
+        )
+        .await
+    })
     .await
 }
 
@@ -1285,30 +1306,33 @@ pub async fn desktop_bridge_bootstrap_ssh_bearer_session(
     credential: String,
     scopes: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    let client = remote_api_client()?;
-    let mut form = vec![
-        ("grant_type", AUTH_TOKEN_EXCHANGE_GRANT_TYPE.to_string()),
-        ("subject_token", credential),
-        (
-            "subject_token_type",
-            AUTH_ENVIRONMENT_BOOTSTRAP_TOKEN_TYPE.to_string(),
-        ),
-        ("requested_token_type", AUTH_ACCESS_TOKEN_TYPE.to_string()),
-        ("client_label", "BiBCode Tauri Desktop".to_string()),
-        ("client_device_type", "desktop".to_string()),
-    ];
-    // Without `scope` the exchange grants everything the bootstrap allows,
-    // administrative scopes included; the renderer narrows it explicitly.
-    if let Some(scopes) = scopes.filter(|scopes| !scopes.is_empty()) {
-        form.push(("scope", scopes.join(" ")));
-    }
-    let response = client
-        .post(environment_endpoint_url(&http_base_url, "/oauth/token")?)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|error| bridge_error("Could not reach the environment API", error))?;
-    remote_json_response("bootstrap-bearer-session", response).await
+    crate::box_desktop_command(async move {
+        let client = remote_api_client()?;
+        let mut form = vec![
+            ("grant_type", AUTH_TOKEN_EXCHANGE_GRANT_TYPE.to_string()),
+            ("subject_token", credential),
+            (
+                "subject_token_type",
+                AUTH_ENVIRONMENT_BOOTSTRAP_TOKEN_TYPE.to_string(),
+            ),
+            ("requested_token_type", AUTH_ACCESS_TOKEN_TYPE.to_string()),
+            ("client_label", "BiBCode Tauri Desktop".to_string()),
+            ("client_device_type", "desktop".to_string()),
+        ];
+        // Without `scope` the exchange grants everything the bootstrap allows,
+        // administrative scopes included; the renderer narrows it explicitly.
+        if let Some(scopes) = scopes.filter(|scopes| !scopes.is_empty()) {
+            form.push(("scope", scopes.join(" ")));
+        }
+        let response = client
+            .post(environment_endpoint_url(&http_base_url, "/oauth/token")?)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| bridge_error("Could not reach the environment API", error))?;
+        remote_json_response("bootstrap-bearer-session", response).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1316,12 +1340,15 @@ pub async fn desktop_bridge_fetch_ssh_session_state(
     http_base_url: String,
     bearer_token: String,
 ) -> Result<Value, String> {
-    remote_get_json(
-        "fetch-session-state",
-        http_base_url,
-        "/api/auth/session",
-        Some(bearer_token),
-    )
+    crate::box_desktop_command(async move {
+        remote_get_json(
+            "fetch-session-state",
+            http_base_url,
+            "/api/auth/session",
+            Some(bearer_token),
+        )
+        .await
+    })
     .await
 }
 
@@ -1330,12 +1357,15 @@ pub async fn desktop_bridge_issue_ssh_web_socket_ticket(
     http_base_url: String,
     bearer_token: String,
 ) -> Result<Value, String> {
-    remote_post_json(
-        "issue-websocket-ticket",
-        http_base_url,
-        "/api/auth/websocket-ticket",
-        Some(bearer_token),
-    )
+    crate::box_desktop_command(async move {
+        remote_post_json(
+            "issue-websocket-ticket",
+            http_base_url,
+            "/api/auth/websocket-ticket",
+            Some(bearer_token),
+        )
+        .await
+    })
     .await
 }
 
@@ -1446,25 +1476,28 @@ pub async fn desktop_bridge_apply_server_exposure(
     desired: String,
     allow_elevation_prompt: Option<bool>,
 ) -> Result<Value, String> {
-    let operations = DesktopExposureOperations {
-        app: &app,
-        backend: backend.inner(),
-    };
-    // Only a widen the person started in Share this host may raise the Windows prompt.
-    let prompt_first = async {
-        if allow_elevation_prompt == Some(true) {
-            crate::firewall::sync_remote_access_rule(true, true).await
-        } else {
-            Ok(())
-        }
-    };
-    let transition =
-        apply_exposure_after(coordinator.inner(), &operations, &desired, prompt_first).await?;
-    let settings = read_desktop_settings(&app)?;
-    Ok(server_exposure_state(
-        &settings,
-        transition.current_config.as_ref(),
-    ))
+    crate::box_desktop_command(async move {
+        let operations = DesktopExposureOperations {
+            app: &app,
+            backend: backend.inner(),
+        };
+        // Only a widen the person started in Share this host may raise the Windows prompt.
+        let prompt_first = async {
+            if allow_elevation_prompt == Some(true) {
+                crate::firewall::sync_remote_access_rule(true, true).await
+            } else {
+                Ok(())
+            }
+        };
+        let transition =
+            apply_exposure_after(coordinator.inner(), &operations, &desired, prompt_first).await?;
+        let settings = read_desktop_settings(&app)?;
+        Ok(server_exposure_state(
+            &settings,
+            transition.current_config.as_ref(),
+        ))
+    })
+    .await
 }
 
 /// Removed: BiBCode no longer manages Tailscale Serve. Kept registered so an older web
@@ -1496,20 +1529,23 @@ pub async fn desktop_bridge_set_wsl_backend_enabled(
     coordinator: State<'_, ServerExposureCoordinator>,
     enabled: bool,
 ) -> Result<Value, String> {
-    coordinator
-        .run_exclusive(async {
-            let settings = update_desktop_settings(&app, |settings| {
-                settings.wsl_backend_enabled = enabled;
-                if !enabled {
-                    settings.wsl_only = false;
-                }
-            })?;
-            backend
-                .restart_default_if_active_preserving_exposure(app.clone())
-                .await?;
-            Ok(wsl_state(&settings, &backend))
-        })
-        .await
+    crate::box_desktop_command(async move {
+        coordinator
+            .run_exclusive(async {
+                let settings = update_desktop_settings(&app, |settings| {
+                    settings.wsl_backend_enabled = enabled;
+                    if !enabled {
+                        settings.wsl_only = false;
+                    }
+                })?;
+                backend
+                    .restart_default_if_active_preserving_exposure(app.clone())
+                    .await?;
+                Ok(wsl_state(&settings, &backend))
+            })
+            .await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1519,17 +1555,20 @@ pub async fn desktop_bridge_set_wsl_distro(
     coordinator: State<'_, ServerExposureCoordinator>,
     distro: Option<String>,
 ) -> Result<Value, String> {
-    coordinator
-        .run_exclusive(async {
-            let settings = update_desktop_settings(&app, |settings| {
-                settings.wsl_distro = normalize_wsl_distro(distro);
-            })?;
-            backend
-                .restart_default_if_active_preserving_exposure(app.clone())
-                .await?;
-            Ok(wsl_state(&settings, &backend))
-        })
-        .await
+    crate::box_desktop_command(async move {
+        coordinator
+            .run_exclusive(async {
+                let settings = update_desktop_settings(&app, |settings| {
+                    settings.wsl_distro = normalize_wsl_distro(distro);
+                })?;
+                backend
+                    .restart_default_if_active_preserving_exposure(app.clone())
+                    .await?;
+                Ok(wsl_state(&settings, &backend))
+            })
+            .await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1539,17 +1578,20 @@ pub async fn desktop_bridge_set_wsl_only(
     coordinator: State<'_, ServerExposureCoordinator>,
     enabled: bool,
 ) -> Result<Value, String> {
-    coordinator
-        .run_exclusive(async {
-            let operations = DesktopExposureOperations {
-                app: &app,
-                backend: backend.inner(),
-            };
-            transition_wsl_only(&operations, enabled).await?;
-            let settings = read_desktop_settings(&app)?;
-            Ok(wsl_state(&settings, &backend))
-        })
-        .await
+    crate::box_desktop_command(async move {
+        coordinator
+            .run_exclusive(async {
+                let operations = DesktopExposureOperations {
+                    app: &app,
+                    backend: backend.inner(),
+                };
+                transition_wsl_only(&operations, enabled).await?;
+                let settings = read_desktop_settings(&app)?;
+                Ok(wsl_state(&settings, &backend))
+            })
+            .await
+    })
+    .await
 }
 
 /// The Linux setting that disables GPU compositing (#411), with this launch's state.
@@ -1622,19 +1664,24 @@ pub async fn desktop_bridge_set_linux_software_rendering(
     coordinator: State<'_, ServerExposureCoordinator>,
     enabled: bool,
 ) -> Result<Value, Value> {
-    #[cfg(target_os = "linux")]
-    return coordinator
-        .run_exclusive(async { write_linux_software_rendering(&app, enabled) })
-        .await
-        .map(linux_software_rendering_state)
-        .map_err(Value::String);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (app, coordinator, enabled);
-        Err(linux_software_rendering_unsupported(
-            "setLinuxSoftwareRendering",
-        ))
-    }
+    crate::box_desktop_command(async move {
+        #[cfg(target_os = "linux")]
+        {
+            coordinator
+                .run_exclusive(async { write_linux_software_rendering(&app, enabled) })
+                .await
+                .map(linux_software_rendering_state)
+                .map_err(Value::String)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (app, coordinator, enabled);
+            Err(linux_software_rendering_unsupported(
+                "setLinuxSoftwareRendering",
+            ))
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1675,33 +1722,36 @@ pub async fn desktop_bridge_pick_folder(
     app: AppHandle<DesktopRuntime>,
     options: Option<Value>,
 ) -> Result<Option<String>, String> {
-    let title = options
-        .as_ref()
-        .and_then(|value| value.get("title"))
-        .and_then(Value::as_str)
-        .unwrap_or("Select Folder");
+    crate::box_desktop_command(async move {
+        let title = options
+            .as_ref()
+            .and_then(|value| value.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Select Folder");
 
-    let settings = read_desktop_settings(&app)?;
-    let use_wsl = is_wsl_pick_folder_target(options.as_ref());
-    let mut dialog = app.dialog().file().set_title(title);
-    if let Some(default_path) =
-        resolve_pick_folder_dialog_default_path(&app, &settings, options.as_ref())
-    {
-        dialog = dialog.set_directory(default_path);
-    }
-
-    let selected = await_dialog(|answer| dialog.pick_folder(answer))
-        .await?
-        .map(dialog_file_path_to_string)
-        .transpose()?;
-
-    Ok(selected.map(|path| {
-        if use_wsl {
-            wsl_unc_path_to_linux_path(&path).unwrap_or(path)
-        } else {
-            path
+        let settings = read_desktop_settings(&app)?;
+        let use_wsl = is_wsl_pick_folder_target(options.as_ref());
+        let mut dialog = app.dialog().file().set_title(title);
+        if let Some(default_path) =
+            resolve_pick_folder_dialog_default_path(&app, &settings, options.as_ref())
+        {
+            dialog = dialog.set_directory(default_path);
         }
-    }))
+
+        let selected = await_dialog(|answer| dialog.pick_folder(answer))
+            .await?
+            .map(dialog_file_path_to_string)
+            .transpose()?;
+
+        Ok(selected.map(|path| {
+            if use_wsl {
+                wsl_unc_path_to_linux_path(&path).unwrap_or(path)
+            } else {
+                path
+            }
+        }))
+    })
+    .await
 }
 
 fn validate_diagnostic_archive_filename(filename: &str) -> Result<(), String> {
@@ -1735,29 +1785,31 @@ pub async fn desktop_bridge_save_diagnostic_logs(
     filename: String,
     bytes: Vec<u8>,
 ) -> Result<Option<String>, String> {
-    validate_diagnostic_archive_filename(&filename)?;
-    validate_diagnostic_archive_bytes(&bytes)?;
+    crate::box_desktop_command(async move {
+        validate_diagnostic_archive_filename(&filename)?;
+        validate_diagnostic_archive_bytes(&bytes)?;
 
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Save diagnostic logs")
-        .set_file_name(filename)
-        .add_filter("ZIP archive", &["zip"]);
-    if let Ok(download_dir) = app.path().download_dir() {
-        dialog = dialog.set_directory(download_dir);
-    }
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Save diagnostic logs")
+            .set_file_name(filename)
+            .add_filter("ZIP archive", &["zip"]);
+        if let Ok(download_dir) = app.path().download_dir() {
+            dialog = dialog.set_directory(download_dir);
+        }
 
-    let Some(selected) = await_dialog(|answer| dialog.save_file(answer)).await? else {
-        return Ok(None);
-    };
-    let path = selected
-        .simplified()
-        .into_path()
-        .map_err(|error| bridge_error("Could not normalize the diagnostic archive path", error))?;
-    fs::write(&path, bytes)
-        .map_err(|error| bridge_error("Could not save diagnostic logs", error))?;
-    Ok(Some(path.to_string_lossy().into_owned()))
+        let Some(selected) = await_dialog(|answer| dialog.save_file(answer)).await? else {
+            return Ok(None);
+        };
+        let path = selected.simplified().into_path().map_err(|error| {
+            bridge_error("Could not normalize the diagnostic archive path", error)
+        })?;
+        fs::write(&path, bytes)
+            .map_err(|error| bridge_error("Could not save diagnostic logs", error))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
 }
 
 /// The largest text `desktop_bridge_save_text_file` writes.
@@ -1804,35 +1856,39 @@ pub async fn desktop_bridge_save_text_file(
     suggested_name: String,
     contents: String,
 ) -> Result<Option<String>, String> {
-    let extension = validate_saved_text(&suggested_name, &contents)?;
-    // End-to-end builds only: replaces the native picker, which WebDriver cannot drive. A release
-    // build compiles without the feature, so no variable can redirect a write there.
-    #[cfg(feature = "desktop-e2e")]
-    if let Some(path) = std::env::var_os("BIBCODE_E2E_SAVE_TEXT_PATH") {
-        return save_text_to_chosen_path(async { Ok(Some(PathBuf::from(path))) }, &contents).await;
-    }
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title("Save file")
-        .set_file_name(&suggested_name)
-        .add_filter(extension.to_uppercase(), &[extension.as_str()]);
-    if let Ok(download_dir) = app.path().download_dir() {
-        dialog = dialog.set_directory(download_dir);
-    }
-    save_text_to_chosen_path(
-        async move {
-            let Some(selected) = await_dialog(|answer| dialog.save_file(answer)).await? else {
-                return Ok(None);
-            };
-            selected
-                .simplified()
-                .into_path()
-                .map(Some)
-                .map_err(|error| bridge_error("Could not normalize the chosen path", error))
-        },
-        &contents,
-    )
+    crate::box_desktop_command(async move {
+        let extension = validate_saved_text(&suggested_name, &contents)?;
+        // End-to-end builds only: replaces the native picker, which WebDriver cannot drive. A release
+        // build compiles without the feature, so no variable can redirect a write there.
+        #[cfg(feature = "desktop-e2e")]
+        if let Some(path) = std::env::var_os("BIBCODE_E2E_SAVE_TEXT_PATH") {
+            return save_text_to_chosen_path(async { Ok(Some(PathBuf::from(path))) }, &contents)
+                .await;
+        }
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_title("Save file")
+            .set_file_name(&suggested_name)
+            .add_filter(extension.to_uppercase(), &[extension.as_str()]);
+        if let Ok(download_dir) = app.path().download_dir() {
+            dialog = dialog.set_directory(download_dir);
+        }
+        save_text_to_chosen_path(
+            async move {
+                let Some(selected) = await_dialog(|answer| dialog.save_file(answer)).await? else {
+                    return Ok(None);
+                };
+                selected
+                    .simplified()
+                    .into_path()
+                    .map(Some)
+                    .map_err(|error| bridge_error("Could not normalize the chosen path", error))
+            },
+            &contents,
+        )
+        .await
+    })
     .await
 }
 
@@ -2001,19 +2057,22 @@ pub async fn desktop_bridge_pick_files(
     app: AppHandle<DesktopRuntime>,
     options: Option<Value>,
 ) -> Result<Vec<String>, String> {
-    let title = options
-        .as_ref()
-        .and_then(|value| value.get("title"))
-        .and_then(Value::as_str)
-        .unwrap_or("Select files to upload");
-    let dialog = app.dialog().file().set_title(title);
-    let selected = await_dialog(|answer| dialog.pick_files(answer))
-        .await?
-        .unwrap_or_default();
-    selected
-        .into_iter()
-        .map(dialog_file_path_to_string)
-        .collect()
+    crate::box_desktop_command(async move {
+        let title = options
+            .as_ref()
+            .and_then(|value| value.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("Select files to upload");
+        let dialog = app.dialog().file().set_title(title);
+        let selected = await_dialog(|answer| dialog.pick_files(answer))
+            .await?
+            .unwrap_or_default();
+        selected
+            .into_iter()
+            .map(dialog_file_path_to_string)
+            .collect()
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2022,107 +2081,110 @@ pub async fn desktop_bridge_download_to_folder(
     directory: String,
     file_name: String,
 ) -> Result<String, String> {
-    let url = validate_transfer_url(&url)?;
-    // A Windows host may have renamed the file to something it can store; everything below uses
-    // the name that will actually be written.
-    let file_name = validate_download_file_name(&file_name)?;
-    let directory = PathBuf::from(directory);
-    if !directory.is_dir() {
-        return Err("Download folder does not exist.".to_owned());
-    }
-    let mut response = transfer_http_client()?
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| {
-            let error = error.without_url();
-            tracing::warn!(?error, "desktop download request failed");
-            format!("Download request failed: {error}. Check the connection and try again.")
-        })?;
-    if !response.status().is_success() {
-        let status = response.status().as_u16();
-        tracing::warn!(status, "desktop download request was refused");
-        // Error bodies can come from proxies too. Bound the read, display only JSON messages,
-        // and never put the signed URL or an arbitrary HTML response in diagnostics.
-        let message = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.ok()? {
-                if body.len() + chunk.len() > 16 * 1024 {
-                    return None;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let body: Value = serde_json::from_slice(&body).ok()?;
-            let message = body.get("message")?.as_str()?.trim();
-            (!message.is_empty()).then(|| message.chars().take(1024).collect::<String>())
-        })
-        .await
-        .ok()
-        .flatten();
-        let recovery = match status {
-            401 | 403 => "Reconnect to this environment and try again.",
-            404 => "Refresh Files and try again.",
-            413 => "Download a smaller subfolder instead.",
-            _ => "Try again. If it keeps failing, check the server diagnostics.",
-        };
-        return Err(format!(
-            "Download failed with HTTP {status}. {}{recovery}",
-            message.map_or_else(String::new, |message| format!("{message} ")),
-        ));
-    }
-    // The partial-name shape and its stem budget both come from the server crate, so the two
-    // sides of a transfer cannot drift into writing different partials.
-    let partial = directory.join(
-        bibcode_server::transfer::upload::partial_transfer_file_name(
-            &file_name,
-            DOWNLOAD_PARTIAL_SUFFIX,
-        ),
-    );
-    let mut file = tokio::fs::File::create(&partial).await.map_err(|error| {
-        tracing::warn!(%error, "could not create desktop download file");
-        bridge_error("Could not create the download file", error)
-    })?;
-    let mut stream = response.bytes_stream();
-    let outcome: Result<(), String> = async {
-        use futures_util::StreamExt as _;
-        use tokio::io::AsyncWriteExt as _;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                format!(
-                    "Download stream failed: {}. Check the connection and try again. If it keeps failing, check the server diagnostics.",
-                    error.without_url(),
-                )
-            })?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| bridge_error("Could not write the download file", error))?;
+    crate::box_desktop_command(async move {
+        let url = validate_transfer_url(&url)?;
+        // A Windows host may have renamed the file to something it can store; everything below uses
+        // the name that will actually be written.
+        let file_name = validate_download_file_name(&file_name)?;
+        let directory = PathBuf::from(directory);
+        if !directory.is_dir() {
+            return Err("Download folder does not exist.".to_owned());
         }
-        file.flush()
+        let mut response = transfer_http_client()?
+            .get(url)
+            .send()
             .await
-            .map_err(|error| bridge_error("Could not finish the download file", error))
-    }
-    .await;
-    drop(file);
-    if let Err(error) = outcome {
-        tracing::warn!(%error, "desktop download failed before completion");
-        let _ = tokio::fs::remove_file(&partial).await;
-        return Err(error);
-    }
-    let destination = match unique_destination(&directory, &file_name) {
-        Ok(destination) => destination,
-        Err(error) => {
-            tracing::warn!(%error, "could not reserve desktop download destination");
+            .map_err(|error| {
+                let error = error.without_url();
+                tracing::warn!(?error, "desktop download request failed");
+                format!("Download request failed: {error}. Check the connection and try again.")
+            })?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            tracing::warn!(status, "desktop download request was refused");
+            // Error bodies can come from proxies too. Bound the read, display only JSON messages,
+            // and never put the signed URL or an arbitrary HTML response in diagnostics.
+            let message = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.ok()? {
+                    if body.len() + chunk.len() > 16 * 1024 {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let body: Value = serde_json::from_slice(&body).ok()?;
+                let message = body.get("message")?.as_str()?.trim();
+                (!message.is_empty()).then(|| message.chars().take(1024).collect::<String>())
+            })
+            .await
+            .ok()
+            .flatten();
+            let recovery = match status {
+                401 | 403 => "Reconnect to this environment and try again.",
+                404 => "Refresh Files and try again.",
+                413 => "Download a smaller subfolder instead.",
+                _ => "Try again. If it keeps failing, check the server diagnostics.",
+            };
+            return Err(format!(
+                "Download failed with HTTP {status}. {}{recovery}",
+                message.map_or_else(String::new, |message| format!("{message} ")),
+            ));
+        }
+        // The partial-name shape and its stem budget both come from the server crate, so the two
+        // sides of a transfer cannot drift into writing different partials.
+        let partial = directory.join(
+            bibcode_server::transfer::upload::partial_transfer_file_name(
+                &file_name,
+                DOWNLOAD_PARTIAL_SUFFIX,
+            ),
+        );
+        let mut file = tokio::fs::File::create(&partial).await.map_err(|error| {
+            tracing::warn!(%error, "could not create desktop download file");
+            bridge_error("Could not create the download file", error)
+        })?;
+        let mut stream = response.bytes_stream();
+        let outcome: Result<(), String> = async {
+            use futures_util::StreamExt as _;
+            use tokio::io::AsyncWriteExt as _;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|error| {
+                    format!(
+                        "Download stream failed: {}. Check the connection and try again. If it keeps failing, check the server diagnostics.",
+                        error.without_url(),
+                    )
+                })?;
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|error| bridge_error("Could not write the download file", error))?;
+            }
+            file.flush()
+                .await
+                .map_err(|error| bridge_error("Could not finish the download file", error))
+        }
+        .await;
+        drop(file);
+        if let Err(error) = outcome {
+            tracing::warn!(%error, "desktop download failed before completion");
             let _ = tokio::fs::remove_file(&partial).await;
             return Err(error);
         }
-    };
-    if let Err(error) = tokio::fs::rename(&partial, &destination).await {
-        tracing::warn!(%error, "could not place desktop download file");
-        let _ = tokio::fs::remove_file(&partial).await;
-        let _ = tokio::fs::remove_file(&destination).await;
-        return Err(bridge_error("Could not place the download file", error));
-    }
-    Ok(destination.to_string_lossy().into_owned())
+        let destination = match unique_destination(&directory, &file_name) {
+            Ok(destination) => destination,
+            Err(error) => {
+                tracing::warn!(%error, "could not reserve desktop download destination");
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = tokio::fs::rename(&partial, &destination).await {
+            tracing::warn!(%error, "could not place desktop download file");
+            let _ = tokio::fs::remove_file(&partial).await;
+            let _ = tokio::fs::remove_file(&destination).await;
+            return Err(bridge_error("Could not place the download file", error));
+        }
+        Ok(destination.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -2137,27 +2199,30 @@ pub async fn desktop_bridge_upload_file(
     url: String,
     path: String,
 ) -> Result<UploadFileOutcome, String> {
-    let url = validate_transfer_url(&url)?;
-    let file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| bridge_error("Could not open the file to upload", error))?;
-    let length = file
-        .metadata()
-        .await
-        .map_err(|error| bridge_error("Could not read the file to upload", error))?
-        .len();
-    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-    let response = transfer_http_client()?
-        .post(url)
-        .header(reqwest::header::CONTENT_LENGTH, length)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| bridge_error("Upload request failed", error))?;
-    let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    Ok(UploadFileOutcome { status, body })
+    crate::box_desktop_command(async move {
+        let url = validate_transfer_url(&url)?;
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|error| bridge_error("Could not open the file to upload", error))?;
+        let length = file
+            .metadata()
+            .await
+            .map_err(|error| bridge_error("Could not read the file to upload", error))?
+            .len();
+        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+        let response = transfer_http_client()?
+            .post(url)
+            .header(reqwest::header::CONTENT_LENGTH, length)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| bridge_error("Upload request failed", error))?;
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        Ok(UploadFileOutcome { status, body })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2165,12 +2230,15 @@ pub async fn desktop_bridge_confirm(
     app: AppHandle<DesktopRuntime>,
     message: String,
 ) -> Result<bool, String> {
-    let dialog = app
-        .dialog()
-        .message(message)
-        .title("BiBCode")
-        .buttons(MessageDialogButtons::OkCancel);
-    await_dialog(|answer| dialog.show(answer)).await
+    crate::box_desktop_command(async move {
+        let dialog = app
+            .dialog()
+            .message(message)
+            .title("BiBCode")
+            .buttons(MessageDialogButtons::OkCancel);
+        await_dialog(|answer| dialog.show(answer)).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2225,11 +2293,14 @@ pub async fn desktop_bridge_ensure_ssh_environment(
     target: SshEnvironmentTarget,
     options: Option<SshEnvironmentEnsureOptions>,
 ) -> Result<Value, String> {
-    let bootstrap = ssh
-        .ensure_environment(&app, &prompts, target, options)
-        .await?;
-    serde_json::to_value(bootstrap)
-        .map_err(|error| bridge_error("Could not encode SSH environment bootstrap", error))
+    crate::box_desktop_command(async move {
+        let bootstrap = ssh
+            .ensure_environment(&app, &prompts, target, options)
+            .await?;
+        serde_json::to_value(bootstrap)
+            .map_err(|error| bridge_error("Could not encode SSH environment bootstrap", error))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2239,7 +2310,10 @@ pub async fn desktop_bridge_disconnect_ssh_environment(
     prompts: State<'_, SshPasswordPromptManager>,
     target: SshEnvironmentTarget,
 ) -> Result<(), String> {
-    ssh.disconnect_environment(&app, &prompts, target).await
+    crate::box_desktop_command(
+        async move { ssh.disconnect_environment(&app, &prompts, target).await },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2251,8 +2325,11 @@ pub async fn desktop_bridge_ssh_forward(
     remote_port: u16,
     preferred_local_port: Option<u16>,
 ) -> Result<u16, String> {
-    ssh.ensure_port_forward(&app, &prompts, target, remote_port, preferred_local_port)
-        .await
+    crate::box_desktop_command(async move {
+        ssh.ensure_port_forward(&app, &prompts, target, remote_port, preferred_local_port)
+            .await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2261,7 +2338,8 @@ pub async fn desktop_bridge_release_ssh_forward(
     target: SshEnvironmentTarget,
     remote_port: u16,
 ) -> Result<(), String> {
-    ssh.release_port_forward(target, remote_port).await
+    crate::box_desktop_command(async move { ssh.release_port_forward(target, remote_port).await })
+        .await
 }
 
 #[tauri::command]
@@ -2282,19 +2360,22 @@ pub fn desktop_bridge_resolve_ssh_password_prompt(
 pub async fn desktop_bridge_get_advertised_endpoints(
     backend: State<'_, BackendSupervisor>,
 ) -> Result<Vec<Value>, String> {
-    let Some(config) = backend.current_run_config() else {
-        return Ok(Vec::new());
-    };
-    let network_addresses = match enumerate_system_advertised_addresses() {
-        Ok(addresses) => addresses,
-        Err(error) => {
-            tracing::warn!(%error, "native advertised endpoint enumeration failed");
-            Vec::new()
-        }
-    };
-    let mut endpoints = advertised_endpoints_for_config(&config, &network_addresses)?;
-    endpoints.extend(tailscale_advertised_endpoints_for_config(&config).await?);
-    Ok(endpoints)
+    crate::box_desktop_command(async move {
+        let Some(config) = backend.current_run_config() else {
+            return Ok(Vec::new());
+        };
+        let network_addresses = match enumerate_system_advertised_addresses() {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                tracing::warn!(%error, "native advertised endpoint enumeration failed");
+                Vec::new()
+            }
+        };
+        let mut endpoints = advertised_endpoints_for_config(&config, &network_addresses)?;
+        endpoints.extend(tailscale_advertised_endpoints_for_config(&config).await?);
+        Ok(endpoints)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2302,47 +2383,55 @@ pub async fn desktop_bridge_set_theme(
     app: AppHandle<DesktopRuntime>,
     theme: String,
 ) -> Result<(), String> {
-    let native_theme = desktop_theme_to_tauri_theme(&theme)?;
-    #[cfg(target_os = "linux")]
-    let theme_state = app.state::<crate::linux_theme::LinuxThemeState>();
-    #[cfg(target_os = "linux")]
-    let _request = theme_state.request_lock.lock().await;
-    #[cfg(target_os = "linux")]
-    theme_state.remember(native_theme);
+    crate::box_desktop_command(async move {
+        let native_theme = desktop_theme_to_tauri_theme(&theme)?;
+        #[cfg(target_os = "linux")]
+        let theme_state = app.state::<crate::linux_theme::LinuxThemeState>();
+        #[cfg(target_os = "linux")]
+        let _request = theme_state.request_lock.lock().await;
+        #[cfg(target_os = "linux")]
+        theme_state.remember(native_theme);
 
-    #[cfg(target_os = "linux")]
-    let native_theme = match native_theme {
-        Some(theme) => Some(theme),
-        None => {
-            // Tao's SetTheme(None) forces light. Query the portal directly on a
-            // worker: a window theme getter would dispatch that blocking read
-            // back to the main thread and would need its explicit theme cleared.
-            #[cfg(test)]
-            let reader = app
-                .try_state::<TestSystemThemeReader>()
-                .ok_or("mock Tauri apps must install an isolated system theme reader")?
-                .0
-                .clone();
-            #[cfg(test)]
-            let system_theme = crate::linux_theme::read_system_theme_with(move || reader())
-                .await
+        #[cfg(target_os = "linux")]
+        let native_theme = match native_theme {
+            Some(theme) => Some(theme),
+            None => {
+                // Tao's SetTheme(None) forces light. Query the portal directly on a
+                // worker: a window theme getter would dispatch that blocking read
+                // back to the main thread and would need its explicit theme cleared.
+                #[cfg(test)]
+                let reader = app
+                    .try_state::<TestSystemThemeReader>()
+                    .ok_or("mock Tauri apps must install an isolated system theme reader")?
+                    .0
+                    .clone();
+                #[cfg(test)]
+                let system_theme = crate::linux_theme::read_system_theme_with(move || reader())
+                    .await
+                    .map_err(|error| {
+                        bridge_error("Could not update the Tauri window theme", error)
+                    })?;
+                #[cfg(not(test))]
+                let system_theme =
+                    crate::linux_theme::read_system_theme()
+                        .await
+                        .map_err(|error| {
+                            bridge_error("Could not update the Tauri window theme", error)
+                        })?;
+                Some(crate::linux_theme::resolve_theme_to_apply(
+                    native_theme,
+                    system_theme,
+                ))
+            }
+        };
+        for window in app.windows().values() {
+            window
+                .set_theme(native_theme)
                 .map_err(|error| bridge_error("Could not update the Tauri window theme", error))?;
-            #[cfg(not(test))]
-            let system_theme = crate::linux_theme::read_system_theme()
-                .await
-                .map_err(|error| bridge_error("Could not update the Tauri window theme", error))?;
-            Some(crate::linux_theme::resolve_theme_to_apply(
-                native_theme,
-                system_theme,
-            ))
         }
-    };
-    for window in app.windows().values() {
-        window
-            .set_theme(native_theme)
-            .map_err(|error| bridge_error("Could not update the Tauri window theme", error))?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2352,21 +2441,24 @@ pub async fn desktop_bridge_show_context_menu(
     items: Vec<Value>,
     position: Option<ContextMenuPosition>,
 ) -> Result<Option<String>, String> {
-    let request = context_menu_request_from_values(items);
-    if !context_menu_request_has_selectable_items(&request) {
-        return Ok(None);
-    }
+    crate::box_desktop_command(async move {
+        let request = context_menu_request_from_values(items);
+        if !context_menu_request_has_selectable_items(&request) {
+            return Ok(None);
+        }
 
-    let Some(window) = crate::window::main_window(&app) else {
-        return Ok(None);
-    };
-    let ticket = context_menus.begin(&request)?;
-    if let Err(error) = show_native_context_menu(&window, &request, position) {
-        context_menus.cancel(&ticket.request_id);
-        return Err(error);
-    }
+        let Some(window) = crate::window::main_window(&app) else {
+            return Ok(None);
+        };
+        let ticket = context_menus.begin(&request)?;
+        if let Err(error) = show_native_context_menu(&window, &request, position) {
+            context_menus.cancel(&ticket.request_id);
+            return Err(error);
+        }
 
-    Ok(context_menus.finish_after_popup(ticket).await)
+        Ok(context_menus.finish_after_popup(ticket).await)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2374,7 +2466,7 @@ pub async fn desktop_bridge_check_for_update(
     app: AppHandle<DesktopRuntime>,
     updates: State<'_, DesktopUpdateManager>,
 ) -> Result<Value, String> {
-    Ok(updates.check_for_update(app).await)
+    crate::box_desktop_command(async move { Ok(updates.check_for_update(app).await) }).await
 }
 
 #[tauri::command]
@@ -2382,7 +2474,7 @@ pub async fn desktop_bridge_download_update(
     app: AppHandle<DesktopRuntime>,
     updates: State<'_, DesktopUpdateManager>,
 ) -> Result<Value, String> {
-    Ok(updates.download_update(app).await)
+    crate::box_desktop_command(async move { Ok(updates.download_update(app).await) }).await
 }
 
 #[tauri::command]
@@ -2392,7 +2484,12 @@ pub async fn desktop_bridge_install_update(
     backend: State<'_, BackendSupervisor>,
     input: Option<DesktopUpdateInstallInput>,
 ) -> Result<Value, String> {
-    Ok(Box::pin(updates.install_update(&app, backend.inner(), input.unwrap_or_default())).await)
+    crate::box_desktop_command(async move {
+        Ok(updates
+            .install_update(&app, backend.inner(), input.unwrap_or_default())
+            .await)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -5197,6 +5294,173 @@ mod tests {
         assert_eq!(
             runtime.block_on(await_dialog::<bool>(drop)),
             Err("The dialog closed without an answer.".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn boxed_bridge_command_future_remains_small_and_drops_cleanly() {
+        use crate::config::IsolatedTestDataRoot;
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let temp = tempfile::tempdir().expect("isolated desktop data root");
+        let app = mock_builder()
+            .manage(IsolatedTestDataRoot::new(temp.path().join("data-root")))
+            .manage(BackendSupervisor::new())
+            .manage(ServerExposureCoordinator::default())
+            .build(mock_context(noop_assets()))
+            .expect("mock Tauri app");
+
+        let wsl_future = desktop_bridge_set_wsl_backend_enabled(
+            app.handle().clone(),
+            app.state::<BackendSupervisor>(),
+            app.state::<ServerExposureCoordinator>(),
+            false,
+        );
+        let wsl_size = std::mem::size_of_val(&wsl_future);
+        drop(wsl_future);
+        assert!(
+            wsl_size <= 4096,
+            "desktop_bridge_set_wsl_backend_enabled future too large: {wsl_size} bytes"
+        );
+
+        let exposure_future = desktop_bridge_apply_server_exposure(
+            app.handle().clone(),
+            app.state::<BackendSupervisor>(),
+            app.state::<ServerExposureCoordinator>(),
+            "local-only".to_owned(),
+            None,
+        );
+        let exposure_size = std::mem::size_of_val(&exposure_future);
+        drop(exposure_future);
+        assert!(
+            exposure_size <= 4096,
+            "desktop_bridge_apply_server_exposure future too large: {exposure_size} bytes"
+        );
+
+        let save_future = desktop_bridge_save_text_file(
+            app.handle().clone(),
+            "large.txt".to_owned(),
+            "x".repeat(MAX_SAVED_TEXT_BYTES),
+        );
+        let save_size = std::mem::size_of_val(&save_future);
+        drop(save_future);
+        assert!(
+            save_size <= 4096,
+            "desktop_bridge_save_text_file future with 8 MiB payload too large: {save_size} bytes"
+        );
+
+        let coordinator = ServerExposureCoordinator::default();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut inflight = crate::box_desktop_command(async {
+            coordinator
+                .run_exclusive(async {
+                    let _ = entered_tx.send(());
+                    let _ = never_rx.await;
+                })
+                .await
+        });
+        tokio::select! {
+            biased;
+            _ = &mut inflight => panic!("in-flight future should stay pending"),
+            entered = entered_rx => entered.expect("lock holder should enter"),
+        }
+        drop(inflight);
+
+        let next = tokio::time::timeout(
+            Duration::from_secs(2),
+            coordinator.run_exclusive(async { 42_u8 }),
+        )
+        .await
+        .expect("dropping boxed future must release ServerExposureCoordinator lock");
+        assert_eq!(next, 42);
+    }
+
+    #[tokio::test]
+    async fn boxed_bridge_commands_preserve_native_valid_and_structured_error_contracts() {
+        use crate::config::IsolatedTestDataRoot;
+        use tauri::test::mock_builder;
+
+        let temp = tempfile::tempdir().expect("isolated desktop data root");
+        let mut context = crate::desktop_context();
+        context.config_mut().identifier =
+            format!("com.bibcode.bridge-boxing-tests-{}", std::process::id());
+        let app = mock_builder()
+            .manage(IsolatedTestDataRoot::new(temp.path().join("data-root")))
+            .manage(BackendSupervisor::new())
+            .manage(ServerExposureCoordinator::default())
+            .manage(SshEnvironmentManager::new())
+            .manage(SshPasswordPromptManager::new())
+            .manage(DesktopUpdateManager::new())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .expect("mock Tauri app");
+
+        let statuses = desktop_bridge_get_project_data_statuses(app.state::<BackendSupervisor>())
+            .await
+            .expect("empty project-data statuses should succeed");
+        assert_eq!(statuses, json!([]));
+
+        let endpoints = desktop_bridge_get_advertised_endpoints(app.state::<BackendSupervisor>())
+            .await
+            .expect("advertised endpoints without running server should succeed");
+        assert!(endpoints.is_empty());
+
+        let wsl = desktop_bridge_set_wsl_backend_enabled(
+            app.handle().clone(),
+            app.state::<BackendSupervisor>(),
+            app.state::<ServerExposureCoordinator>(),
+            false,
+        )
+        .await
+        .expect("disabling WSL backend should succeed");
+        assert_eq!(wsl["enabled"], false);
+
+        let update = desktop_bridge_check_for_update(
+            app.handle().clone(),
+            app.state::<DesktopUpdateManager>(),
+        )
+        .await
+        .expect("update check command should preserve object return");
+        assert!(update.is_object());
+
+        let linux_rendering = desktop_bridge_set_linux_software_rendering(
+            app.handle().clone(),
+            app.state::<ServerExposureCoordinator>(),
+            true,
+        )
+        .await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = linux_rendering.expect_err("non-Linux host must return structured JSON Err");
+            assert_eq!(err["code"], "tauri_capability_unsupported");
+            assert_eq!(err["method"], "setLinuxSoftwareRendering");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let value = linux_rendering.expect("Linux software rendering toggle should persist");
+            assert_eq!(value["enabled"], true);
+        }
+
+        let download_err = desktop_bridge_download_to_folder(
+            "file:///etc/passwd".to_owned(),
+            temp.path().to_string_lossy().into_owned(),
+            "a.txt".to_owned(),
+        )
+        .await
+        .expect_err("non-http download URL must fail");
+        assert!(download_err.contains("is not allowed"), "{download_err}");
+
+        let save_err = desktop_bridge_save_text_file(
+            app.handle().clone(),
+            "../blocked.md".to_owned(),
+            "# Plan".to_owned(),
+        )
+        .await
+        .expect_err("traversal filename must fail");
+        assert!(
+            save_err.contains("plain name with an extension"),
+            "{save_err}"
         );
     }
 }

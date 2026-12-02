@@ -754,8 +754,13 @@ fn is_boxed_command_body(body: &[RustToken]) -> bool {
     if await_kw != "await" {
         return false;
     }
+    let args = if matches!(args.last(), Some(RustToken::Punct(','))) {
+        &args[..args.len() - 1]
+    } else {
+        args.as_slice()
+    };
     matches!(
-        args.as_slice(),
+        args,
         [
             RustToken::Ident(async_kw),
             RustToken::Ident(move_kw),
@@ -1210,6 +1215,14 @@ pub async fn sample_crate_boxed_async(
 async fn sample_local_boxed_async(app: AppHandle<Runtime>) -> Result<(), String> {
     box_desktop_command(async move { finish(&app).await }).await
 }
+
+#[tauri::command]
+pub async fn sample_trailing_comma_boxed_async(app: AppHandle<Runtime>) -> Result<(), String> {
+    crate::box_desktop_command(
+        async move { finish(&app).await },
+    )
+    .await
+}
 "#;
         let offenders = find_unboxed_async_tauri_commands(
             fixture,
@@ -1218,6 +1231,7 @@ async fn sample_local_boxed_async(app: AppHandle<Runtime>) -> Result<(), String>
                 "sample_private_sync_command",
                 "sample_crate_boxed_async",
                 "sample_local_boxed_async",
+                "sample_trailing_comma_boxed_async",
             ],
         );
         assert!(
@@ -1247,6 +1261,18 @@ async fn sample_local_boxed_async(app: AppHandle<Runtime>) -> Result<(), String>
         assert!(
             offenders.is_empty(),
             "unboxed async lib commands: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn registered_bridge_async_commands_box_their_bodies() {
+        let offenders = find_unboxed_async_tauri_commands(
+            include_str!("bridge.rs"),
+            DESKTOP_BRIDGE_COMMAND_NAMES,
+        );
+        assert!(
+            offenders.is_empty(),
+            "unboxed async bridge commands: {offenders:?}"
         );
     }
 
