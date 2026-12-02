@@ -12314,6 +12314,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const wslPortB = 45852;
       let bootstrapStartedAt = 0;
       let toggleOffStartedAt = 0;
+      let toggleOffCalls = 0;
       let pendingBootstrapTimer: ReturnType<typeof setTimeout> | undefined;
       const driverB = buildUi(
         async () => {
@@ -12331,6 +12332,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           });
         },
         () => {
+          toggleOffCalls += 1;
           toggleOffStartedAt = Date.now();
         },
       );
@@ -12353,6 +12355,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         expect(scenarioB?.status).toBe("failed");
         expect(scenarioB?.error).toMatch(/did not become ready/i);
         expect(fetchSpyB).not.toHaveBeenCalled();
+        expect(toggleOffCalls).toBe(1);
+        expect(toggleOffStartedAt).toBeGreaterThanOrEqual(bootstrapStartedAt);
         expect(toggleOffStartedAt - bootstrapStartedAt).toBeLessThan(600);
       } finally {
         if (pendingBootstrapTimer !== undefined) clearTimeout(pendingBootstrapTimer);
@@ -12423,6 +12427,631 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(result.scenarios[0]?.status).toBe("failed");
       expect(result.scenarios[0]?.error).toMatch(/CDP connection is closed/i);
       expect(sentExpressions).toEqual([]);
+    });
+  });
+
+  describe("R10 cross-vendor micro-fix regression tests (claude #1, codex #1, #2, #3)", () => {
+    const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+    const makeWslRunner = () => (args: ReadonlyArray<string>) => {
+      if (args[0] === "-l") {
+        return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+      }
+      if (args.includes("wslpath")) {
+        return {
+          status: 0,
+          stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+          stderr: "",
+        };
+      }
+      if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+      if (args.includes("env")) {
+        return {
+          status: 0,
+          stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-r10\n",
+          stderr: "",
+        };
+      }
+      return { status: 1, stdout: "", stderr: "unexpected" };
+    };
+    const emptyFirewallPs = () => ({ status: 0, stdout: "[]", stderr: "" });
+
+    it(
+      "[R10 | claude #1 + codex #1] timed-out resolveBootstrap CDP evaluation does not close the shared CDP socket during toggleWslOff and in-page bootstrap invoke is bounded by timeout",
+      async () => {
+        // Part A (claude #1): Real connectBoundedCdpPage + fake WebSocket where smokePrecheck:resolveWslPrimaryBaseUrl
+        // never answers, and smokeStep:toggleWslOff takes 2_200 ms (past old stepTimeoutMs + 2_000 watchdog).
+        let socketCloseCalls = 0;
+        let resolveBootstrapDispatched = 0;
+        let toggleOffCalls = 0;
+        let toggleOffStartedAt = 0;
+        let toggleOffCompletedAt = 0;
+        const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+
+        class R10BootstrapHangWs extends EventTarget {
+          static readonly OPEN = 1;
+          static readonly CLOSED = 3;
+          readyState = 0;
+          constructor(_url: string) {
+            super();
+            queueMicrotask(() => {
+              this.readyState = R10BootstrapHangWs.OPEN;
+              this.dispatchEvent(new Event("open"));
+            });
+          }
+          send(data: string): void {
+            const parsed = JSON.parse(data) as {
+              id: number;
+              method: string;
+              params?: { expression?: string };
+            };
+            if (parsed.method !== "Runtime.evaluate") {
+              queueMicrotask(() => {
+                this.dispatchEvent(
+                  new MessageEvent("message", {
+                    data: JSON.stringify({ id: parsed.id, result: {} }),
+                  }),
+                );
+              });
+              return;
+            }
+            const expr = parsed.params?.expression ?? "";
+            if (expr.includes("smokePrecheck:resolveWslPrimaryBaseUrl")) {
+              resolveBootstrapDispatched += 1;
+              // Leave unanswered forever to simulate a stalled CDP/IPC bootstrap evaluation.
+              return;
+            }
+            if (expr.includes("smokeStep:toggleWslOff")) {
+              toggleOffCalls += 1;
+              toggleOffStartedAt = Date.now();
+              const timer = setTimeout(() => {
+                pendingTimers.delete(timer);
+                if (this.readyState !== R10BootstrapHangWs.OPEN) return;
+                toggleOffCompletedAt = Date.now();
+                this.dispatchEvent(
+                  new MessageEvent("message", {
+                    data: JSON.stringify({
+                      id: parsed.id,
+                      result: { result: { value: { enabled: false } } },
+                    }),
+                  }),
+                );
+              }, 2_200);
+              pendingTimers.add(timer);
+              return;
+            }
+            let value: unknown = {};
+            if (expr.includes("openShareThisHost")) {
+              value = {
+                settled: true,
+                addressOptions: ["192.168.1.50"],
+                exposureText: "Limited to this machine.",
+              };
+            } else if (expr.includes("discoverSshHosts")) {
+              value = { settled: true, hostCount: 0 };
+            } else if (expr.includes("submitManualSsh")) {
+              value = {
+                errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+                dialogClosed: true,
+              };
+            } else if (expr.includes("inspectWslSettings")) {
+              value = {
+                settled: true,
+                available: true,
+                selectedValue: "Off",
+                statusText: "WSL backend",
+                errorText: "",
+              };
+            } else if (expr.includes("selectWslDistro")) {
+              value = { selected: true };
+            } else if (expr.includes("toggleWslOn")) {
+              value = { enabled: true, wslOnly: true, distro: "Ubuntu" };
+            }
+            queueMicrotask(() => {
+              if (this.readyState !== R10BootstrapHangWs.OPEN) return;
+              this.dispatchEvent(
+                new MessageEvent("message", {
+                  data: JSON.stringify({
+                    id: parsed.id,
+                    result: { result: { value } },
+                  }),
+                }),
+              );
+            });
+          }
+          close(): void {
+            socketCloseCalls += 1;
+            this.readyState = R10BootstrapHangWs.CLOSED;
+            for (const timer of pendingTimers) clearTimeout(timer);
+            pendingTimers.clear();
+            this.dispatchEvent(new Event("close"));
+          }
+        }
+
+        const unhandledRejections: unknown[] = [];
+        const onUnhandledRejection = (reason: unknown) => {
+          unhandledRejections.push(reason);
+        };
+        process.on("unhandledRejection", onUnhandledRejection);
+
+        const driverA = await connectBoundedCdpPage(
+          "ws://127.0.0.1:9333/devtools/page/r10-claude1",
+          {
+            stepTimeoutMs: 2_400,
+            overallTimeoutMs: 10_000,
+            WebSocketImpl: R10BootstrapHangWs as unknown as typeof WebSocket,
+          },
+        );
+        try {
+          const resA = await runWindowsReleaseSmokeScenarios(driverA, {
+            executable: VALID_EXE,
+            executableSha256: "a".repeat(64),
+            allowElevatedFirewall: false,
+            allowLiveWsl: true,
+            backendPort: 45861,
+            stepTimeoutMs: 2_400,
+            cwd: String.raw`C:\ci-build`,
+            env: {},
+            fileExists: (candidate) => candidate === linuxBin,
+            powerShell: emptyFirewallPs,
+            wslRunner: makeWslRunner(),
+          });
+
+          const scenarioA = resA.scenarios.find((s) => s.id === "wsl-live-restart");
+          expect(resolveBootstrapDispatched).toBe(1);
+          expect(socketCloseCalls).toBe(0);
+          expect(toggleOffCalls).toBe(1);
+          expect(toggleOffCompletedAt).toBeGreaterThan(toggleOffStartedAt);
+          expect(scenarioA?.status).toBe("failed");
+          expect(scenarioA?.error ?? "").not.toMatch(/WSL toggle-off error/i);
+        } finally {
+          for (const timer of pendingTimers) clearTimeout(timer);
+          pendingTimers.clear();
+          driverA.close();
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          process.off("unhandledRejection", onUnhandledRejection);
+        }
+        expect(unhandledRejections).toEqual([]);
+
+        // Part B (codex #1): In-page desktop_bridge_get_local_environment_bootstraps invoke hangs forever while
+        // setTimeout exists in the page -> in-page timeout returns { hasTauri: true, timedOut: true } cleanly.
+        const domB = createFakeDomHarness();
+        const rowContentB = domB.el({ tag: "div" });
+        const wslRowB = domB.el({
+          tag: "div",
+          className: "border-t border-border/60",
+          children: [rowContentB],
+        });
+        const triggerB = domB.el({
+          tag: "button",
+          attrs: { "aria-label": "WSL backend" },
+          text: "Off",
+          onClick: () => {
+            domB.body.appendChild(
+              domB.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Ubuntu (default)",
+                onClick: () => {
+                  domB.body.appendChild(
+                    domB.el({
+                      tag: "button",
+                      text: "Use only WSL",
+                      onClick: () => {
+                        triggerB.textContent = "Ubuntu";
+                        rowContentB.replaceChildren(
+                          domB.el({ tag: "h3", text: "WSL backend" }),
+                          triggerB,
+                          domB.el({
+                            tag: "span",
+                            attrs: {
+                              role: "switch",
+                              "aria-label": "Run WSL only",
+                              "aria-checked": "true",
+                              "data-checked": "",
+                            },
+                          }),
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+            domB.body.appendChild(
+              domB.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Off",
+                onClick: () => {
+                  domB.body.appendChild(
+                    domB.el({
+                      tag: "button",
+                      text: "Switch to Windows",
+                      onClick: () => {
+                        triggerB.textContent = "Off";
+                        rowContentB.replaceChildren(
+                          domB.el({ tag: "h3", text: "WSL backend" }),
+                          triggerB,
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+          },
+        });
+        rowContentB.replaceChildren(domB.el({ tag: "h3", text: "WSL backend" }), triggerB);
+        domB.body.appendChild(wslRowB);
+
+        let resolveHungInvoke: ((value: unknown) => void) | undefined;
+        let toggleOffCallsB = 0;
+        const driverB = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: true,
+            } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+              errorText: "",
+            } as T;
+          }
+          if (expr.includes("desktop_bridge_get_local_environment_bootstraps")) {
+            const tauriWindow = {
+              __TAURI_INTERNALS__: {
+                invoke: () =>
+                  new Promise((resolve) => {
+                    resolveHungInvoke = resolve;
+                  }),
+              },
+            };
+            return (await NodeVM.runInNewContext(expr, {
+              window: tauriWindow,
+              Array,
+              Object,
+              setTimeout,
+              clearTimeout,
+            })) as T;
+          }
+          if (expr.includes("toggleWslOff")) {
+            toggleOffCallsB += 1;
+          }
+          return await domB.evaluate<T>(expr);
+        });
+
+        let hangGuardTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const outcomeB = await Promise.race([
+            runWindowsReleaseSmokeScenarios(driverB, {
+              executable: VALID_EXE,
+              executableSha256: "a".repeat(64),
+              allowElevatedFirewall: false,
+              allowLiveWsl: true,
+              backendPort: 45862,
+              stepTimeoutMs: 120,
+              cwd: String.raw`C:\ci-build`,
+              env: {},
+              fileExists: (candidate) => candidate === linuxBin,
+              powerShell: emptyFirewallPs,
+              wslRunner: makeWslRunner(),
+              verifyWslPrimaryBackendReady: async () => undefined,
+            }).then((res) => ({ timedOutInTest: false as const, res })),
+            new Promise<{ readonly timedOutInTest: true }>((resolve) => {
+              hangGuardTimer = setTimeout(() => resolve({ timedOutInTest: true }), 700);
+            }),
+          ]);
+          expect(outcomeB.timedOutInTest).toBe(false);
+          if (!outcomeB.timedOutInTest) {
+            const scenarioB = outcomeB.res.scenarios.find((s) => s.id === "wsl-live-restart");
+            expect(scenarioB?.status).toBe("failed");
+            expect(scenarioB?.error).toBe(
+              "Desktop local environment bootstrap lookup timed out.",
+            );
+            expect(toggleOffCallsB).toBe(1);
+          }
+        } finally {
+          if (hangGuardTimer !== undefined) clearTimeout(hangGuardTimer);
+          resolveHungInvoke?.([]);
+        }
+      },
+      15_000,
+    );
+
+    it("[R10 | codex #2] skips fetch and rejects when resolveBootstrap overruns step deadline, and rejects overdue descriptors after deadline", async () => {
+      const buildDriverForDeadlineTest = (
+        onBootstrapQuery: () => ReadonlyArray<Record<string, unknown>>,
+        onToggleOff: () => void,
+      ) => {
+        const dom = createFakeDomHarness();
+        const rowContent = dom.el({ tag: "div" });
+        const wslRow = dom.el({
+          tag: "div",
+          className: "border-t border-border/60",
+          children: [rowContent],
+        });
+        const trigger = dom.el({
+          tag: "button",
+          attrs: { "aria-label": "WSL backend" },
+          text: "Off",
+          onClick: () => {
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Ubuntu (default)",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Use only WSL",
+                      onClick: () => {
+                        trigger.textContent = "Ubuntu";
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                          dom.el({
+                            tag: "span",
+                            attrs: {
+                              role: "switch",
+                              "aria-label": "Run WSL only",
+                              "aria-checked": "true",
+                              "data-checked": "",
+                            },
+                          }),
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Off",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Switch to Windows",
+                      onClick: () => {
+                        trigger.textContent = "Off";
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+          },
+        });
+        rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
+        dom.body.appendChild(wslRow);
+
+        return makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: true,
+            } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+              errorText: "",
+            } as T;
+          }
+          if (expr.includes("desktop_bridge_get_local_environment_bootstraps")) {
+            const tauriWindow = {
+              __TAURI_INTERNALS__: {
+                invoke: async (cmd: string) =>
+                  cmd === "desktop_bridge_get_local_environment_bootstraps"
+                    ? onBootstrapQuery()
+                    : null,
+              },
+            };
+            return (await NodeVM.runInNewContext(expr, {
+              window: tauriWindow,
+              Array,
+              Object,
+            })) as T;
+          }
+          if (expr.includes("toggleWslOff")) {
+            onToggleOff();
+          }
+          return await dom.evaluate<T>(expr);
+        });
+      };
+
+      // Part A: resolveBootstrap synchronously stalls past 50 ms step deadline -> fetchCalls === 0 and scenario fails.
+      const wslPortA = 45863;
+      let fetchCallsA = 0;
+      let toggleOffCallsA = 0;
+      const driverA = buildDriverForDeadlineTest(
+        () => {
+          const spinUntil = Date.now() + 80;
+          while (Date.now() < spinUntil) {
+            // Synchronous event-loop stall past the 50 ms step deadline.
+          }
+          return [
+            {
+              id: "primary",
+              httpBaseUrl: `http://127.0.0.2:${String(wslPortA)}`,
+              runningDistro: "Ubuntu",
+            },
+          ];
+        },
+        () => {
+          toggleOffCallsA += 1;
+        },
+      );
+      const fetchSpyA = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        fetchCallsA += 1;
+        return new Response(
+          JSON.stringify({ environmentId: "primary", platform: { os: "linux", arch: "x64" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      try {
+        const resA = await runWindowsReleaseSmokeScenarios(driverA, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: true,
+          backendPort: wslPortA,
+          stepTimeoutMs: 50,
+          cwd: String.raw`C:\ci-build`,
+          env: {},
+          fileExists: (candidate) => candidate === linuxBin,
+          powerShell: emptyFirewallPs,
+          wslRunner: makeWslRunner(),
+        });
+        const scenarioA = resA.scenarios.find((s) => s.id === "wsl-live-restart");
+        expect(fetchCallsA).toBe(0);
+        expect(scenarioA?.status).toBe("failed");
+        expect(scenarioA?.error).toMatch(/did not become ready/i);
+        expect(toggleOffCallsA).toBe(1);
+      } finally {
+        fetchSpyA.mockRestore();
+      }
+
+      // Part B: fetch resolves after an event-loop stall past the 50 ms deadline -> overdue descriptor is rejected.
+      const wslPortB = 45864;
+      let fetchCallsB = 0;
+      let toggleOffCallsB = 0;
+      const driverB = buildDriverForDeadlineTest(
+        () => [
+          {
+            id: "primary",
+            httpBaseUrl: `http://127.0.0.2:${String(wslPortB)}`,
+            runningDistro: "Ubuntu",
+          },
+        ],
+        () => {
+          toggleOffCallsB += 1;
+        },
+      );
+      const fetchSpyB = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        fetchCallsB += 1;
+        const spinUntil = Date.now() + 80;
+        while (Date.now() < spinUntil) {
+          // Synchronous stall while descriptor resolves past the 50 ms step deadline.
+        }
+        return new Response(
+          JSON.stringify({ environmentId: "primary", platform: { os: "linux", arch: "x64" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      try {
+        const resB = await runWindowsReleaseSmokeScenarios(driverB, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: true,
+          backendPort: wslPortB,
+          stepTimeoutMs: 50,
+          cwd: String.raw`C:\ci-build`,
+          env: {},
+          fileExists: (candidate) => candidate === linuxBin,
+          powerShell: emptyFirewallPs,
+          wslRunner: makeWslRunner(),
+        });
+        const scenarioB = resB.scenarios.find((s) => s.id === "wsl-live-restart");
+        expect(fetchCallsB).toBe(1);
+        expect(scenarioB?.status).toBe("failed");
+        expect(scenarioB?.error).toMatch(/did not become ready/i);
+        expect(toggleOffCallsB).toBe(1);
+      } finally {
+        fetchSpyB.mockRestore();
+      }
+    });
+
+    it("[R10 | codex #3] enforces strict UTC ISO-8601 calendar validation on Event 1000 timeCreatedIso", async () => {
+      for (const badTimeCreatedIso of [
+        "0",
+        "2026-02-30T12:00:00.0000000Z",
+        "2025-02-29T12:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-01T24:00:00Z",
+        "2026-12-01 12:00:00Z",
+      ] as const) {
+        await expect(
+          queryWindowsEvent1000Crashes({
+            executable: VALID_EXE,
+            startedAtMs: 0,
+            exitedAtMs: Date.UTC(2030, 0, 1),
+            graceMs: 0,
+            powerShell: () => ({
+              status: 0,
+              stdout: JSON.stringify([
+                {
+                  timeCreatedIso: badTimeCreatedIso,
+                  providerName: "Application Error",
+                  exceptionCode: "0xc0000005",
+                  faultingProcessId: "0x1111",
+                  faultingApplicationPath: VALID_EXE,
+                  message: "Invalid timestamp should throw",
+                },
+              ]),
+              stderr: "",
+            }),
+          }),
+        ).rejects.toThrow(WindowsReleaseSmokeError);
+      }
+
+      const validIso7 = "2026-12-01T12:00:00.1234567Z";
+      const validCrashes = await queryWindowsEvent1000Crashes({
+        executable: VALID_EXE,
+        startedAtMs: Date.UTC(2026, 11, 1, 11, 59, 0),
+        exitedAtMs: Date.UTC(2026, 11, 1, 12, 1, 0),
+        graceMs: 0,
+        powerShell: () => ({
+          status: 0,
+          stdout: JSON.stringify([
+            {
+              timeCreatedIso: validIso7,
+              providerName: "Application Error",
+              exceptionCode: "0xc00000fd",
+              faultingProcessId: "0x2222",
+              faultingApplicationPath: VALID_EXE,
+              message: "Valid PowerShell O-format UTC timestamp",
+            },
+          ]),
+          stderr: "",
+        }),
+      });
+      expect(validCrashes).toHaveLength(1);
+      expect(validCrashes[0]?.timeCreatedIso).toBe(validIso7);
+      expect(validCrashes[0]?.timeCreatedMs).toBe(Date.UTC(2026, 11, 1, 12, 0, 0, 123));
     });
   });
 });
