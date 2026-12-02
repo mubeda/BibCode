@@ -276,16 +276,21 @@ node scripts/smoke-windows-release.ts --executable <path> \
 `--timeout-ms` defaults to `90000` (90 s), `--bibcode-home` overrides the parent
 directory for the ephemeral per-run directory, and `--cdp-port` pins the
 WebView2 remote debugging port instead of reserving a free loopback port. The
-script runs on Windows only, holds an exclusive per-account lock in `%TEMP%`,
-refuses installed or system paths and default user profile roots, refuses to
-launch when `bibcode-desktop.exe` or `BiBCode.exe` is already running,
-optionally verifies `--expected-sha256`, snapshots and restores
+script runs on Windows only, holds an exclusive per-account lock in
+`%LOCALAPPDATA%\Temp` (independent of `TEMP`/`TMP`, falling back to
+`%USERPROFILE%\AppData\Local\Temp`) from before the
+`HKCU\Software\Classes\bibcode` snapshot through registry restoration, refuses
+installed or system paths and default user profile roots, validates
+`--json-out` before launch against `--executable` aliases and protected
+directories, refuses to launch when `bibcode-desktop.exe` or `BiBCode.exe` is
+already running, optionally verifies `--expected-sha256`, snapshots and restores
 `HKCU\Software\Classes\bibcode`, isolates `BIBCODE_HOME`,
 `WEBVIEW2_USER_DATA_FOLDER`, `WSLENV` (`BIBCODE_HOME/p`), and `BIBCODE_PORT`
 (`!= 3773`), drives scenarios over bounded CDP, closes cleanly via `WM_CLOSE`,
 scans Windows Application Event 1000 for crashes matched to the canonical
-executable path, and skips elevated firewall mutation and live WSL toggle
-unless `--allow-elevated-firewall` or `--allow-live-wsl` is passed. See
+executable path, prints the structured JSON report to stdout on both success
+and post-launch failures, and skips elevated firewall mutation and live WSL
+toggle unless `--allow-elevated-firewall` or `--allow-live-wsl` is passed. See
 [Shipped-release smoke](../testing/windows-desktop.md#shipped-release-smoke-isolated-nsis-payload).
 
 Release assembly, `scripts/assemble-release-assets.ts`, requires six desktop

@@ -29,10 +29,12 @@ import {
   requestCleanDesktopShutdown,
   reserveFreeLoopbackPort,
   resolveWindowsSideWslBinaryCandidates,
+  resolveWindowsSmokeLockPath,
   runWhoamiGroupsDefault,
   runWindowsPowerShell,
   runWindowsReg,
   runWindowsReleaseSmoke,
+  runWindowsReleaseSmokeCli,
   runWindowsReleaseSmokeMain,
   runWindowsReleaseSmokeScenarios,
   runWslDefault,
@@ -4207,7 +4209,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const psTimeouts: Array<{ phase: string; timeout?: number }> = [];
 
       const spawnSyncSpy: SpawnSyncRunner = (_cmd, args, opts) => {
-        const script = String(args[args.length - 1] ?? "");
+        const encIdx = args.indexOf("-EncodedCommand");
+        const script =
+          encIdx >= 0
+            ? Buffer.from(String(args[encIdx + 1] ?? ""), "base64").toString("utf16le")
+            : String(args[args.length - 1] ?? "");
         const env = (opts.env ?? {}) as Record<string, string | undefined>;
         if (script.includes("Remove-NetFirewallRule")) {
           psTimeouts.push({
@@ -14215,6 +14221,50 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
   describe("final integrated review findings (Findings 3, 5, 6, 7)", () => {
     it("[Finding 3] shares one per-account smoke lock under LOCALAPPDATA\\Temp regardless of TEMP or TMP", () => {
+      const envA = {
+        LocalAppData: String.raw`D:\Accounts\Alice\AppData\Local`,
+        USERPROFILE: String.raw`D:\Accounts\Alice`,
+        USERNAME: "TestUser",
+        TEMP: String.raw`D:\Scratch\TempA`,
+        TMP: String.raw`D:\Scratch\TempA`,
+      };
+      const envB = {
+        LOCALAPPDATA: String.raw`D:\Accounts\Alice\AppData\Local`,
+        UserProfile: String.raw`D:\Accounts\Alice`,
+        USERNAME: "TestUser",
+        TEMP: String.raw`E:\Other\TempB`,
+        TMP: String.raw`E:\Other\TempB`,
+      };
+      const pathA = resolveWindowsSmokeLockPath({ platform: "win32", env: envA });
+      const pathB = resolveWindowsSmokeLockPath({ platform: "win32", env: envB });
+      expect(pathA).toBe(pathB);
+      expect(pathA).toBe(
+        String.raw`D:\Accounts\Alice\AppData\Local\Temp\bibcode-windows-release-smoke-testuser.lock`,
+      );
+
+      // Falls back to %USERPROFILE%\AppData\Local\Temp when LOCALAPPDATA is absent.
+      const fallbackUserProfile = resolveWindowsSmokeLockPath({
+        platform: "win32",
+        env: {
+          UserProfile: String.raw`D:\Fallback\Alice`,
+          USERNAME: "FallbackUser",
+          TEMP: String.raw`D:\Ignored\Temp`,
+          TMP: String.raw`D:\Ignored\Tmp`,
+        },
+      });
+      expect(fallbackUserProfile).toBe(
+        String.raw`D:\Fallback\Alice\AppData\Local\Temp\bibcode-windows-release-smoke-fallbackuser.lock`,
+      );
+
+      // Falls back to os.tmpdir() only when both LOCALAPPDATA and USERPROFILE are absent.
+      const fallbackOsTmp = resolveWindowsSmokeLockPath({
+        platform: "win32",
+        env: { USERNAME: "MinimalUser" },
+      });
+      expect(fallbackOsTmp).toBe(
+        NodePath.join(NodeOS.tmpdir(), "bibcode-windows-release-smoke-minimaluser.lock"),
+      );
+
       const localAppData = makeTempDir("bibcode-f3-localappdata-");
       const tempA = makeTempDir("bibcode-f3-temp-a-");
       const tempB = makeTempDir("bibcode-f3-temp-b-");
@@ -14247,27 +14297,27 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           // oxlint-disable-next-line bibcode/no-global-process-runtime -- Simulates invocation B custom TMP while sharing LOCALAPPDATA.
           process.env.TMP = tempB;
           expect(() => acquireSmokeAccountLock({ accountKey: "finding3-user" })).toThrow(
-            /already active/iu,
+            /holds lock/iu,
           );
         } finally {
           lockA?.release();
           if (prevLocalAppData === undefined) {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
-            delete process.env.LOCALAPPDATA;
+            Reflect.deleteProperty(process.env, "LOCALAPPDATA");
           } else {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
             process.env.LOCALAPPDATA = prevLocalAppData;
           }
           if (prevTemp === undefined) {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
-            delete process.env.TEMP;
+            Reflect.deleteProperty(process.env, "TEMP");
           } else {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
             process.env.TEMP = prevTemp;
           }
           if (prevTmp === undefined) {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
-            delete process.env.TMP;
+            Reflect.deleteProperty(process.env, "TMP");
           } else {
             // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original env.
             process.env.TMP = prevTmp;
@@ -14296,9 +14346,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(decodedScript).toContain(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
       );
-      expect(decodedScript).toContain(
-        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-      );
+      expect(decodedScript).toContain("$OutputEncoding = [System.Text.UTF8Encoding]::new($false)");
 
       // oxlint-disable-next-line bibcode/no-global-process-runtime -- Real UTF-8 PowerShell round-trip runs only on Windows hosts.
       if (process.platform === "win32") {
@@ -14307,37 +14355,50 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         expect(echoRes.status, echoRes.stderr).toBe(0);
         expect(echoRes.stdout.trim()).toBe(nonAsciiExe);
 
+        const crashMs = Date.parse("2026-12-02T13:00:01.000Z");
         const crashes = await queryWindowsEvent1000Crashes({
-          executablePath: nonAsciiExe,
-          pid: 4242,
-          startedAtMs: 1_000,
-          endedAtMs: 2_000,
+          executable: nonAsciiExe,
+          startedAtMs: crashMs - 1_000,
+          exitedAtMs: crashMs + 1_000,
+          graceMs: 0,
+          now: () => crashMs + 1_000,
           powerShell: (_script, env) =>
             runWindowsPowerShell(
               [
                 "$record = [pscustomobject]@{",
-                "  TimeCreatedMs = 1500",
-                "  EntryId = 1000",
-                "  ProcessId = 4242",
-                "  ApplicationName = 'bibcode-desktop.exe'",
-                `  ApplicationPath = '${nonAsciiExe}'`,
-                "  FaultModule = 'KERNELBASE.dll'",
-                "  ExceptionCode = '0xc00000fd'",
-                "  FaultOffset = '0x1234'",
-                `  RawMessage = 'Faulting application path: ${nonAsciiExe}, process id: 0x1092'`,
+                "  timeCreatedIso = '2026-12-02T13:00:01.000Z'",
+                "  providerName = 'Application Error'",
+                "  exceptionCode = '0xc00000fd'",
+                "  faultingProcessId = '0x1092'",
+                `  faultingApplicationPath = '${nonAsciiExe}'`,
+                `  message = 'Faulting application path: ${nonAsciiExe}, process id: 0x1092'`,
                 "}",
-                "ConvertTo-Json -InputObject @($record) -Compress -Depth 4",
+                "ConvertTo-Json -InputObject @($record) -Compress -Depth 3",
               ].join("\n"),
               env,
             ),
         });
         expect(crashes).toHaveLength(1);
-        expect(crashes[0]!.applicationPath).toBe(nonAsciiExe);
+        expect(crashes[0]!.faultingApplicationPath).toBe(nonAsciiExe);
       }
     });
 
     it("[Finding 6] rejects --json-out matching --executable or targeting protected roots before launching or mutating files", async () => {
-      const memFs = makeInMemorySmokeFs();
+      const memFs = makeInMemorySmokeFs({
+        existingPaths: new Set([
+          String.raw`D:\AliasDir`,
+          String.raw`D:\AliasDir\bibcode-desktop.exe`,
+          String.raw`D:\SafePayload`,
+          String.raw`D:\SafePayload\bibcode-desktop.exe`,
+        ]),
+        realpaths: new Map([
+          [String.raw`D:\AliasDir`, String.raw`D:\SafePayload`],
+          [
+            String.raw`D:\AliasDir\bibcode-desktop.exe`,
+            String.raw`D:\SafePayload\bibcode-desktop.exe`,
+          ],
+        ]),
+      });
       const mixedEnv = normalizeWindowsEnv({
         LOCALAPPDATA: String.raw`D:\Env\Local`,
         APPDATA: String.raw`D:\Env\Roaming`,
@@ -14352,6 +14413,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       for (const badJsonOut of [
         safeExe,
         String.raw`d:\safepayload\BIBCODE-DESKTOP.EXE`,
+        String.raw`D:\AliasDir\bibcode-desktop.exe`,
+        String.raw`D:\AliasDir`,
         String.raw`D:\SafePayload`,
         String.raw`D:\Env\ProgramFiles\BiBCode\report.json`,
         String.raw`D:\Env\ProgramFiles86\BiBCode\report.json`,
@@ -14367,11 +14430,22 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               executable: safeExe,
               bibcodeHomeParent: String.raw`D:\SafeSmoke`,
               jsonOut: badJsonOut,
-            } as Parameters<typeof validateWindowsSmokePaths>[0],
+            },
             { env: mixedEnv, fs: memFs, pathStyle: "win32" },
           ),
         ).toThrow(WindowsReleaseSmokeError);
       }
+
+      // Sibling file next to --executable outside protected roots succeeds.
+      const safeOk = validateWindowsSmokePaths(
+        {
+          executable: safeExe,
+          bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+          jsonOut: String.raw`D:\SafePayload\smoke-report.json`,
+        },
+        { env: mixedEnv, fs: memFs, pathStyle: "win32" },
+      );
+      expect(safeOk.jsonOut).toBe(String.raw`D:\SafePayload\smoke-report.json`);
 
       const workDir = makeTempDir("bibcode-f6-run-");
       const exePath = NodePath.join(workDir, "bibcode-desktop.exe");
@@ -14418,7 +14492,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const sha = NodeCrypto.createHash("sha256").update("smoke-bin").digest("hex");
 
       const dom = createFakeDomHarness();
-      const driver = makeDomBackedDriver(async <T = unknown>() => {
+      const driver = makeDomBackedDriver(async <_T = unknown>() => {
         throw new Error("forced scenario failure");
       });
 
@@ -14431,6 +14505,115 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         makeTempDir("bibcode-f7-home-"),
       ]);
 
+      // Direct runWindowsReleaseSmokeCli test on failed scenario without --json-out
+      const cliOut: string[] = [];
+      const cliErr: string[] = [];
+      const exitCode = await runWindowsReleaseSmokeCli(["--executable", exePath], {
+        stdout: (line) => {
+          cliOut.push(line);
+        },
+        stderr: (line) => {
+          cliErr.push(line);
+        },
+        runSmoke: async () => {
+          dom.body.appendChild(dom.el({ tag: "div" }));
+          return await runWindowsReleaseSmoke(runArgs, {
+            platform: "win32",
+            lockDir,
+            accountKey: "f7-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+            launchDesktop: async () => ({
+              pid: 9911,
+              cdpPort: 9912,
+              backendPort: 49913,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9912/devtools/page/main",
+              },
+              driver,
+              getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+              waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+              shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => [],
+          });
+        },
+      });
+      expect(exitCode).toBe(1);
+      expect(cliErr.join("\n")).toContain("[smoke-windows-release]");
+      expect(cliOut.length).toBe(1);
+      const cliParsed = JSON.parse(cliOut[0]!) as {
+        passed: boolean;
+        executable: string;
+        cleanShutdown: { passed: boolean };
+        scenarios: ReadonlyArray<{ id: string; status: string }>;
+      };
+      expect(cliParsed.passed).toBe(false);
+      expect(cliParsed.executable).toBe(exePath);
+      expect(cliParsed.cleanShutdown.passed).toBe(true);
+      expect(cliParsed.scenarios.length).toBeGreaterThan(0);
+
+      // Shutdown failure also prints full failure report JSON and exits 1
+      const shutdownOut: string[] = [];
+      const shutdownErr: string[] = [];
+      const shutdownCode = await runWindowsReleaseSmokeCli(["--executable", exePath], {
+        stdout: (line) => {
+          shutdownOut.push(line);
+        },
+        stderr: (line) => {
+          shutdownErr.push(line);
+        },
+        runSmoke: async () => {
+          dom.body.replaceChildren();
+          return await runWindowsReleaseSmoke(runArgs, {
+            platform: "win32",
+            lockDir,
+            accountKey: "f7-shutdown-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+            launchDesktop: async () => ({
+              pid: 9912,
+              cdpPort: 9913,
+              backendPort: 49914,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9913/devtools/page/main",
+              },
+              driver: makeDomBackedDriver(async <T = unknown>() => ({}) as T),
+              getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+              waitForExit: async () => ({ code: 1, signal: null, exitedAtMs: 2_000 }),
+              shutdown: async () => {
+                throw new WindowsReleaseSmokeError("WM_CLOSE timed out");
+              },
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => [],
+          });
+        },
+      });
+      expect(shutdownCode).toBe(1);
+      expect(shutdownErr.join("\n")).toContain("[smoke-windows-release]");
+      expect(shutdownOut.length).toBe(1);
+      const shutdownParsed = JSON.parse(shutdownOut[0]!) as {
+        passed: boolean;
+        cleanShutdown: { passed: boolean };
+      };
+      expect(shutdownParsed.passed).toBe(false);
+      expect(shutdownParsed.cleanShutdown.passed).toBe(false);
+
+      // Also verify runWindowsReleaseSmokeMain delegates cleanly to runWindowsReleaseSmokeCli
       const stdoutLines: string[] = [];
       const stderrLines: string[] = [];
       const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
@@ -14446,57 +14629,19 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         process.exitCode = undefined;
         await runWindowsReleaseSmokeMain(true, ["--executable", exePath], {
           runSmoke: async () => {
-            dom.body.appendChild(dom.el({ tag: "div" }));
-            return await runWindowsReleaseSmoke(runArgs, {
-              platform: "win32",
-              lockDir,
-              accountKey: "f7-user",
-              assertNoRunning: () => undefined,
-              snapshotDeepLink: () => () => undefined,
-              powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
-              launchDesktop: async () => ({
-                pid: 9911,
-                cdpPort: 9912,
-                backendPort: 49913,
-                startedAtMs: 1_000,
-                target: {
-                  id: "main",
-                  type: "page",
-                  title: "BiBCode",
-                  url: "http://tauri.localhost/",
-                  webSocketDebuggerUrl: "ws://127.0.0.1:9912/devtools/page/main",
-                },
-                driver,
-                getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
-                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
-                shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
-                dispose: async () => undefined,
-              }),
-              queryEvent1000: async () => [],
-            });
+            throw new WindowsReleaseSmokeError("pre-launch failure");
           },
         });
         // oxlint-disable-next-line bibcode/no-global-process-runtime -- Reads CLI exit code after runWindowsReleaseSmokeMain.
         expect(process.exitCode).toBe(1);
+        expect(stdoutLines).toEqual([]);
+        expect(stderrLines.join("\n")).toContain("pre-launch failure");
       } finally {
         // oxlint-disable-next-line bibcode/no-global-process-runtime -- Restores original exitCode.
         process.exitCode = prevExitCode;
         logSpy.mockRestore();
         errorSpy.mockRestore();
       }
-
-      expect(stderrLines.join("\n")).toContain("[smoke-windows-release]");
-      expect(stdoutLines.length).toBe(1);
-      const parsed = JSON.parse(stdoutLines[0]!) as {
-        passed: boolean;
-        executable: string;
-        cleanShutdown: { exitedCleanly: boolean };
-        scenarios: ReadonlyArray<{ id: string; status: string }>;
-      };
-      expect(parsed.passed).toBe(false);
-      expect(parsed.executable).toBe(exePath);
-      expect(parsed.cleanShutdown.exitedCleanly).toBe(true);
-      expect(parsed.scenarios.length).toBeGreaterThan(0);
     });
   });
 });

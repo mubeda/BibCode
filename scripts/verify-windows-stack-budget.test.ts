@@ -22,6 +22,7 @@ import {
   indexSymFunctionsStream,
   inspectFunctionCallsToRvas,
   isDesktopTauriResponderFuture,
+  isWorkerDropGlueSymbol,
   normalizeWindowsArchToken,
   parseVerifyWindowsStackArgs,
   resolveMatchingSymPath,
@@ -6472,6 +6473,133 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       commandsDir: REAL_COMMANDS_DIR,
     });
     expect(plainReport.workerSingle.worstBytes).toBeLessThan(262_144);
+
+    // Direct isWorkerDropGlueSymbol unit assertions
+    expect(
+      isWorkerDropGlueSymbol(
+        "core::ptr::drop_glue",
+        "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::bridge::desktop_bridge_set_wsl_only::async_fn$0::async_block_env$0> >",
+      ),
+    ).toBe(true);
+    expect(
+      isWorkerDropGlueSymbol(
+        "core::ptr::drop_in_place",
+        "core::ptr::drop_in_place<tokio::runtime::task::harness::poll_future::closure$0::Guard<hyper::proto::h2::Server> >",
+      ),
+    ).toBe(true);
+    expect(
+      isWorkerDropGlueSymbol(
+        "core::ptr::drop_glue",
+        "core::ptr::drop_glue<bibcode_desktop_lib::PlainConfig>",
+      ),
+    ).toBe(false);
+
+    // Frameless x64 drop_glue with indirect vtable jmp (`je +1; ret; jmp qword ptr [rax+0x20]`) passes as 0 B.
+    const indirectDispatchOk = buildCompliantFixture({
+      workDir: NodePath.join(dir, "frameless-indirect-ok"),
+      arch: "x64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<tokio::sync::mpsc::bounded::WakeReceiverOnDrop<enum2$<bibcode_server::WriterMessage> > >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: Buffer.from([0x74, 0x01, 0xc3, 0x48, 0xff, 0x60, 0x20]),
+        },
+      ],
+    });
+    const indirectReport = await verifyWindowsStackBudget({
+      binary: indirectDispatchOk.binaryPath,
+      symbolsStore: indirectDispatchOk.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(indirectReport.workerSingle.worstBytes).toBeLessThan(262_144);
+
+    // Frameless x64 drop_glue with direct jcc-rel32 -> over-budget 270KB callee fails closed.
+    const calleeSym = "bibcode_server::cold_drop_target";
+    const dispatchOver = buildCompliantFixture({
+      workDir: NodePath.join(dir, "frameless-dispatch-over"),
+      arch: "x64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::updates::run_isolated_background_check::async_fn_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: Buffer.alloc(16, 0x90),
+        },
+        {
+          symName: calleeSym,
+          stackBytes: 270_000,
+          useChkstk: true,
+        },
+      ],
+    });
+    const overPe = NodeFS.readFileSync(dispatchOver.binaryPath);
+    const overParsed = parsePeImage(overPe);
+    const overSymText = NodeFS.readFileSync(dispatchOver.symPath, "utf8");
+    const findOverRva = (needle: string): number => {
+      for (const line of overSymText.split("\n")) {
+        if (line.startsWith("FUNC ") && line.includes(needle)) {
+          return Number.parseInt(line.split(" ")[1]!, 16);
+        }
+      }
+      throw new Error(`Missing FUNC ${needle}`);
+    };
+    const dispRva = findOverRva("run_isolated_background_check");
+    const calleeRva = findOverRva(calleeSym);
+    const dispOff = overParsed.rvaToFileOffset(dispRva)!;
+    // 0f 84 <rel32 to calleeRva> (6B) + c3 (1B) + 48 ff 60 20 (4B) + 5x 90
+    overPe[dispOff] = 0x0f;
+    overPe[dispOff + 1] = 0x84;
+    overPe.writeInt32LE((calleeRva - (dispRva + 6)) | 0, dispOff + 2);
+    overPe[dispOff + 6] = 0xc3;
+    overPe[dispOff + 7] = 0x48;
+    overPe[dispOff + 8] = 0xff;
+    overPe[dispOff + 9] = 0x60;
+    overPe[dispOff + 10] = 0x20;
+    NodeFS.writeFileSync(dispatchOver.binaryPath, overPe);
+    await expect(
+      verifyWindowsStackBudget({
+        binary: dispatchOver.binaryPath,
+        symbolsStore: dispatchOver.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    // Frameless .pdata-less drop_glue that modifies RSP (`sub rsp, 0x20; add rsp, 0x20; ret`) still fails MISSING_PDATA_ENTRY.
+    const unsafeFrameless = buildCompliantFixture({
+      workDir: NodePath.join(dir, "frameless-unsafe-rsp"),
+      arch: "x64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::bridge::desktop_bridge_restart_app::async_fn$0::async_block_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: Buffer.from([0x48, 0x83, 0xec, 0x20, 0x48, 0x83, 0xc4, 0x20, 0xc3]),
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: unsafeFrameless.binaryPath,
+        symbolsStore: unsafeFrameless.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_PDATA_ENTRY",
+      category: "worker-single",
+    });
   });
 
   it("ignores #[cfg(test)] items, comments, and string literals when extracting desktop commands and rejects conflicting active declarations", () => {
