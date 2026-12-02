@@ -411,8 +411,8 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
               </div>
             ) : diffClassification === "unrenderable" ? (
               <div className="p-4 text-xs text-foreground">
-                Diff for {effectiveSelectedPath} ({formatBytes(diffByteLength)}) is too large to
-                render inline cleanly (70 MB limit).
+                This diff exceeds the maximum inline diff size and cannot be rendered here. Open the
+                file in your editor to inspect it.
               </div>
             ) : diffClassification === "large-text" && !largeDiffAllowed ? (
               <div className="space-y-2 p-4 text-xs text-foreground">

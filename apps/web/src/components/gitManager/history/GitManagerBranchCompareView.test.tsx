@@ -549,4 +549,59 @@ describe("GitManagerBranchCompareView", () => {
       "This server does not support loading large diffs on demand. Open the file in your editor to inspect it.",
     );
   });
+
+  it("renders accurate oversized-diff guidance without 70 MB contradiction when unrenderable", async () => {
+    const baseTipSha = "1".repeat(40);
+    const headTipSha = "2".repeat(40);
+    h.compareResult = {
+      status: "ok",
+      baseTipSha,
+      headTipSha,
+      mergeBaseSha: "1".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("aaa1111", "Escaped large diff")],
+      behindCommits: [],
+      files: [{ path: "src/encoded-huge.txt", status: "modified", insertions: 1000, deletions: 0 }],
+    };
+    h.diffResult = {
+      _tag: "unrenderable",
+      generation: 0,
+      source: {
+        _tag: "range",
+        baseRef: baseTipSha,
+        headRef: headTipSha,
+        path: "src/encoded-huge.txt",
+      },
+      // Raw size is below 70 MB, degraded due to encoded RPC transport cap.
+      byteLength: 12_000_000,
+      longestLineLength: 100,
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          baseBranchRef="refs/heads/main"
+          branchCompareDisabledReason={null}
+          openFileDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="origin/topic"
+          targetBranchRef="refs/remotes/origin/topic"
+          onClose={vi.fn()}
+          onOpenCheckoutFile={vi.fn()}
+        />,
+      ),
+    );
+
+    expect(h.parser).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(
+      "This diff exceeds the maximum inline diff size and cannot be rendered here. Open the file in your editor to inspect it.",
+    );
+    expect(container.textContent).not.toContain("70 MB");
+    expect(textSizesBelowTextXs(container.innerHTML)).toEqual([]);
+  });
 });

@@ -96,6 +96,10 @@ function normalizeBranchTarget(
   return typeof target === "string" ? { name: target } : target;
 }
 
+function canonicalBranchFullName(branch: GitManagerRefEntry, isRemote: boolean): string {
+  return branch.fullName ?? `refs/${isRemote ? "remotes" : "heads"}/${branch.name}`;
+}
+
 function findMatchingBranchEntry(
   refsSnapshot: GitManagerRefsSnapshot,
   target: GitManagerBranchRefTarget,
@@ -113,53 +117,55 @@ function findMatchingBranchEntry(
               ? false
               : undefined;
 
-  if (target.fullName) {
+  const targetFullName = target.fullName ?? null;
+  if (
+    targetFullName !== null &&
+    (targetFullName.startsWith("refs/heads/") || targetFullName.startsWith("refs/remotes/"))
+  ) {
     if (expectedRemote !== true) {
       const localByFull = refsSnapshot.localBranches.find(
-        (branch) => branch.fullName === target.fullName,
+        (branch) => canonicalBranchFullName(branch, false) === targetFullName,
       );
       if (localByFull) return { branch: localByFull, isRemote: false };
     }
     if (expectedRemote !== false) {
       const remoteByFull = refsSnapshot.remoteBranches.find(
-        (branch) => branch.fullName === target.fullName,
+        (branch) => canonicalBranchFullName(branch, true) === targetFullName,
       );
       if (remoteByFull) return { branch: remoteByFull, isRemote: true };
     }
+    return null;
   }
+
   if (expectedRemote === true) {
-    const remoteShortName = target.name.startsWith("refs/remotes/")
-      ? target.name.slice("refs/remotes/".length)
-      : target.name;
     const remote =
-      refsSnapshot.remoteBranches.find(
-        (branch) =>
-          branch.name === target.name ||
-          branch.name === remoteShortName ||
-          (target.fullName !== undefined && branch.fullName === target.fullName) ||
-          branch.fullName === target.name,
+      refsSnapshot.remoteBranches.find((branch) =>
+        target.isRemote === undefined && target.name.startsWith("refs/remotes/")
+          ? canonicalBranchFullName(branch, true) === target.name || branch.name === target.name
+          : branch.name === target.name ||
+            (targetFullName !== null && branch.fullName === targetFullName),
       ) ?? null;
     return remote !== null ? { branch: remote, isRemote: true } : null;
   }
   if (expectedRemote === false) {
-    const localShortName = target.name.startsWith("refs/heads/")
-      ? target.name.slice("refs/heads/".length)
-      : target.name;
     const local =
-      refsSnapshot.localBranches.find(
-        (branch) =>
-          branch.name === target.name ||
-          branch.name === localShortName ||
-          (target.fullName !== undefined && branch.fullName === target.fullName) ||
-          branch.fullName === target.name,
+      refsSnapshot.localBranches.find((branch) =>
+        target.isRemote === undefined && target.name.startsWith("refs/heads/")
+          ? canonicalBranchFullName(branch, false) === target.name || branch.name === target.name
+          : branch.name === target.name ||
+            (targetFullName !== null && branch.fullName === targetFullName),
       ) ?? null;
     return local !== null ? { branch: local, isRemote: false } : null;
   }
   const byFull =
-    refsSnapshot.localBranches.find((branch) => branch.fullName === target.name) ?? null;
+    refsSnapshot.localBranches.find(
+      (branch) => canonicalBranchFullName(branch, false) === target.name,
+    ) ?? null;
   if (byFull) return { branch: byFull, isRemote: false };
   const remoteByFull =
-    refsSnapshot.remoteBranches.find((branch) => branch.fullName === target.name) ?? null;
+    refsSnapshot.remoteBranches.find(
+      (branch) => canonicalBranchFullName(branch, true) === target.name,
+    ) ?? null;
   if (remoteByFull) return { branch: remoteByFull, isRemote: true };
   const localByName =
     refsSnapshot.localBranches.find((branch) => branch.name === target.name) ?? null;

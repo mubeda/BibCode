@@ -327,4 +327,170 @@ describe("GitManagerSetUpstreamDialog", () => {
       expect(activeBtn.className).not.toContain("bg-secondary");
     }
   });
+
+  it("preserves in-progress Publish destination edits and Link selection when defaultUpstream changes on refs refresh", async () => {
+    const onLinkRemote = vi.fn().mockResolvedValue(undefined);
+    const onPublishBranch = vi.fn().mockResolvedValue(undefined);
+    const branch = makeBranch("feature/upstream", {
+      fullName: "refs/heads/feature/upstream",
+      upstream: null,
+    });
+    const refreshedBranch = makeBranch("feature/upstream", {
+      fullName: "refs/heads/feature/upstream",
+      upstream: "origin/main",
+    });
+
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={branch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={onLinkRemote}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+
+    // Switch to Publish and customize destination + confirm.
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+    const remoteSelect = document.querySelector<HTMLSelectElement>('select[aria-label="Remote"]');
+    expect(remoteSelect).not.toBeNull();
+    await act(async () => {
+      if (remoteSelect) {
+        remoteSelect.value = "fork";
+        remoteSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    const branchInput = document.querySelector<HTMLInputElement>('input[value="feature/upstream"]');
+    expect(branchInput).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        branchInput,
+        "custom/release",
+      );
+      branchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      branchInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const confirmCheckbox = document.querySelector<HTMLElement>(
+      'input[type="checkbox"][data-publish-confirm="true"], [role="checkbox"][data-publish-confirm="true"]',
+    );
+    await act(async () => {
+      (confirmCheckbox?.closest("label") ?? confirmCheckbox)?.click();
+    });
+    expect(button("Confirm and publish").disabled).toBe(false);
+
+    // Simulate a live refs refresh where upstream changed externally (changing defaultUpstream).
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={refreshedBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={[makeBranch("origin/main")]}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={onLinkRemote}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+
+    expect(button("Publish to remote").getAttribute("aria-pressed")).toBe("true");
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Remote"]')?.value).toBe(
+      "fork",
+    );
+    expect(document.querySelector<HTMLInputElement>('input[value="custom/release"]')?.value).toBe(
+      "custom/release",
+    );
+    expect(button("Confirm and publish").disabled).toBe(false);
+
+    await act(async () => {
+      button("Confirm and publish").click();
+    });
+    expect(onPublishBranch).toHaveBeenCalledWith({
+      remote: "fork",
+      localBranch: "feature/upstream",
+      remoteBranch: "custom/release",
+    });
+
+    // Reopening for another session resets back to defaults, and Link selection also survives refresh.
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open={false}
+          branch={refreshedBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={onLinkRemote}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={branch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={[...remoteBranches, makeBranch("origin/other")]}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={onLinkRemote}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+    expect(button("Link existing").getAttribute("aria-pressed")).toBe("true");
+    const linkSelect = document.querySelector<HTMLSelectElement>(
+      'select[aria-label="Remote-tracking branch"]',
+    );
+    expect(linkSelect).not.toBeNull();
+    await act(async () => {
+      if (linkSelect) {
+        linkSelect.value = "origin/other";
+        linkSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={refreshedBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={[makeBranch("origin/main"), makeBranch("origin/other")]}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={onLinkRemote}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+    expect(
+      document.querySelector<HTMLSelectElement>('select[aria-label="Remote-tracking branch"]')
+        ?.value,
+    ).toBe("origin/other");
+  });
 });

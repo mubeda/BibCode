@@ -3151,4 +3151,118 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(h.firstPageInputs).toEqual([]);
     expect(container.textContent).toContain("Branch origin/topic is no longer available.");
   });
+
+  it("treats deleted local branch named refs/heads/topic as missing instead of substituting topic", async () => {
+    const mainCommit = commit(30);
+    const prefixedCommit = commit(31);
+    const plainTopicCommit = commit(32);
+    const initialRefs = makeRefs({
+      localBranches: [
+        {
+          name: "main",
+          fullName: "refs/heads/main",
+          tipSha: mainCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+        {
+          name: "refs/heads/topic",
+          fullName: "refs/heads/refs/heads/topic",
+          tipSha: prefixedCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: false,
+          isDefault: false,
+          worktreePath: null,
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+        {
+          name: "topic",
+          fullName: "refs/heads/topic",
+          tipSha: plainTopicCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: false,
+          isDefault: false,
+          worktreePath: null,
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+      ],
+    });
+
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [prefixedCommit.sha],
+      commits: [prefixedCommit],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+
+    const selectedTarget = {
+      name: "refs/heads/topic",
+      fullName: "refs/heads/refs/heads/topic",
+      isRemote: false,
+    };
+    const renderView = (refsSnapshot: GitManagerRefsSnapshot) =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          historyScope="branch"
+          refsSnapshot={refsSnapshot}
+          repositoryGeneration={refsSnapshot.generation}
+          selectedBranchName={selectedTarget}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+          onHistoryScopeChange={vi.fn()}
+        />,
+      );
+
+    await act(async () => renderView(initialRefs));
+    expect(h.firstPageInputs.at(-1)?.input.pinnedTips).toEqual([prefixedCommit.sha]);
+
+    // Deleting refs/heads/topic (canonical refs/heads/refs/heads/topic) leaves local `topic`;
+    // History must report it missing rather than stripping refs/heads/ and substituting `topic`.
+    h.firstPageInputs.length = 0;
+    const refsAfterDelete: GitManagerRefsSnapshot = {
+      ...initialRefs,
+      generation: 2,
+      localBranches: initialRefs.localBranches.filter(
+        (branch) => branch.fullName !== "refs/heads/refs/heads/topic",
+      ),
+    };
+    await act(async () => renderView(refsAfterDelete));
+    expect(h.firstPageInputs).toEqual([]);
+    expect(container.textContent).toContain("Branch refs/heads/topic is no longer available.");
+
+    // Also verify when an older server omits `fullName` on remaining `topic`.
+    const refsLegacyAfterDelete: GitManagerRefsSnapshot = {
+      ...refsAfterDelete,
+      generation: 3,
+      localBranches: refsAfterDelete.localBranches.map(({ fullName: _fullName, ...rest }) => rest),
+    };
+    await act(async () => renderView(refsLegacyAfterDelete));
+    expect(h.firstPageInputs).toEqual([]);
+    expect(container.textContent).toContain("Branch refs/heads/topic is no longer available.");
+  });
 });

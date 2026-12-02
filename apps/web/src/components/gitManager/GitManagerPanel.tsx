@@ -557,16 +557,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const rebaseBlockedReason =
     currentBranch?.blocked.find((reason) => reason.operation === "rebase") ?? null;
   const liveSetUpstreamBranch = useMemo(() => {
-    if (setUpstreamTarget === null) return null;
+    if (setUpstreamTarget === null || cwd !== setUpstreamTarget.checkoutCwd) return null;
     return (
-      localBranches.find(
-        (branch) =>
-          (setUpstreamTarget.fullName !== undefined &&
-            branch.fullName === setUpstreamTarget.fullName) ||
-          branch.name === setUpstreamTarget.name,
+      localBranches.find((branch) =>
+        setUpstreamTarget.fullName !== undefined
+          ? (branch.fullName ?? `refs/heads/${branch.name}`) === setUpstreamTarget.fullName
+          : branch.name === setUpstreamTarget.name,
       ) ?? null
     );
-  }, [localBranches, setUpstreamTarget]);
+  }, [cwd, localBranches, setUpstreamTarget]);
   const setUpstreamBranch =
     setUpstreamTarget === null ? null : (liveSetUpstreamBranch ?? setUpstreamTarget.fallbackBranch);
   const setUpstreamUnavailableReason =

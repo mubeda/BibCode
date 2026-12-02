@@ -72,7 +72,8 @@ export function GitManagerSetUpstreamDialog({
     () => defaultUpstreamSelection(branch, remoteBranches, remotes),
     [branch, remoteBranches, remotes],
   );
-  const sessionKey = open && branch !== null ? `${branch.name}\u0000${defaultUpstream}` : null;
+  const branchKey = branch === null ? null : (branch.fullName ?? `refs/heads/${branch.name}`);
+  const sessionKey = open && branchKey !== null ? branchKey : null;
   const [activeSessionKey, setActiveSessionKey] = useState<string | null>(sessionKey);
   const [mode, setMode] = useState<"link" | "publish">("link");
   const [selectedUpstream, setSelectedUpstream] = useState(defaultUpstream);
@@ -91,6 +92,12 @@ export function GitManagerSetUpstreamDialog({
     }
   }
 
+  const effectiveSelectedUpstream = remoteBranches.some((ref) => ref.name === selectedUpstream)
+    ? selectedUpstream
+    : defaultUpstream;
+  const effectiveSelectedRemote = remotes.includes(selectedRemote)
+    ? selectedRemote
+    : (remotes[0] ?? "");
   const effectiveOpen = open && branch !== null;
   const serverSetUpstreamGuard =
     branch?.blocked.find((entry) => entry.operation === GUARD_SET_UPSTREAM)?.message ?? null;
@@ -110,19 +117,19 @@ export function GitManagerSetUpstreamDialog({
   const publishDisabledReason =
     effectivePublishSyncReason ??
     (remotes.length === 0 ? "Add a Git remote before publishing." : null);
-  const currentPublishDestination = `${selectedRemote}:${remoteBranchName.trim()}`;
+  const currentPublishDestination = `${effectiveSelectedRemote}:${remoteBranchName.trim()}`;
   const publishConfirmed = confirmedDestination === currentPublishDestination;
 
   const handleLinkSubmit = async () => {
-    if (!branch || !selectedUpstream || busy || linkDisabledReason !== null) return;
-    await onLinkRemote(branch.name, selectedUpstream);
+    if (!branch || !effectiveSelectedUpstream || busy || linkDisabledReason !== null) return;
+    await onLinkRemote(branch.name, effectiveSelectedUpstream);
   };
 
   const handlePublishSubmit = async () => {
     const trimmedRemoteBranch = remoteBranchName.trim();
     if (
       !branch ||
-      !selectedRemote ||
+      !effectiveSelectedRemote ||
       !trimmedRemoteBranch ||
       !publishConfirmed ||
       busy ||
@@ -131,7 +138,7 @@ export function GitManagerSetUpstreamDialog({
       return;
     }
     await onPublishBranch({
-      remote: selectedRemote,
+      remote: effectiveSelectedRemote,
       localBranch: branch.name,
       remoteBranch: trimmedRemoteBranch,
     });
@@ -196,7 +203,7 @@ export function GitManagerSetUpstreamDialog({
                 disabled={
                   busy || remoteBranches.length === 0 || effectiveSetUpstreamReason !== null
                 }
-                value={selectedUpstream}
+                value={effectiveSelectedUpstream}
                 onChange={(event) => setSelectedUpstream(event.target.value)}
               >
                 {remoteBranches.length === 0 ? (
@@ -224,7 +231,7 @@ export function GitManagerSetUpstreamDialog({
                 aria-label="Remote"
                 className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
                 disabled={busy || remotes.length === 0 || publishDisabledReason !== null}
-                value={selectedRemote}
+                value={effectiveSelectedRemote}
                 onChange={(event) => {
                   setSelectedRemote(event.target.value);
                   setConfirmedDestination(null);
@@ -262,7 +269,7 @@ export function GitManagerSetUpstreamDialog({
                 }
               />
               <span>
-                Confirm network push to {selectedRemote || "remote"}/
+                Confirm network push to {effectiveSelectedRemote || "remote"}/
                 {remoteBranchName.trim() || branch?.name || "branch"} and set it as upstream.
               </span>
             </label>
@@ -287,7 +294,7 @@ export function GitManagerSetUpstreamDialog({
           {mode === "link" ? (
             <GitManagerDisabledReasonButton
               className={ACCESSIBLE_PRIMARY_BUTTON_CLASS}
-              disabled={busy || linkDisabledReason !== null || !selectedUpstream}
+              disabled={busy || linkDisabledReason !== null || !effectiveSelectedUpstream}
               disabledReason={linkDisabledReason}
               size="sm"
               type="button"
@@ -302,7 +309,7 @@ export function GitManagerSetUpstreamDialog({
               disabled={
                 busy ||
                 publishDisabledReason !== null ||
-                !selectedRemote ||
+                !effectiveSelectedRemote ||
                 !remoteBranchName.trim() ||
                 !publishConfirmed
               }

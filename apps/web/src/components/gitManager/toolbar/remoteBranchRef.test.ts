@@ -101,7 +101,7 @@ describe("resolveUpstreamRemote", () => {
     ).toBe("origin/fork");
   });
 
-  it("prefers explicit upstreamRemoteBranch over stripping the tracking ref name", () => {
+  it("prefers explicit upstreamRemoteBranch without double-stripping a literal refs/heads/ branch name", () => {
     const branch = {
       ...remoteRef("review-local"),
       upstream: "origin/review",
@@ -110,11 +110,14 @@ describe("resolveUpstreamRemote", () => {
     };
     expect(resolveRemoteBranchName(branch, "origin")).toBe("published");
     expect(
+      resolveRemoteBranchName({ ...branch, upstreamRemoteBranch: "refs/heads/release" }, "origin"),
+    ).toBe("refs/heads/release");
+    expect(
       resolveRemoteBranchName(
         { ...branch, upstreamRemoteBranch: "refs/heads/release/cut" },
         "origin",
       ),
-    ).toBe("release/cut");
+    ).toBe("refs/heads/release/cut");
     expect(resolveRemoteBranchName({ ...branch, upstreamRemoteBranch: null }, "origin")).toBe(
       "review",
     );
