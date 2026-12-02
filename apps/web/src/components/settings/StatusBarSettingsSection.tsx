@@ -110,7 +110,7 @@ export function StatusBarSettingsSection() {
     capabilityState === "unknown" ||
     (capabilityState === "server" && !isConnected);
   const disabledReason =
-    capabilityState === "none"
+    selectedEnvironment === null
       ? "No environment is available."
       : capabilityState === "unknown"
         ? connectionPhase === "connecting" ||

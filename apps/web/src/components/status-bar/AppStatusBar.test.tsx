@@ -1530,8 +1530,16 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     expect(allowButton?.className).toContain("text-background");
 
     for (const theme of [BASE_TOKEN_VALUES.light, BASE_TOKEN_VALUES.dark]) {
-      expect(contrastRatio(theme["popover-foreground"], theme.popover)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(theme.background, theme.foreground)).toBeGreaterThanOrEqual(4.5);
+      const popoverForeground = theme["popover-foreground"] ?? "";
+      const popover = theme.popover ?? "";
+      const background = theme.background ?? "";
+      const foreground = theme.foreground ?? "";
+      expect(popoverForeground).not.toBe("");
+      expect(popover).not.toBe("");
+      expect(background).not.toBe("");
+      expect(foreground).not.toBe("");
+      expect(contrastRatio(popoverForeground, popover)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(background, foreground)).toBeGreaterThanOrEqual(4.5);
     }
   });
 
