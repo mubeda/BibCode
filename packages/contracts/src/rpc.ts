@@ -553,6 +553,12 @@ export const WorktreeRemoveInput = Schema.Struct({
 });
 export type WorktreeRemoveInput = typeof WorktreeRemoveInput.Type;
 
+export const WorktreeRemoveUnadoptedInput = Schema.Struct({
+  projectId: ProjectId,
+  path: TrimmedNonEmptyString,
+});
+export type WorktreeRemoveUnadoptedInput = typeof WorktreeRemoveUnadoptedInput.Type;
+
 export const WS_METHODS = {
   uploadsBegin: "uploads.begin",
   uploadsAppend: "uploads.append",
@@ -620,6 +626,7 @@ export const WS_METHODS = {
   worktreeGetRemovalPlan: "worktree.getRemovalPlan",
   worktreeRemoveFromBibCode: "worktree.removeFromBibCode",
   worktreeRemove: "worktree.remove",
+  worktreeRemoveUnadopted: "worktree.removeUnadopted",
 
   // Git Manager methods
   gitManagerGetRefs: "gitManager.getRefs",
@@ -1660,6 +1667,17 @@ export const WsWorktreeRemoveRpc = Rpc.make(WS_METHODS.worktreeRemove, {
   ]),
 });
 
+export const WsWorktreeRemoveUnadoptedRpc = Rpc.make(WS_METHODS.worktreeRemoveUnadopted, {
+  payload: WorktreeRemoveUnadoptedInput,
+  success: WorktreeRemovalResult,
+  error: Schema.Union([
+    WorktreeRemovalError,
+    WorktreeOperationError,
+    WorkspaceIdentityError,
+    EnvironmentRpcError,
+  ]),
+});
+
 export const WsGitManagerGetRefsRpc = Rpc.make(WS_METHODS.gitManagerGetRefs, {
   payload: GitManagerCwdInput,
   success: GitManagerRefsSnapshot,
@@ -2631,6 +2649,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorktreeGetRemovalPlanRpc,
   WsWorktreeRemoveFromBibCodeRpc,
   WsWorktreeRemoveRpc,
+  WsWorktreeRemoveUnadoptedRpc,
   WsGitManagerGetRefsRpc,
   WsGitManagerGetCommitsRpc,
   WsGitManagerSearchCommitsRpc,

@@ -3822,8 +3822,10 @@ sizes. Cover relevant:
   `WorktreeRemovalError` with reason `session-running` and leaves the checkout
   intact; a second client starting the turn after the dialog loads its plan
   produces the same visible refusal sentence when the server rejects deletion;
-  after the session stops, deletion succeeds; capture the refusal in light and
-  dark; and
+  after the session stops, deletion succeeds; for an unadopted secondary
+  worktree, `worktree.removeUnadopted` removes only clean, unlocked,
+  non-prunable checkouts without `--force` while fencing concurrent path
+  admissions (`PathRemovalGuard`); capture the refusal in light and dark; and
   keyboard operation of the in-app menu;
 - the left panel after the typography sweep: an expanded project without
   worktrees shows only its primary card; a saved server's project headers show

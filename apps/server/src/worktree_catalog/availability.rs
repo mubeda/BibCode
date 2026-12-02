@@ -150,6 +150,7 @@ pub struct WorkspaceAvailabilityRegistry {
 #[derive(Default)]
 struct RegistryState {
     entries: HashMap<String, GuardEntry>,
+    path_removals: HashMap<u64, PathRemovalEntry>,
     latest_loss: HashMap<String, LossWatermark>,
     orphan_cleanups: HashMap<u64, CleanupRecord>,
     next_cleanup_id: u64,
@@ -161,6 +162,11 @@ struct RegistryState {
     /// freshly booted host could not do.
     #[cfg(test)]
     age_offsets: HashMap<String, Duration>,
+}
+
+struct PathRemovalEntry {
+    path_key: String,
+    path: String,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -231,6 +237,13 @@ pub struct RemovalGuard {
     registry: WorkspaceAvailabilityRegistry,
     thread_id: String,
     removal_id: u64,
+    released: bool,
+}
+
+pub struct PathRemovalGuard {
+    registry: WorkspaceAvailabilityRegistry,
+    removal_id: u64,
+    path_key: String,
     released: bool,
 }
 
@@ -451,11 +464,20 @@ impl WorkspaceAvailabilityRegistry {
     pub async fn guard_path(&self, path: &Path) -> Result<(), WorkspaceAdmissionError> {
         let physical = self.physical_path_key(path).await?;
         let state = lock(&self.inner);
-        state
+        if let Some(entry) = state
             .entries
             .values()
             .find(|entry| path_is_within(&physical, &entry.path_key))
-            .map_or(Ok(()), |entry| Err(unavailable(entry).into()))
+        {
+            return Err(unavailable(entry).into());
+        }
+        state
+            .path_removals
+            .values()
+            .find(|entry| path_is_within(&physical, &entry.path_key))
+            .map_or(Ok(()), |entry| {
+                Err(path_removal_unavailable(entry, None).into())
+            })
     }
 
     pub async fn acquire_admission<'a>(
@@ -494,6 +516,13 @@ impl WorkspaceAvailabilityRegistry {
                 .any(|path| path_is_within(path, &entry.path_key))
         }) {
             return Err(unavailable(entry).into());
+        }
+        if let Some(entry) = state.path_removals.values().find(|entry| {
+            path_keys
+                .iter()
+                .any(|path| path_is_within(path, &entry.path_key))
+        }) {
+            return Err(path_removal_unavailable(entry, thread_id).into());
         }
 
         let mut scopes = Vec::with_capacity(path_keys.len() + usize::from(thread_id.is_some()));
@@ -589,6 +618,36 @@ impl WorkspaceAvailabilityRegistry {
             registry: self.clone(),
             thread_id: thread_id.to_owned(),
             removal_id,
+            released: false,
+        })
+    }
+
+    pub async fn mark_removing_path(
+        &self,
+        path: &Path,
+    ) -> Result<PathRemovalGuard, WorkspaceIdentityError> {
+        let path_key = self.physical_path_key(path).await?;
+        let path_display = path.to_string_lossy().into_owned();
+        let (removal_id, cancellations) = {
+            let mut state = lock(&self.inner);
+            state.next_removal_id = state.next_removal_id.wrapping_add(1).max(1);
+            let removal_id = state.next_removal_id;
+            let entry = PathRemovalEntry {
+                path_key: path_key.clone(),
+                path: path_display,
+            };
+            let unavailable = path_removal_unavailable(&entry, None);
+            state.path_removals.insert(removal_id, entry);
+            let cancellations = reject_path_admissions(&state, &path_key, unavailable);
+            (removal_id, cancellations)
+        };
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+        Ok(PathRemovalGuard {
+            registry: self.clone(),
+            removal_id,
+            path_key,
             released: false,
         })
     }
@@ -907,6 +966,29 @@ impl WorkspaceAvailabilityRegistry {
         }
     }
 
+    #[must_use]
+    pub fn has_path_removal_admissions(&self, guard: &PathRemovalGuard) -> bool {
+        let state = lock(&self.inner);
+        if !state.path_removals.contains_key(&guard.removal_id) {
+            return false;
+        }
+        state.active_admissions.values().any(|admission| {
+            admission.scopes.iter().any(|scope| {
+                matches!(scope, AdmissionScope::Path(candidate) if path_is_within(candidate, &guard.path_key))
+            })
+        })
+    }
+
+    pub async fn wait_for_path_removal_admissions(&self, guard: &PathRemovalGuard) {
+        loop {
+            let notified = self.admission_changed.notified();
+            if !self.has_path_removal_admissions(guard) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub(crate) async fn begin_removal_terminal_signal(
         &self,
         identity: &WorkspaceRemovalIdentity,
@@ -1067,6 +1149,13 @@ impl WorkspaceAvailabilityRegistry {
         if !state.reconciliation_active {
             complete_released_removal(&mut state, thread_id);
         }
+    }
+
+    fn release_path_removal(&self, removal_id: u64) {
+        let mut state = lock(&self.inner);
+        state.path_removals.remove(&removal_id);
+        drop(state);
+        self.admission_changed.notify_waiters();
     }
 
     fn release_admission(&self, admission_id: u64) {
@@ -1547,6 +1636,30 @@ impl Drop for RemovalGuard {
     }
 }
 
+impl PathRemovalGuard {
+    #[must_use]
+    pub fn path_key(&self) -> &str {
+        &self.path_key
+    }
+
+    pub async fn wait_for_admissions(&self) {
+        self.registry.wait_for_path_removal_admissions(self).await;
+    }
+
+    pub fn release(mut self) {
+        self.registry.release_path_removal(self.removal_id);
+        self.released = true;
+    }
+}
+
+impl Drop for PathRemovalGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            self.registry.release_path_removal(self.removal_id);
+        }
+    }
+}
+
 impl Drop for WorkspaceAdmissionLease {
     fn drop(&mut self) {
         self.registry.release_admission(self.admission_id);
@@ -1583,6 +1696,35 @@ fn reject_matching_admissions(
             admission.scopes.iter().any(|scope| {
                 scope == &thread_scope
                     || matches!(scope, AdmissionScope::Path(candidate) if path_is_within(candidate, path_key))
+            })
+        })
+        .map(|admission| {
+            (
+                admission.finalization.clone(),
+                admission.loss_cancellation.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (finalization, _) in &matching_admissions {
+        finalization.reject(unavailable.clone());
+    }
+    matching_admissions
+        .into_iter()
+        .map(|(_, cancellation)| cancellation)
+        .collect()
+}
+
+fn reject_path_admissions(
+    state: &RegistryState,
+    path_key: &str,
+    unavailable: WorkspaceUnavailable,
+) -> Vec<WorkspaceAdmissionCancellation> {
+    let matching_admissions = state
+        .active_admissions
+        .values()
+        .filter(|admission| {
+            admission.scopes.iter().any(|scope| {
+                matches!(scope, AdmissionScope::Path(candidate) if path_is_within(candidate, path_key))
             })
         })
         .map(|admission| {
@@ -1652,6 +1794,24 @@ fn unavailable(entry: &GuardEntry) -> WorkspaceUnavailable {
         path: entry.path.clone(),
         availability: entry.state.availability(),
         state: entry.state,
+    }
+}
+
+fn path_removal_unavailable(
+    entry: &PathRemovalEntry,
+    thread_id: Option<&str>,
+) -> WorkspaceUnavailable {
+    WorkspaceUnavailable {
+        tag: "WorkspaceUnavailableError",
+        reason: "workspace-unavailable",
+        message: "The workspace is being removed from BiBCode.".to_owned(),
+        thread_id: thread_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or("unadopted-worktree")
+            .to_owned(),
+        path: entry.path.clone(),
+        availability: AdoptedWorktreeAvailability::Removing,
+        state: WorkspaceGuardState::Removing,
     }
 }
 
@@ -2676,5 +2836,85 @@ mod tests {
             "a dropped/error finalization cannot be retried after loss"
         );
         assert!(lease.loss_cancellation().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn path_removal_guard_rejects_new_path_admissions_including_aliases_drains_inflight_and_releases()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let worktree = root.path().join("wt-unadopted");
+        std::fs::create_dir_all(worktree.join("nested")).expect("create worktree dir");
+        #[cfg(unix)]
+        let alias = {
+            let link = root.path().join("wt-link");
+            std::os::unix::fs::symlink(&worktree, &link).expect("symlink alias");
+            link
+        };
+        #[cfg(not(unix))]
+        let alias = worktree.join(".").join("nested").join("..");
+
+        let registry = WorkspaceAvailabilityRegistry::new();
+        let inflight = registry
+            .acquire_path_admission([worktree.join("nested").as_path()])
+            .await
+            .expect("initial path admission succeeds");
+
+        let guard = registry
+            .mark_removing_path(&alias)
+            .await
+            .expect("path removal guard installs fence");
+
+        assert!(
+            registry.has_path_removal_admissions(&guard),
+            "in-flight admission under fenced path must register for drain"
+        );
+        assert!(
+            inflight.loss_cancellation().is_cancelled(),
+            "in-flight admission loss cancellation must fire when removal starts"
+        );
+
+        let trailing = PathBuf::from(format!("{}/", worktree.display()));
+        let Err(rejected) = registry.acquire_path_admission([trailing.as_path()]).await else {
+            panic!("fenced path alias must reject new admissions");
+        };
+        let unavailable = rejected
+            .unavailable()
+            .expect("rejection carries WorkspaceUnavailable");
+        assert_eq!(
+            unavailable.availability,
+            AdoptedWorktreeAvailability::Removing
+        );
+        assert!(!unavailable.thread_id.trim().is_empty());
+
+        let guard_err = registry
+            .guard_path(&worktree)
+            .await
+            .expect_err("guard_path must reject fenced path");
+        assert!(guard_err.unavailable().is_some());
+
+        let waiter_registry = registry.clone();
+        let drain = tokio::spawn(async move {
+            waiter_registry
+                .wait_for_path_removal_admissions(&guard)
+                .await;
+            guard
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !drain.is_finished(),
+            "drain must wait until in-flight admission is released"
+        );
+
+        drop(inflight);
+        let drained_guard = tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+            .await
+            .expect("drain completes after in-flight lease drops")
+            .expect("drain task joins");
+        drained_guard.release();
+
+        let _reopened = registry
+            .acquire_path_admission([worktree.as_path()])
+            .await
+            .expect("dropping path guard reopens path admissions");
     }
 }

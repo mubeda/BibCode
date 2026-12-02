@@ -246,6 +246,12 @@ pub trait WorktreeRemovalGit: Send + Sync + 'static {
         expected_impact_digest: String,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()>;
+    fn remove_unadopted(
+        &self,
+        anchor: PathBuf,
+        path: PathBuf,
+        cancellation: CancellationToken,
+    ) -> WorktreeRemovalGitFuture<()>;
 }
 
 impl WorktreeRemovalGit for GitRepository {
@@ -311,6 +317,20 @@ impl WorktreeRemovalGit for GitRepository {
         Box::pin(async move {
             repository
                 .prune_worktrees_verified(&anchor, &record, &expected_impact_digest, &cancellation)
+                .await
+        })
+    }
+
+    fn remove_unadopted(
+        &self,
+        anchor: PathBuf,
+        path: PathBuf,
+        cancellation: CancellationToken,
+    ) -> WorktreeRemovalGitFuture<()> {
+        let repository = self.clone();
+        Box::pin(async move {
+            repository
+                .remove_unadopted_worktree(&anchor, &path, &cancellation)
                 .await
         })
     }
@@ -993,6 +1013,12 @@ pub fn register_worktree_catalog_rpc(
     registry.register_unary("worktree.remove", move |request, cancellation| {
         let services = removal_services.clone();
         async move { remove_worktree(&services, request, cancellation).await }
+    });
+
+    let unadopted_removal_services = services.clone();
+    registry.register_unary("worktree.removeUnadopted", move |request, cancellation| {
+        let services = unadopted_removal_services.clone();
+        async move { remove_unadopted_worktree_rpc(&services, request, cancellation).await }
     });
 
     registry.register_unary(
@@ -1816,6 +1842,13 @@ struct WorktreeRemoveInput {
     confirm_repository_wide_prune: bool,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorktreeRemoveUnadoptedInput {
+    project_id: String,
+    path: String,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum WorktreeRemovalMode {
@@ -1906,6 +1939,9 @@ enum WorktreeRemovalErrorReason {
     PruneConfirmationRequired,
     ProtectedTarget,
     Locked,
+    Prunable,
+    AdoptedWorktree,
+    NotRegistered,
     ReplacementConflict,
     RepositoryMismatch,
     GitFailed,
@@ -2529,6 +2565,316 @@ async fn remove_worktree_owned(
             ))))
         });
     outcome.finish(services).await
+}
+
+async fn remove_unadopted_worktree_rpc(
+    services: &WorktreeCatalogRpcServices,
+    request: RpcRequest,
+    cancellation: CancellationToken,
+) -> RpcResult {
+    let started = Instant::now();
+    let input = decode::<WorktreeRemoveUnadoptedInput>(request)?;
+    let mode = "unadopted-git-manager";
+    let trace = Arc::new(RemovalTrace::default());
+    let interrupted = cancellation.clone();
+    let result: RpcResult = async {
+        let operation_runtime = services.operations.clone();
+        let services = services.clone();
+        let (trace, interrupted) = (trace.clone(), interrupted.clone());
+        operation_runtime
+            .run(async move {
+                trace.handed_off.store(true, Ordering::Relaxed);
+                let result =
+                    remove_unadopted_worktree_owned(&services, input, cancellation, &trace).await;
+                trace.record(mode, &result, started, &interrupted);
+                result
+            })
+            .await
+    }
+    .await;
+    if !trace.handed_off.load(Ordering::Relaxed) {
+        trace.record(mode, &result, started, &interrupted);
+    }
+    result
+}
+
+async fn remove_unadopted_worktree_owned(
+    services: &WorktreeCatalogRpcServices,
+    input: WorktreeRemoveUnadoptedInput,
+    cancellation: CancellationToken,
+    trace: &RemovalTrace,
+) -> RpcResult {
+    if input.path.trim().is_empty() || input.path.trim() != input.path {
+        return Err(encode(removal_error(
+            WorktreeRemovalErrorReason::NotRegistered,
+            "The selected worktree path is not valid or registered.",
+            None,
+        )));
+    }
+    let cleanup_admission = admit_removal_cleanup(services).await?;
+    let cleanup_lifecycle = cleanup_admission.clone();
+    let project_id = input.project_id.clone();
+    let catalog = services.catalog.clone();
+    let outcome = catalog
+        .with_project_mutation_lock_cancellation(&project_id, &cancellation, || async {
+            let mut affected_paths = Vec::new();
+            let mut executed = false;
+            let result = async {
+                let repositories = services.orchestration.repositories();
+                let target_key = canonical_worktree_path_key(Path::new(&input.path))
+                    .await
+                    .map_err(|_| encode(removal_git_failed(None)))?;
+                ensure_unadopted_removal_target_available(
+                    &repositories,
+                    &input.project_id,
+                    &target_key,
+                )
+                .await?;
+                let terminal_cancellation = CancellationToken::new();
+                let trusted_anchor = services
+                    .catalog
+                    .resolve_trusted_repository_anchor(
+                        &input.project_id,
+                        Path::new(&input.path),
+                        &terminal_cancellation,
+                    )
+                    .await
+                    .map_err(|error| encode(removal_catalog_error(error, None)))?;
+                let repository = services.removal_git.clone().ok_or_else(|| {
+                    encode(removal_error(
+                        WorktreeRemovalErrorReason::EnvironmentUnsupported,
+                        "Native Git removal is unavailable in this environment.",
+                        None,
+                    ))
+                })?;
+                let inventory = repository
+                    .inventory(trusted_anchor.path.clone(), terminal_cancellation.clone())
+                    .await
+                    .map_err(|_| encode(removal_git_failed(None)))?;
+                let common_dir = tokio::fs::canonicalize(&inventory.common_dir)
+                    .await
+                    .map_err(|_| encode(removal_git_failed(None)))?;
+                let observed_repository_key =
+                    worktree_repository_key(&common_dir, host_path_platform())
+                        .as_str()
+                        .to_owned();
+                if observed_repository_key != trusted_anchor.repository_key {
+                    return Err(encode(removal_error(
+                        WorktreeRemovalErrorReason::RepositoryMismatch,
+                        "The repository identity changed before unadopted worktree removal.",
+                        None,
+                    )));
+                }
+                let mut record = None;
+                for candidate in &inventory.records {
+                    let candidate_key = canonical_worktree_path_key(&candidate.path)
+                        .await
+                        .map_err(|_| encode(removal_git_failed(None)))?;
+                    if candidate_key == target_key {
+                        record = Some(candidate.clone());
+                        break;
+                    }
+                }
+                let record = record.ok_or_else(|| {
+                    encode(removal_error(
+                        WorktreeRemovalErrorReason::NotRegistered,
+                        "The selected path is not a registered Git worktree of this repository.",
+                        None,
+                    ))
+                })?;
+                if record.is_primary || record.is_bare {
+                    return Err(encode(removal_error(
+                        WorktreeRemovalErrorReason::ProtectedTarget,
+                        "Primary and bare worktrees cannot be removed.",
+                        None,
+                    )));
+                }
+                if record.locked {
+                    return Err(encode(removal_error(
+                        WorktreeRemovalErrorReason::Locked,
+                        "The Git worktree registration is locked.",
+                        None,
+                    )));
+                }
+                if record.is_prunable
+                    || matches!(
+                        tokio::fs::symlink_metadata(&record.path).await,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+                {
+                    return Err(encode(removal_error(
+                        WorktreeRemovalErrorReason::Prunable,
+                        "Prunable worktrees cannot be removed through unadopted cleanup.",
+                        None,
+                    )));
+                }
+                let canonical_target = tokio::fs::canonicalize(&record.path)
+                    .await
+                    .unwrap_or_else(|_| record.path.clone());
+                affected_paths.push(canonical_target);
+
+                let registry = services.catalog.availability_registry();
+                let guard = registry
+                    .mark_removing_path(&record.path)
+                    .await
+                    .map_err(encode)?;
+                #[cfg(not(test))]
+                let drain_timeout = REMOVAL_ADMISSION_DRAIN_TIMEOUT;
+                #[cfg(test)]
+                let drain_timeout = services.removal_admission_timeout;
+                if let Some(entered) = &services.removal_drain_entered {
+                    entered.add_permits(1);
+                }
+                tokio::time::timeout(
+                    drain_timeout,
+                    registry.wait_for_path_removal_admissions(&guard),
+                )
+                .await
+                .map_err(|_| {
+                    trace.drain_timed_out.store(true, Ordering::Relaxed);
+                    encode(removal_session_running())
+                })?;
+
+                ensure_unadopted_removal_target_available(
+                    &repositories,
+                    &input.project_id,
+                    &target_key,
+                )
+                .await?;
+                let inspection = repository
+                    .inspect(
+                        trusted_anchor.path.clone(),
+                        record.clone(),
+                        terminal_cancellation.clone(),
+                    )
+                    .await
+                    .map_err(|_| encode(removal_git_failed(None)))?;
+                if inspection.tracked_change_count != 0 || inspection.untracked_file_count != 0 {
+                    return Err(encode(removal_error(
+                        WorktreeRemovalErrorReason::DirtyConfirmationRequired,
+                        "Unadopted worktrees with uncommitted or untracked changes cannot be deleted without force.",
+                        None,
+                    )));
+                }
+                if let Err(error) = repository
+                    .remove_unadopted(
+                        trusted_anchor.path.clone(),
+                        record.path.clone(),
+                        terminal_cancellation,
+                    )
+                    .await
+                {
+                    return Err(encode(classify_unadopted_git_removal_error(&error)));
+                }
+                executed = true;
+                guard.release();
+                services
+                    .catalog
+                    .invalidate_repository_after_mutation(&input.project_id)
+                    .await;
+                drop(cleanup_lifecycle);
+                Ok(encode(WorktreeRemovalResult {
+                    thread_removed: false,
+                    git_outcome: "removed".to_owned(),
+                    detail: None,
+                    orphan_cleanup_pending: false,
+                }))
+            }
+            .await;
+            CatalogMutationOutcome {
+                result,
+                affected_paths,
+                executed,
+            }
+        })
+        .await
+        .unwrap_or_else(|| {
+            CatalogMutationOutcome::not_executed(Err(encode(removal_orchestration_error(
+                OrchestrationError::Cancelled,
+            ))))
+        });
+    outcome.finish(services).await
+}
+
+async fn ensure_unadopted_removal_target_available(
+    repositories: &Repositories,
+    project_id: &str,
+    target_key: &str,
+) -> Result<(), Value> {
+    let project = repositories
+        .get_project(project_id.to_owned())
+        .await
+        .map_err(|_| encode(removal_internal()))?
+        .filter(|project| project.deleted_at.is_none());
+    if project.is_none() {
+        return Err(encode(removal_not_found()));
+    }
+    let projects = repositories
+        .list_projects()
+        .await
+        .map_err(|_| encode(removal_internal()))?;
+    for project in projects
+        .into_iter()
+        .filter(|project| project.deleted_at.is_none())
+    {
+        if canonical_worktree_path_key(Path::new(&project.workspace_root))
+            .await
+            .is_ok_and(|key| key == target_key)
+        {
+            return Err(encode(removal_error(
+                WorktreeRemovalErrorReason::ProtectedTarget,
+                "Primary project checkouts cannot be removed.",
+                None,
+            )));
+        }
+        let threads = repositories
+            .list_threads_by_project(project.project_id)
+            .await
+            .map_err(|_| encode(removal_internal()))?;
+        for thread in threads.into_iter().filter(|t| t.deleted_at.is_none()) {
+            if let Some(worktree_path) = thread.worktree_path.as_deref()
+                && canonical_worktree_path_key(Path::new(worktree_path))
+                    .await
+                    .is_ok_and(|key| key == target_key)
+            {
+                return Err(encode(removal_error(
+                    WorktreeRemovalErrorReason::AdoptedWorktree,
+                    "Adopted worktrees must be removed through their workspace thread.",
+                    None,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn classify_unadopted_git_removal_error(error: &GitCommandError) -> WorktreeRemovalError {
+    let detail = error.detail.to_ascii_lowercase();
+    if detail.contains("locked") {
+        return removal_error(
+            WorktreeRemovalErrorReason::Locked,
+            "The Git worktree registration is locked.",
+            None,
+        );
+    }
+    if detail.contains("modified or untracked files")
+        || detail.contains("contains modified")
+        || detail.contains("dirty")
+    {
+        return removal_error(
+            WorktreeRemovalErrorReason::DirtyConfirmationRequired,
+            "Unadopted worktrees with uncommitted or untracked changes cannot be deleted without force.",
+            None,
+        );
+    }
+    if detail.contains("prunable") || detail.contains("missing") {
+        return removal_error(
+            WorktreeRemovalErrorReason::Prunable,
+            "Prunable worktrees cannot be removed through unadopted cleanup.",
+            None,
+        );
+    }
+    removal_git_failed(None)
 }
 
 async fn ensure_no_running_session(
@@ -4099,7 +4445,7 @@ mod mutation_invalidation_tests {
     use super::{
         WorktreeCatalogRpcServices, WorktreeRemovalQuiesceFuture, WorktreeRemovalQuiesceLease,
         WorktreeRemovalQuiesceRequest, WorktreeRemovalQuiescer, create_managed_worktree,
-        get_removal_plan, remove_from_bibcode, remove_worktree,
+        get_removal_plan, remove_from_bibcode, remove_unadopted_worktree_rpc, remove_worktree,
     };
     use crate::{
         git::GitRepository,
@@ -4581,6 +4927,14 @@ mod mutation_invalidation_tests {
                 _: CancellationToken,
             ) -> WorktreeRemovalGitFuture<()> {
                 panic!("delete mode must not prune")
+            }
+            fn remove_unadopted(
+                &self,
+                anchor: PathBuf,
+                path: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove_unadopted(&self.0, anchor, path, cancellation)
             }
         }
 
@@ -5344,6 +5698,14 @@ mod mutation_invalidation_tests {
             ) -> WorktreeRemovalGitFuture<()> {
                 WorktreeRemovalGit::prune(&self.git, anchor, record, digest, cancellation)
             }
+            fn remove_unadopted(
+                &self,
+                anchor: PathBuf,
+                path: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove_unadopted(&self.git, anchor, path, cancellation)
+            }
         }
 
         async fn gated_fixture() -> (RemovalFixture, GatedInventoryGit) {
@@ -5795,6 +6157,427 @@ mod mutation_invalidation_tests {
                 .collect::<Vec<_>>(),
             [recreated],
             "the recreated worktree keeps its record: {records:?}"
+        );
+        fixture.handler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_enforces_safety_gates_fences_paths_and_completes_on_cancel() {
+        let mut fixture = RemovalFixture::new().await;
+        fixture.handler.services.removal_admission_timeout = Duration::from_secs(30);
+
+        let clean_wt = fixture.handler._root.path().join("unadopted-clean");
+        let dirty_wt = fixture.handler._root.path().join("unadopted-dirty");
+        let locked_wt = fixture.handler._root.path().join("unadopted-locked");
+        let prunable_wt = fixture.handler._root.path().join("unadopted-prunable");
+        let outside_dir = fixture.handler._root.path().join("unregistered-dir");
+        std::fs::create_dir(&outside_dir).expect("outside dir");
+        for (name, path) in [
+            ("topic/unadopted-clean", &clean_wt),
+            ("topic/unadopted-dirty", &dirty_wt),
+            ("topic/unadopted-locked", &locked_wt),
+            ("topic/unadopted-prunable", &prunable_wt),
+        ] {
+            git(
+                &fixture.handler.main,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    name,
+                    path.to_str().expect("worktree path"),
+                ],
+            );
+        }
+        std::fs::write(dirty_wt.join("dirty.txt"), "uncommitted\n").expect("dirty file");
+        git(
+            &fixture.handler.main,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                "active pin",
+                locked_wt.to_str().expect("locked path"),
+            ],
+        );
+        std::fs::remove_dir_all(&prunable_wt).expect("remove dir to make worktree prunable");
+
+        fixture
+            .handler
+            .catalog
+            .refresh("project-1", CatalogRefreshTrigger::Explicit)
+            .await
+            .expect("catalog refresh");
+
+        // Primary protected target refused.
+        let main_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": fixture.handler.main }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("primary worktree refused");
+        assert_eq!(main_err["reason"], "protected-target");
+
+        // Adopted worktree (`fixture.linked`) refused with `adopted-worktree`.
+        let adopted_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": fixture.linked }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("adopted worktree refused");
+        assert_eq!(adopted_err["reason"], "adopted-worktree");
+
+        // Dirty unadopted refused without force.
+        let dirty_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": dirty_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty unadopted worktree refused");
+        assert_eq!(dirty_err["reason"], "dirty-confirmation-required");
+        assert!(dirty_wt.join("dirty.txt").exists());
+
+        // Locked unadopted refused.
+        let locked_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": locked_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("locked unadopted worktree refused");
+        assert_eq!(locked_err["reason"], "locked");
+        assert!(locked_wt.exists());
+
+        // Prunable unadopted refused.
+        let prunable_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": prunable_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("prunable unadopted worktree refused");
+        assert_eq!(prunable_err["reason"], "prunable");
+
+        // Unregistered directory refused.
+        let outside_err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": outside_dir }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unregistered path refused");
+        assert_eq!(outside_err["reason"], "not-registered");
+
+        // Clean unadopted with in-flight path admission fences new admissions, drains, and
+        // completes removal safely even if the caller cancels after handoff.
+        let entered = Arc::new(Semaphore::new(0));
+        fixture.handler.services.removal_drain_entered = Some(Arc::clone(&entered));
+        let registry = fixture.handler.catalog.availability_registry();
+        let inflight = registry
+            .acquire_path_admission([clean_wt.as_path()])
+            .await
+            .expect("initial path admission");
+        let services = fixture.handler.services.clone();
+        let clean_payload = json!({ "projectId": "project-1", "path": clean_wt });
+        let caller_cancel = CancellationToken::new();
+        let cancel_clone = caller_cancel.clone();
+        let removal = tokio::spawn(async move {
+            remove_unadopted_worktree_rpc(
+                &services,
+                request("worktree.removeUnadopted", clean_payload),
+                cancel_clone,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(30), entered.acquire())
+            .await
+            .expect("removal reaches path admission drain")
+            .expect("drain permit")
+            .forget();
+
+        assert!(
+            registry
+                .acquire_path_admission([clean_wt.as_path()])
+                .await
+                .is_err(),
+            "new path admission on fenced unadopted worktree must be rejected during removal"
+        );
+
+        caller_cancel.cancel();
+        drop(inflight);
+
+        let removed = tokio::time::timeout(Duration::from_secs(30), removal)
+            .await
+            .expect("removal joins")
+            .expect("removal task joins")
+            .expect("clean unadopted removal succeeds even after caller cancellation");
+        assert_eq!(
+            removed,
+            json!({
+                "threadRemoved": false,
+                "gitOutcome": "removed",
+                "orphanCleanupPending": false
+            })
+        );
+        assert!(!clean_wt.exists(), "clean unadopted folder removed");
+        fixture.handler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_records_profiler_events_and_warn_findings_only() {
+        let Some(child) = crate::test_support::in_own_process(
+            "production::worktree_catalog_rpc::mutation_invalidation_tests::remove_unadopted_records_profiler_events_and_warn_findings_only",
+        ) else {
+            return;
+        };
+        let state = tempfile::tempdir().expect("profiler state");
+        let (_enabled, enabled) = tokio::sync::watch::channel(true);
+        let runtime = crate::diagnostics::profiler::runtime::ProfilerRuntime::start(
+            state.path(),
+            enabled,
+            vec![],
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runtime.status()["enabled"] != true {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("profiler enables");
+
+        let fixture = HandlerFixture::new(Arc::new(super::NoopWorktreeRemovalQuiescer)).await;
+        let clean_wt = fixture._root.path().join("prof-clean");
+        let dirty_wt = fixture._root.path().join("prof-dirty");
+        git(
+            &fixture.main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/prof-clean",
+                clean_wt.to_str().expect("clean"),
+            ],
+        );
+        git(
+            &fixture.main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/prof-dirty",
+                dirty_wt.to_str().expect("dirty"),
+            ],
+        );
+        std::fs::write(dirty_wt.join("dirty.txt"), "dirty\n").expect("dirty file");
+        fixture
+            .catalog
+            .refresh("project-1", CatalogRefreshTrigger::Explicit)
+            .await
+            .expect("catalog");
+
+        remove_unadopted_worktree_rpc(
+            &fixture.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": dirty_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty refused");
+
+        remove_unadopted_worktree_rpc(
+            &fixture.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": clean_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("clean succeeds");
+
+        fixture.shutdown().await;
+        runtime.shutdown().await;
+
+        let records = std::fs::read_dir(crate::diagnostics::profiler::profiler_dir(state.path()))
+            .expect("profiler dir")
+            .filter_map(|entry| std::fs::read_to_string(entry.expect("entry").path()).ok())
+            .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+            .collect::<Vec<_>>();
+        let events = records
+            .iter()
+            .filter(|record| record["kind"] == "worktree.removal")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            events
+                .iter()
+                .all(|event| event["mode"] == "unadopted-git-manager"),
+            "{events:?}"
+        );
+        assert!(events.iter().any(|event| {
+            event["ok"] == false && event["reason"] == "dirty-confirmation-required"
+        }));
+        assert!(events.iter().any(|event| event["ok"] == true));
+
+        let findings = records
+            .iter()
+            .filter(|record| record["kind"] == "worktree.removal-failed")
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["severity"], "warn");
+        assert_eq!(findings[0]["evidence"]["mode"], "unadopted-git-manager");
+        assert_eq!(
+            findings[0]["evidence"]["reason"],
+            "dirty-confirmation-required"
+        );
+        child.complete();
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_refuses_dirty_change_written_after_inspect_without_force() {
+        use super::{WorktreeRemovalGit, WorktreeRemovalGitFuture};
+        use crate::git::{
+            GitPrunableWorktree, GitWorktreeInventory, GitWorktreeRecord,
+            GitWorktreeRemovalInspection,
+        };
+
+        struct DirtyAfterInspectGit {
+            inner: GitRepository,
+            dirty_file: PathBuf,
+        }
+
+        impl WorktreeRemovalGit for DirtyAfterInspectGit {
+            fn inventory(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeInventory> {
+                WorktreeRemovalGit::inventory(&self.inner, anchor, cancellation)
+            }
+
+            fn inspect(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+                let inner = self.inner.clone();
+                let dirty_file = self.dirty_file.clone();
+                Box::pin(async move {
+                    let inspection =
+                        WorktreeRemovalGit::inspect(&inner, anchor, record, cancellation).await?;
+                    std::fs::write(&dirty_file, "written after inspect\n")
+                        .expect("write concurrent dirty file");
+                    Ok(inspection)
+                })
+            }
+
+            fn preview_prune(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<Vec<GitPrunableWorktree>> {
+                WorktreeRemovalGit::preview_prune(&self.inner, anchor, cancellation)
+            }
+
+            fn remove(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                force_dirty: bool,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove(&self.inner, anchor, record, force_dirty, cancellation)
+            }
+
+            fn prune(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                expected_impact_digest: String,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::prune(
+                    &self.inner,
+                    anchor,
+                    record,
+                    expected_impact_digest,
+                    cancellation,
+                )
+            }
+
+            fn remove_unadopted(
+                &self,
+                anchor: PathBuf,
+                path: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove_unadopted(&self.inner, anchor, path, cancellation)
+            }
+        }
+
+        let mut fixture = RemovalFixture::new().await;
+        let race_wt = fixture.handler._root.path().join("unadopted-race");
+        git(
+            &fixture.handler.main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/unadopted-race",
+                race_wt.to_str().expect("race path"),
+            ],
+        );
+        let dirty_file = race_wt.join("race.txt");
+        fixture.handler.services.removal_git = Some(Arc::new(DirtyAfterInspectGit {
+            inner: GitRepository::default(),
+            dirty_file: dirty_file.clone(),
+        }));
+        fixture
+            .handler
+            .catalog
+            .refresh("project-1", CatalogRefreshTrigger::Explicit)
+            .await
+            .expect("catalog refresh");
+
+        let err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": race_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty file written after inspect must still be refused without --force");
+        assert_eq!(err["reason"], "dirty-confirmation-required");
+        assert!(
+            dirty_file.exists(),
+            "dirty worktree file must survive non-force git worktree remove refusal"
         );
         fixture.handler.shutdown().await;
     }

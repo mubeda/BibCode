@@ -185,6 +185,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "worktree.createPanel"
         | "worktree.remove"
         | "worktree.removeFromBibCode"
+        | "worktree.removeUnadopted"
         | "worktree.retarget"
         | "worktree.updateDiscoveryPolicy" => Some(SCOPE_ORCHESTRATION_OPERATE),
         "terminal.attach"
@@ -486,7 +487,11 @@ mod tests {
                 "wrong Git Manager mutation scope for {method}"
             );
         }
-        for method in ["worktree.remove", "worktree.removeFromBibCode"] {
+        for method in [
+            "worktree.remove",
+            "worktree.removeFromBibCode",
+            "worktree.removeUnadopted",
+        ] {
             assert_eq!(required_scope(method), Some(SCOPE_ORCHESTRATION_OPERATE));
         }
         for method in [

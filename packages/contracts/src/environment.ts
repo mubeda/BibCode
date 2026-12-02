@@ -56,6 +56,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   gitManagerTagOperations: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerWorktreeLifecycle: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   gitManagerLiveSignal: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerPullRequests: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Stacked request actions honor reviewed target and source branches before publication. */

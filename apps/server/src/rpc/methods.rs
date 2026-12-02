@@ -267,6 +267,7 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     read_unary("worktree.getRemovalPlan"),
     mutation_unary("worktree.remove"),
     mutation_unary("worktree.removeFromBibCode"),
+    mutation_unary("worktree.removeUnadopted"),
     mutation_unary("worktree.retarget"),
     mutation_unary("worktree.updateDiscoveryPolicy"),
 ];

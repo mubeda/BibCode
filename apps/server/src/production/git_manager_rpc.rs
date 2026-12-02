@@ -1,6 +1,6 @@
 //! Registers the Git Manager RPC contract surface.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
@@ -250,9 +250,14 @@ impl ConfiguredGitManagerRpcServices {
         if let Some(project_id) = &input.project_id {
             let owned = match &self.repositories {
                 Some(repositories) => {
-                    resolve_project_id(repositories, &input.cwd)
-                        .await
-                        .as_deref()
+                    resolve_git_manager_project_id(
+                        &self.repository,
+                        repositories,
+                        &input.cwd,
+                        Some(project_id.as_str()),
+                    )
+                    .await
+                    .as_deref()
                         == Ok(project_id)
                 }
                 None => false,
@@ -416,7 +421,14 @@ impl ConfiguredGitManagerRpcServices {
                 .await;
                 return;
             };
-            let resolved_project_id = match resolve_project_id(&repositories, &cwd).await {
+            let resolved_project_id = match resolve_git_manager_project_id(
+                &services.repository,
+                &repositories,
+                &cwd,
+                Some(project_id.as_str()),
+            )
+            .await
+            {
                 Ok(resolved_project_id) if resolved_project_id == project_id => resolved_project_id,
                 Ok(_) => {
                     send_terminal_operation_error(
@@ -1003,15 +1015,20 @@ impl ConfiguredGitManagerRpcServices {
                     "Git Manager commit operations are unavailable in this server runtime.",
                 ));
             };
-            let project_id = resolve_project_id(&repositories, &cwd)
-                .await
-                .map_err(|code| {
-                    operation_error(
-                        operation,
-                        code,
-                        "The selected checkout is not owned by exactly one BiBCode project.",
-                    )
-                })?;
+            let project_id = resolve_git_manager_project_id(
+                &services.repository,
+                &repositories,
+                &cwd,
+                requested_project_id.as_deref(),
+            )
+            .await
+            .map_err(|code| {
+                operation_error(
+                    operation,
+                    code,
+                    "The selected checkout is not owned by exactly one BiBCode project.",
+                )
+            })?;
             if requested_project_id
                 .as_deref()
                 .is_some_and(|requested| requested != project_id)
@@ -1612,6 +1629,95 @@ pub(crate) async fn resolve_project_id(
         }
     }
     matched.ok_or("project-not-found")
+}
+
+/// Resolves the managed BiBCode project for a Git Manager request at `cwd`.
+///
+/// Exact project roots and adopted thread worktrees always win (preserving existing `resolve_project_id`
+/// uniqueness). Only when no project root or adopted thread matches does this inspect Git's worktree
+/// inventory for `cwd` to locate the managed project(s) sharing that repository, using
+/// `project_id_hint` to disambiguate when multiple projects share one repository.
+pub(crate) async fn resolve_git_manager_project_id(
+    repository: &GitRepository,
+    repositories: &Repositories,
+    cwd: &std::path::Path,
+    project_id_hint: Option<&str>,
+) -> Result<String, &'static str> {
+    match resolve_project_id(repositories, cwd).await {
+        Ok(project_id) => return Ok(project_id),
+        Err("project-not-found") => {}
+        Err(other) => return Err(other),
+    }
+
+    let requested_key = canonical_worktree_path_key(cwd)
+        .await
+        .map_err(|_| "project-resolution-failed")?;
+    let Ok(inventory) = repository
+        .worktree_inventory(cwd, &CancellationToken::new())
+        .await
+    else {
+        return Err("project-not-found");
+    };
+
+    let mut registered_keys = HashSet::with_capacity(inventory.records.len());
+    for record in &inventory.records {
+        if let Ok(key) = canonical_worktree_path_key(&record.path).await {
+            registered_keys.insert(key);
+        }
+    }
+    if !registered_keys.contains(&requested_key) {
+        return Err("project-not-found");
+    }
+
+    let projects = repositories
+        .list_projects()
+        .await
+        .map_err(|_| "project-resolution-failed")?;
+    let mut matching_projects = Vec::new();
+    for project in projects
+        .into_iter()
+        .filter(|project| project.deleted_at.is_none())
+    {
+        let root_in_repo =
+            canonical_worktree_path_key(std::path::Path::new(&project.workspace_root))
+                .await
+                .is_ok_and(|key| registered_keys.contains(&key));
+        let mut thread_in_repo = false;
+        if !root_in_repo {
+            for path in repositories
+                .list_threads_by_project(project.project_id.clone())
+                .await
+                .map_err(|_| "project-resolution-failed")?
+                .into_iter()
+                .filter(|thread| thread.deleted_at.is_none())
+                .filter_map(|thread| thread.worktree_path)
+            {
+                if canonical_worktree_path_key(std::path::Path::new(&path))
+                    .await
+                    .is_ok_and(|key| registered_keys.contains(&key))
+                {
+                    thread_in_repo = true;
+                    break;
+                }
+            }
+        }
+        if (root_in_repo || thread_in_repo) && !matching_projects.contains(&project.project_id) {
+            matching_projects.push(project.project_id);
+        }
+    }
+
+    match matching_projects.len() {
+        0 => Err("project-not-found"),
+        1 => Ok(matching_projects
+            .into_iter()
+            .next()
+            .expect("single matching project")),
+        _ => match project_id_hint {
+            Some(hint) if matching_projects.iter().any(|id| id == hint) => Ok(hint.to_owned()),
+            Some(_) => Err("project-mismatch"),
+            None => Err("project-ambiguous"),
+        },
+    }
 }
 
 fn operation_blocked(
@@ -3883,6 +3989,319 @@ mod tests {
             .await
             .expect_err("missing 40-char SHA must not fall back in compareBranch either");
         assert_eq!(compare_error["code"], "branch-not-found");
+    }
+
+    #[tokio::test]
+    async fn resolve_git_manager_project_id_prefers_roots_and_threads_then_unadopted_worktrees_with_hint()
+     {
+        let root = TempDir::new().expect("tempdir");
+        let main_repo = root.path().join("repo-main");
+        let project_b_wt = root.path().join("repo-project-b");
+        let unadopted_wt = root.path().join("repo-unadopted");
+        let adopted_wt = root.path().join("repo-adopted");
+        let unrelated_dir = root.path().join("unrelated");
+        fs::create_dir(&main_repo).expect("main repo");
+        fs::create_dir(&unrelated_dir).expect("unrelated dir");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        git(&main_repo, &["config", "user.email", "test@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+
+        for (branch, path) in [
+            ("topic/project-b", &project_b_wt),
+            ("topic/unadopted", &unadopted_wt),
+            ("topic/adopted", &adopted_wt),
+        ] {
+            git(
+                &main_repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    path.to_str().expect("wt path"),
+                ],
+            );
+        }
+        let nested_subdir = unadopted_wt.join("src");
+        fs::create_dir(&nested_subdir).expect("nested subdir");
+
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        for (project_id, workspace_root) in
+            [("project-a", &main_repo), ("project-b", &project_b_wt)]
+        {
+            repositories
+                .upsert_project(ProjectionProject {
+                    project_id: project_id.to_owned(),
+                    title: project_id.to_owned(),
+                    workspace_root: workspace_root.to_string_lossy().into_owned(),
+                    default_model_selection: None,
+                    scripts: json!([]),
+                    worktree_discovery: json!({}),
+                    worktree_repository_key: None,
+                    created_at: "2026-08-23T00:00:00Z".to_owned(),
+                    updated_at: "2026-08-23T00:00:00Z".to_owned(),
+                    deleted_at: None,
+                    repository_identity: None,
+                    code_review_prompt: String::new(),
+                })
+                .await
+                .expect("project");
+        }
+        repositories
+            .upsert_thread(crate::persistence::ProjectionThread {
+                thread_id: "thread-adopted".to_owned(),
+                project_id: "project-a".to_owned(),
+                title: "Adopted".to_owned(),
+                kind: "workspace".to_owned(),
+                model_selection: json!({}),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+                branch: Some("topic/adopted".to_owned()),
+                worktree_path: Some(adopted_wt.to_string_lossy().into_owned()),
+                latest_turn_id: None,
+                created_at: "2026-08-23T00:00:00Z".to_owned(),
+                updated_at: "2026-08-23T00:00:00Z".to_owned(),
+                archived_at: None,
+                latest_user_message_at: None,
+                pending_approval_count: 0,
+                pending_user_input_count: 0,
+                last_activity_at: None,
+                requester: None,
+                side_chat: false,
+                has_actionable_proposed_plan: 0,
+                unresolved_delivery_state: None,
+                unresolved_delivery_detail: None,
+                deleted_at: None,
+                host_thread_id: None,
+                compaction: None,
+                code_review: false,
+            })
+            .await
+            .expect("adopted thread");
+
+        let driver = GitRepository::default();
+
+        // Exact project root and adopted thread match first regardless of hint.
+        assert_eq!(
+            resolve_git_manager_project_id(&driver, &repositories, &main_repo, Some("project-b"))
+                .await
+                .as_deref(),
+            Ok("project-a")
+        );
+        assert_eq!(
+            resolve_git_manager_project_id(
+                &driver,
+                &repositories,
+                &project_b_wt,
+                Some("project-a")
+            )
+            .await
+            .as_deref(),
+            Ok("project-b")
+        );
+        assert_eq!(
+            resolve_git_manager_project_id(&driver, &repositories, &adopted_wt, Some("project-b"))
+                .await
+                .as_deref(),
+            Ok("project-a")
+        );
+
+        // Two projects share the repo: unadopted worktree without hint is ambiguous; hint resolves it.
+        assert_eq!(
+            resolve_git_manager_project_id(&driver, &repositories, &unadopted_wt, None).await,
+            Err("project-ambiguous")
+        );
+        assert_eq!(
+            resolve_git_manager_project_id(
+                &driver,
+                &repositories,
+                &unadopted_wt,
+                Some("project-b")
+            )
+            .await
+            .as_deref(),
+            Ok("project-b")
+        );
+        assert_eq!(
+            resolve_git_manager_project_id(
+                &driver,
+                &repositories,
+                &unadopted_wt,
+                Some("project-c")
+            )
+            .await,
+            Err("project-mismatch")
+        );
+
+        // Soft-delete `project-b` so only `project-a` remains -> unadopted resolves with or without hint.
+        repositories
+            .upsert_project(ProjectionProject {
+                project_id: "project-b".to_owned(),
+                title: "project-b".to_owned(),
+                workspace_root: project_b_wt.to_string_lossy().into_owned(),
+                default_model_selection: None,
+                scripts: json!([]),
+                worktree_discovery: json!({}),
+                worktree_repository_key: None,
+                created_at: "2026-08-23T00:00:00Z".to_owned(),
+                updated_at: "2026-08-23T00:00:01Z".to_owned(),
+                deleted_at: Some("2026-08-23T00:00:01Z".to_owned()),
+                repository_identity: None,
+                code_review_prompt: String::new(),
+            })
+            .await
+            .expect("delete project-b");
+        assert_eq!(
+            resolve_git_manager_project_id(&driver, &repositories, &unadopted_wt, None)
+                .await
+                .as_deref(),
+            Ok("project-a")
+        );
+
+        // Nested subdir and unrelated dir must still be rejected cleanly.
+        assert_eq!(
+            resolve_git_manager_project_id(
+                &driver,
+                &repositories,
+                &nested_subdir,
+                Some("project-a")
+            )
+            .await,
+            Err("project-not-found")
+        );
+        assert_eq!(
+            resolve_git_manager_project_id(
+                &driver,
+                &repositories,
+                &unrelated_dir,
+                Some("project-a")
+            )
+            .await,
+            Err("project-not-found")
+        );
+
+        // Existing `resolve_project_id` used by `pull_requests::checkout` must remain strict.
+        assert_eq!(
+            resolve_project_id(&repositories, &unadopted_wt).await,
+            Err("project-not-found")
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_lock_and_unlock_work_on_unadopted_worktree_via_operation_stream() {
+        let root = TempDir::new().expect("tempdir");
+        let main_repo = root.path().join("repo");
+        let unadopted_wt = root.path().join("unadopted-wt");
+        fs::create_dir(&main_repo).expect("main repo");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        git(&main_repo, &["config", "user.email", "test@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/unadopted",
+                unadopted_wt.to_str().expect("wt"),
+            ],
+        );
+
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        repositories
+            .upsert_project(ProjectionProject {
+                project_id: "project-1".to_owned(),
+                title: "Repo".to_owned(),
+                workspace_root: main_repo.to_string_lossy().into_owned(),
+                default_model_selection: None,
+                scripts: json!([]),
+                worktree_discovery: json!({}),
+                worktree_repository_key: None,
+                created_at: "2026-08-23T00:00:00Z".to_owned(),
+                updated_at: "2026-08-23T00:00:00Z".to_owned(),
+                deleted_at: None,
+                repository_identity: None,
+                code_review_prompt: String::new(),
+            })
+            .await
+            .expect("project");
+
+        let repository = Arc::new(GitRepository::default());
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+        let availability = WorkspaceAvailabilityRegistry::new();
+        let catalog = WorktreeCatalogService::new_with_availability_registry(
+            Arc::new(repositories.clone()),
+            repository.clone(),
+            availability.clone(),
+        );
+        let services = GitManagerRpcServices::with_dependencies(
+            repository.clone(),
+            broadcaster,
+            catalog,
+            repositories,
+            availability,
+            Arc::new(NativeFileTrash::default()),
+        );
+
+        for (tag, payload) in [
+            (
+                "worktree-lock",
+                json!({
+                    "_tag": "worktree-lock",
+                    "cwd": unadopted_wt,
+                    "projectId": "project-1",
+                    "path": unadopted_wt,
+                    "reason": "keep checked out",
+                }),
+            ),
+            (
+                "worktree-unlock",
+                json!({
+                    "_tag": "worktree-unlock",
+                    "cwd": unadopted_wt,
+                    "projectId": "project-1",
+                    "path": unadopted_wt,
+                }),
+            ),
+        ] {
+            let mut stream = services.operation_stream(
+                request("gitManager.runOperation", payload),
+                CancellationToken::new(),
+            );
+            let mut finished = false;
+            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(15), stream.recv())
+                .await
+                .expect("stream chunk")
+            {
+                for event in chunk.expect("stream ok") {
+                    assert_ne!(event["_tag"], "failed", "{tag} failed: {event}");
+                    finished |= event["_tag"] == "finished";
+                }
+            }
+            assert!(finished, "{tag} finished");
+        }
     }
 }
 

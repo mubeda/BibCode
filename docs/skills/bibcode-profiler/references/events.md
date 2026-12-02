@@ -489,11 +489,11 @@ backup was published.
 
 ### worktree.removal
 
-Every `worktree.remove` and `worktree.removeFromBibCode` outcome, and the
+Every `worktree.remove`, `worktree.removeUnadopted`, and `worktree.removeFromBibCode` outcome, and the
 rollback of a failed worktree creation.
 
-- `mode`: `detach-only`, `delete-git-worktree`, `cleanup-stale-registration`
-  or `create-rollback`. `create-rollback` comes from the two rollback paths of
+- `mode`: `detach-only`, `delete-git-worktree`, `cleanup-stale-registration`,
+  `unadopted-git-manager`, or `create-rollback`. `create-rollback` comes from the two rollback paths of
   `worktree.createManaged` (also reached by the MCP `create_worktree` tool).
   It has `ok: true` and no `reason` when the rollback worked. When it failed,
   `ok` is `false`, `reason` is `internal`, and an Error

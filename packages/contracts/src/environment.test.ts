@@ -25,6 +25,7 @@ const gitManagerCapabilities = [
   "gitManagerPartialStaging",
   "gitManagerRewriteOperations",
   "gitManagerTagOperations",
+  "gitManagerWorktreeLifecycle",
   "gitManagerLiveSignal",
   "gitManagerPullRequests",
 ] as const;

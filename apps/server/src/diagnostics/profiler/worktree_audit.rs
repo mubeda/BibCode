@@ -152,7 +152,10 @@ fn removal_failure(
         | "ownership-conflict"
         | "replacement-conflict"
         | "repository-mismatch"
-        | "workspace-unavailable" => Severity::Warn,
+        | "workspace-unavailable"
+        | "adopted-worktree"
+        | "prunable"
+        | "not-registered" => Severity::Warn,
         // `git-failed`, `internal`, `orchestration-failed`, `workspace-identity-unavailable`,
         // and any reason not classified here, `unknown` included.
         _ => Severity::Error,
@@ -1838,6 +1841,19 @@ mod tests {
                 false,
                 false,
                 Some((Warn, "workspace-unavailable")),
+            ),
+            (
+                "adopted-worktree",
+                false,
+                false,
+                Some((Warn, "adopted-worktree")),
+            ),
+            ("prunable", false, false, Some((Warn, "prunable"))),
+            (
+                "not-registered",
+                false,
+                false,
+                Some((Warn, "not-registered")),
             ),
             ("git-failed", false, false, Some((Error, "git-failed"))),
             // A failure is still one when the client has gone.

@@ -501,7 +501,7 @@ name for paths outside home.
 ### worktree.removal-failed
 
 - **Severity:** `warn` or `error` by reason.
-- **Raised when:** a `worktree.remove` or `worktree.removeFromBibCode` call fails.
+- **Raised when:** a `worktree.remove`, `worktree.removeUnadopted`, or `worktree.removeFromBibCode` call fails.
   These reasons are the protocol working and raise no finding: `stale-plan`,
   `stale-generation`, `session-running`, `thread-not-found`,
   `operation-shutting-down`, and a client-cancelled `orchestration-failed`.
@@ -514,7 +514,8 @@ name for paths outside home.
   `dirty-confirmation-required`, `prune-confirmation-required`, `locked`,
   `protected-target`, `environment-unsupported`, `command-conflict`,
   `ownership-conflict`, `replacement-conflict`, `repository-mismatch`,
-  `workspace-unavailable`, `admission-drain-timeout`.
+  `workspace-unavailable`, `adopted-worktree`, `prunable`, `not-registered`,
+  `admission-drain-timeout`.
 - **`error` reasons:** every other reason, such as `git-failed`, `internal`,
   `orchestration-failed` and `workspace-identity-unavailable`.
 

@@ -2702,6 +2702,75 @@ impl GitRepository {
         ))
     }
 
+    /// Removes an unadopted secondary Git worktree without `--force`, leaving dirty or locked
+    /// checkouts untouched if Git refuses.
+    pub async fn remove_unadopted_worktree(
+        &self,
+        anchor: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), GitCommandError> {
+        let inventory = self.worktree_inventory(anchor, cancellation).await?;
+        let target_key = canonical_worktree_path_key(path).await.map_err(|error| {
+            simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                &format!(
+                    "The worktree path '{}' could not be resolved: {error}",
+                    display_path(path)
+                ),
+            )
+        })?;
+        let mut fresh = None;
+        for candidate in &inventory.records {
+            if canonical_worktree_path_key(&candidate.path)
+                .await
+                .ok()
+                .as_deref()
+                == Some(target_key.as_str())
+            {
+                fresh = Some(candidate.clone());
+                break;
+            }
+        }
+        let fresh = fresh.ok_or_else(|| {
+            simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "The selected path is not a registered Git worktree of this repository.",
+            )
+        })?;
+        validate_removable_worktree(anchor, &fresh)?;
+        if fresh.is_prunable {
+            return Err(simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "Prunable worktrees cannot be removed through unadopted cleanup.",
+            ));
+        }
+        if tokio::fs::symlink_metadata(&fresh.path).await.is_err() {
+            return Err(simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "The unadopted worktree folder is missing on disk and is prunable.",
+            ));
+        }
+        let force = false;
+        self.remove_worktree(anchor, &fresh.path, force, cancellation)
+            .await?;
+        let verification = self
+            .worktree_inventory(anchor, &CancellationToken::new())
+            .await?;
+        if !inventory_contains_path(&verification, &fresh.path) {
+            return Ok(());
+        }
+        Err(simple_error(
+            "GitVcsDriver.removeUnadoptedWorktree.verify",
+            anchor,
+            "Unadopted Git worktree removal completed, but the worktree registration remained.",
+        ))
+    }
+
     pub async fn preview_worktree_prune(
         &self,
         anchor: &Path,
@@ -5187,6 +5256,44 @@ impl GitRepository {
             )
             .await?;
         Ok(vec![first, retry])
+    }
+
+    pub(crate) async fn git_manager_lock_worktree(
+        &self,
+        cwd: &Path,
+        worktree_path: &Path,
+        reason: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        let mut args = strings(&["worktree", "lock"]);
+        if let Some(reason) = reason {
+            args.push("--reason".into());
+            args.push(reason.to_owned());
+        }
+        args.push("--".into());
+        args.push(display_path(worktree_path));
+        let output = self
+            .execute("GitManager.worktreeLock", cwd, &args, true, cancellation)
+            .await?;
+        Ok(vec![output])
+    }
+
+    pub(crate) async fn git_manager_unlock_worktree(
+        &self,
+        cwd: &Path,
+        worktree_path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        let args = vec![
+            "worktree".into(),
+            "unlock".into(),
+            "--".into(),
+            display_path(worktree_path),
+        ];
+        let output = self
+            .execute("GitManager.worktreeUnlock", cwd, &args, true, cancellation)
+            .await?;
+        Ok(vec![output])
     }
 
     pub(crate) async fn git_manager_set_upstream(
@@ -15840,6 +15947,95 @@ mod index_lock_free_status_tests {
             files.stdout.contains("edited.txt"),
             "the stash lists its file: {:?}",
             files.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_worktree_removes_clean_and_refuses_dirty_without_force() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let main = root.path().join("main");
+        let clean_wt = root.path().join("clean-wt");
+        let dirty_wt = root.path().join("dirty-wt");
+        fs::create_dir(&main).expect("create main");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        run_git(&main, &["config", "user.name", "Test User"]);
+        run_git(&main, &["config", "user.email", "test@example.test"]);
+        fs::write(main.join("tracked.txt"), "base\n").expect("tracked");
+        run_git(&main, &["add", "tracked.txt"]);
+        run_git(&main, &["commit", "-q", "-m", "initial"]);
+
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/clean",
+                clean_wt.to_str().expect("clean path"),
+            ],
+        );
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/dirty",
+                dirty_wt.to_str().expect("dirty path"),
+            ],
+        );
+        fs::write(dirty_wt.join("untracked.txt"), "unsaved\n").expect("untracked dirty edit");
+
+        let repository = GitRepository::default();
+        let cancellation = CancellationToken::new();
+
+        repository
+            .remove_unadopted_worktree(&main, &dirty_wt, &cancellation)
+            .await
+            .expect_err("dirty unadopted worktree must be refused without --force");
+        assert!(
+            dirty_wt.join("untracked.txt").exists(),
+            "dirty unadopted worktree files must survive non-force refusal"
+        );
+
+        repository
+            .remove_unadopted_worktree(&main, &clean_wt, &cancellation)
+            .await
+            .expect("clean unlocked unadopted worktree removes cleanly");
+        assert!(
+            !clean_wt.exists(),
+            "clean unadopted worktree directory must be removed"
+        );
+        let inventory = repository
+            .worktree_inventory(&main, &cancellation)
+            .await
+            .expect("worktree inventory");
+        let dirty_canon = dirty_wt.canonicalize().expect("dirty path exists");
+        assert!(
+            inventory
+                .records
+                .iter()
+                .any(|record| record.path.canonicalize().ok().as_ref() == Some(&dirty_canon))
+        );
+        assert!(
+            !inventory
+                .records
+                .iter()
+                .any(|record| record.path.file_name() == clean_wt.file_name())
         );
     }
 }

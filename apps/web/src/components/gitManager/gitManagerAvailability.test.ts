@@ -18,6 +18,7 @@ import {
   GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
   GIT_MANAGER_STASH_MERGE_DISABLED_REASON,
   GIT_MANAGER_TAG_DISABLED_REASON,
+  GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
   resolveGitManagerAvailability,
   resolveGitManagerCapabilityDisabledReasons,
 } from "./gitManagerAvailability";
@@ -129,6 +130,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       commitSearch: GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
       setUpstream: GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
       branchCompare: GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
+      worktreeLifecycle: GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
     });
   });
 
@@ -143,6 +145,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
           gitManagerCommitSearch: true,
           gitManagerSetUpstream: true,
           gitManagerBranchCompare: true,
+          gitManagerWorktreeLifecycle: true,
         }),
       },
     } as ServerConfig;
@@ -158,6 +161,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       commitSearch: null,
       setUpstream: null,
       branchCompare: null,
+      worktreeLifecycle: null,
     });
   });
 });

@@ -529,6 +529,18 @@ pub enum GitManagerOperationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_destination: Option<String>,
     },
+    WorktreeLock {
+        cwd: PathBuf,
+        project_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    WorktreeUnlock {
+        cwd: PathBuf,
+        project_id: String,
+        path: String,
+    },
 }
 
 impl GitManagerOperationRequest {
@@ -565,6 +577,8 @@ impl GitManagerOperationRequest {
             Self::TagCreate { .. } => "tag-create",
             Self::TagDelete { .. } => "tag-delete",
             Self::TagPush { .. } => "tag-push",
+            Self::WorktreeLock { .. } => "worktree-lock",
+            Self::WorktreeUnlock { .. } => "worktree-unlock",
         }
     }
 
@@ -600,7 +614,9 @@ impl GitManagerOperationRequest {
             | Self::ResolveConflict { cwd, .. }
             | Self::TagCreate { cwd, .. }
             | Self::TagDelete { cwd, .. }
-            | Self::TagPush { cwd, .. } => cwd,
+            | Self::TagPush { cwd, .. }
+            | Self::WorktreeLock { cwd, .. }
+            | Self::WorktreeUnlock { cwd, .. } => cwd,
         }
     }
 
@@ -656,7 +672,9 @@ impl GitManagerOperationRequest {
             | Self::ResolveConflict { project_id, .. }
             | Self::TagCreate { project_id, .. }
             | Self::TagDelete { project_id, .. }
-            | Self::TagPush { project_id, .. } => project_id,
+            | Self::TagPush { project_id, .. }
+            | Self::WorktreeLock { project_id, .. }
+            | Self::WorktreeUnlock { project_id, .. } => project_id,
         }
     }
 
@@ -697,6 +715,8 @@ impl GitManagerOperationRequest {
                 | Self::TagCreate { .. }
                 | Self::TagDelete { .. }
                 | Self::TagPush { .. }
+                | Self::WorktreeLock { .. }
+                | Self::WorktreeUnlock { .. }
         )
     }
 }
@@ -1189,6 +1209,12 @@ fn blocked_reason_for_operation(
         GitManagerOperationRequest::Reorder { .. } => (snapshot.head_ref.as_deref(), "reorder"),
         GitManagerOperationRequest::Revert { .. } => (snapshot.head_ref.as_deref(), "revert"),
         GitManagerOperationRequest::Reset { .. } => (snapshot.head_ref.as_deref(), "reset"),
+        GitManagerOperationRequest::WorktreeLock { .. } => {
+            (snapshot.head_ref.as_deref(), "worktree-lock")
+        }
+        GitManagerOperationRequest::WorktreeUnlock { .. } => {
+            (snapshot.head_ref.as_deref(), "worktree-unlock")
+        }
         GitManagerOperationRequest::Continue { .. }
         | GitManagerOperationRequest::Abort { .. }
         | GitManagerOperationRequest::ResolveConflict { .. } => return None,
@@ -2191,6 +2217,58 @@ async fn execute_operation_steps(
                 .map_err(|error| tag_operation_error(operation, error))?;
             require_last_success(operation, vec![output])?
         }
+        GitManagerOperationRequest::WorktreeLock {
+            cwd, path, reason, ..
+        } => {
+            if let Some(reason_text) = reason.as_deref()
+                && (reason_text.trim().is_empty()
+                    || reason_text.trim() != reason_text
+                    || reason_text.contains(['\0', '\r', '\n']))
+            {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The lock reason must be trimmed, non-empty, and a single line.",
+                ));
+            }
+            let record =
+                resolve_worktree_target(operation, repository, cwd, path, cancellation).await?;
+            if record.is_prunable {
+                return Err(operation_error(
+                    operation,
+                    "prunable",
+                    "Prunable worktrees cannot be locked.",
+                ));
+            }
+            if record.locked {
+                return Err(operation_error(
+                    operation,
+                    "worktree-locked",
+                    "This worktree is already locked.",
+                ));
+            }
+            let outputs = repository
+                .git_manager_lock_worktree(cwd, &record.path, reason.as_deref(), cancellation)
+                .await
+                .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+            require_last_success(operation, outputs)?
+        }
+        GitManagerOperationRequest::WorktreeUnlock { cwd, path, .. } => {
+            let record =
+                resolve_worktree_target(operation, repository, cwd, path, cancellation).await?;
+            if !record.locked {
+                return Err(operation_error(
+                    operation,
+                    "worktree-not-locked",
+                    "This worktree is not locked.",
+                ));
+            }
+            let outputs = repository
+                .git_manager_unlock_worktree(cwd, &record.path, cancellation)
+                .await
+                .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+            require_last_success(operation, outputs)?
+        }
     };
     Ok(GitManagerOperationOutcome {
         operation: operation.to_owned(),
@@ -2229,6 +2307,62 @@ fn validate_revision(operation: &str, revision: &str) -> Result<(), GitManagerOp
         ));
     }
     Ok(())
+}
+
+async fn resolve_worktree_target(
+    operation: &str,
+    repository: &GitRepository,
+    cwd: &Path,
+    target_path: &str,
+    cancellation: &CancellationToken,
+) -> Result<crate::git::GitWorktreeRecord, GitManagerOperationError> {
+    if target_path.trim().is_empty() || target_path.trim() != target_path {
+        return Err(operation_error(
+            operation,
+            "invalid-request",
+            "The worktree path must be trimmed and non-empty.",
+        ));
+    }
+    let target_key = crate::git::canonical_worktree_path_key(Path::new(target_path))
+        .await
+        .map_err(|_| {
+            operation_error(
+                operation,
+                "worktree-not-found",
+                "The selected worktree path could not be resolved.",
+            )
+        })?;
+    let inventory = repository
+        .worktree_inventory(cwd, cancellation)
+        .await
+        .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+    let mut matched = None;
+    for candidate in inventory.records {
+        if crate::git::canonical_worktree_path_key(&candidate.path)
+            .await
+            .ok()
+            .as_deref()
+            == Some(target_key.as_str())
+        {
+            matched = Some(candidate);
+            break;
+        }
+    }
+    let record = matched.ok_or_else(|| {
+        operation_error(
+            operation,
+            "worktree-not-found",
+            "The selected worktree is not registered in this repository.",
+        )
+    })?;
+    if record.is_primary || record.is_bare {
+        return Err(operation_error(
+            operation,
+            "protected-target",
+            "The main worktree cannot be locked or unlocked.",
+        ));
+    }
+    Ok(record)
 }
 
 /// Whether `name` is a branch name `git check-ref-format --branch` would accept, kept strict so
@@ -8459,5 +8593,125 @@ mod transfer_gate_tests {
         )
         .await
         .expect("matching branch and head SHA should rebase cleanly");
+    }
+
+    #[tokio::test]
+    async fn worktree_lock_and_unlock_toggle_registration_state_and_reject_arbitrary_paths() {
+        let harness = harness().await;
+        let sibling = harness._root.path().join("linked-lock");
+        let outside = harness._root.path().join("outside-dir");
+        std::fs::create_dir(&outside).expect("outside dir");
+        git(
+            &harness.cwd,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/lockable",
+                sibling.to_str().expect("sibling path"),
+            ],
+        );
+
+        let lock_with_reason: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "worktree-lock",
+            "cwd": harness.cwd,
+            "projectId": "project-1",
+            "path": sibling,
+            "reason": "active review",
+        }))
+        .expect("worktree-lock request");
+        assert!(lock_with_reason.is_implemented_through_phase_16());
+
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            lock_with_reason,
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("lock secondary worktree succeeds");
+
+        let porcelain = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("worktree list");
+        let porcelain_text = String::from_utf8_lossy(&porcelain.stdout);
+        assert!(
+            porcelain_text.contains("locked active review"),
+            "worktree must be locked with reason: {porcelain_text}"
+        );
+
+        let unlock: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "worktree-unlock",
+            "cwd": harness.cwd,
+            "projectId": "project-1",
+            "path": sibling,
+        }))
+        .expect("worktree-unlock request");
+        assert!(unlock.is_implemented_through_phase_16());
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            unlock,
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("unlock secondary worktree succeeds");
+
+        let porcelain_after = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("worktree list after unlock");
+        let porcelain_after_text = String::from_utf8_lossy(&porcelain_after.stdout);
+        assert!(
+            !porcelain_after_text.contains("\nlocked"),
+            "worktree must be unlocked: {porcelain_after_text}"
+        );
+
+        let outside_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "worktree-lock",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "path": outside,
+            }))
+            .expect("outside worktree-lock"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("arbitrary outside path must be rejected");
+        assert_eq!(outside_error.code, "worktree-not-found");
+
+        let main_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "worktree-lock",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "path": harness.cwd,
+            }))
+            .expect("primary worktree-lock"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("primary worktree cannot be locked");
+        assert_eq!(main_error.code, "protected-target");
     }
 }

@@ -381,6 +381,15 @@ export const GitManagerOperationRequest = Schema.Union([
     remote: TrimmedNonEmptyStringSchema,
     expectedDestination: ExpectedDestination,
   }),
+  Schema.TaggedStruct("worktree-lock", {
+    ...GitManagerOperationBase.fields,
+    path: TrimmedNonEmptyStringSchema,
+    reason: Schema.optional(TrimmedNonEmptyStringSchema),
+  }),
+  Schema.TaggedStruct("worktree-unlock", {
+    ...GitManagerOperationBase.fields,
+    path: TrimmedNonEmptyStringSchema,
+  }),
 ]);
 export type GitManagerOperationRequest = typeof GitManagerOperationRequest.Type;
 

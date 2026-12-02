@@ -48,6 +48,8 @@ const MUTATING_OPERATIONS: &[&str] = &[
     "tag-push",
     "undo-commit",
     "unstage-partial",
+    "worktree-lock",
+    "worktree-unlock",
 ];
 const RECOVERY_OPERATIONS: &[&str] = &["abort", "continue", "resolve-conflict"];
 
@@ -709,6 +711,8 @@ mod tests {
             "tag-push",
             "undo-commit",
             "unstage-partial",
+            "worktree-lock",
+            "worktree-unlock",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -761,6 +765,8 @@ mod tests {
             "tag-push",
             "undo-commit",
             "unstage-partial",
+            "worktree-lock",
+            "worktree-unlock",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();

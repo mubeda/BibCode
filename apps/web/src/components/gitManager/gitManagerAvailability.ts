@@ -24,6 +24,7 @@ export const GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON =
 export const GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON = "Requires a newer BiBCode server";
 export const GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON = "Requires a newer BiBCode server";
 export const GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON = "Requires a newer BiBCode server";
 
 export interface GitManagerCapabilityDisabledReasons {
   readonly branchSync: string | null;
@@ -36,6 +37,7 @@ export interface GitManagerCapabilityDisabledReasons {
   readonly commitSearch: string | null;
   readonly setUpstream: string | null;
   readonly branchCompare: string | null;
+  readonly worktreeLifecycle: string | null;
 }
 
 export function resolveGitManagerCapabilityDisabledReasons(
@@ -78,6 +80,10 @@ export function resolveGitManagerCapabilityDisabledReasons(
       capabilities?.gitManagerBranchCompare === true
         ? null
         : GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
+    worktreeLifecycle:
+      capabilities?.gitManagerWorktreeLifecycle === true
+        ? null
+        : GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
   };
 }
 
