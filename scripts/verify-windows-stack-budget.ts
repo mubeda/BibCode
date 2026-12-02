@@ -2325,6 +2325,15 @@ export async function verifyWindowsStackBudget(
         callerEntry.caller.symbolName,
       );
       if (summary.hasDirectCall) {
+        if (callerEntry.liveStack.some((f) => f.beginAddress === helper.beginAddress)) {
+          throw new WindowsStackBudgetError({
+            code: "RECURSIVE_STARTUP_HELPER",
+            arch: image.arch,
+            category: "ui-startup",
+            symbolName: helper.symbolName,
+            message: `Recursive direct call to active startup helper ${helper.symbolName} from ${callerEntry.caller.symbolName} (${image.arch})`,
+          });
+        }
         calledStartupHelperBegins.add(helper.beginAddress);
         const liveWithHelper = distinctMeasurements([...callerEntry.liveStack, helper]);
         helperDirectCallPaths.push({ anchor: helperEntry.anchor, frames: liveWithHelper });
@@ -2768,7 +2777,6 @@ export async function verifyWindowsStackBudget(
     readonly name: string;
     readonly isInline: boolean;
     readonly parentFuncRva: number | undefined;
-    readonly measurement: PeFunctionStackMeasurement;
   }[] = [];
   for (const fn of sym.funcs) {
     if (
@@ -2780,7 +2788,6 @@ export async function verifyWindowsStackBudget(
         name: fn.name,
         isInline: false,
         parentFuncRva: undefined,
-        measurement: measureAt(fn.rva, fn.name, "ui-exit"),
       });
     }
   }
@@ -2794,7 +2801,6 @@ export async function verifyWindowsStackBudget(
         name: pub.name,
         isInline: false,
         parentFuncRva: undefined,
-        measurement: measureAt(pub.rva, pub.name, "ui-exit"),
       });
     }
   }
@@ -2809,7 +2815,6 @@ export async function verifyWindowsStackBudget(
         name: inl.name,
         isInline: true,
         parentFuncRva: inl.parentFuncRva,
-        measurement: measureAt(inl.rva, inl.name, "ui-exit"),
       });
     }
   }
@@ -2822,7 +2827,13 @@ export async function verifyWindowsStackBudget(
   for (const rec of allBlockOnRecords) {
     if (containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit")) {
       exitCallTargetRvas.add(rec.rva);
-      exitCallTargetRvas.add(rec.measurement.beginAddress);
+      if (rec.parentFuncRva !== undefined) {
+        exitCallTargetRvas.add(rec.parentFuncRva);
+      }
+      const coveringRva = findCoveringFuncRva(rec.rva);
+      if (coveringRva !== undefined) {
+        exitCallTargetRvas.add(coveringRva);
+      }
     }
   }
   const outerRunFrames: PeFunctionStackMeasurement[] = [];
@@ -2870,7 +2881,6 @@ export async function verifyWindowsStackBudget(
 
   const directExitCallers = distinctMeasurements([...runEventFrames, ...outerRunFrames]);
   const allExitCallers = distinctMeasurements([...directExitCallers, ...tailOuterRunFrames]);
-  const directExitCallerBegins = new Set(directExitCallers.map((f) => f.beginAddress));
   const exitNonBlockOnBegins = new Set<number>([
     ...runEventFrames.map((f) => f.beginAddress),
     ...outerRunFrames.map((f) => f.beginAddress),
@@ -2887,36 +2897,33 @@ export async function verifyWindowsStackBudget(
 
   for (const rec of allBlockOnRecords) {
     const refsPrepare = containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit");
-    const inlinedInDirectCaller =
-      rec.isInline && directExitCallerBegins.has(rec.measurement.beginAddress);
-    if (inlinedInDirectCaller) {
-      if (rec.name.includes("<") && !refsPrepare) {
-        continue;
-      }
-      sawAnyExitBlockOn = true;
-      directExitBlockOnFrames.push(rec.measurement);
-      continue;
-    }
+    const callerCoversRec = (caller: PeFunctionStackMeasurement): boolean =>
+      (rec.rva >= caller.beginAddress && rec.rva < caller.endAddress) ||
+      (rec.parentFuncRva !== undefined &&
+        (rec.parentFuncRva === caller.beginAddress || rec.parentFuncRva === caller.functionRva));
+
     if (rec.isInline) {
-      if (allExitCallers.some((caller) => caller.beginAddress === rec.measurement.beginAddress)) {
+      if (allExitCallers.some(callerCoversRec)) {
         if (rec.name.includes("<") && !refsPrepare) {
           continue;
         }
+        const recMeasurement = measureAt(rec.rva, rec.name, "ui-exit");
         sawAnyExitBlockOn = true;
-        directExitBlockOnFrames.push(rec.measurement);
+        directExitBlockOnFrames.push(recMeasurement);
         continue;
       }
-      if (!refsPrepare) {
+      if (rec.name.includes("<") && !refsPrepare) {
         continue;
       }
     }
 
+    const coveringRva = findCoveringFuncRva(rec.rva);
     const targetSet = rec.isInline
       ? new Set([
-          rec.measurement.beginAddress,
           ...(rec.parentFuncRva !== undefined ? [rec.parentFuncRva] : []),
+          ...(coveringRva !== undefined ? [coveringRva] : []),
         ])
-      : new Set([rec.rva, rec.measurement.beginAddress]);
+      : new Set([rec.rva, ...(coveringRva !== undefined ? [coveringRva] : [])]);
 
     const runCallerEdges: {
       readonly runCaller: PeFunctionStackMeasurement;
@@ -2992,20 +2999,25 @@ export async function verifyWindowsStackBudget(
       outerCallerEdges.some((e) => e.hasTailCall) ||
       tailOuterEdges.some((e) => e.hasTailCall);
 
-    if (rec.isInline && !hasAnyCallerEdge) {
-      // Never disassemble uncalled functions containing inline block_on (Codex #10).
+    if (!hasAnyCallerEdge && (rec.isInline || !refsPrepare)) {
+      // Never disassemble uncalled functions containing inline/unrelated block_on (Codex #9).
       continue;
     }
+
+    const recMeasurement = measureAt(rec.rva, rec.name, "ui-exit");
 
     let parentTailOnlyToPrepare = false;
     if (rec.isInline) {
       const parentCallsPrepare = inspectCallsInBudget(
-        rec.measurement.beginAddress,
-        rec.measurement.endAddress,
+        recMeasurement.beginAddress,
+        recMeasurement.endAddress,
         prepareExitTargetRvas,
         "ui-exit",
-        rec.measurement.symbolName,
+        recMeasurement.symbolName,
       );
+      if (!refsPrepare && !parentCallsPrepare.hasDirectCall && !parentCallsPrepare.hasTailCall) {
+        continue;
+      }
       parentTailOnlyToPrepare = parentCallsPrepare.hasTailCall && !parentCallsPrepare.hasDirectCall;
     }
 
@@ -3014,18 +3026,18 @@ export async function verifyWindowsStackBudget(
       if (edge.hasDirectCall) {
         if (parentTailOnlyToPrepare) {
           exitCandidatePaths.push(
-            distinctMeasurements([...edge.liveOuters, edge.runCaller, rec.measurement]),
+            distinctMeasurements([...edge.liveOuters, edge.runCaller, recMeasurement]),
           );
           exitCandidatePaths.push(
             distinctMeasurements([...edge.liveOuters, edge.runCaller, ...prepareExitFrames]),
           );
         } else {
-          directExitBlockOnFrames.push(rec.measurement);
+          directExitBlockOnFrames.push(recMeasurement);
           exitCandidatePaths.push(
             distinctMeasurements([
               ...edge.liveOuters,
               edge.runCaller,
-              rec.measurement,
+              recMeasurement,
               ...prepareExitFrames,
             ]),
           );
@@ -3035,11 +3047,11 @@ export async function verifyWindowsStackBudget(
         // runCaller pops on tail jump to block_on; any outer .run closure that directly called runCaller stays live!
         exitCandidatePaths.push(distinctMeasurements([...edge.liveOuters, edge.runCaller]));
         if (parentTailOnlyToPrepare) {
-          exitCandidatePaths.push(distinctMeasurements([...edge.liveOuters, rec.measurement]));
+          exitCandidatePaths.push(distinctMeasurements([...edge.liveOuters, recMeasurement]));
           exitCandidatePaths.push(distinctMeasurements([...edge.liveOuters, ...prepareExitFrames]));
         } else {
           exitCandidatePaths.push(
-            distinctMeasurements([...edge.liveOuters, rec.measurement, ...prepareExitFrames]),
+            distinctMeasurements([...edge.liveOuters, recMeasurement, ...prepareExitFrames]),
           );
         }
       }
@@ -3048,19 +3060,19 @@ export async function verifyWindowsStackBudget(
       sawAnyExitBlockOn = true;
       if (edge.hasDirectCall) {
         if (parentTailOnlyToPrepare) {
-          exitCandidatePaths.push(distinctMeasurements([edge.outerCaller, rec.measurement]));
+          exitCandidatePaths.push(distinctMeasurements([edge.outerCaller, recMeasurement]));
           exitCandidatePaths.push(distinctMeasurements([edge.outerCaller, ...prepareExitFrames]));
         } else {
-          directExitBlockOnFrames.push(rec.measurement);
+          directExitBlockOnFrames.push(recMeasurement);
         }
       }
       if (edge.hasTailCall) {
         exitCandidatePaths.push(distinctMeasurements([...runEventFrames, ...outerRunFrames]));
         if (parentTailOnlyToPrepare) {
-          exitCandidatePaths.push([rec.measurement]);
+          exitCandidatePaths.push([recMeasurement]);
           exitCandidatePaths.push(distinctMeasurements([...prepareExitFrames]));
         } else {
-          exitCandidatePaths.push(distinctMeasurements([rec.measurement, ...prepareExitFrames]));
+          exitCandidatePaths.push(distinctMeasurements([recMeasurement, ...prepareExitFrames]));
         }
       }
     }
@@ -3068,27 +3080,27 @@ export async function verifyWindowsStackBudget(
       sawAnyExitBlockOn = true;
       if (edge.hasDirectCall) {
         if (parentTailOnlyToPrepare) {
-          exitCandidatePaths.push(distinctMeasurements([edge.tailOuter, rec.measurement]));
+          exitCandidatePaths.push(distinctMeasurements([edge.tailOuter, recMeasurement]));
           exitCandidatePaths.push(distinctMeasurements([edge.tailOuter, ...prepareExitFrames]));
         } else {
           exitCandidatePaths.push(
-            distinctMeasurements([edge.tailOuter, rec.measurement, ...prepareExitFrames]),
+            distinctMeasurements([edge.tailOuter, recMeasurement, ...prepareExitFrames]),
           );
         }
       }
       if (edge.hasTailCall) {
         exitCandidatePaths.push([edge.tailOuter]);
         if (parentTailOnlyToPrepare) {
-          exitCandidatePaths.push([rec.measurement]);
+          exitCandidatePaths.push([recMeasurement]);
           exitCandidatePaths.push(distinctMeasurements([...prepareExitFrames]));
         } else {
-          exitCandidatePaths.push(distinctMeasurements([rec.measurement, ...prepareExitFrames]));
+          exitCandidatePaths.push(distinctMeasurements([recMeasurement, ...prepareExitFrames]));
         }
       }
     }
     if (!rec.isInline && !hasAnyCallerEdge && refsPrepare && !hasTailCallerEdge) {
       sawAnyExitBlockOn = true;
-      directExitBlockOnFrames.push(rec.measurement);
+      directExitBlockOnFrames.push(recMeasurement);
     }
   }
   if (!sawAnyExitBlockOn) {

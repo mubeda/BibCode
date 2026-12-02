@@ -3848,6 +3848,33 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       code: "UI_EXIT_STACK_EXCEEDED",
       measuredBytes: 293_192,
     });
+
+    // Called helper with bare inline block_on that does NOT call prepare_desktop_runtime_for_exit is rejected when no compliant block_on exists.
+    const unanchoredFixture = buildCompliantFixture({
+      workDir: makeTempDir("bare-inline-block-on-no-prepare-"),
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 16_384,
+          inlines: [{ name: "tauri::async_runtime::block_on", offsetInFn: 4 }],
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: unanchoredFixture.binaryPath,
+        symbolsStore: unanchoredFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_EXIT_BLOCK_ON" });
   });
 
   it("rejects direct recursive re-entry of an active startup helper in startupCallerEntries (Codex #6)", async () => {
@@ -3885,6 +3912,36 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       code: "RECURSIVE_STARTUP_HELPER",
       category: "ui-startup",
     });
+
+    // Tail self-recursion pops its own frame and must still pass cleanly.
+    const tailSelfFixture = buildCompliantFixture({
+      workDir: makeTempDir("tail-recursive-startup-helper-"),
+      arch: "x64",
+      omitAnchors: new Set(["setup_desktop_app"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::setup_desktop_app",
+          stackBytes: 80_000,
+          inlines: [
+            { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+            { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+          ],
+          callTargetSym: "bibcode_desktop_lib::startup_backend_task",
+        },
+        {
+          symName: "bibcode_desktop_lib::startup_backend_task",
+          stackBytes: 100_000,
+          tailCallTargetSym: "bibcode_desktop_lib::startup_backend_task",
+        },
+      ],
+    });
+    const tailReport = await verifyWindowsStackBudget({
+      binary: tailSelfFixture.binaryPath,
+      symbolsStore: tailSelfFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(tailReport.uiStartup.totalBytes).toBe(180_000);
   });
 
   it("defers measureAt on allBlockOnRecords so uncalled functions with AVX-512 inside SizeOfProlog are never decoded (Codex #9)", async () => {
@@ -3916,9 +3973,20 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     pe.writeUInt8(10, unwindOff + 1); // SizeOfProlog = 10 covering AVX-512 instruction
     const avxOff = parsed.rvaToFileOffset(avxFn.rva)!;
     Buffer.from([
-      0x48, 0x83, 0xec, 0x40, // sub rsp, 64
-      0x62, 0xf1, 0x7d, 0x48, 0xef, 0xc0, // vpxord zmm0, zmm0, zmm0 (inside SizeOfProlog)
-      0x48, 0x83, 0xc4, 0x40, // add rsp, 64
+      0x48,
+      0x83,
+      0xec,
+      0x40, // sub rsp, 64
+      0x62,
+      0xf1,
+      0x7d,
+      0x48,
+      0xef,
+      0xc0, // vpxord zmm0, zmm0, zmm0 (inside SizeOfProlog)
+      0x48,
+      0x83,
+      0xc4,
+      0x40, // add rsp, 64
       0xc3, // ret
     ]).copy(pe, avxOff);
     NodeFS.writeFileSync(fixture.binaryPath, pe);
