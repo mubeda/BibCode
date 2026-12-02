@@ -150,6 +150,7 @@ function buildCompliantFixture(options: {
   readonly framelessAnchors?: ReadonlySet<string>;
   readonly omitAsyncSpawn?: boolean;
   readonly noInlineSpawnCommands?: ReadonlySet<string>;
+  readonly rawPollOverrideSymbol?: string;
   readonly extraSpecs?: readonly SyntheticFnSpec[];
   readonly omitPublicChkstk?: boolean;
   readonly corruptAllocZFn?: string;
@@ -314,6 +315,7 @@ function buildCompliantFixture(options: {
   // Worker vtable + boxed closure + server async anchors
   specs.push({
     symName:
+      options.rawPollOverrideSymbol ??
       "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
     stackBytes: stackOf("raw_poll", 16_384),
   });
@@ -1367,5 +1369,26 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       commandsDir: REAL_COMMANDS_DIR,
     });
     expect(report.uiExit.totalBytes).toBe(8_192);
+  });
+
+  it("fails closed with MISSING_WORKER_POLL_PAIR when required async commands or startup tasks have no compatible raw::poll", async () => {
+    const dir = makeTempDir("worker-poll-pair-");
+
+    // Only raw::poll<desktop_preview_create_tab> present (no generic Box<dyn Future> / erased raw::poll)
+    // -> desktop_bridge_apply_server_exposure (and other async commands / startup tasks) have zero compatible pairs -> MUST FAIL
+    const partialPoll = buildCompliantFixture({
+      workDir: NodePath.join(dir, "partial-poll"),
+      arch: "x64",
+      rawPollOverrideSymbol:
+        "tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::desktop_preview_create_tab::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: partialPoll.binaryPath,
+        symbolsStore: partialPoll.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/MISSING_WORKER_POLL_PAIR|desktop_bridge_|startup_/);
   });
 });
