@@ -17,8 +17,18 @@ import * as NodeUtil from "node:util";
 import { CdpPage } from "./lib/cdp.ts";
 import { normalizeWindowsProgramPath as normalizeProgramPathBase } from "./remove-test-firewall-rules.ts";
 
+export interface WindowsReleaseSmokeErrorOptions extends ErrorOptions {
+  readonly report?: WindowsReleaseSmokeReport;
+}
+
 export class WindowsReleaseSmokeError extends Error {
   override readonly name: string = "WindowsReleaseSmokeError";
+  readonly report: WindowsReleaseSmokeReport | undefined;
+
+  constructor(message: string, options?: WindowsReleaseSmokeErrorOptions) {
+    super(message, options);
+    this.report = options?.report;
+  }
 }
 
 export class CdpPreDispatchError extends WindowsReleaseSmokeError {
@@ -169,9 +179,25 @@ export function runWindowsPowerShell(
   env: Readonly<Record<string, string>> = {},
   options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
 ): CommandExecResult {
+  const wrappedScript = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    script,
+  ].join("\n");
+  const encodedCommand = Buffer.from(wrappedScript, "utf16le").toString("base64");
   const result = runBoundedSyncCommand(
     "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-OutputFormat",
+      "Text",
+      "-EncodedCommand",
+      encodedCommand,
+    ],
     {
       encoding: "utf8",
       env: normalizeWindowsEnv({ ...process.env, ...env }),
@@ -362,9 +388,56 @@ const HARD_LINK_UNSUPPORTED_CODES: ReadonlySet<string> = new Set([
   "EOPNOTSUPP",
 ]);
 
-export interface AcquireSmokeAccountLockOptions {
+export interface ResolveWindowsSmokeLockPathOptions {
   readonly lockDir?: string;
+  readonly tempDir?: string;
   readonly accountKey?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}
+
+export function resolveWindowsSmokeLockPath(
+  options: ResolveWindowsSmokeLockPathOptions = {},
+): string {
+  const env = options.env ?? process.env;
+  // oxlint-disable-next-line bibcode/no-global-process-runtime -- Defaults platform to host process.platform when caller omits options.platform.
+  const platform = options.platform ?? process.platform;
+  const rawAccount =
+    options.accountKey ??
+    readCaseInsensitiveEnv(env, /^username$/iu) ??
+    readCaseInsensitiveEnv(env, /^user$/iu) ??
+    NodeOS.userInfo().username ??
+    "default";
+  const sanitizedAccount =
+    rawAccount
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/gu, "-")
+      .replace(/^-+|-+$/gu, "") || "default";
+  const lockFileName = `bibcode-windows-release-smoke-${sanitizedAccount}.lock`;
+
+  if (options.lockDir && options.lockDir.trim().length > 0) {
+    return NodePath.join(options.lockDir, lockFileName);
+  }
+  if (options.tempDir && options.tempDir.trim().length > 0) {
+    return NodePath.join(options.tempDir, lockFileName);
+  }
+  if (platform === "win32") {
+    const localAppData = readCaseInsensitiveEnv(env, /^localappdata$/iu)?.trim();
+    if (localAppData) {
+      return NodePath.win32.join(localAppData, "Temp", lockFileName);
+    }
+    const userProfile = readCaseInsensitiveEnv(env, /^userprofile$/iu)?.trim();
+    if (userProfile) {
+      return NodePath.win32.join(userProfile, "AppData", "Local", "Temp", lockFileName);
+    }
+    throw new WindowsReleaseSmokeError(
+      `Cannot determine shared per-account Windows smoke lock path for ${lockFileName}: both LOCALAPPDATA and USERPROFILE are unset or empty.`,
+    );
+  }
+  return NodePath.join(NodeOS.tmpdir(), lockFileName);
+}
+
+export interface AcquireSmokeAccountLockOptions extends ResolveWindowsSmokeLockPathOptions {
   readonly pid?: number;
   readonly isPidAlive?: (pid: number) => boolean;
   readonly linkSync?: (existingPath: string, newPath: string) => void;
@@ -375,20 +448,8 @@ export interface AcquireSmokeAccountLockOptions {
 export function acquireSmokeAccountLock(
   options: AcquireSmokeAccountLockOptions = {},
 ): SmokeAccountLock {
-  const lockDir = options.lockDir ?? NodeOS.tmpdir();
-  NodeFS.mkdirSync(lockDir, { recursive: true });
-  const rawAccount =
-    options.accountKey ??
-    process.env.USERNAME ??
-    process.env.USER ??
-    NodeOS.userInfo().username ??
-    "default";
-  const sanitizedAccount =
-    rawAccount
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/gu, "-")
-      .replace(/^-+|-+$/gu, "") || "default";
-  const lockPath = NodePath.join(lockDir, `bibcode-windows-release-smoke-${sanitizedAccount}.lock`);
+  const lockPath = resolveWindowsSmokeLockPath(options);
+  NodeFS.mkdirSync(NodePath.dirname(lockPath), { recursive: true });
   const recoverPath = `${lockPath}.recover`;
   const isPidAlive = options.isPidAlive ?? isProcessAliveDefault;
   const linkSync = options.linkSync ?? NodeFS.linkSync;
@@ -612,10 +673,16 @@ export interface IsolatedSmokePaths {
   readonly bibcodeHome: string;
   readonly webview2UserDataDir: string;
   readonly registrySnapshotPath: string;
+  readonly jsonOut?: string;
   cleanup(): void;
 }
 
 export type SmokePathStyle = "win32" | "posix";
+
+export interface SmokePathStatIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
 
 export interface SmokePathFs {
   readonly existsSync: (path: string) => boolean;
@@ -630,6 +697,7 @@ export interface SmokePathFs {
     },
   ) => void;
   readonly realpathSync?: (path: string) => string;
+  readonly statSync?: (path: string, options: { readonly bigint: true }) => SmokePathStatIdentity;
 }
 
 const DEFAULT_SMOKE_PATH_FS: SmokePathFs = {
@@ -641,7 +709,96 @@ const DEFAULT_SMOKE_PATH_FS: SmokePathFs = {
     NodeFS.rmSync(target, opts);
   },
   realpathSync: (target) => NodeFS.realpathSync.native(target),
+  statSync: (target, opts) => NodeFS.statSync(target, opts),
 };
+
+function tryReadSmokeFileIdentity(
+  fsOps: SmokePathFs,
+  targetPath: string,
+): SmokePathStatIdentity | undefined {
+  if (!fsOps.statSync) {
+    return undefined;
+  }
+  try {
+    return fsOps.statSync(targetPath, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
+    throw new WindowsReleaseSmokeError(
+      `Failed to inspect file identity for ${targetPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function tryResolveSmokeLockCollisionTargets(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly pathStyle: SmokePathStyle;
+  readonly lockDir?: string;
+  readonly tempDir?: string;
+  readonly accountKey?: string;
+  readonly platform?: NodeJS.Platform;
+}): readonly string[] {
+  const lockPlatform: NodeJS.Platform =
+    options.platform ?? (options.pathStyle === "win32" ? "win32" : "linux");
+  if (
+    lockPlatform === "win32" &&
+    !options.lockDir?.trim() &&
+    !options.tempDir?.trim() &&
+    !readCaseInsensitiveEnv(options.env, /^localappdata$/iu)?.trim() &&
+    !readCaseInsensitiveEnv(options.env, /^userprofile$/iu)?.trim()
+  ) {
+    return [];
+  }
+  const lockPath = resolveWindowsSmokeLockPath({
+    platform: lockPlatform,
+    env: options.env,
+    ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+    ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+    ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+  });
+  return [lockPath, `${lockPath}.recover`];
+}
+
+function writeTextFileAtomically(targetPath: string, content: string): void {
+  const targetDir = NodePath.dirname(targetPath);
+  NodeFS.mkdirSync(targetDir, { recursive: true });
+  const tmpPath = NodePath.join(targetDir, `.bibcode-smoke-${NodeCrypto.randomUUID()}.tmp`);
+  const fd = NodeFS.openSync(
+    tmpPath,
+    NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
+    0o644,
+  );
+  let renamed = false;
+  try {
+    try {
+      const buffer = Buffer.from(content, "utf8");
+      let offset = 0;
+      while (offset < buffer.length) {
+        const written = NodeFS.writeSync(fd, buffer, offset, buffer.length - offset);
+        if (written <= 0) {
+          throw new WindowsReleaseSmokeError(
+            `Short write while writing temporary report file ${tmpPath}.`,
+          );
+        }
+        offset += written;
+      }
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+    NodeFS.renameSync(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        NodeFS.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup of temp file on error.
+      }
+    }
+  }
+}
 
 function canonicalizeExistingPath(
   resolvedPath: string,
@@ -693,6 +850,7 @@ export interface ValidatedSmokePaths {
   readonly bibcodeHome: string;
   readonly webview2UserDataDir: string;
   readonly registrySnapshotPath: string;
+  readonly jsonOut?: string;
 }
 
 export function validateWindowsSmokePaths(
@@ -700,12 +858,18 @@ export function validateWindowsSmokePaths(
     readonly executable: string;
     readonly bibcodeHomeParent?: string;
     readonly runId?: string;
+    readonly jsonOut?: string;
   },
   options: {
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly homedir?: string;
+    readonly cwd?: string;
     readonly fs?: SmokePathFs;
     readonly pathStyle?: SmokePathStyle;
+    readonly lockDir?: string;
+    readonly tempDir?: string;
+    readonly accountKey?: string;
+    readonly platform?: NodeJS.Platform;
   } = {},
 ): ValidatedSmokePaths {
   const env = options.env ?? process.env;
@@ -755,6 +919,75 @@ export function validateWindowsSmokePaths(
         }
       }
     }
+    let canonicalJsonOut: string | undefined;
+    if (input.jsonOut !== undefined) {
+      const jsonOutRaw = input.jsonOut.trim();
+      if (jsonOutRaw.length === 0) {
+        throw new WindowsReleaseSmokeError("--json-out must not be empty.");
+      }
+      // oxlint-disable-next-line bibcode/no-global-process-runtime -- Resolves relative --json-out against host cwd when caller omits options.cwd.
+      const resolvedJsonOut = NodePath.posix.resolve(options.cwd ?? process.cwd(), jsonOutRaw);
+      canonicalJsonOut = canonicalizeExistingPath(resolvedJsonOut, fsOps, "posix");
+      for (const jsonCand of [resolvedJsonOut, canonicalJsonOut]) {
+        for (const exeCand of [resolvedExe, canonicalExe]) {
+          if (
+            isSameOrDescendantPosixPath(exeCand, jsonCand) ||
+            isSameOrDescendantPosixPath(jsonCand, exeCand)
+          ) {
+            throw new WindowsReleaseSmokeError(
+              `Refusing --json-out ${jsonOutRaw} that aliases or contains --executable ${executableRaw}.`,
+            );
+          }
+        }
+        for (const forbiddenPosix of forbiddenPosixRoots) {
+          if (isSameOrDescendantPosixPath(jsonCand, forbiddenPosix)) {
+            throw new WindowsReleaseSmokeError(
+              `Refusing --json-out inside default BiBCode profile root: ${jsonOutRaw}.`,
+            );
+          }
+        }
+      }
+      const lockCollisionTargets = tryResolveSmokeLockCollisionTargets({
+        env,
+        pathStyle: "posix",
+        ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+        ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+        ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+        ...(options.platform ? { platform: options.platform } : {}),
+      });
+      for (const lockTarget of lockCollisionTargets) {
+        const resolvedLock = NodePath.posix.resolve(lockTarget);
+        const canonicalLock = canonicalizeExistingPath(resolvedLock, fsOps, "posix");
+        for (const jsonCand of [resolvedJsonOut, canonicalJsonOut]) {
+          for (const lockCand of [resolvedLock, canonicalLock]) {
+            if (
+              isSameOrDescendantPosixPath(jsonCand, lockCand) ||
+              isSameOrDescendantPosixPath(lockCand, jsonCand)
+            ) {
+              throw new WindowsReleaseSmokeError(
+                `Refusing --json-out ${jsonOutRaw} that collides with smoke account lock path ${lockTarget}.`,
+              );
+            }
+          }
+        }
+      }
+      const exeIdentity =
+        tryReadSmokeFileIdentity(fsOps, canonicalExe) ??
+        tryReadSmokeFileIdentity(fsOps, resolvedExe);
+      const jsonIdentity =
+        tryReadSmokeFileIdentity(fsOps, canonicalJsonOut) ??
+        tryReadSmokeFileIdentity(fsOps, resolvedJsonOut);
+      if (
+        exeIdentity &&
+        jsonIdentity &&
+        exeIdentity.dev === jsonIdentity.dev &&
+        exeIdentity.ino === jsonIdentity.ino
+      ) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing --json-out ${jsonOutRaw} that shares file identity (hard link) with --executable ${executableRaw}.`,
+        );
+      }
+    }
     const runRoot = NodePath.posix.join(canonicalParent, `bibcode-smoke-${runId}`);
     return {
       executable: canonicalExe,
@@ -763,6 +996,7 @@ export function validateWindowsSmokePaths(
       bibcodeHome: NodePath.posix.join(runRoot, "bibcode-home"),
       webview2UserDataDir: NodePath.posix.join(runRoot, "webview2-user-data"),
       registrySnapshotPath: NodePath.posix.join(runRoot, "bibcode-deeplink-snapshot.reg"),
+      ...(canonicalJsonOut !== undefined ? { jsonOut: canonicalJsonOut } : {}),
     };
   }
 
@@ -902,6 +1136,131 @@ export function validateWindowsSmokePaths(
     }
   }
 
+  let canonicalJsonOut: string | undefined;
+  if (input.jsonOut !== undefined) {
+    const jsonOutRaw = input.jsonOut.trim();
+    if (jsonOutRaw.length === 0) {
+      throw new WindowsReleaseSmokeError("--json-out must not be empty.");
+    }
+    const cleanedJsonOut = stripWin32LongPrefix(jsonOutRaw).replaceAll("/", "\\");
+    // oxlint-disable-next-line bibcode/no-global-process-runtime -- Resolves relative --json-out against host cwd when caller omits options.cwd.
+    const cwdRaw = options.cwd ?? process.cwd();
+    const resolvedJsonOut = isWindowsAbsoluteOrUnc(cleanedJsonOut)
+      ? NodePath.win32.resolve(cleanedJsonOut)
+      : isWindowsAbsoluteOrUnc(cwdRaw)
+        ? NodePath.win32.resolve(stripWin32LongPrefix(cwdRaw).replaceAll("/", "\\"), cleanedJsonOut)
+        : (() => {
+            throw new WindowsReleaseSmokeError(
+              `--json-out must resolve to an absolute Windows path, received ${jsonOutRaw}.`,
+            );
+          })();
+    canonicalJsonOut = canonicalizeExistingPath(resolvedJsonOut, fsOps, "win32");
+    const jsonOutCandidates = [
+      normalizeWindowsProgramPath(stripWin32LongPrefix(resolvedJsonOut)),
+      normalizeWindowsProgramPath(stripWin32LongPrefix(canonicalJsonOut)),
+    ];
+    for (const jsonCand of jsonOutCandidates) {
+      for (const exeCand of exeCandidates) {
+        if (
+          isSameOrDescendantPath(exeCand, jsonCand) ||
+          isSameOrDescendantPath(jsonCand, exeCand)
+        ) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out ${jsonOutRaw} that aliases or contains --executable ${executableRaw}.`,
+          );
+        }
+      }
+      for (const pattern of INSTALLED_EXECUTABLE_PATTERNS) {
+        if (pattern.test(jsonCand)) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out inside protected installation/system directory: ${jsonOutRaw}.`,
+          );
+        }
+      }
+      for (const pattern of DEFAULT_PROFILE_PATTERNS) {
+        if (pattern.test(jsonCand)) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out inside protected user profile root: ${jsonOutRaw}.`,
+          );
+        }
+      }
+      if (localAppDataRaw) {
+        if (
+          expandWin32RootCandidates(localAppDataRaw, "BiBCode").some((root) =>
+            isSameOrDescendantPath(jsonCand, root),
+          ) ||
+          expandWin32RootCandidates(localAppDataRaw, "Programs").some((root) =>
+            isSameOrDescendantPath(jsonCand, root),
+          )
+        ) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out under %LOCALAPPDATA% protected directory: ${jsonOutRaw}.`,
+          );
+        }
+      }
+      for (const [envLabel, baseRaw] of envInstalledExecutableRoots) {
+        if (
+          expandWin32RootCandidates(baseRaw).some((root) => isSameOrDescendantPath(jsonCand, root))
+        ) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out under ${envLabel}: ${jsonOutRaw}.`,
+          );
+        }
+      }
+      for (const forbidden of forbiddenProfileRoots) {
+        if (isSameOrDescendantPath(jsonCand, forbidden)) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing --json-out inside default BiBCode profile root: ${jsonOutRaw}.`,
+          );
+        }
+      }
+    }
+    const lockCollisionTargets = tryResolveSmokeLockCollisionTargets({
+      env,
+      pathStyle: "win32",
+      ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+      ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+      ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
+    for (const lockTarget of lockCollisionTargets) {
+      const cleanedLock = stripWin32LongPrefix(lockTarget).replaceAll("/", "\\");
+      const resolvedLock = NodePath.win32.resolve(cleanedLock);
+      const canonicalLock = canonicalizeExistingPath(resolvedLock, fsOps, "win32");
+      const lockCandidates = [
+        normalizeWindowsProgramPath(stripWin32LongPrefix(resolvedLock)),
+        normalizeWindowsProgramPath(stripWin32LongPrefix(canonicalLock)),
+      ];
+      for (const jsonCand of jsonOutCandidates) {
+        for (const lockCand of lockCandidates) {
+          if (
+            isSameOrDescendantPath(jsonCand, lockCand) ||
+            isSameOrDescendantPath(lockCand, jsonCand)
+          ) {
+            throw new WindowsReleaseSmokeError(
+              `Refusing --json-out ${jsonOutRaw} that collides with smoke account lock path ${lockTarget}.`,
+            );
+          }
+        }
+      }
+    }
+    const exeIdentity =
+      tryReadSmokeFileIdentity(fsOps, canonicalExe) ?? tryReadSmokeFileIdentity(fsOps, resolvedExe);
+    const jsonIdentity =
+      tryReadSmokeFileIdentity(fsOps, canonicalJsonOut) ??
+      tryReadSmokeFileIdentity(fsOps, resolvedJsonOut);
+    if (
+      exeIdentity &&
+      jsonIdentity &&
+      exeIdentity.dev === jsonIdentity.dev &&
+      exeIdentity.ino === jsonIdentity.ino
+    ) {
+      throw new WindowsReleaseSmokeError(
+        `Refusing --json-out ${jsonOutRaw} that shares file identity (hard link) with --executable ${executableRaw}.`,
+      );
+    }
+  }
+
   const runRoot = NodePath.win32.join(canonicalParent, `bibcode-smoke-${runId}`);
   return {
     executable: canonicalExe,
@@ -910,6 +1269,7 @@ export function validateWindowsSmokePaths(
     bibcodeHome: NodePath.win32.join(runRoot, "bibcode-home"),
     webview2UserDataDir: NodePath.win32.join(runRoot, "webview2-user-data"),
     registrySnapshotPath: NodePath.win32.join(runRoot, "bibcode-deeplink-snapshot.reg"),
+    ...(canonicalJsonOut !== undefined ? { jsonOut: canonicalJsonOut } : {}),
   };
 }
 
@@ -918,12 +1278,18 @@ export function assertSafeIsolatedSmokePaths(
     readonly executable: string;
     readonly bibcodeHomeParent?: string;
     readonly runId?: string;
+    readonly jsonOut?: string;
   },
   options: {
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly homedir?: string;
+    readonly cwd?: string;
     readonly fs?: SmokePathFs;
     readonly pathStyle?: SmokePathStyle;
+    readonly lockDir?: string;
+    readonly tempDir?: string;
+    readonly accountKey?: string;
+    readonly platform?: NodeJS.Platform;
   } = {},
 ): IsolatedSmokePaths {
   const fsOps = options.fs ?? DEFAULT_SMOKE_PATH_FS;
@@ -5039,7 +5405,11 @@ export interface SmokeSignalSource {
 
 export class SmokeInterruptedError extends WindowsReleaseSmokeError {
   readonly signal: "SIGINT" | "SIGTERM";
-  constructor(signal: "SIGINT" | "SIGTERM", message?: string, options?: ErrorOptions) {
+  constructor(
+    signal: "SIGINT" | "SIGTERM",
+    message?: string,
+    options?: WindowsReleaseSmokeErrorOptions,
+  ) {
     super(message ?? `Windows release smoke interrupted by ${signal}.`, options);
     this.signal = signal;
   }
@@ -5089,6 +5459,7 @@ function formatEvent1000CrashSummary(crashes: ReadonlyArray<WindowsEvent1000Cras
 export interface RunWindowsReleaseSmokeOptions {
   readonly platform?: NodeJS.Platform;
   readonly lockDir?: string;
+  readonly tempDir?: string;
   readonly accountKey?: string;
   readonly baseEnv?: Readonly<Record<string, string | undefined>>;
   readonly assertNoRunning?: (input?: { readonly executable: string }) => void;
@@ -5132,6 +5503,23 @@ export async function runWindowsReleaseSmoke(
   }
   const normalizedBaseEnv = normalizeWindowsEnv(options.baseEnv ?? process.env);
 
+  validateWindowsSmokePaths(
+    {
+      executable: args.executable,
+      ...(args.bibcodeHomeParent ? { bibcodeHomeParent: args.bibcodeHomeParent } : {}),
+      ...(args.jsonOut !== undefined ? { jsonOut: args.jsonOut } : {}),
+    },
+    {
+      env: normalizedBaseEnv,
+      platform,
+      ...(options.fs ? { fs: options.fs } : {}),
+      ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
+      ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+      ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+      ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+    },
+  );
+
   const deadlineMs = Date.now() + args.timeoutMs;
   const remainingForegroundTimeoutMs = () =>
     Math.max(1, Math.min(DEFAULT_HOST_COMMAND_TIMEOUT_MS, deadlineMs - Date.now()));
@@ -5165,7 +5553,10 @@ export async function runWindowsReleaseSmoke(
       }));
 
   const lock = acquireSmokeAccountLock({
+    platform,
+    env: normalizedBaseEnv,
     ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+    ...(options.tempDir ? { tempDir: options.tempDir } : {}),
     ...(options.accountKey ? { accountKey: options.accountKey } : {}),
     ...(options.isPidAlive ? { isPidAlive: options.isPidAlive } : {}),
   });
@@ -5244,11 +5635,16 @@ export async function runWindowsReleaseSmoke(
       {
         executable: args.executable,
         ...(args.bibcodeHomeParent ? { bibcodeHomeParent: args.bibcodeHomeParent } : {}),
+        ...(args.jsonOut !== undefined ? { jsonOut: args.jsonOut } : {}),
       },
       {
         env: normalizedBaseEnv,
+        platform,
         ...(options.fs ? { fs: options.fs } : {}),
         ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
+        ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+        ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+        ...(options.accountKey ? { accountKey: options.accountKey } : {}),
       },
     );
     shaResult = verifyExecutableSha256(isolated.executable, args.expectedSha256);
@@ -5607,12 +6003,17 @@ export async function runWindowsReleaseSmoke(
         crashes.length === 0,
     };
 
-    if (args.jsonOut) {
+    const jsonOutTarget = isolated.jsonOut ?? args.jsonOut;
+    if (jsonOutTarget) {
       try {
-        NodeFS.mkdirSync(NodePath.dirname(args.jsonOut), { recursive: true });
-        NodeFS.writeFileSync(args.jsonOut, `${JSON.stringify(finalReport, null, 2)}\n`, "utf8");
+        writeTextFileAtomically(jsonOutTarget, `${JSON.stringify(finalReport, null, 2)}\n`);
       } catch (jsonOutError) {
         teardownErrors.push(`jsonOut: ${formatErrorMessage(jsonOutError)}`);
+        finalReport = {
+          ...finalReport,
+          teardownErrors: [...teardownErrors],
+          passed: false,
+        };
       }
     }
   }
@@ -5637,7 +6038,10 @@ export async function runWindowsReleaseSmoke(
     throw new SmokeInterruptedError(
       teardownInterruptSignal,
       `Windows release smoke interrupted during teardown by ${teardownInterruptSignal}.${detail}`,
-      primaryError !== undefined ? { cause: primaryError } : {},
+      {
+        ...(primaryError !== undefined ? { cause: primaryError } : {}),
+        ...(finalReport !== undefined ? { report: finalReport } : {}),
+      },
     );
   }
 
@@ -5655,20 +6059,27 @@ export async function runWindowsReleaseSmoke(
       extraParts.push(`teardown errors: ${teardownErrors.join("; ")}`);
     }
     if (primaryError instanceof SmokeInterruptedError) {
-      if (extraParts.length > 0) {
-        throw new SmokeInterruptedError(
-          primaryError.signal,
-          `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`,
-          { cause: primaryError },
-        );
+      if (extraParts.length > 0 || finalReport !== undefined) {
+        const message =
+          extraParts.length > 0
+            ? `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`
+            : formatErrorMessage(primaryError);
+        throw new SmokeInterruptedError(primaryError.signal, message, {
+          cause: primaryError,
+          ...(finalReport !== undefined ? { report: finalReport } : {}),
+        });
       }
       throw primaryError;
     }
-    if (extraParts.length > 0) {
-      throw new WindowsReleaseSmokeError(
-        `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`,
-        { cause: primaryError },
-      );
+    if (extraParts.length > 0 || finalReport !== undefined) {
+      const message =
+        extraParts.length > 0
+          ? `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`
+          : formatErrorMessage(primaryError);
+      throw new WindowsReleaseSmokeError(message, {
+        cause: primaryError,
+        ...(finalReport !== undefined ? { report: finalReport } : {}),
+      });
     }
     throw primaryError;
   }
@@ -5699,12 +6110,15 @@ export async function runWindowsReleaseSmoke(
     if (teardownErrors.length > 0) {
       parts.push(`teardownErrors=${teardownErrors.join("; ")}`);
     }
-    throw new WindowsReleaseSmokeError(`Windows release smoke failed: ${parts.join(", ")}.`);
+    throw new WindowsReleaseSmokeError(`Windows release smoke failed: ${parts.join(", ")}.`, {
+      report: finalReport,
+    });
   }
 
   if (teardownErrors.length > 0) {
     throw new WindowsReleaseSmokeError(
       `Windows release smoke teardown failed: ${teardownErrors.join("; ")}`,
+      ...(finalReport !== undefined ? [{ report: finalReport }] : []),
     );
   }
 
@@ -5722,31 +6136,59 @@ function findSmokeInterruptedError(error: unknown): SmokeInterruptedError | null
   return null;
 }
 
+function findSmokeReportOnError(error: unknown): WindowsReleaseSmokeReport | undefined {
+  let cursor: unknown = error;
+  const seen = new Set<unknown>();
+  while (cursor && typeof cursor === "object" && !seen.has(cursor)) {
+    if (cursor instanceof WindowsReleaseSmokeError && cursor.report !== undefined) {
+      return cursor.report;
+    }
+    seen.add(cursor);
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+  return undefined;
+}
+
+export async function runWindowsReleaseSmokeCli(
+  argv: ReadonlyArray<string> = process.argv.slice(2),
+  deps: {
+    readonly runSmoke?: typeof runWindowsReleaseSmoke;
+    readonly stdout?: (line: string) => void;
+    readonly stderr?: (line: string) => void;
+  } = {},
+): Promise<number> {
+  const writeStdout = deps.stdout ?? ((line: string) => console.log(line));
+  const writeStderr = deps.stderr ?? ((line: string) => console.error(line));
+  try {
+    const args = parseWindowsReleaseSmokeArgs(argv);
+    const runSmoke = deps.runSmoke ?? runWindowsReleaseSmoke;
+    const report = await runSmoke(args);
+    writeStdout(JSON.stringify(report, null, 2));
+    return report.passed ? 0 : 1;
+  } catch (error) {
+    const errorReport = findSmokeReportOnError(error);
+    if (errorReport !== undefined) {
+      writeStdout(JSON.stringify(errorReport, null, 2));
+    }
+    writeStderr(
+      `[smoke-windows-release] ${error instanceof Error ? error.message : String(error)}`,
+    );
+    const interrupted = findSmokeInterruptedError(error);
+    return interrupted ? (interrupted.signal === "SIGTERM" ? 143 : 130) : 1;
+  }
+}
+
 export async function runWindowsReleaseSmokeMain(
   isMain: boolean,
   argv: ReadonlyArray<string> = process.argv.slice(2),
   deps: {
     readonly runSmoke?: typeof runWindowsReleaseSmoke;
+    readonly stdout?: (line: string) => void;
+    readonly stderr?: (line: string) => void;
   } = {},
 ): Promise<boolean> {
   if (!isMain) return false;
-  try {
-    const args = parseWindowsReleaseSmokeArgs(argv);
-    const runSmoke = deps.runSmoke ?? runWindowsReleaseSmoke;
-    const report = await runSmoke(args);
-    console.log(JSON.stringify(report, null, 2));
-    process.exitCode = report.passed ? 0 : 1;
-  } catch (error) {
-    console.error(
-      `[smoke-windows-release] ${error instanceof Error ? error.message : String(error)}`,
-    );
-    const interrupted = findSmokeInterruptedError(error);
-    if (interrupted) {
-      process.exitCode = interrupted.signal === "SIGTERM" ? 143 : 130;
-    } else {
-      process.exitCode = 1;
-    }
-  }
+  process.exitCode = await runWindowsReleaseSmokeCli(argv, deps);
   return true;
 }
 

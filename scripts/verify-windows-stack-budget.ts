@@ -13,6 +13,7 @@ import {
   PeStackDecodeError,
   decodeX64Instruction,
   findCoveringPdataCandidate,
+  isExecutableCodeRva,
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
@@ -239,21 +240,151 @@ export function parseVerifyWindowsStackArgs(
   };
 }
 
-function stripRustComments(source: string): string {
-  let out = "";
+type RustTokenKind = "ident" | "string" | "char" | "lifetime" | "number" | "punct";
+
+interface RustToken {
+  readonly kind: RustTokenKind;
+  readonly text: string;
+  readonly isRawIdent?: boolean;
+}
+
+type CfgDecision = "include" | "exclude" | "unknown";
+
+interface ParsedModuleCommandDecl {
+  readonly isAsync: boolean;
+  readonly hasSyncAsyncConflict: boolean;
+}
+
+interface ParsedRustModuleFile {
+  readonly commands: ReadonlyMap<string, ParsedModuleCommandDecl>;
+  readonly inlineMods: ReadonlySet<string>;
+  readonly externalMods: ReadonlySet<string>;
+  readonly externalModPaths: ReadonlyMap<string, string>;
+  readonly excludedMods: ReadonlySet<string>;
+}
+
+function throwCommandInventoryParseError(message: string, symbolName?: string): never {
+  throw new WindowsStackBudgetError({
+    code: "COMMAND_INVENTORY_PARSE_ERROR",
+    arch: "all",
+    category: "inventory",
+    ...(symbolName !== undefined ? { symbolName } : {}),
+    message,
+  });
+}
+
+function scanRustQuotedStringEnd(
+  source: string,
+  openQuoteIndex: number,
+  fileLabel: string,
+): number {
+  let j = openQuoteIndex + 1;
+  while (j < source.length) {
+    const ch = source[j]!;
+    if (ch === "\\") {
+      j += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return j + 1;
+    }
+    j += 1;
+  }
+  throwCommandInventoryParseError(`Unterminated string literal in ${fileLabel}`);
+}
+
+function scanRustRawStringEnd(
+  source: string,
+  openQuoteIndex: number,
+  hashCount: number,
+  fileLabel: string,
+): number {
+  let j = openQuoteIndex + 1;
+  while (j < source.length) {
+    if (source[j] === '"') {
+      let matched = true;
+      for (let h = 0; h < hashCount; h += 1) {
+        if (source[j + 1 + h] !== "#") {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return j + 1 + hashCount;
+      }
+    }
+    j += 1;
+  }
+  throwCommandInventoryParseError(`Unterminated raw string literal in ${fileLabel}`);
+}
+
+function scanRustCharOrLifetime(
+  source: string,
+  quoteIndex: number,
+  forceChar: boolean,
+  fileLabel: string,
+): { readonly kind: "char" | "lifetime"; readonly end: number } {
+  const next = source[quoteIndex + 1];
+  if (next === "\\") {
+    let j = quoteIndex + 2;
+    if (j < source.length) {
+      j += 1;
+    }
+    while (j < source.length && source[j] !== "'" && source[j] !== "\n" && source[j] !== "\r") {
+      if (source[j] === "\\") {
+        j += 2;
+      } else {
+        j += 1;
+      }
+    }
+    if (source[j] === "'") {
+      return { kind: "char", end: j + 1 };
+    }
+    throwCommandInventoryParseError(`Unterminated escaped character literal in ${fileLabel}`);
+  }
+
+  if (next !== undefined && next !== "'" && next !== "\n" && next !== "\r") {
+    const cp = source.codePointAt(quoteIndex + 1);
+    const charLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+    if (source[quoteIndex + 1 + charLen] === "'") {
+      return { kind: "char", end: quoteIndex + 1 + charLen + 1 };
+    }
+  }
+
+  if (forceChar) {
+    throwCommandInventoryParseError(`Unterminated byte character literal in ${fileLabel}`);
+  }
+
+  let j = quoteIndex + 1;
+  if (j < source.length && /[A-Za-z_]/.test(source[j]!)) {
+    j += 1;
+    while (j < source.length && /[A-Za-z0-9_]/.test(source[j]!)) {
+      j += 1;
+    }
+  }
+  return { kind: "lifetime", end: j };
+}
+
+function tokenizeRust(source: string, fileLabel: string): RustToken[] {
+  const tokens: RustToken[] = [];
   let i = 0;
   while (i < source.length) {
     const ch = source[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\v" || ch === "\f") {
+      i += 1;
+      continue;
+    }
+
     const next = source[i + 1];
     if (ch === "/" && next === "/") {
       const nl = source.indexOf("\n", i + 2);
       if (nl < 0) {
         break;
       }
-      out += "\n";
       i = nl + 1;
       continue;
     }
+
     if (ch === "/" && next === "*") {
       let depth = 1;
       i += 2;
@@ -265,74 +396,159 @@ function stripRustComments(source: string): string {
           depth -= 1;
           i += 2;
         } else {
-          if (source[i] === "\n") {
-            out += "\n";
-          }
           i += 1;
         }
       }
+      if (depth !== 0) {
+        throwCommandInventoryParseError(`Unterminated block comment in ${fileLabel}`);
+      }
       continue;
     }
-    out += ch;
+
+    if ((ch === "b" || ch === "c") && next === "r") {
+      let hashPos = i + 2;
+      while (source[hashPos] === "#") {
+        hashPos += 1;
+      }
+      if (source[hashPos] === '"') {
+        const end = scanRustRawStringEnd(source, hashPos, hashPos - (i + 2), fileLabel);
+        tokens.push({ kind: "string", text: source.slice(i, end) });
+        i = end;
+        continue;
+      }
+    }
+
+    if (ch === "r") {
+      let hashPos = i + 1;
+      while (source[hashPos] === "#") {
+        hashPos += 1;
+      }
+      if (source[hashPos] === '"') {
+        const end = scanRustRawStringEnd(source, hashPos, hashPos - (i + 1), fileLabel);
+        tokens.push({ kind: "string", text: source.slice(i, end) });
+        i = end;
+        continue;
+      }
+      if (next === "#" && i + 2 < source.length && /[A-Za-z_]/.test(source[i + 2]!)) {
+        let j = i + 3;
+        while (j < source.length && /[A-Za-z0-9_]/.test(source[j]!)) {
+          j += 1;
+        }
+        tokens.push({ kind: "ident", text: source.slice(i + 2, j), isRawIdent: true });
+        i = j;
+        continue;
+      }
+    }
+
+    if ((ch === "b" || ch === "c") && next === '"') {
+      const end = scanRustQuotedStringEnd(source, i + 1, fileLabel);
+      tokens.push({ kind: "string", text: source.slice(i, end) });
+      i = end;
+      continue;
+    }
+
+    if (ch === '"') {
+      const end = scanRustQuotedStringEnd(source, i, fileLabel);
+      tokens.push({ kind: "string", text: source.slice(i, end) });
+      i = end;
+      continue;
+    }
+
+    if (ch === "b" && next === "'") {
+      const charToken = scanRustCharOrLifetime(source, i + 1, true, fileLabel);
+      tokens.push({ kind: "char", text: source.slice(i, charToken.end) });
+      i = charToken.end;
+      continue;
+    }
+
+    if (ch === "'") {
+      const tok = scanRustCharOrLifetime(source, i, false, fileLabel);
+      tokens.push({ kind: tok.kind, text: source.slice(i, tok.end) });
+      i = tok.end;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < source.length && /[A-Za-z0-9_]/.test(source[j]!)) {
+        j += 1;
+      }
+      tokens.push({ kind: "ident", text: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < source.length && /[A-Za-z0-9_]/.test(source[j]!)) {
+        j += 1;
+      }
+      tokens.push({ kind: "number", text: source.slice(i, j) });
+      i = j;
+      continue;
+    }
+
+    if (ch === ":" && next === ":") {
+      tokens.push({ kind: "punct", text: "::" });
+      i += 2;
+      continue;
+    }
+
+    tokens.push({ kind: "punct", text: ch });
     i += 1;
   }
-  return out;
+  return tokens;
 }
 
-function extractBalancedBrackets(source: string, openIndex: number): string {
-  let depth = 0;
-  for (let i = openIndex; i < source.length; i += 1) {
-    const ch = source[i]!;
-    if (ch === "[") {
-      depth += 1;
-    } else if (ch === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return source.slice(openIndex + 1, i);
+function findMatchingTokenClose(
+  tokens: readonly RustToken[],
+  openIndex: number,
+  fileLabel: string,
+): number {
+  const openText = tokens[openIndex]?.text;
+  const closeText = openText === "(" ? ")" : openText === "[" ? "]" : "}";
+  let depth = 1;
+  for (let i = openIndex + 1; i < tokens.length; i += 1) {
+    const t = tokens[i]!;
+    if (t.kind === "punct") {
+      if (t.text === openText) {
+        depth += 1;
+      } else if (t.text === closeText) {
+        depth -= 1;
+        if (depth === 0) {
+          return i;
+        }
       }
     }
   }
-  throw new WindowsStackBudgetError({
-    code: "COMMAND_INVENTORY_PARSE_ERROR",
-    arch: "all",
-    category: "inventory",
-    message: "Unterminated tauri::generate_handler![...] block in lib.rs",
-  });
+  throwCommandInventoryParseError(`Unbalanced '${openText ?? "?"}' delimiter in ${fileLabel}`);
 }
 
-function parseModuleCommandAsyncMap(source: string): ReadonlyMap<string, boolean> {
-  const cleaned = stripRustComments(source);
-  const commands = new Map<string, boolean>();
-  const attrPattern = /#\[tauri::command(?:\(([^)]*)\))?\]/g;
-  for (const match of cleaned.matchAll(attrPattern)) {
-    const attrArgs = match[1] ?? "";
-    const afterAttr = cleaned.slice((match.index ?? 0) + match[0].length);
-    const declMatch = afterAttr.match(
-      /^(?:\s*#\[[^\]]*\])*\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(async\s+)?fn\s+([A-Za-z0-9_]+)/,
-    );
-    if (!declMatch) {
+function formatRustTokens(tokens: readonly RustToken[]): string {
+  let out = "";
+  let prevWasColonColon = false;
+  for (const tok of tokens) {
+    const rendered = tok.isRawIdent ? `r#${tok.text}` : tok.text;
+    if (tok.kind === "punct" && tok.text === "::") {
+      out += "::";
+      prevWasColonColon = true;
       continue;
     }
-    const isAsync = Boolean(declMatch[1]) || /\basync\b/.test(attrArgs);
-    const fnName = declMatch[2]!;
-    commands.set(fnName, isAsync);
+    if (out.length === 0 || prevWasColonColon) {
+      out += rendered;
+    } else {
+      out += ` ${rendered}`;
+    }
+    prevWasColonColon = false;
   }
-  return commands;
+  return out.trim();
 }
 
-function resolveRustModuleFile(commandsDir: string, moduleSegments: readonly string[]): string {
-  if (moduleSegments.length === 0) {
-    return NodePath.join(commandsDir, "lib.rs");
+function isPlainIdent(token: RustToken | undefined, expected?: string): boolean {
+  if (!token || token.kind !== "ident" || token.isRawIdent) {
+    return false;
   }
-  const directRs = NodePath.join(
-    commandsDir,
-    ...moduleSegments.slice(0, -1),
-    `${moduleSegments.at(-1)!}.rs`,
-  );
-  if (NodeFS.existsSync(directRs)) {
-    return directRs;
-  }
-  return NodePath.join(commandsDir, ...moduleSegments, "mod.rs");
+  return expected === undefined || token.text === expected;
 }
 
 function splitTopLevelCfgArgs(body: string): string[] {
@@ -356,12 +572,9 @@ function splitTopLevelCfgArgs(body: string): string[] {
       if (ch === ")") {
         depth -= 1;
         if (depth < 0) {
-          throw new WindowsStackBudgetError({
-            code: "COMMAND_INVENTORY_PARSE_ERROR",
-            arch: "all",
-            category: "inventory",
-            message: `Unbalanced parentheses in #[cfg(...)] expression: ${body}`,
-          });
+          throwCommandInventoryParseError(
+            `Unbalanced parentheses in #[cfg(...)] expression: ${body}`,
+          );
         }
         current += ch;
         continue;
@@ -377,12 +590,7 @@ function splitTopLevelCfgArgs(body: string): string[] {
     current += ch;
   }
   if (inQuotes || depth !== 0) {
-    throw new WindowsStackBudgetError({
-      code: "COMMAND_INVENTORY_PARSE_ERROR",
-      arch: "all",
-      category: "inventory",
-      message: `Unterminated #[cfg(...)] expression: ${body}`,
-    });
+    throwCommandInventoryParseError(`Unterminated #[cfg(...)] expression: ${body}`);
   }
   if (current.trim().length > 0) {
     args.push(current.trim());
@@ -418,45 +626,54 @@ function unwrapCfgCombinator(expr: string, name: "all" | "any" | "not"): string 
   return undefined;
 }
 
-function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
+function tryEvalShippedWindowsCfgPredicate(rawExpr: string): boolean | "unknown" {
   const expr = rawExpr.trim();
   if (expr.length === 0) {
-    throw new WindowsStackBudgetError({
-      code: "COMMAND_INVENTORY_PARSE_ERROR",
-      arch: "all",
-      category: "inventory",
-      message: "Empty #[cfg(...)] predicate in tauri::generate_handler!",
-    });
+    throwCommandInventoryParseError("Empty #[cfg(...)] predicate");
   }
 
   const allInner = unwrapCfgCombinator(expr, "all");
   if (allInner !== undefined) {
     const args = splitTopLevelCfgArgs(allInner);
-    // Empty all() evaluates to true per Rust conditional compilation rules.
-    const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
-    return results.every(Boolean);
+    let sawUnknown = false;
+    for (const arg of args) {
+      const value = tryEvalShippedWindowsCfgPredicate(arg);
+      if (value === false) {
+        return false;
+      }
+      if (value === "unknown") {
+        sawUnknown = true;
+      }
+    }
+    return sawUnknown ? "unknown" : true;
   }
 
   const anyInner = unwrapCfgCombinator(expr, "any");
   if (anyInner !== undefined) {
     const args = splitTopLevelCfgArgs(anyInner);
-    // Empty any() evaluates to false per Rust conditional compilation rules.
-    const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
-    return results.some(Boolean);
+    let sawUnknown = false;
+    for (const arg of args) {
+      const value = tryEvalShippedWindowsCfgPredicate(arg);
+      if (value === true) {
+        return true;
+      }
+      if (value === "unknown") {
+        sawUnknown = true;
+      }
+    }
+    return sawUnknown ? "unknown" : false;
   }
 
   const notInner = unwrapCfgCombinator(expr, "not");
   if (notInner !== undefined) {
     const args = splitTopLevelCfgArgs(notInner);
     if (args.length !== 1) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Invalid #[cfg(not(...))] arity (${args.length}) in tauri::generate_handler!`,
-      });
+      throwCommandInventoryParseError(
+        `Invalid #[cfg(not(...))] arity (${args.length}) in #[cfg(${expr})]`,
+      );
     }
-    return !evalShippedWindowsCfgPredicate(args[0]!);
+    const innerValue = tryEvalShippedWindowsCfgPredicate(args[0]!);
+    return innerValue === "unknown" ? "unknown" : !innerValue;
   }
 
   const normalized = expr.replace(/\s*=\s*/g, " = ");
@@ -471,61 +688,779 @@ function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
     case 'feature = "desktop-e2e"':
       return false;
     default:
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Unrecognized #[cfg(${expr})] predicate in tauri::generate_handler!`,
-      });
+      return "unknown";
   }
+}
+
+function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
+  const result = tryEvalShippedWindowsCfgPredicate(rawExpr);
+  if (result === "unknown") {
+    throwCommandInventoryParseError(
+      `Unrecognized #[cfg(${rawExpr.trim()})] predicate in tauri::generate_handler!`,
+    );
+  }
+  return result;
+}
+
+function decodeRustStringLiteral(tokenText: string): string | undefined {
+  if (tokenText.startsWith("r")) {
+    const rawMatch = tokenText.match(/^r(#*)"([\s\S]*)"\1$/);
+    return rawMatch ? rawMatch[2] : undefined;
+  }
+  if (!tokenText.startsWith('"') || !tokenText.endsWith('"') || tokenText.length < 2) {
+    return undefined;
+  }
+  const inner = tokenText.slice(1, -1);
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const esc = inner[i + 1];
+    if (esc === undefined) {
+      return undefined;
+    }
+    if (esc === "\n" || esc === "\r") {
+      i += 1;
+      if (esc === "\r" && inner[i + 1] === "\n") {
+        i += 1;
+      }
+      while (
+        i + 1 < inner.length &&
+        (inner[i + 1] === " " ||
+          inner[i + 1] === "\t" ||
+          inner[i + 1] === "\n" ||
+          inner[i + 1] === "\r")
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    switch (esc) {
+      case "\\":
+      case '"':
+      case "'":
+        out += esc;
+        i += 1;
+        break;
+      case "n":
+        out += "\n";
+        i += 1;
+        break;
+      case "r":
+        out += "\r";
+        i += 1;
+        break;
+      case "t":
+        out += "\t";
+        i += 1;
+        break;
+      case "0":
+        out += "\0";
+        i += 1;
+        break;
+      case "x": {
+        const hex = inner.slice(i + 2, i + 4);
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+          return undefined;
+        }
+        const code = Number.parseInt(hex, 16);
+        if (code > 0x7f) {
+          return undefined;
+        }
+        out += String.fromCharCode(code);
+        i += 3;
+        break;
+      }
+      case "u": {
+        if (inner[i + 2] !== "{") {
+          return undefined;
+        }
+        const closeBrace = inner.indexOf("}", i + 3);
+        if (closeBrace < 0) {
+          return undefined;
+        }
+        const hex = inner.slice(i + 3, closeBrace).replaceAll("_", "");
+        if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+          return undefined;
+        }
+        const codePoint = Number.parseInt(hex, 16);
+        if (codePoint > 0x10ffff) {
+          return undefined;
+        }
+        out += String.fromCodePoint(codePoint);
+        i = closeBrace;
+        break;
+      }
+      default:
+        return undefined;
+    }
+  }
+  return out;
+}
+
+function findTopLevelCommaInParens(
+  tokens: readonly RustToken[],
+  startIndex: number,
+  endIndex: number,
+): number {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let k = startIndex; k < endIndex; k += 1) {
+    const t = tokens[k]!.text;
+    if (t === "(") parenDepth += 1;
+    else if (t === ")") parenDepth -= 1;
+    else if (t === "[") bracketDepth += 1;
+    else if (t === "]") bracketDepth -= 1;
+    else if (t === "," && parenDepth === 0 && bracketDepth === 0) {
+      return k;
+    }
+  }
+  return -1;
+}
+
+function evaluateCfgDecisionForAttrs(
+  attrs: readonly (readonly RustToken[])[],
+  fileLabel: string,
+): {
+  readonly cfgDecision: CfgDecision;
+  readonly hasTauriCommandAttr: boolean;
+  readonly commandAttrHasAsync: boolean;
+  readonly unknownReason?: string;
+  readonly modPathAttr?: string;
+  readonly modPathError?: string;
+} {
+  let cfgDecision: CfgDecision = "include";
+  let hasTauriCommandAttr = false;
+  let commandAttrHasAsync = false;
+  let unknownReason: string | undefined;
+  let modPathAttr: string | undefined;
+  let modPathError: string | undefined;
+
+  const inspectCommandAttrTokens = (attrTokens: readonly RustToken[], startOffset: number) => {
+    hasTauriCommandAttr = true;
+    const maybeOpen = attrTokens[startOffset];
+    if (maybeOpen?.text === "(") {
+      const closeIdx = findMatchingTokenClose(attrTokens, startOffset, fileLabel);
+      for (let k = startOffset + 1; k < closeIdx; k += 1) {
+        if (isPlainIdent(attrTokens[k], "async")) {
+          commandAttrHasAsync = true;
+        }
+      }
+    }
+  };
+
+  const splitCfgAttrRhsItems = (rhsTokens: readonly RustToken[]): RustToken[][] => {
+    const items: RustToken[][] = [];
+    let current: RustToken[] = [];
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    for (const tok of rhsTokens) {
+      if (tok.text === "(") parenDepth += 1;
+      else if (tok.text === ")") parenDepth -= 1;
+      else if (tok.text === "[") bracketDepth += 1;
+      else if (tok.text === "]") bracketDepth -= 1;
+      else if (tok.text === "," && parenDepth === 0 && bracketDepth === 0) {
+        if (current.length > 0) {
+          items.push(current);
+          current = [];
+        }
+        continue;
+      }
+      current.push(tok);
+    }
+    if (current.length > 0) {
+      items.push(current);
+    }
+    return items;
+  };
+
+  const rhsContainsTauriCommand = (rhsTokens: readonly RustToken[]): boolean => {
+    for (let k = 0; k + 2 < rhsTokens.length; k += 1) {
+      if (
+        isPlainIdent(rhsTokens[k], "tauri") &&
+        rhsTokens[k + 1]?.text === "::" &&
+        isPlainIdent(rhsTokens[k + 2], "command")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const rhsContainsPathAttr = (rhsTokens: readonly RustToken[]): boolean => {
+    if (isPlainIdent(rhsTokens[0], "path")) {
+      return true;
+    }
+    if (isPlainIdent(rhsTokens[0], "cfg_attr") && rhsTokens[1]?.text === "(") {
+      const closeParen = findMatchingTokenClose(rhsTokens, 1, fileLabel);
+      const commaPos = findTopLevelCommaInParens(rhsTokens, 2, closeParen);
+      if (commaPos >= 0) {
+        const nestedItems = splitCfgAttrRhsItems(rhsTokens.slice(commaPos + 1, closeParen));
+        return nestedItems.some((item) => rhsContainsPathAttr(item));
+      }
+    }
+    return false;
+  };
+
+  const processAttr = (attr: readonly RustToken[], depth: number): void => {
+    if (depth > 16) {
+      throwCommandInventoryParseError(`Excessive #[cfg_attr(...)] nesting depth in ${fileLabel}`);
+    }
+    if (isPlainIdent(attr[0], "cfg")) {
+      if (attr[1]?.text !== "(" || findMatchingTokenClose(attr, 1, fileLabel) !== attr.length - 1) {
+        throwCommandInventoryParseError(
+          `Malformed #[${formatRustTokens(attr)}] attribute in ${fileLabel}`,
+        );
+      }
+      const exprText = formatRustTokens(attr.slice(2, attr.length - 1));
+      const res = tryEvalShippedWindowsCfgPredicate(exprText);
+      if (res === false) {
+        cfgDecision = "exclude";
+      } else if (res === "unknown" && cfgDecision !== "exclude") {
+        cfgDecision = "unknown";
+        unknownReason ??= `Unrecognized #[cfg(${exprText})] attribute`;
+      }
+      return;
+    }
+
+    if (isPlainIdent(attr[0], "cfg_attr")) {
+      if (attr[1]?.text !== "(" || findMatchingTokenClose(attr, 1, fileLabel) !== attr.length - 1) {
+        throwCommandInventoryParseError(
+          `Malformed #[${formatRustTokens(attr)}] attribute in ${fileLabel}`,
+        );
+      }
+      const commaIdx = findTopLevelCommaInParens(attr, 2, attr.length - 1);
+      if (commaIdx < 0) {
+        throwCommandInventoryParseError(
+          `Malformed #[${formatRustTokens(attr)}] attribute in ${fileLabel}`,
+        );
+      }
+      const condText = formatRustTokens(attr.slice(2, commaIdx));
+      const rhs = attr.slice(commaIdx + 1, attr.length - 1);
+      const rhsItems = splitCfgAttrRhsItems(rhs);
+      const condResult = tryEvalShippedWindowsCfgPredicate(condText);
+      if (condResult === true) {
+        for (const rhsItem of rhsItems) {
+          processAttr(rhsItem, depth + 1);
+        }
+      } else if (condResult === "unknown") {
+        for (const rhsItem of rhsItems) {
+          if (
+            isPlainIdent(rhsItem[0], "tauri") &&
+            rhsItem[1]?.text === "::" &&
+            isPlainIdent(rhsItem[2], "command")
+          ) {
+            throwCommandInventoryParseError(
+              `Unsupported #[cfg_attr(${condText}, ...)] on tauri::command in ${fileLabel}`,
+            );
+          }
+          if (rhsContainsTauriCommand(rhsItem)) {
+            throwCommandInventoryParseError(
+              `Unsupported #[cfg_attr(${condText}, ...)] on tauri::command in ${fileLabel}`,
+            );
+          }
+          if (rhsContainsPathAttr(rhsItem)) {
+            modPathError ??= `Unsupported #[cfg_attr(${condText}, ...)] setting module path in ${fileLabel}`;
+          }
+          if (
+            (isPlainIdent(rhsItem[0], "cfg") || isPlainIdent(rhsItem[0], "cfg_attr")) &&
+            cfgDecision !== "exclude"
+          ) {
+            cfgDecision = "unknown";
+            unknownReason ??= `Unrecognized #[cfg_attr(${condText}, ...)] attribute`;
+          }
+        }
+      }
+      return;
+    }
+
+    if (isPlainIdent(attr[0], "path")) {
+      if (attr.length !== 3 || attr[1]?.text !== "=" || attr[2]?.kind !== "string") {
+        modPathError ??= `Unsupported #[${formatRustTokens(attr)}] module path attribute in ${fileLabel}`;
+        return;
+      }
+      const decoded = decodeRustStringLiteral(attr[2].text);
+      if (decoded === undefined || decoded.trim().length === 0) {
+        modPathError ??= `Invalid #[${formatRustTokens(attr)}] module path literal in ${fileLabel}`;
+        return;
+      }
+      if (modPathAttr !== undefined) {
+        modPathError ??= `Multiple active #[path = ...] attributes in ${fileLabel}`;
+        return;
+      }
+      modPathAttr = decoded;
+      return;
+    }
+
+    if (
+      isPlainIdent(attr[0], "tauri") &&
+      attr[1]?.text === "::" &&
+      isPlainIdent(attr[2], "command")
+    ) {
+      inspectCommandAttrTokens(attr, 3);
+    }
+  };
+
+  for (const attr of attrs) {
+    processAttr(attr, 0);
+  }
+
+  return {
+    cfgDecision,
+    hasTauriCommandAttr,
+    commandAttrHasAsync,
+    ...(unknownReason !== undefined ? { unknownReason } : {}),
+    ...(modPathAttr !== undefined ? { modPathAttr } : {}),
+    ...(modPathError !== undefined ? { modPathError } : {}),
+  };
+}
+
+function skipRustFnQualifiers(
+  tokens: readonly RustToken[],
+  startIndex: number,
+  endIndex: number,
+): { readonly nextIndex: number; readonly sawAsync: boolean } {
+  let cursor = startIndex;
+  let sawAsync = false;
+  while (cursor < endIndex) {
+    if (isPlainIdent(tokens[cursor], "default")) {
+      cursor += 1;
+    } else if (isPlainIdent(tokens[cursor], "const")) {
+      cursor += 1;
+    } else if (isPlainIdent(tokens[cursor], "async")) {
+      sawAsync = true;
+      cursor += 1;
+    } else if (isPlainIdent(tokens[cursor], "unsafe")) {
+      cursor += 1;
+    } else if (isPlainIdent(tokens[cursor], "extern")) {
+      cursor += 1;
+      if (tokens[cursor]?.kind === "string") {
+        cursor += 1;
+      }
+    } else {
+      break;
+    }
+  }
+  return { nextIndex: cursor, sawAsync };
+}
+
+function skipRustItemOrStmt(
+  tokens: readonly RustToken[],
+  startIndex: number,
+  endIndex: number,
+  fileLabel: string,
+): number {
+  let cursor = startIndex;
+  if (isPlainIdent(tokens[cursor], "pub")) {
+    cursor += 1;
+    if (tokens[cursor]?.text === "(") {
+      cursor = findMatchingTokenClose(tokens, cursor, fileLabel) + 1;
+    }
+  }
+
+  const head = tokens[cursor];
+  let isConstItemWithoutFn = false;
+  if (isPlainIdent(head, "const")) {
+    const afterConst = skipRustFnQualifiers(tokens, cursor + 1, endIndex).nextIndex;
+    isConstItemWithoutFn = !isPlainIdent(tokens[afterConst], "fn");
+  }
+  const semicolonTerminated =
+    isPlainIdent(head, "use") ||
+    isPlainIdent(head, "type") ||
+    isPlainIdent(head, "static") ||
+    isPlainIdent(head, "let") ||
+    isConstItemWithoutFn;
+
+  let p = startIndex;
+  while (p < endIndex) {
+    const t = tokens[p]!;
+    if (t.kind === "punct") {
+      if (t.text === "(" || t.text === "[") {
+        p = findMatchingTokenClose(tokens, p, fileLabel) + 1;
+        continue;
+      }
+      if (t.text === "{") {
+        p = findMatchingTokenClose(tokens, p, fileLabel) + 1;
+        if (semicolonTerminated) {
+          continue;
+        }
+        if (p < endIndex && isPlainIdent(tokens[p], "else")) {
+          p += 1;
+          continue;
+        }
+        if (p < endIndex && tokens[p]?.text === ";") {
+          return p + 1;
+        }
+        return p;
+      }
+      if (t.text === ";") {
+        return p + 1;
+      }
+    }
+    p += 1;
+  }
+  return endIndex;
+}
+
+function parseModuleCommandDecls(source: string, fileLabel: string): ParsedRustModuleFile {
+  const tokens = tokenizeRust(source, fileLabel);
+  const commands = new Map<string, ParsedModuleCommandDecl>();
+  const inlineMods = new Set<string>();
+  const externalMods = new Set<string>();
+  const externalModPaths = new Map<string, string>();
+  const excludedMods = new Set<string>();
+
+  const recordCommand = (modPath: readonly string[], fnName: string, isAsync: boolean): void => {
+    const scopedKey = modPath.length > 0 ? `${modPath.join("::")}::${fnName}` : fnName;
+    const prev = commands.get(scopedKey);
+    if (prev) {
+      if (prev.isAsync !== isAsync) {
+        commands.set(scopedKey, { isAsync: prev.isAsync, hasSyncAsyncConflict: true });
+      }
+      return;
+    }
+    commands.set(scopedKey, { isAsync, hasSyncAsyncConflict: false });
+  };
+
+  const scanModuleRange = (
+    startIndex: number,
+    endIndex: number,
+    modPath: readonly string[],
+    enclosingUnknownReason: string | undefined,
+  ): void => {
+    let i = startIndex;
+    while (i < endIndex) {
+      if (tokens[i]?.text === ";") {
+        i += 1;
+        continue;
+      }
+
+      if (tokens[i]?.text === "#" && tokens[i + 1]?.text === "!" && tokens[i + 2]?.text === "[") {
+        const closeInner = findMatchingTokenClose(tokens, i + 2, fileLabel);
+        const innerAttr = tokens.slice(i + 3, closeInner);
+        if (isPlainIdent(innerAttr[0], "cfg") || isPlainIdent(innerAttr[0], "cfg_attr")) {
+          const { cfgDecision } = evaluateCfgDecisionForAttrs([innerAttr], fileLabel);
+          if (cfgDecision === "exclude") {
+            return;
+          }
+        }
+        i = closeInner + 1;
+        continue;
+      }
+
+      const outerAttrs: RustToken[][] = [];
+      while (i < endIndex && tokens[i]?.text === "#" && tokens[i + 1]?.text === "[") {
+        const closeAttr = findMatchingTokenClose(tokens, i + 1, fileLabel);
+        outerAttrs.push(tokens.slice(i + 2, closeAttr));
+        i = closeAttr + 1;
+      }
+      if (i >= endIndex) {
+        if (outerAttrs.length > 0) {
+          throwCommandInventoryParseError(
+            `Dangling outer attribute at end of module in ${fileLabel}`,
+          );
+        }
+        break;
+      }
+
+      const attrEval = evaluateCfgDecisionForAttrs(outerAttrs, fileLabel);
+      let cursor = i;
+      if (isPlainIdent(tokens[cursor], "pub")) {
+        cursor += 1;
+        if (tokens[cursor]?.text === "(") {
+          cursor = findMatchingTokenClose(tokens, cursor, fileLabel) + 1;
+        }
+      }
+
+      if (attrEval.cfgDecision === "exclude") {
+        if (isPlainIdent(tokens[cursor], "mod") && tokens[cursor + 1]?.kind === "ident") {
+          const excludedKey = [...modPath, tokens[cursor + 1]!.text].join("::");
+          excludedMods.add(excludedKey);
+        }
+        i = skipRustItemOrStmt(tokens, i, endIndex, fileLabel);
+        continue;
+      }
+
+      if (isPlainIdent(tokens[cursor], "mod")) {
+        if (attrEval.hasTauriCommandAttr) {
+          throwCommandInventoryParseError(
+            `Invalid #[tauri::command] applied to mod item in ${fileLabel}`,
+          );
+        }
+        const modNameTok = tokens[cursor + 1];
+        if (!modNameTok || modNameTok.kind !== "ident") {
+          throwCommandInventoryParseError(`Malformed mod item in ${fileLabel}`);
+        }
+        const nextModPath = [...modPath, modNameTok.text];
+        const nextModKey = nextModPath.join("::");
+        if (attrEval.modPathError !== undefined) {
+          throwCommandInventoryParseError(attrEval.modPathError, nextModKey);
+        }
+        const afterModName = cursor + 2;
+        if (tokens[afterModName]?.text === ";") {
+          if (externalMods.has(nextModKey)) {
+            throwCommandInventoryParseError(
+              `Duplicate active external mod declaration '${nextModKey}' in ${fileLabel}`,
+              nextModKey,
+            );
+          }
+          if (attrEval.modPathAttr !== undefined) {
+            if (attrEval.cfgDecision === "unknown" || enclosingUnknownReason !== undefined) {
+              throwCommandInventoryParseError(
+                `${enclosingUnknownReason ?? attrEval.unknownReason ?? "Unknown #[cfg(...)]"} with #[path = ${JSON.stringify(attrEval.modPathAttr)}] on mod ${nextModKey} in ${fileLabel}`,
+                nextModKey,
+              );
+            }
+            externalModPaths.set(nextModKey, attrEval.modPathAttr);
+          }
+          externalMods.add(nextModKey);
+          i = afterModName + 1;
+          continue;
+        }
+        if (tokens[afterModName]?.text === "{") {
+          if (attrEval.modPathAttr !== undefined) {
+            throwCommandInventoryParseError(
+              `Unsupported active #[path = ${JSON.stringify(attrEval.modPathAttr)}] on inline mod '${nextModKey}' in ${fileLabel}`,
+              nextModKey,
+            );
+          }
+          const closeBrace = findMatchingTokenClose(tokens, afterModName, fileLabel);
+          inlineMods.add(nextModKey);
+          const nextUnknown =
+            enclosingUnknownReason ??
+            (attrEval.cfgDecision === "unknown" ? attrEval.unknownReason : undefined);
+          scanModuleRange(afterModName + 1, closeBrace, nextModPath, nextUnknown);
+          i = closeBrace + 1;
+          continue;
+        }
+      }
+
+      const { nextIndex: afterQualCursor, sawAsync } = skipRustFnQualifiers(
+        tokens,
+        cursor,
+        endIndex,
+      );
+      cursor = afterQualCursor;
+
+      if (isPlainIdent(tokens[cursor], "fn")) {
+        const fnNameTok = tokens[cursor + 1];
+        if (attrEval.hasTauriCommandAttr) {
+          if (!fnNameTok || fnNameTok.kind !== "ident") {
+            throwCommandInventoryParseError(
+              `Could not determine fn name for #[tauri::command] in ${fileLabel}`,
+            );
+          }
+          if (attrEval.cfgDecision === "unknown" || enclosingUnknownReason !== undefined) {
+            throwCommandInventoryParseError(
+              `${enclosingUnknownReason ?? attrEval.unknownReason ?? "Unknown #[cfg(...)]"} on #[tauri::command] fn ${fnNameTok.text} in ${fileLabel}`,
+              fnNameTok.text,
+            );
+          }
+          const isAsync = sawAsync || attrEval.commandAttrHasAsync;
+          recordCommand(modPath, fnNameTok.text, isAsync);
+        }
+        i = skipRustItemOrStmt(tokens, i, endIndex, fileLabel);
+        continue;
+      }
+
+      if (attrEval.hasTauriCommandAttr) {
+        throwCommandInventoryParseError(
+          `#[tauri::command] applied to non-fn item '${tokens[cursor]?.text ?? "<eof>"}' in ${fileLabel}`,
+        );
+      }
+
+      i = skipRustItemOrStmt(tokens, i, endIndex, fileLabel);
+    }
+  };
+
+  scanModuleRange(0, tokens.length, [], undefined);
+  return { commands, inlineMods, externalMods, externalModPaths, excludedMods };
+}
+
+function findActiveGenerateHandlerItems(libSource: string, libRsPath: string): string[] {
+  const tokens = tokenizeRust(libSource, libRsPath);
+  const foundLists: string[][] = [];
+
+  const splitHandlerItems = (openBracket: number, closeBracket: number): string[] => {
+    const items: string[] = [];
+    let currentTokens: RustToken[] = [];
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let braceDepth = 0;
+    for (let k = openBracket + 1; k < closeBracket; k += 1) {
+      const tok = tokens[k]!;
+      if (tok.kind === "punct") {
+        if (tok.text === "(") parenDepth += 1;
+        else if (tok.text === ")") parenDepth -= 1;
+        else if (tok.text === "[") bracketDepth += 1;
+        else if (tok.text === "]") bracketDepth -= 1;
+        else if (tok.text === "{") braceDepth += 1;
+        else if (tok.text === "}") braceDepth -= 1;
+        else if (tok.text === "," && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+          if (currentTokens.length > 0) {
+            items.push(formatRustTokens(currentTokens));
+            currentTokens = [];
+          }
+          continue;
+        }
+      }
+      currentTokens.push(tok);
+    }
+    if (currentTokens.length > 0) {
+      items.push(formatRustTokens(currentTokens));
+    }
+    return items;
+  };
+
+  const scanRange = (startIndex: number, endIndex: number): void => {
+    let i = startIndex;
+    while (i < endIndex) {
+      if (tokens[i]?.text === "#" && tokens[i + 1]?.text === "!" && tokens[i + 2]?.text === "[") {
+        const closeInner = findMatchingTokenClose(tokens, i + 2, libRsPath);
+        const innerAttr = tokens.slice(i + 3, closeInner);
+        if (isPlainIdent(innerAttr[0], "cfg") || isPlainIdent(innerAttr[0], "cfg_attr")) {
+          const { cfgDecision } = evaluateCfgDecisionForAttrs([innerAttr], libRsPath);
+          if (cfgDecision === "exclude") {
+            return;
+          }
+        }
+        i = closeInner + 1;
+        continue;
+      }
+
+      if (tokens[i]?.text === "#" && tokens[i + 1]?.text === "[") {
+        const outerAttrs: RustToken[][] = [];
+        while (i < endIndex && tokens[i]?.text === "#" && tokens[i + 1]?.text === "[") {
+          const closeAttr = findMatchingTokenClose(tokens, i + 1, libRsPath);
+          outerAttrs.push(tokens.slice(i + 2, closeAttr));
+          i = closeAttr + 1;
+        }
+        const { cfgDecision } = evaluateCfgDecisionForAttrs(outerAttrs, libRsPath);
+        if (cfgDecision === "exclude") {
+          i = skipRustItemOrStmt(tokens, i, endIndex, libRsPath);
+          continue;
+        }
+        continue;
+      }
+
+      if (tokens[i]?.text === "{") {
+        const closeBrace = findMatchingTokenClose(tokens, i, libRsPath);
+        scanRange(i + 1, closeBrace);
+        i = closeBrace + 1;
+        continue;
+      }
+
+      if (
+        i + 4 < endIndex &&
+        isPlainIdent(tokens[i], "tauri") &&
+        tokens[i + 1]?.text === "::" &&
+        isPlainIdent(tokens[i + 2], "generate_handler") &&
+        tokens[i + 3]?.text === "!" &&
+        tokens[i + 4]?.text === "["
+      ) {
+        const closeBracket = findMatchingTokenClose(tokens, i + 4, libRsPath);
+        foundLists.push(splitHandlerItems(i + 4, closeBracket));
+        i = closeBracket + 1;
+        continue;
+      }
+
+      i += 1;
+    }
+  };
+
+  scanRange(0, tokens.length);
+
+  if (foundLists.length === 0) {
+    throwCommandInventoryParseError(
+      `Could not locate tauri::generate_handler![...] in ${libRsPath}`,
+    );
+  }
+  if (foundLists.length > 1) {
+    throwCommandInventoryParseError(
+      `Multiple active tauri::generate_handler![...] invocations found in ${libRsPath}`,
+    );
+  }
+  return foundLists[0]!;
+}
+
+function resolveRustModuleFile(
+  commandsDir: string,
+  moduleSegments: readonly string[],
+): string | undefined {
+  if (moduleSegments.length === 0) {
+    const libPath = NodePath.join(commandsDir, "lib.rs");
+    return NodeFS.existsSync(libPath) ? libPath : undefined;
+  }
+  const directRs = NodePath.join(
+    commandsDir,
+    ...moduleSegments.slice(0, -1),
+    `${moduleSegments.at(-1)!}.rs`,
+  );
+  const modRs = NodePath.join(commandsDir, ...moduleSegments, "mod.rs");
+  const hasDirect = NodeFS.existsSync(directRs);
+  const hasMod = NodeFS.existsSync(modRs);
+  if (hasDirect && hasMod) {
+    throwCommandInventoryParseError(`Ambiguous Rust module path has both ${directRs} and ${modRs}`);
+  }
+  if (hasDirect) {
+    return directRs;
+  }
+  if (hasMod) {
+    return modRs;
+  }
+  return undefined;
 }
 
 function shouldIncludeHandlerItemForShippedWindows(rawItem: string): {
   readonly include: boolean;
   readonly commandPath: string;
 } {
+  const tokens = tokenizeRust(rawItem, "tauri::generate_handler!");
   let cursor = 0;
-  const attrs: string[] = [];
-  while (cursor < rawItem.length) {
-    while (cursor < rawItem.length && /\s/.test(rawItem[cursor]!)) {
-      cursor += 1;
-    }
-    if (!rawItem.startsWith("#[", cursor)) {
-      break;
-    }
-    const body = extractBalancedBrackets(rawItem, cursor + 1);
-    attrs.push(body.trim());
-    cursor += body.length + 3; // "#[" + body + "]"
+  const attrs: RustToken[][] = [];
+  while (
+    cursor < tokens.length &&
+    tokens[cursor]?.text === "#" &&
+    tokens[cursor + 1]?.text === "["
+  ) {
+    const closeIdx = findMatchingTokenClose(tokens, cursor + 1, "tauri::generate_handler!");
+    attrs.push(tokens.slice(cursor + 2, closeIdx));
+    cursor = closeIdx + 1;
   }
 
   let include = true;
   for (const attr of attrs) {
-    if (attr.startsWith("cfg_attr")) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Unsupported #[${attr}] attribute in tauri::generate_handler!`,
-      });
+    if (isPlainIdent(attr[0], "cfg_attr")) {
+      throwCommandInventoryParseError(
+        `Unsupported #[${formatRustTokens(attr)}] attribute in tauri::generate_handler!`,
+      );
     }
-    const cfgMatch = attr.match(/^cfg\s*\(([\s\S]*)\)$/);
-    if (cfgMatch) {
-      if (!evalShippedWindowsCfgPredicate(cfgMatch[1]!)) {
+    if (isPlainIdent(attr[0], "cfg")) {
+      if (
+        attr[1]?.text !== "(" ||
+        findMatchingTokenClose(attr, 1, "tauri::generate_handler!") !== attr.length - 1
+      ) {
+        throwCommandInventoryParseError(
+          `Malformed #[${formatRustTokens(attr)}] attribute in tauri::generate_handler!`,
+        );
+      }
+      const predText = formatRustTokens(attr.slice(2, attr.length - 1));
+      if (!evalShippedWindowsCfgPredicate(predText)) {
         include = false;
       }
-    } else if (/^cfg\b/.test(attr)) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Malformed #[${attr}] attribute in tauri::generate_handler!`,
-      });
+    } else if (attr[0]?.kind === "ident" && /^cfg\b/.test(attr[0].text)) {
+      throwCommandInventoryParseError(
+        `Malformed #[${formatRustTokens(attr)}] attribute in tauri::generate_handler!`,
+      );
     }
   }
 
   return {
     include,
-    commandPath: rawItem.slice(cursor).trim(),
+    commandPath: formatRustTokens(tokens.slice(cursor)),
   };
 }
 
@@ -540,58 +1475,72 @@ export function extractDesktopCommandInventory(commandsDir: string): DesktopComm
     });
   }
 
-  const libSource = stripRustComments(NodeFS.readFileSync(libRsPath, "utf8"));
-  const macroToken = "tauri::generate_handler![";
-  const macroIndex = libSource.indexOf(macroToken);
-  if (macroIndex < 0) {
-    throw new WindowsStackBudgetError({
-      code: "COMMAND_INVENTORY_PARSE_ERROR",
-      arch: "all",
-      category: "inventory",
-      message: `Could not locate tauri::generate_handler![...] in ${libRsPath}`,
-    });
-  }
+  const libSource = NodeFS.readFileSync(libRsPath, "utf8");
+  const items = findActiveGenerateHandlerItems(libSource, libRsPath);
 
-  const handlerBody = extractBalancedBrackets(libSource, macroIndex + macroToken.length - 1);
-  const items: string[] = [];
-  let bracketDepth = 0;
-  let current = "";
-  for (const ch of handlerBody) {
-    if (ch === "[" || ch === "(") {
-      bracketDepth += 1;
-      current += ch;
-    } else if (ch === "]" || ch === ")") {
-      bracketDepth -= 1;
-      current += ch;
-    } else if (ch === "," && bracketDepth === 0) {
-      if (current.trim().length > 0) {
-        items.push(current.trim());
-      }
-      current = "";
-    } else {
-      current += ch;
+  const resolveCustomModFilePath = (
+    declaringFile: string,
+    inlineSegments: readonly string[],
+    customPath: string,
+    modKey: string,
+    loadedViaCustomPath: boolean,
+  ): string => {
+    if (NodePath.isAbsolute(customPath)) {
+      throwCommandInventoryParseError(
+        `Absolute #[path = ${JSON.stringify(customPath)}] on mod '${modKey}' in ${declaringFile} is not supported`,
+        modKey,
+      );
     }
-  }
-  if (current.trim().length > 0) {
-    items.push(current.trim());
-  }
+    const declaringBase = NodePath.basename(declaringFile);
+    const isDirScopedRoot =
+      loadedViaCustomPath ||
+      declaringBase === "lib.rs" ||
+      declaringBase === "main.rs" ||
+      declaringBase === "mod.rs";
+    const baseDir =
+      inlineSegments.length === 0
+        ? NodePath.dirname(declaringFile)
+        : isDirScopedRoot
+          ? NodePath.join(NodePath.dirname(declaringFile), ...inlineSegments)
+          : NodePath.join(
+              NodePath.dirname(declaringFile),
+              NodePath.basename(declaringFile, ".rs"),
+              ...inlineSegments,
+            );
+    const resolvedPath = NodePath.resolve(baseDir, customPath);
+    if (!NodeFS.existsSync(resolvedPath) || NodeFS.statSync(resolvedPath).isDirectory()) {
+      throwCommandInventoryParseError(
+        `Missing or non-file Rust module referenced by #[path = ${JSON.stringify(customPath)}] on mod '${modKey}' in ${declaringFile}: ${resolvedPath}`,
+        modKey,
+      );
+    }
+    return resolvedPath;
+  };
 
-  const moduleCache = new Map<string, ReadonlyMap<string, boolean>>();
-  const loadModuleCommands = (filePath: string): ReadonlyMap<string, boolean> => {
+  const moduleCache = new Map<string, ParsedRustModuleFile>();
+  const validatedCustomPathFiles = new Set<string>();
+  const loadModuleCommands = (
+    filePath: string,
+    loadedViaCustomPath = false,
+  ): ParsedRustModuleFile => {
     let cached = moduleCache.get(filePath);
-    if (cached) {
-      return cached;
+    if (!cached) {
+      if (!NodeFS.existsSync(filePath)) {
+        throwCommandInventoryParseError(
+          `Missing Rust module file referenced by generate_handler!: ${filePath}`,
+        );
+      }
+      cached = parseModuleCommandDecls(NodeFS.readFileSync(filePath, "utf8"), filePath);
+      moduleCache.set(filePath, cached);
     }
-    if (!NodeFS.existsSync(filePath)) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Missing Rust module file referenced by generate_handler!: ${filePath}`,
-      });
+    const validationKey = `${filePath}\0${loadedViaCustomPath ? 1 : 0}`;
+    if (!validatedCustomPathFiles.has(validationKey)) {
+      validatedCustomPathFiles.add(validationKey);
+      for (const [modKey, customPath] of cached.externalModPaths) {
+        const inlineSegments = modKey.split("::").slice(0, -1);
+        resolveCustomModFilePath(filePath, inlineSegments, customPath, modKey, loadedViaCustomPath);
+      }
     }
-    cached = parseModuleCommandAsyncMap(NodeFS.readFileSync(filePath, "utf8"));
-    moduleCache.set(filePath, cached);
     return cached;
   };
 
@@ -603,29 +1552,197 @@ export function extractDesktopCommandInventory(commandsDir: string): DesktopComm
     if (!include || commandPath.length === 0) {
       continue;
     }
-    const parts = commandPath
+    const rawParts = commandPath
       .split("::")
       .map((part) => part.trim())
       .filter(Boolean);
-    const cmdName = parts.at(-1);
-    if (!cmdName) {
-      continue;
+    const parts = rawParts[0] === "crate" || rawParts[0] === "self" ? rawParts.slice(1) : rawParts;
+    if (parts.length === 0 || parts.includes("super")) {
+      throwCommandInventoryParseError(
+        `Unsupported command path '${commandPath}' in tauri::generate_handler!`,
+        commandPath,
+      );
     }
-    const modulePath = resolveRustModuleFile(commandsDir, parts.slice(0, -1));
-    const moduleMap = loadModuleCommands(modulePath);
-    const isAsync = moduleMap.get(cmdName);
-    if (isAsync === undefined) {
+    const cmdName = parts.at(-1)!;
+    const modSegments = parts.slice(0, -1);
+
+    let currentFile: string = libRsPath;
+    let currentFileCustomPath = false;
+    let currentCustomBaseDir: string | undefined;
+    let currentCustomStartCount = 0;
+    let consumedCount = 0;
+    let resolvedModuleFile: string | undefined;
+    let resolvedDecl: ParsedModuleCommandDecl | undefined;
+
+    for (;;) {
+      const parsedMod = loadModuleCommands(currentFile, currentFileCustomPath);
+      const remaining = modSegments.slice(consumedCount);
+      if (remaining.length === 0) {
+        resolvedModuleFile = currentFile;
+        resolvedDecl = parsedMod.commands.get(cmdName);
+        break;
+      }
+
+      let matchedInlineLen = 0;
+      for (let len = remaining.length; len >= 1; len -= 1) {
+        const candidateKey = remaining.slice(0, len).join("::");
+        if (parsedMod.inlineMods.has(candidateKey)) {
+          if (parsedMod.externalMods.has(candidateKey)) {
+            throwCommandInventoryParseError(
+              `Conflicting inline and external mod declarations for '${candidateKey}' in ${currentFile}`,
+              commandPath,
+            );
+          }
+          matchedInlineLen = len;
+          break;
+        }
+      }
+
+      if (matchedInlineLen === remaining.length) {
+        resolvedModuleFile = currentFile;
+        resolvedDecl = parsedMod.commands.get([...remaining, cmdName].join("::"));
+        break;
+      }
+
+      if (matchedInlineLen > 0) {
+        const extKey = remaining.slice(0, matchedInlineLen + 1).join("::");
+        if (!parsedMod.externalMods.has(extKey)) {
+          resolvedModuleFile = currentFile;
+          resolvedDecl = undefined;
+          break;
+        }
+        const nextCount = consumedCount + matchedInlineLen + 1;
+        const customRel = parsedMod.externalModPaths.get(extKey);
+        if (customRel !== undefined) {
+          const nextFile = resolveCustomModFilePath(
+            currentFile,
+            remaining.slice(0, matchedInlineLen),
+            customRel,
+            extKey,
+            currentFileCustomPath,
+          );
+          currentFile = nextFile;
+          currentFileCustomPath = true;
+          currentCustomBaseDir = NodePath.dirname(nextFile);
+          currentCustomStartCount = nextCount;
+          consumedCount = nextCount;
+          continue;
+        }
+        const nextFile =
+          currentCustomBaseDir !== undefined
+            ? resolveRustModuleFile(
+                currentCustomBaseDir,
+                modSegments.slice(currentCustomStartCount, nextCount),
+              )
+            : resolveRustModuleFile(commandsDir, modSegments.slice(0, nextCount));
+        if (!nextFile) {
+          break;
+        }
+        currentFile = nextFile;
+        currentFileCustomPath = false;
+        consumedCount = nextCount;
+        continue;
+      }
+
+      const nextSeg = remaining[0]!;
+      if (parsedMod.excludedMods.has(nextSeg) && !parsedMod.externalMods.has(nextSeg)) {
+        resolvedModuleFile = currentFile;
+        resolvedDecl = undefined;
+        break;
+      }
+
+      const customRel = parsedMod.externalModPaths.get(nextSeg);
+      if (customRel !== undefined) {
+        const nextFile = resolveCustomModFilePath(
+          currentFile,
+          [],
+          customRel,
+          nextSeg,
+          currentFileCustomPath,
+        );
+        currentFile = nextFile;
+        currentFileCustomPath = true;
+        currentCustomBaseDir = NodePath.dirname(nextFile);
+        consumedCount += 1;
+        currentCustomStartCount = consumedCount;
+        continue;
+      }
+
+      const resolveFromDir = currentCustomBaseDir ?? commandsDir;
+      const resolveSliceStart = currentCustomBaseDir !== undefined ? currentCustomStartCount : 0;
+
+      const nextFile = resolveRustModuleFile(
+        resolveFromDir,
+        modSegments.slice(resolveSliceStart, consumedCount + 1),
+      );
+      if (nextFile) {
+        currentFile = nextFile;
+        currentFileCustomPath = false;
+        consumedCount += 1;
+        continue;
+      }
+
+      let steppedFile: string | undefined;
+      let steppedLen = 0;
+      for (let stepLen = 2; stepLen <= remaining.length; stepLen += 1) {
+        const candidateFile = resolveRustModuleFile(
+          resolveFromDir,
+          modSegments.slice(resolveSliceStart, consumedCount + stepLen),
+        );
+        if (candidateFile) {
+          steppedFile = candidateFile;
+          steppedLen = stepLen;
+          break;
+        }
+      }
+      if (!steppedFile) {
+        break;
+      }
+      currentFile = steppedFile;
+      currentFileCustomPath = false;
+      consumedCount += steppedLen;
+    }
+
+    if (!resolvedModuleFile) {
+      const expectedPath =
+        modSegments.length > 0
+          ? NodePath.join(commandsDir, ...modSegments.slice(0, -1), `${modSegments.at(-1)!}.rs`)
+          : libRsPath;
+      throwCommandInventoryParseError(
+        `Missing Rust module file referenced by generate_handler!: ${expectedPath}`,
+        commandPath,
+      );
+    }
+    if (!resolvedDecl) {
       throw new WindowsStackBudgetError({
         code: "COMMAND_DEFINITION_NOT_FOUND",
         arch: "all",
         category: "inventory",
         symbolName: commandPath,
-        message: `Command ${commandPath} registered in generate_handler! has no #[tauri::command] definition in ${modulePath}`,
+        message: `Command ${commandPath} registered in generate_handler! has no #[tauri::command] definition in ${resolvedModuleFile}`,
       });
     }
-    if (isAsync) {
+    if (resolvedDecl.hasSyncAsyncConflict) {
+      throwCommandInventoryParseError(
+        `Conflicting active #[tauri::command] declarations (sync vs async) for ${commandPath} in ${resolvedModuleFile}`,
+        commandPath,
+      );
+    }
+    if (resolvedDecl.isAsync) {
+      if (sync.has(cmdName)) {
+        throwCommandInventoryParseError(
+          `Conflicting sync vs async command registrations for ${cmdName} in generate_handler!`,
+          cmdName,
+        );
+      }
       async.add(cmdName);
     } else {
+      if (async.has(cmdName)) {
+        throwCommandInventoryParseError(
+          `Conflicting sync vs async command registrations for ${cmdName} in generate_handler!`,
+          cmdName,
+        );
+      }
       sync.add(cmdName);
     }
   }
@@ -732,8 +1849,7 @@ function isRelevantPublicSymbol(name: string): boolean {
     name.includes("InvokeResolver") ||
     name.includes("box_desktop_command") ||
     name.startsWith("tokio::runtime::task::raw::") ||
-    name.includes("drop_in_place<tokio::runtime::task::core::Cell<") ||
-    (name.includes("drop_glue<") && name.includes("tokio::runtime::task::core::Cell<")) ||
+    isWorkerDropGlueSymbol(stripGenericArgs(name), name) ||
     name.includes("setup_desktop_app") ||
     name.includes("handle_desktop_run_event") ||
     name.includes("prepare_desktop_runtime_for_exit") ||
@@ -1160,16 +2276,102 @@ function isDesktopBoxingExecPath(execPath: string): boolean {
   );
 }
 
-function isDropInPlaceCellSymbol(execPath: string, fullName: string): boolean {
-  return (
-    (isExactQualifiedFunctionPath(execPath, "core::ptr::drop_in_place") ||
-      isExactQualifiedFunctionPath(execPath, "std::ptr::drop_in_place") ||
-      isExactQualifiedFunctionPath(execPath, "drop_in_place") ||
-      isExactQualifiedFunctionPath(execPath, "core::ptr::drop_glue") ||
-      isExactQualifiedFunctionPath(execPath, "std::ptr::drop_glue") ||
-      isExactQualifiedFunctionPath(execPath, "drop_glue")) &&
-    fullName.includes("tokio::runtime::task::core::Cell<")
-  );
+const WORKER_DROP_GLUE_FUTURE_MARKERS = [
+  "async_fn",
+  "async_block",
+  "closure_env$",
+  "closure$",
+  "startup_backend_task",
+  "startup_update_checks_task",
+  "prepare_desktop_runtime_for_exit",
+  "desktop_bridge_",
+  "desktop_preview_",
+] as const;
+
+function extractFullGenericArgBlock(symbolName: string): string | undefined {
+  const open = symbolName.indexOf("<");
+  if (open < 0) {
+    return undefined;
+  }
+  let depth = 1;
+  for (let i = open + 1; i < symbolName.length; i += 1) {
+    const ch = symbolName[i]!;
+    if ((ch === "-" || ch === "=") && symbolName[i + 1] === ">") {
+      i += 1;
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">") {
+      depth -= 1;
+      if (depth === 0) {
+        return symbolName.slice(open + 1, i).trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+function isTypePathBoundaryChar(ch: string | undefined): boolean {
+  return ch === undefined || !/[A-Za-z0-9_$:]/.test(ch);
+}
+
+function genericArgReferencesTypePath(genericArg: string, typePath: string): boolean {
+  let idx = genericArg.indexOf(typePath);
+  while (idx >= 0) {
+    const beforeChar = idx > 0 ? genericArg[idx - 1] : undefined;
+    const beforeOk =
+      isTypePathBoundaryChar(beforeChar) ||
+      (genericArg.slice(Math.max(0, idx - 2), idx) === "::" &&
+        isTypePathBoundaryChar(idx >= 3 ? genericArg[idx - 3] : undefined));
+    const afterOk = isTypePathBoundaryChar(genericArg[idx + typePath.length]);
+    if (beforeOk && afterOk) {
+      return true;
+    }
+    idx = genericArg.indexOf(typePath, idx + 1);
+  }
+  return false;
+}
+
+export function isWorkerDropGlueSymbol(
+  execPath: string,
+  fullName: string,
+  discoveredWorkerFuturePaths?: ReadonlySet<string>,
+): boolean {
+  const isDropFn =
+    isExactQualifiedFunctionPath(execPath, "core::ptr::drop_in_place") ||
+    isExactQualifiedFunctionPath(execPath, "std::ptr::drop_in_place") ||
+    isExactQualifiedFunctionPath(execPath, "drop_in_place") ||
+    isExactQualifiedFunctionPath(execPath, "core::ptr::drop_glue") ||
+    isExactQualifiedFunctionPath(execPath, "std::ptr::drop_glue") ||
+    isExactQualifiedFunctionPath(execPath, "drop_glue");
+  if (!isDropFn) {
+    return false;
+  }
+  const genericArg = extractFullGenericArgBlock(fullName);
+  if (!genericArg) {
+    return false;
+  }
+  if (
+    genericArg.includes("tokio::runtime::task::core::Cell<") ||
+    genericArg.includes("tokio::runtime::task::harness::")
+  ) {
+    return true;
+  }
+  if (
+    (genericArg.includes("bibcode_desktop_lib::") || genericArg.includes("bibcode_server::")) &&
+    WORKER_DROP_GLUE_FUTURE_MARKERS.some((marker) => genericArg.includes(marker))
+  ) {
+    return true;
+  }
+  if (discoveredWorkerFuturePaths && discoveredWorkerFuturePaths.size > 0) {
+    for (const futurePath of discoveredWorkerFuturePaths) {
+      if (genericArgReferencesTypePath(genericArg, futurePath)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export type PollFutureClassification =
@@ -1206,14 +2408,7 @@ function stripOuterBalancedParens(value: string): string {
   return current;
 }
 
-export function classifyPollFutureArg(symbolName: string): PollFutureClassification {
-  if (!symbolName.includes("<")) {
-    return { kind: "untyped-generic" };
-  }
-  const firstArg = extractFirstGenericArg(symbolName);
-  if (firstArg === undefined) {
-    return { kind: "concrete", unwrappedType: "", headPath: "" };
-  }
+function classifyFutureTypeExpression(firstArg: string): PollFutureClassification {
   let current = stripOuterBalancedParens(firstArg);
   while (true) {
     current = stripOuterBalancedParens(current);
@@ -1252,6 +2447,38 @@ export function classifyPollFutureArg(symbolName: string): PollFutureClassificat
   };
 }
 
+export function classifyPollFutureArg(symbolName: string): PollFutureClassification {
+  if (!symbolName.includes("<")) {
+    return { kind: "untyped-generic" };
+  }
+  const firstArg = extractFirstGenericArg(symbolName);
+  if (firstArg === undefined) {
+    return { kind: "concrete", unwrappedType: "", headPath: "" };
+  }
+  return classifyFutureTypeExpression(firstArg);
+}
+
+function classifyCellFutureArg(symbolName: string): PollFutureClassification | undefined {
+  const marker = "tokio::runtime::task::core::Cell<";
+  let idx = symbolName.indexOf(marker);
+  while (idx >= 0) {
+    const beforeChar = idx > 0 ? symbolName[idx - 1] : undefined;
+    const beforeOk =
+      isTypePathBoundaryChar(beforeChar) ||
+      (symbolName.slice(Math.max(0, idx - 2), idx) === "::" &&
+        isTypePathBoundaryChar(idx >= 3 ? symbolName[idx - 3] : undefined));
+    if (beforeOk) {
+      const firstArg = extractFirstGenericArg(symbolName.slice(idx));
+      if (firstArg === undefined) {
+        return undefined;
+      }
+      return classifyFutureTypeExpression(firstArg);
+    }
+    idx = symbolName.indexOf(marker, idx + 1);
+  }
+  return undefined;
+}
+
 export function isDesktopTauriResponderFuture(typeStr: string, dispatcherPrefix: string): boolean {
   const stripped = stripGenericArgs(typeStr);
   if (
@@ -1267,12 +2494,15 @@ export function isDesktopTauriResponderFuture(typeStr: string, dispatcherPrefix:
   );
 }
 
-function isTokioRuntimeTaskSymbol(symbolName: string): boolean {
+function isTokioRuntimeTaskSymbol(
+  symbolName: string,
+  discoveredWorkerFuturePaths?: ReadonlySet<string>,
+): boolean {
   const execPath = stripGenericArgs(symbolName);
   return (
     isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::poll") ||
     isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::shutdown") ||
-    isDropInPlaceCellSymbol(execPath, symbolName)
+    isWorkerDropGlueSymbol(execPath, symbolName, discoveredWorkerFuturePaths)
   );
 }
 
@@ -1527,6 +2757,162 @@ export function functionDirectlyCallsAnyRva(
   return inspectFunctionCallsToRvas(image, funcBeginRva, funcEndRva, targetRvas).hasDirectCall;
 }
 
+function arm64DropDispatchInsnModifiesSp(u: number): boolean {
+  if ((u & 0x3f800000) >>> 0 === 0x11000000 && (u & 0x1f) === 31) return true;
+  if ((u & 0x3fe00000) >>> 0 === 0x0b200000 && (u & 0x1f) === 31) return true;
+  if (
+    (u & 0x1f800000) >>> 0 === 0x12000000 &&
+    (u & 0x60000000) >>> 0 !== 0x60000000 &&
+    (u & 0x1f) === 31
+  ) {
+    return true;
+  }
+  if ((u & 0xbfc00000) >>> 0 === 0x91800000 && (u & 0x1f) === 31) return true;
+  if ((u & 0x3a800000) >>> 0 === 0x28800000 && ((u >>> 5) & 0x1f) === 31) return true;
+  if ((u & 0x3b200400) >>> 0 === 0x38000400 && ((u >>> 5) & 0x1f) === 31) return true;
+  if ((u & 0xff200c00) >>> 0 === 0xf8200c00 && ((u >>> 5) & 0x1f) === 31) return true;
+  if ((u & 0xbf800000) >>> 0 === 0x0c800000 && ((u >>> 5) & 0x1f) === 31) return true;
+  if ((u & 0xbf800000) >>> 0 === 0x0d800000 && ((u >>> 5) & 0x1f) === 31) return true;
+  return false;
+}
+
+function inspectVerifiedFramelessArm64DropDispatch(
+  image: ParsedPeImage,
+  rva: number,
+  size: number,
+): { readonly directTargets: readonly number[] } | undefined {
+  if (
+    image.arch !== "arm64" ||
+    size <= 0 ||
+    size % 4 !== 0 ||
+    !isExecutableCodeRva(image, rva, size)
+  ) {
+    return undefined;
+  }
+  const code = image.sliceRva(rva, size);
+  if (!code) {
+    return undefined;
+  }
+  let sawTerminator = false;
+  const directTargets: number[] = [];
+  const seenTargets = new Set<number>();
+
+  for (let off = 0; off <= code.length - 4; off += 4) {
+    const insn = code.readUInt32LE(off);
+    const u = insn >>> 0;
+    if ((u & 0x1e000000) >>> 0 === 0x04000000 || arm64DropDispatchInsnModifiesSp(u)) {
+      return undefined;
+    }
+    const op0 = (u >>> 25) & 0xf;
+    const isDataOrMem =
+      (op0 & 0xe) === 0x8 || (op0 & 0x7) === 0x5 || (op0 & 0x7) === 0x7 || (op0 & 0x5) === 0x4;
+    if (isDataOrMem) {
+      continue;
+    }
+    if ((op0 & 0xe) !== 0xa) {
+      return undefined;
+    }
+    if ((u & 0xfffff01f) >>> 0 === 0xd503201f) {
+      continue;
+    }
+    if ((u & 0xfffffc1f) >>> 0 === 0xd65f0000 || u === 0xd65f0bff || u === 0xd65f0fff) {
+      sawTerminator = true;
+      continue;
+    }
+    if ((u & 0xfffffc1f) >>> 0 === 0xd61f0000 || (u & 0xfefff800) >>> 0 === 0xd61f0800) {
+      sawTerminator = true;
+      continue;
+    }
+    let targetOffset: number;
+    if ((u & 0xfc000000) >>> 0 === 0x14000000) {
+      targetOffset = off + ((insn << 6) >> 6) * 4;
+    } else if ((u & 0xff000010) >>> 0 === 0x54000000 || (u & 0x7e000000) >>> 0 === 0x34000000) {
+      targetOffset = off + ((insn << 8) >> 13) * 4;
+    } else if ((u & 0x7e000000) >>> 0 === 0x36000000) {
+      targetOffset = off + ((insn << 13) >> 18) * 4;
+    } else {
+      return undefined;
+    }
+    if (targetOffset < 0 || targetOffset >= size) {
+      const targetSigned = rva + targetOffset;
+      if (targetSigned < 0) {
+        return undefined;
+      }
+      const targetRva = targetSigned >>> 0;
+      sawTerminator = true;
+      if (!seenTargets.has(targetRva)) {
+        seenTargets.add(targetRva);
+        directTargets.push(targetRva);
+      }
+    }
+  }
+
+  return sawTerminator ? { directTargets } : undefined;
+}
+
+function inspectVerifiedFramelessDropDispatch(
+  image: ParsedPeImage,
+  rva: number,
+  size: number,
+): { readonly directTargets: readonly number[] } | undefined {
+  return image.arch === "arm64"
+    ? inspectVerifiedFramelessArm64DropDispatch(image, rva, size)
+    : inspectVerifiedFramelessX64DropDispatch(image, rva, size);
+}
+
+function inspectVerifiedFramelessX64DropDispatch(
+  image: ParsedPeImage,
+  rva: number,
+  size: number,
+): { readonly directTargets: readonly number[] } | undefined {
+  if (image.arch !== "x64" || size <= 0 || !isExecutableCodeRva(image, rva, size)) {
+    return undefined;
+  }
+  const startOffset = image.rvaToFileOffset(rva);
+  if (startOffset === undefined) {
+    return undefined;
+  }
+  const endOffset = startOffset + size;
+  let pos = startOffset;
+  let sawTerminator = false;
+  const directTargets: number[] = [];
+  const seenTargets = new Set<number>();
+
+  while (pos < endOffset) {
+    const ins = decodeX64Instruction(image.bytes, pos);
+    if (
+      !ins.ok ||
+      ins.nextPos > endOffset ||
+      ins.modifiesRsp ||
+      ins.kind === "call-rel32" ||
+      ins.kind === "call-indirect"
+    ) {
+      return undefined;
+    }
+    if (ins.kind === "ret" || ins.kind === "jmp-indirect") {
+      sawTerminator = true;
+    } else if (
+      (ins.kind === "jmp-rel32" ||
+        ins.kind === "jmp-rel8" ||
+        ins.kind === "jcc-rel32" ||
+        ins.kind === "jcc-rel8") &&
+      ins.rel !== undefined
+    ) {
+      const targetRva = rva + (ins.nextPos - startOffset) + ins.rel;
+      if (targetRva < rva || targetRva >= rva + size) {
+        sawTerminator = true;
+        if (!seenTargets.has(targetRva)) {
+          seenTargets.add(targetRva);
+          directTargets.push(targetRva);
+        }
+      }
+    }
+    pos = ins.nextPos;
+  }
+
+  return pos === endOffset && sawTerminator ? { directTargets } : undefined;
+}
+
 export async function verifyWindowsStackBudget(
   input:
     | VerifyWindowsStackBudgetInput
@@ -1658,13 +3044,36 @@ export async function verifyWindowsStackBudget(
   const findCoveringFuncRva = (rva: number): number | undefined => findCoveringFunc(rva)?.rva;
 
   const measuredByBegin = new Map<number, PeFunctionStackMeasurement>();
+  const measuredByPdataCache = new Map<string, PeFunctionStackMeasurement>();
   const measureAt = (
     rva: number,
     symbolName: string,
     category: string,
-    options?: { readonly allowFramelessLeaf?: boolean; readonly funcSizeBytes?: number },
+    options?: {
+      readonly allowFramelessLeaf?: boolean;
+      readonly allowFramelessDropDispatch?: boolean;
+      readonly funcSizeBytes?: number;
+    },
   ): PeFunctionStackMeasurement => {
     const allowFramelessLeaf = options?.allowFramelessLeaf ?? true;
+    const allowFramelessDropDispatch = options?.allowFramelessDropDispatch ?? false;
+    const initialPdata = findCoveringPdataCandidate(image, rva);
+    const cacheKey = initialPdata
+      ? `${initialPdata.beginAddress}:${allowFramelessLeaf ? 1 : 0}:${allowFramelessDropDispatch ? 1 : 0}`
+      : undefined;
+    if (cacheKey !== undefined) {
+      const cached = measuredByPdataCache.get(cacheKey);
+      if (cached) {
+        if (cached.symbolName === symbolName && cached.functionRva === rva) {
+          return cached;
+        }
+        return {
+          ...cached,
+          symbolName,
+          functionRva: rva,
+        };
+      }
+    }
 
     const followTailTargets = (
       originRva: number,
@@ -1737,6 +3146,26 @@ export async function verifyWindowsStackBudget(
           measuredByBegin.set(res.beginAddress, res);
           return res;
         }
+        if (allowFramelessDropDispatch) {
+          const dispatch = inspectVerifiedFramelessDropDispatch(image, res.beginAddress, pdataSize);
+          if (dispatch) {
+            const unseenTargets = dispatch.directTargets.filter(
+              (t) => !activeAncestors.has(t) && t !== res.beginAddress,
+            );
+            if (unseenTargets.length > 0) {
+              return followTailTargets(
+                res.beginAddress,
+                unseenTargets,
+                depth,
+                activeAncestors,
+                "UNRESOLVED_TAIL_THUNK",
+                "zero-allocation tail-call dispatch",
+              );
+            }
+            measuredByBegin.set(res.beginAddress, res);
+            return res;
+          }
+        }
         throw new PeStackDecodeError(
           "UNRESOLVED_TAIL_THUNK",
           `Zero-allocation .pdata function at RVA 0x${res.beginAddress.toString(16)} in ${symbolName} is neither a verified frameless tail-call thunk nor a verified frameless leaf`,
@@ -1780,6 +3209,37 @@ export async function verifyWindowsStackBudget(
             measuredByBegin.set(leaf.beginAddress, leaf);
             return leaf;
           }
+          if (allowFramelessDropDispatch) {
+            const dispatch = inspectVerifiedFramelessDropDispatch(image, leafRva, leafSize);
+            if (dispatch) {
+              const unseenTargets = dispatch.directTargets.filter(
+                (t) => !activeAncestors.has(t) && t !== leafRva,
+              );
+              if (unseenTargets.length > 0) {
+                return followTailTargets(
+                  leafRva,
+                  unseenTargets,
+                  depth,
+                  activeAncestors,
+                  "MISSING_PDATA_ENTRY",
+                  "frameless tail-call dispatch",
+                );
+              }
+              const leaf: PeFunctionStackMeasurement = {
+                symbolName,
+                functionRva: rva,
+                beginAddress: leafRva,
+                endAddress: leafRva + leafSize,
+                prologueSaveBytes: 0,
+                fixedAllocBytes: 0,
+                probedBytes: undefined,
+                totalBytes: 0,
+                hasChkstkProbe: false,
+              };
+              measuredByBegin.set(leaf.beginAddress, leaf);
+              return leaf;
+            }
+          }
         }
         throw error;
       }
@@ -1789,16 +3249,19 @@ export async function verifyWindowsStackBudget(
       const initialCovering = findCoveringFunc(rva);
       const initialSize = initialCovering ? initialCovering.size : (options?.funcSizeBytes ?? 0);
       const measured = measureTailChain(rva, initialSize, 0, new Set([rva]));
-      if (measured.functionRva !== rva || measured.symbolName !== symbolName) {
-        const normalized: PeFunctionStackMeasurement = {
-          ...measured,
-          symbolName,
-          functionRva: rva,
-        };
-        measuredByBegin.set(normalized.beginAddress, normalized);
-        return normalized;
+      const result =
+        measured.functionRva !== rva || measured.symbolName !== symbolName
+          ? {
+              ...measured,
+              symbolName,
+              functionRva: rva,
+            }
+          : measured;
+      measuredByBegin.set(result.beginAddress, result);
+      if (cacheKey !== undefined) {
+        measuredByPdataCache.set(cacheKey, result);
       }
-      return measured;
+      return result;
     } catch (error) {
       if (error instanceof PeStackDecodeError) {
         throw new WindowsStackBudgetError({
@@ -2013,6 +3476,7 @@ export async function verifyWindowsStackBudget(
   let sawAnyRawPoll = false;
   const workerShutdownFrames: PeFunctionStackMeasurement[] = [];
   const workerDropCellFrames: PeFunctionStackMeasurement[] = [];
+  const seenDropGlueBeginAddresses = new Set<number>();
 
   const isDesktopOrServerExecPath = (execPath: string): boolean =>
     hasQualifiedNamespacePrefix(execPath, "bibcode_desktop_lib") ||
@@ -2043,9 +3507,72 @@ export async function verifyWindowsStackBudget(
     return false;
   };
 
+  const coveredPublicAliases = sym.publics.filter(
+    (pub) => !seenFuncKeys.has(`${pub.rva}:${pub.name}`) && isCoveredByFuncRecord(pub.rva),
+  );
+  const discoveredWorkerFuturePaths = new Set<string>();
+  let hasBibCodeCellAttribution = dispatcherClosureToAsyncCmds.size > 0;
+  const collectDiscoveredWorkerSymbolFromPrepass = (name: string): void => {
+    const symExecPath = stripGenericArgs(name);
+    if (isExactQualifiedFunctionPath(symExecPath, "tokio::runtime::task::raw::poll")) {
+      const pollClass = classifyPollFutureArg(name);
+      if (pollClass.kind === "concrete" && isDesktopOrServerExecPath(pollClass.headPath)) {
+        discoveredWorkerFuturePaths.add(pollClass.headPath);
+        hasBibCodeCellAttribution = true;
+      } else if (
+        !hasBibCodeCellAttribution &&
+        ((pollClass.kind === "concrete" &&
+          (isDesktopTauriResponderFuture(pollClass.unwrappedType, dispatcherPrefix) ||
+            findMappedClosureCommands(pollClass.unwrappedType).length > 0 ||
+            findExecutingCommandNames(pollClass.unwrappedType, allCommands).length > 0)) ||
+          (pollClass.kind === "erased-dyn-future" &&
+            (name.includes("bibcode_desktop_lib::") || name.includes("bibcode_server::"))))
+      ) {
+        hasBibCodeCellAttribution = true;
+      }
+      return;
+    }
+    if (hasBibCodeCellAttribution) {
+      return;
+    }
+    if (
+      isDesktopTauriResponderFuture(name, dispatcherPrefix) ||
+      isDesktopBoxingExecPath(symExecPath)
+    ) {
+      hasBibCodeCellAttribution = true;
+      return;
+    }
+    const ufcsSelf = extractUfcsSelf(name);
+    if (
+      isDesktopOrServerExecPath(symExecPath) ||
+      (ufcsSelf !== undefined && isDesktopOrServerExecPath(stripGenericArgs(ufcsSelf)))
+    ) {
+      if (
+        isWorkerPollSymbolName(name) ||
+        findExecutingCommandNames(name, allCommands).length > 0 ||
+        findMappedClosureCommands(name).length > 0
+      ) {
+        hasBibCodeCellAttribution = true;
+      }
+    }
+  };
+  for (const fn of sym.funcs) {
+    collectDiscoveredWorkerSymbolFromPrepass(fn.name);
+  }
+  for (const pub of coveredPublicAliases) {
+    collectDiscoveredWorkerSymbolFromPrepass(pub.name);
+  }
+  for (const inl of sym.inlines) {
+    if (inl.name) {
+      collectDiscoveredWorkerSymbolFromPrepass(inl.name);
+    }
+  }
+  const isTaskSymbol = (symbolName: string): boolean =>
+    isTokioRuntimeTaskSymbol(symbolName, discoveredWorkerFuturePaths);
+
   const workerPhysicalRvas = new Set<number>();
   for (const fn of sym.funcs) {
-    if (isWorkerPollSymbolName(fn.name) || isTokioRuntimeTaskSymbol(fn.name)) {
+    if (isWorkerPollSymbolName(fn.name) || isTaskSymbol(fn.name)) {
       workerPhysicalRvas.add(fn.rva);
     }
   }
@@ -2056,7 +3583,7 @@ export async function verifyWindowsStackBudget(
   ): boolean => {
     const parentIsWorker =
       (parentFuncName !== undefined &&
-        (isWorkerPollSymbolName(parentFuncName) || isTokioRuntimeTaskSymbol(parentFuncName))) ||
+        (isWorkerPollSymbolName(parentFuncName) || isTaskSymbol(parentFuncName))) ||
       (parentFuncRva !== undefined && workerPhysicalRvas.has(parentFuncRva));
     if (!parentIsWorker) {
       return false;
@@ -2071,9 +3598,6 @@ export async function verifyWindowsStackBudget(
     return true;
   };
 
-  const coveredPublicAliases = sym.publics.filter(
-    (pub) => !seenFuncKeys.has(`${pub.rva}:${pub.name}`) && isCoveredByFuncRecord(pub.rva),
-  );
   const uiPublicCmdsByRva = new Map<number, string[]>();
   const uiCommandsByPhysicalRva = new Map<number, Set<string>>();
   const addUiPhysicalCommand = (physRva: number, cmd: string): void => {
@@ -2085,7 +3609,7 @@ export async function verifyWindowsStackBudget(
     set.add(cmd);
   };
   for (const fn of sym.funcs) {
-    if (isWorkerPollSymbolName(fn.name) || isTokioRuntimeTaskSymbol(fn.name)) {
+    if (isWorkerPollSymbolName(fn.name) || isTaskSymbol(fn.name)) {
       continue;
     }
     for (const cmd of findExecutingCommandNames(fn.name, allCommands)) {
@@ -2098,7 +3622,7 @@ export async function verifyWindowsStackBudget(
     }
   }
   for (const pub of coveredPublicAliases) {
-    if (isWorkerPollSymbolName(pub.name) || isTokioRuntimeTaskSymbol(pub.name)) {
+    if (isWorkerPollSymbolName(pub.name) || isTaskSymbol(pub.name)) {
       continue;
     }
     const parentRva = findCoveringFuncRva(pub.rva) ?? pub.rva;
@@ -2130,7 +3654,7 @@ export async function verifyWindowsStackBudget(
     if (
       !inl.name ||
       isWorkerPollSymbolName(inl.name) ||
-      isTokioRuntimeTaskSymbol(inl.name) ||
+      isTaskSymbol(inl.name) ||
       isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva)
     ) {
       continue;
@@ -2188,15 +3712,31 @@ export async function verifyWindowsStackBudget(
       }
       return;
     }
-    if (isDropInPlaceCellSymbol(execPath, name)) {
+    if (isWorkerDropGlueSymbol(execPath, name, discoveredWorkerFuturePaths)) {
+      const cellClass = classifyCellFutureArg(name);
+      const isOwnedCellAnchor =
+        cellClass !== undefined &&
+        ((cellClass.kind === "concrete" &&
+          (isDesktopOrServerExecPath(cellClass.headPath) ||
+            discoveredWorkerFuturePaths.has(cellClass.headPath))) ||
+          (cellClass.kind === "erased-dyn-future" && hasBibCodeCellAttribution));
+      const cand = findCoveringPdataCandidate(image, rva);
       if (
-        isDesktopOrServerExecPath(execPath) ||
-        name.includes("bibcode_desktop_lib::") ||
-        name.includes("bibcode_server::") ||
-        name.includes("Box<")
+        !isOwnedCellAnchor &&
+        cand !== undefined &&
+        seenDropGlueBeginAddresses.has(cand.beginAddress)
       ) {
-        const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
+        return;
+      }
+      const m = measureAt(rva, name, "worker-single", {
+        allowFramelessLeaf: !isOwnedCellAnchor,
+        allowFramelessDropDispatch: !isOwnedCellAnchor,
+      });
+      if (isOwnedCellAnchor) {
         workerDropCellFrames.push(m);
+      }
+      if (!seenDropGlueBeginAddresses.has(cand ? cand.beginAddress : m.beginAddress)) {
+        seenDropGlueBeginAddresses.add(cand ? cand.beginAddress : m.beginAddress);
         pushWorkerSingleTarget(name, m);
       }
       return;
@@ -2518,7 +4058,7 @@ export async function verifyWindowsStackBudget(
   for (const symRecord of [...sym.funcs, ...coveredPublicAliases]) {
     if (
       !isWorkerPollSymbolName(symRecord.name) &&
-      !isTokioRuntimeTaskSymbol(symRecord.name) &&
+      !isTaskSymbol(symRecord.name) &&
       (containsAnchorName(symRecord.name, "startup_backend_task") ||
         containsAnchorName(symRecord.name, "startup_update_checks_task"))
     ) {
@@ -2556,7 +4096,7 @@ export async function verifyWindowsStackBudget(
       (i) =>
         i.name &&
         !isWorkerPollSymbolName(i.name) &&
-        !isTokioRuntimeTaskSymbol(i.name) &&
+        !isTaskSymbol(i.name) &&
         (executingPathContainsAnchor(i.name, "setup_desktop_app") ||
           executingPathContainsAnchor(i.name, "startup_backend_task") ||
           executingPathContainsAnchor(i.name, "startup_update_checks_task")),
@@ -2612,7 +4152,7 @@ export async function verifyWindowsStackBudget(
     }
   };
   for (const symRecord of [...sym.funcs, ...coveredPublicAliases]) {
-    if (isWorkerPollSymbolName(symRecord.name) || isTokioRuntimeTaskSymbol(symRecord.name)) {
+    if (isWorkerPollSymbolName(symRecord.name) || isTaskSymbol(symRecord.name)) {
       continue;
     }
     const execPath = stripGenericArgs(symRecord.name);
@@ -2950,7 +4490,7 @@ export async function verifyWindowsStackBudget(
       parentFuncName?: string,
       parentFuncRva?: number,
     ): void => {
-      if (!containsAnchorName(name, anchorName) || isTokioRuntimeTaskSymbol(name)) {
+      if (!containsAnchorName(name, anchorName) || isTaskSymbol(name)) {
         return;
       }
       if (isWorkerPollSymbolName(name)) {
@@ -3275,7 +4815,7 @@ export async function verifyWindowsStackBudget(
     const matchesByInline = closureInlines.some(
       (i) =>
         i.name &&
-        !isTokioRuntimeTaskSymbol(i.name) &&
+        !isTaskSymbol(i.name) &&
         (executingPathContainsAnchor(i.name, "handle_desktop_run_event") ||
           executingPathContainsAnchor(i.name, "prepare_desktop_runtime_for_exit")),
     );
@@ -3646,9 +5186,7 @@ export async function verifyWindowsStackBudget(
     });
   }
 
-  const bodyTargets = workerAllSingleTargets.filter(
-    (target) => !isTokioRuntimeTaskSymbol(target.symbol),
-  );
+  const bodyTargets = workerAllSingleTargets.filter((target) => !isTaskSymbol(target.symbol));
   let worstPair = {
     pollSymbol: workerPollFrames[0]?.symbol ?? "tokio::runtime::task::raw::poll",
     bodySymbol: bodyTargets[0]?.symbol ?? "",

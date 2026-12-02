@@ -618,11 +618,17 @@ ARM64:
    `node scripts/build-desktop-artifact.ts --platform win --target nsis --arch <x64|arm64> --symbols`
    build or from a `release.yml` (`validate_only: true`) `validated-release-assets`
    artifact.
-2. Extract `bibcode-desktop.exe` from the NSIS installer into a dedicated
-   temporary directory outside installed or system paths (for example with
-   `7z x` or a silent install `/S /D=<temp-prefix>`, never launching the restored
-   Cargo target path directly). Verify that the extracted PE's CodeView RSDS
-   debug ID matches the verified symbol/binary identity (for example by running
+2. Extract `bibcode-desktop.exe` from the NSIS installer by archive-only
+   extraction into a dedicated temporary directory outside installed or system
+   paths (for example `7z x <installer> bibcode-desktop.exe -o<extracted-payload-dir>`),
+   never launching the restored Cargo target path directly. Do **not** run the
+   NSIS installer (`/S /D=<temp-prefix>`) before `smoke-windows-release.ts`:
+   `installer.nsi` writes `HKCU\Software\Classes\bibcode` and uninstall metadata
+   before the smoke harness snapshots the registry. If you want to test silent
+   NSIS installation (`/S /D=...`) itself, run it separately as an
+   installer-only check on a disposable VM that is reset afterward. Verify that
+   the extracted PE's CodeView RSDS debug ID matches the verified symbol/binary
+   identity (for example by running
    `node scripts/verify-windows-stack-budget.ts --binary <extracted-payload-dir>\bibcode-desktop.exe --symbols-store <extracted-symbols-dir> --arch <x64|arm64>`).
    When verifying a downloaded or historical installer, run
    `scripts/verify-windows-stack-budget.ts` from a checkout matching that
@@ -647,12 +653,17 @@ ARM64:
    `scripts/smoke-windows-release.ts` enforces strict host isolation before and
    during the run:
 
-   - acquires an exclusive per-account lock in `%TEMP%`
-     (`bibcode-windows-release-smoke-<account>.lock`);
+   - acquires an exclusive per-account lock in `%LOCALAPPDATA%\Temp`
+     (independent of `TEMP`/`TMP`, falling back to `%USERPROFILE%\AppData\Local\Temp`,
+     `bibcode-windows-release-smoke-<account>.lock`) before snapshotting
+     `HKCU\Software\Classes\bibcode` and holds it until registry restoration
+     completes;
    - refuses installed or system executable locations (`Program Files`,
      `Program Files (x86)`, `%LOCALAPPDATA%\BiBCode`,
-     `%LOCALAPPDATA%\Programs`, `%SystemRoot%`/`%WINDIR%`) and refuses default
-     profile roots (`~/.bibcode`, `%LOCALAPPDATA%\BiBCode`, `%APPDATA%\BiBCode`);
+     `%LOCALAPPDATA%\Programs`, `%SystemRoot%`/`%WINDIR%`), refuses default
+     profile roots (`~/.bibcode`, `%LOCALAPPDATA%\BiBCode`, `%APPDATA%\BiBCode`),
+     and validates `--json-out` before launch so it cannot alias `--executable`
+     or write into installed, system, or default profile directories;
    - refuses to launch while any `bibcode-desktop.exe` or `BiBCode.exe` process
      is already running;
    - snapshots `HKCU\Software\Classes\bibcode` before launch and restores it in
