@@ -454,6 +454,8 @@ pub struct NativeServerControl {
     #[cfg(test)]
     next_settings_persisted_pause: Arc<Mutex<Option<ProviderProbePause>>>,
     #[cfg(test)]
+    next_usage_access_notify_pause: Arc<Mutex<Option<ProviderProbePause>>>,
+    #[cfg(test)]
     next_provider_capabilities_pause: Arc<Mutex<Option<ProviderProbePause>>>,
     #[cfg(test)]
     next_provider_update_running_pause: Arc<Mutex<Option<ProviderProbePause>>>,
@@ -609,6 +611,8 @@ impl NativeServerControl {
             settings_update_barrier: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             next_settings_persisted_pause: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            next_usage_access_notify_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             next_provider_capabilities_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -961,6 +965,16 @@ impl NativeServerControl {
                         == Some(target)
                 });
             *commit_control.settings.write().await = next.clone();
+            #[cfg(test)]
+            if let Some(pause) = commit_control
+                .next_usage_access_notify_pause
+                .lock()
+                .await
+                .take()
+            {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
             if let Some(usage) = commit_control
                 .usage_access_handler
                 .handler
@@ -1098,6 +1112,13 @@ impl NativeServerControl {
     async fn install_next_settings_persisted_pause(&self) -> ProviderProbePause {
         let pause = ProviderProbePause::new();
         *self.next_settings_persisted_pause.lock().await = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn install_next_usage_access_notify_pause(&self) -> ProviderProbePause {
+        let pause = ProviderProbePause::new();
+        *self.next_usage_access_notify_pause.lock().await = Some(pause.clone());
         pause
     }
 
@@ -10989,5 +11010,114 @@ done
             reloaded["usageAccess"],
             json!({ "claude": "allow", "codex": "deny" })
         );
+    }
+
+    #[tokio::test]
+    async fn get_settings_never_observes_deny_before_provider_usage_finishes_revoking() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = running_test_config(temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &config.state_dir(),
+            json!({ "usageAccess": { "claude": "allow", "codex": "allow" } }),
+        );
+        let control = NativeServerControl::new(config, json!({})).await;
+        let now = time::OffsetDateTime::now_utc();
+        let usage = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+            vec![crate::provider_usage::ProviderUsageFetcher {
+                provider: crate::provider_usage::ProviderUsageProvider::Claude,
+                fetch: Arc::new(move || {
+                    Box::pin(async move {
+                        Ok(crate::provider_usage::ProviderUsageSnapshot {
+                            provider: crate::provider_usage::ProviderUsageProvider::Claude,
+                            status: crate::provider_usage::ProviderUsageStatus::Ok,
+                            session: Some(crate::provider_usage::ProviderUsageWindow {
+                                used_percent: 42,
+                                window_minutes: 300,
+                                resets_at: None,
+                                reset_description: None,
+                            }),
+                            weekly: None,
+                            fable_weekly: None,
+                            window_groups: Vec::new(),
+                            plan_type: None,
+                            rate_limit_reset_credits: None,
+                            updated_at: now,
+                            error: None,
+                            metadata: std::collections::BTreeMap::new(),
+                            usage_access: None,
+                        })
+                    })
+                }),
+            }],
+            Arc::new(move || now),
+            control.usage_access_settings().await,
+        );
+        control.attach_provider_usage(usage.clone()).await;
+
+        let initial = usage
+            .refresh(Some(vec![crate::provider_usage::ProviderUsageProvider::Claude]))
+            .await;
+        assert_eq!(
+            initial.providers[0].status,
+            crate::provider_usage::ProviderUsageStatus::Ok
+        );
+
+        let pause = control.install_next_usage_access_notify_pause().await;
+        let update = tokio::spawn({
+            let control = control.clone();
+            async move {
+                control
+                    .call(
+                        "server.updateSettings",
+                        json!({ "patch": { "usageAccess": { "claude": "deny" } } }),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .expect("updateSettings")
+            }
+        });
+        pause.entered.notified().await;
+
+        let mut observer = tokio::spawn({
+            let control = control.clone();
+            let usage = usage.clone();
+            async move {
+                let settings = control
+                    .call("server.getSettings", json!({}), CancellationToken::new())
+                    .await
+                    .expect("getSettings");
+                let snapshot = usage.read().await;
+                (settings, snapshot)
+            }
+        });
+
+        tokio::select! {
+            res = &mut observer => {
+                pause.release.notify_one();
+                let (settings, snapshot) = res.expect("observer");
+                assert_eq!(settings["usageAccess"]["claude"], "deny");
+                assert_eq!(
+                    snapshot.providers[0].status,
+                    crate::provider_usage::ProviderUsageStatus::Unavailable,
+                    "server.getSettings observed deny while ProviderUsageService still returned cached snapshot: {:?}",
+                    snapshot.providers[0]
+                );
+            }
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                pause.release.notify_one();
+                let (settings, snapshot) = observer.await.expect("observer after release");
+                assert_eq!(settings["usageAccess"]["claude"], "deny");
+                assert_eq!(
+                    snapshot.providers[0].status,
+                    crate::provider_usage::ProviderUsageStatus::Unavailable
+                );
+                assert_eq!(
+                    snapshot.providers[0].usage_access,
+                    Some(crate::server_settings::ProviderUsageAccess::Deny)
+                );
+                assert!(snapshot.providers[0].session.is_none());
+            }
+        }
+        update.await.expect("updateSettings join");
     }
 }
