@@ -42,7 +42,7 @@ const DEFAULT_OUTPUT_LIMIT: usize = 1_000_000;
 const SUMMARY_STATUS_OUTPUT_LIMIT: usize = 64 * 1024;
 const WATCH_ROOTS_OUTPUT_LIMIT: usize = 16 * 1024;
 const WORKTREE_INVENTORY_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-const GIT_MANAGER_HISTORY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const GIT_MANAGER_HISTORY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const GIT_MANAGER_TIPS_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const GIT_MANAGER_STASH_REFLOG_LIMIT: usize = 4 * 1024 * 1024;
 const WORKTREE_REMOVAL_STATUS_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -874,6 +874,70 @@ impl GitRepository {
         on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
     ) -> Result<(), GitCommandError> {
         let mut args = vec!["rev-list".to_owned(), "--date-order".to_owned()];
+        self.git_manager_search_stream_lines(
+            operation,
+            cwd,
+            &mut args,
+            tips,
+            all_refs,
+            filter_args,
+            pathspecs,
+            allow_rejected_pathspec,
+            cancellation,
+            on_line,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn git_manager_search_log_lines(
+        &self,
+        operation: &str,
+        cwd: &Path,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        allow_rejected_pathspec: bool,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
+        let mut args = vec![
+            "log".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "--date-order".to_owned(),
+            "--format=%H".to_owned(),
+        ];
+        self.git_manager_search_stream_lines(
+            operation,
+            cwd,
+            &mut args,
+            tips,
+            all_refs,
+            filter_args,
+            pathspecs,
+            allow_rejected_pathspec,
+            cancellation,
+            on_line,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn git_manager_search_stream_lines(
+        &self,
+        operation: &str,
+        cwd: &Path,
+        args: &mut Vec<String>,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        allow_rejected_pathspec: bool,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
         args.extend(filter_args.iter().cloned());
         if all_refs {
             args.push("--all".to_owned());
@@ -933,21 +997,7 @@ impl GitRepository {
         &self,
         cwd: &Path,
         commit_shas: &[String],
-        cancellation: &CancellationToken,
-    ) -> Result<ProcessOutput, GitCommandError> {
-        self.git_manager_search_no_walk_with_limit(
-            cwd,
-            commit_shas,
-            GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
-            cancellation,
-        )
-        .await
-    }
-
-    pub(crate) async fn git_manager_search_no_walk_with_limit(
-        &self,
-        cwd: &Path,
-        commit_shas: &[String],
+        include_names: bool,
         max_output_bytes: usize,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, GitCommandError> {
@@ -962,13 +1012,51 @@ impl GitRepository {
             "--no-color".to_owned(),
             "-z".to_owned(),
             "--date=raw".to_owned(),
-            "--name-only".to_owned(),
-            format.to_owned(),
         ];
+        if include_names {
+            args.push("-m".to_owned());
+            args.push("--first-parent".to_owned());
+            args.push("--name-only".to_owned());
+        }
+        args.push(format.to_owned());
         args.extend(commit_shas.iter().cloned());
         args.push("--".to_owned());
         self.execute_with_environment(
             "GitManager.searchCommits.noWalk",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_search_no_walk_shortstat(
+        &self,
+        cwd: &Path,
+        commit_sha: &str,
+        max_output_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec![
+            "log".to_owned(),
+            "--no-walk=unsorted".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-m".to_owned(),
+            "--first-parent".to_owned(),
+            "--shortstat".to_owned(),
+            "--format=".to_owned(),
+            commit_sha.to_owned(),
+            "--".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.searchCommits.shortstat",
             cwd,
             &args,
             GitExecutionOptions {

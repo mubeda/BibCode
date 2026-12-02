@@ -863,6 +863,18 @@ where
                         match result? {
                             StdoutLineOutcome::Eof => stdout_eof = true,
                             StdoutLineOutcome::StoppedEarly => {
+                                if let Some(status) =
+                                    child.try_wait().map_err(SupervisedRunError::Wait)?
+                                {
+                                    let stderr = match stderr_output {
+                                        Some(output) => output,
+                                        None => stderr_fut.await?,
+                                    };
+                                    return Ok(StreamingExecutionOutcome::Exited {
+                                        status,
+                                        stderr,
+                                    });
+                                }
                                 return Ok(StreamingExecutionOutcome::StoppedEarly);
                             }
                         }
@@ -2607,7 +2619,10 @@ mod tests {
         .await
         .expect("streaming lines completes");
 
-        assert!(!output.stopped_early, "already-exited child is not stopped early");
+        assert!(
+            !output.stopped_early,
+            "already-exited child is not stopped early"
+        );
         assert_eq!(
             output.status.and_then(|status| status.code()),
             Some(42),

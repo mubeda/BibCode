@@ -261,7 +261,27 @@ mod telemetry {
             .await
             .expect("search rev-list read");
         repository
-            .git_manager_search_no_walk(cwd, &[SHA.to_owned()], &cancellation)
+            .git_manager_search_log_lines(
+                "GitManager.searchCommits.author",
+                cwd,
+                &[SHA.to_owned()],
+                false,
+                &["--fixed-strings".to_owned(), "--author=needle".to_owned()],
+                &[],
+                false,
+                &cancellation,
+                &mut |_| crate::git::process::LineControl::Continue,
+            )
+            .await
+            .expect("search log read");
+        repository
+            .git_manager_search_no_walk(
+                cwd,
+                &[SHA.to_owned()],
+                true,
+                crate::git::GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                &cancellation,
+            )
             .await
             .expect("search no-walk read");
         repository

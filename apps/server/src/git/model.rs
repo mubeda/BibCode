@@ -394,6 +394,13 @@ impl GitCommandError {
             .is_some_and(super::process::ProcessFailureFacts::timed_out)
     }
 
+    pub(crate) fn is_output_limit(&self) -> bool {
+        self.diagnostics
+            .as_deref()
+            .and_then(|diagnostics| diagnostics.failure)
+            .is_some_and(super::process::ProcessFailureFacts::is_output_limit)
+    }
+
     pub(crate) fn safe_failure_message(&self) -> Option<String> {
         let diagnostics = self.diagnostics.as_deref()?;
         let failure = diagnostics.failure.or_else(|| {

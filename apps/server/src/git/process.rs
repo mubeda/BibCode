@@ -149,6 +149,10 @@ impl ProcessFailureFacts {
         matches!(self.kind, ProcessFailureKind::TimedOut(_))
     }
 
+    pub(crate) const fn is_output_limit(self) -> bool {
+        matches!(self.kind, ProcessFailureKind::OutputLimit)
+    }
+
     pub(crate) fn exited(code: i32) -> Self {
         Self {
             kind: ProcessFailureKind::Exited(code),
