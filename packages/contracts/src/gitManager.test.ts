@@ -91,6 +91,25 @@ describe("Git Manager wire schemas", () => {
     );
   });
 
+  it("decodes optional lastCommitAt when present, null, or absent from older servers", () => {
+    const base = {
+      name: "topic",
+      tipSha: "abc123",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    };
+    expect(decodeGitManagerRefEntry(base).lastCommitAt).toBeUndefined();
+    expect(decodeGitManagerRefEntry({ ...base, lastCommitAt: null }).lastCommitAt).toBeNull();
+    expect(
+      decodeGitManagerRefEntry({ ...base, lastCommitAt: 1_700_000_000_000 }).lastCommitAt,
+    ).toBe(1_700_000_000_000);
+  });
+
   it("decodes the complete repository refs snapshot", () => {
     const decoded = decodeGitManagerRefsSnapshot({
       generation: 7,

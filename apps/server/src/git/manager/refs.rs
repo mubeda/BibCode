@@ -53,6 +53,8 @@ pub struct GitManagerRefEntry {
     pub is_default: bool,
     pub worktree_path: Option<String>,
     pub blocked: Vec<GitManagerBlockedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -190,6 +192,7 @@ struct RawRef {
     current: bool,
     /// The target of a symbolic ref, such as `refs/remotes/origin/HEAD`.
     symref: Option<String>,
+    last_commit_at: Option<u64>,
 }
 
 pub async fn build_refs_snapshot(
@@ -358,6 +361,7 @@ pub async fn build_refs_snapshot(
                 .then_some(reference.worktree_path)
                 .flatten(),
             blocked: Vec::new(),
+            last_commit_at: reference.last_commit_at,
         };
         if let Some(upstream) = entry.upstream.as_deref()
             && available_ref_names.contains(upstream)
@@ -415,13 +419,31 @@ fn parse_refs(output: &str) -> Result<Vec<RawRef>, GitManagerRefsError> {
         .lines()
         .map(|line| {
             let fields = line.split('\t').collect::<Vec<_>>();
-            let [name, tip_sha, upstream, worktree_path, head, symref] = fields.as_slice() else {
+            let [
+                name,
+                tip_sha,
+                upstream,
+                worktree_path,
+                head,
+                symref,
+                committer_date,
+            ] = fields.as_slice()
+            else {
                 return Err(GitManagerRefsError::MalformedRefs);
             };
             let (kind, name) = parse_ref_name(name).ok_or(GitManagerRefsError::MalformedRefs)?;
             if !valid_object_id(tip_sha) {
                 return Err(GitManagerRefsError::MalformedRefs);
             }
+            let last_commit_at = (!committer_date.trim().is_empty())
+                .then(|| {
+                    committer_date
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .map(|seconds| seconds.saturating_mul(1_000))
+                })
+                .flatten();
             Ok(RawRef {
                 kind,
                 name: name.to_owned(),
@@ -431,6 +453,7 @@ fn parse_refs(output: &str) -> Result<Vec<RawRef>, GitManagerRefsError> {
                     .then(|| display_path(Path::new(worktree_path))),
                 current: head.trim() == "*",
                 symref: (!symref.is_empty()).then(|| short_ref_name(symref).to_owned()),
+                last_commit_at,
             })
         })
         .collect()
@@ -1131,5 +1154,39 @@ mod tests {
             Some(GitManagerInProgressKind::Merge)
         );
         assert_eq!(snapshot.conflicted_paths, vec!["tracked.txt"]);
+    }
+
+    #[tokio::test]
+    async fn ref_entries_include_last_commit_at_from_for_each_ref_committer_date() {
+        let repository = repository_with_one_commit();
+        git(
+            repository.path(),
+            &["tag", "-a", "annotated-v1", "-m", "release"],
+        );
+
+        let snapshot = snapshot(&repository).await;
+        let serialized = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        let main = serialized["localBranches"]
+            .as_array()
+            .and_then(|branches| branches.first())
+            .expect("main branch entry");
+        let last_commit_at = main
+            .get("lastCommitAt")
+            .and_then(|value| value.as_u64())
+            .expect("main branch should include numeric lastCommitAt");
+        assert!(
+            last_commit_at >= 1_000_000_000_000,
+            "lastCommitAt should be epoch milliseconds, got {last_commit_at}"
+        );
+
+        let tag = serialized["tags"]
+            .as_array()
+            .and_then(|tags| tags.first())
+            .expect("annotated tag entry");
+        assert!(
+            tag.get("lastCommitAt").is_none()
+                || tag.get("lastCommitAt") == Some(&serde_json::Value::Null),
+            "annotated tag without committerdate should omit or null lastCommitAt, got {tag:?}"
+        );
     }
 }

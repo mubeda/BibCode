@@ -376,6 +376,7 @@ mod tests {
                 is_default: false,
                 worktree_path: None,
                 blocked: Vec::new(),
+                last_commit_at: None,
             },
             occupancy,
             remote_configured: true,

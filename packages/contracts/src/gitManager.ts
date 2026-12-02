@@ -49,6 +49,7 @@ export const GitManagerRefEntry = Schema.Struct({
   isDefault: Schema.Boolean,
   worktreePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
   blocked: Schema.Array(GitManagerBlockedReason),
+  lastCommitAt: Schema.optional(Schema.NullOr(NonNegativeInt)),
 });
 export type GitManagerRefEntry = typeof GitManagerRefEntry.Type;
 

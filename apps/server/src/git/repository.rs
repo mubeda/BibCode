@@ -814,7 +814,7 @@ impl GitRepository {
             cwd,
             &strings(&[
                 "for-each-ref",
-                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)",
+                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)%09%(committerdate:unix)",
                 "refs/heads",
                 "refs/remotes",
                 "refs/tags",

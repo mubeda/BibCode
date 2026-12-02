@@ -424,6 +424,7 @@ fn guard(
                 is_default: false,
                 worktree_path: None,
                 blocked: vec![],
+                last_commit_at: None,
             },
             occupancy: Occupancy::Free,
             remote_configured: !snapshot.remotes.is_empty(),

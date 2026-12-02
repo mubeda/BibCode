@@ -287,4 +287,45 @@ describe("gitManagerStore", () => {
       providerPaneOpen: true,
     });
   });
+
+  it("supports all redesigned Git Manager tabs and restores legacy persisted state cleanly", async () => {
+    const project = ref("env-a", "p1");
+    const store = useGitManagerStore.getState();
+    for (const tab of [
+      "history",
+      "changes",
+      "worktrees",
+      "stash",
+      "reflog",
+      "tags",
+      "overview",
+    ] as const) {
+      store.setActiveTab(project, tab);
+      expect(useGitManagerStore.getState().selectViewState(project).activeTab).toBe(tab);
+    }
+
+    persisted.set(
+      GIT_MANAGER_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        state: {
+          byProjectKey: {
+            [projectKey(project)]: {
+              activeTab: "stash",
+              stashPaneOpen: true,
+              selectedStashSha: "abc",
+              lastUsedAt: 5,
+            },
+          },
+        },
+      }),
+    );
+
+    await useGitManagerStore.persist.rehydrate();
+    expect(useGitManagerStore.getState().selectViewState(project)).toMatchObject({
+      activeTab: "history",
+      stashPaneOpen: true,
+      selectedStashSha: "abc",
+    });
+  });
 });

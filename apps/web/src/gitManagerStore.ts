@@ -9,7 +9,14 @@ export const GIT_MANAGER_STORAGE_KEY = "bibcode:git-manager-state:v1";
 const GIT_MANAGER_STORAGE_VERSION = 1;
 const GIT_MANAGER_VIEW_STATE_LIMIT = 2;
 
-export type GitManagerTab = "changes" | "history" | "tags";
+export type GitManagerTab =
+  | "changes"
+  | "history"
+  | "worktrees"
+  | "stash"
+  | "reflog"
+  | "tags"
+  | "overview";
 export type GitManagerOpenDropdown = "branch" | "sync" | null;
 export type GitManagerImageDiffMode = "two-up" | "swipe" | "onion" | "difference";
 

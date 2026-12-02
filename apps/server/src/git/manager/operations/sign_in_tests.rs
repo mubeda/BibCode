@@ -142,6 +142,7 @@ fn snapshot() -> GitManagerRefsSnapshot {
             is_default: false,
             worktree_path: None,
             blocked: Vec::new(),
+            last_commit_at: None,
         }],
         remote_branches: Vec::new(),
         tags: Vec::new(),
