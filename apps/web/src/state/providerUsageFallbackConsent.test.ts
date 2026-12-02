@@ -1,0 +1,123 @@
+// @vitest-environment happy-dom
+
+import { EnvironmentId } from "@bibcode/contracts";
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import {
+  __resetProviderUsageFallbackConsentForTests,
+  fallbackUsageAccessStorageKey,
+  getFallbackUsageAccess,
+  setFallbackUsageAccess,
+  useFallbackUsageAccess,
+} from "./providerUsageFallbackConsent";
+
+const ENV_ID = EnvironmentId.make("legacy-env");
+
+describe("providerUsageFallbackConsent", () => {
+  let root: Root | null = null;
+  let container: HTMLDivElement | null = null;
+
+  beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    localStorage.clear();
+    __resetProviderUsageFallbackConsentForTests();
+  });
+
+  afterEach(async () => {
+    if (root !== null) {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+    }
+    container?.remove();
+    container = null;
+    vi.restoreAllMocks();
+    localStorage.clear();
+    __resetProviderUsageFallbackConsentForTests();
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+  });
+
+  it("keeps memory fallback ahead of stale localStorage when setItem throws, and restores storage authority on successful setItem", () => {
+    const key = fallbackUsageAccessStorageKey(ENV_ID);
+    localStorage.setItem(key, JSON.stringify({ claude: "allow", codex: "ask" }));
+
+    const setItemSpy = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    try {
+      setFallbackUsageAccess(ENV_ID, "claude", "deny");
+      expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "deny", codex: "ask" });
+
+      // Even resetting to default "ask" must continue overriding stale persisted "allow".
+      setFallbackUsageAccess(ENV_ID, "claude", "ask");
+      expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "ask", codex: "ask" });
+
+      setFallbackUsageAccess(ENV_ID, "claude", "deny");
+      expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "deny", codex: "ask" });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Once setItem succeeds again, storage authority is restored.
+    setFallbackUsageAccess(ENV_ID, "codex", "allow");
+    expect(JSON.parse(localStorage.getItem(key) ?? "{}")).toEqual({
+      claude: "deny",
+      codex: "allow",
+    });
+    expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "deny", codex: "allow" });
+
+    // Direct storage updates are now visible again because memoryFallback was cleared.
+    localStorage.setItem(key, JSON.stringify({ claude: "allow", codex: "deny" }));
+    expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "allow", codex: "deny" });
+  });
+
+  it("clears memory fallback and restores storage authority when a cross-window storage event arrives", async () => {
+    const key = fallbackUsageAccessStorageKey(ENV_ID);
+    localStorage.setItem(key, JSON.stringify({ claude: "allow", codex: "ask" }));
+
+    let latestConsent = getFallbackUsageAccess(ENV_ID);
+    function Probe() {
+      latestConsent = useFallbackUsageAccess(ENV_ID);
+      return null;
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(Probe));
+    });
+
+    const setItemSpy = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    try {
+      act(() => {
+        setFallbackUsageAccess(ENV_ID, "claude", "deny");
+      });
+      expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "deny", codex: "ask" });
+      expect(latestConsent).toEqual({ claude: "deny", codex: "ask" });
+    } finally {
+      setItemSpy.mockRestore();
+    }
+
+    // Another window writes a new value and fires a storage event.
+    const remoteValue = JSON.stringify({ claude: "allow", codex: "deny" });
+    localStorage.setItem(key, remoteValue);
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key,
+          newValue: remoteValue,
+          storageArea: localStorage,
+        }),
+      );
+    });
+
+    expect(getFallbackUsageAccess(ENV_ID)).toEqual({ claude: "allow", codex: "deny" });
+    expect(latestConsent).toEqual({ claude: "allow", codex: "deny" });
+  });
+});
