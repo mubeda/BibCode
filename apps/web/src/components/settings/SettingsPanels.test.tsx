@@ -65,6 +65,7 @@ const h = vi.hoisted(() => {
     slots: { light: "light", dark: "dark" },
     resetSlots: vi.fn(),
     settings: null as unknown,
+    clientSettingsHydrated: true,
     updateSettings: vi.fn(),
     observability: null as unknown,
     serverProviders: [] as unknown[],
@@ -138,6 +139,8 @@ vi.mock("../../hooks/useSettings", () => ({
   useUpdatePrimarySettings: () => h.updateSettings,
   useEnvironmentSettings: () => h.settings,
   useUpdateEnvironmentSettings: () => h.updateSettings,
+  getClientSettings: () => h.settings,
+  isClientSettingsHydrated: () => h.clientSettingsHydrated,
 }));
 
 vi.mock("@effect/atom-react", () => ({
@@ -691,6 +694,7 @@ beforeEach(() => {
   h.slots = { light: "light", dark: "dark" };
   h.resetSlots.mockReset();
   h.settings = { ...DEFAULT_UNIFIED_SETTINGS };
+  h.clientSettingsHydrated = true;
   h.updateSettings.mockReset();
   h.observability = null;
   h.serverProviders = [];
@@ -2449,6 +2453,115 @@ describe("ProviderSettingsPanel", () => {
           previousActEnvironment;
       }
     }
+  });
+
+  it("skips forced Claude usage refresh when enabling Claude while the Claude status-bar meter is hidden or settings are unhydrated", async () => {
+    const settings = baseProviderSettings();
+    const disabledClaude: ProviderInstanceConfig = {
+      driver: CLAUDE_DRIVER,
+      enabled: false,
+      config: { enabled: false },
+    };
+    const enabledClaude: ProviderInstanceConfig = {
+      driver: CLAUDE_DRIVER,
+      enabled: true,
+      config: { enabled: true },
+    };
+
+    // 1. Capable server with consent "allow", but "claude" is hidden from statusBarItems.
+    h.primaryEnvironment = {
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { ...settings, usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    h.settings = {
+      ...settings,
+      usageAccess: { claude: "allow", codex: "ask" },
+      statusBarItems: ["codex", "resource-usage"],
+      providerInstances: {
+        ...settings.providerInstances,
+        [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+      },
+    };
+    h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+    h.refreshProviderUsageCommand.mockClear();
+
+    h.instanceCards.length = 0;
+    render(<ProviderSettingsPanel />);
+    const capableHiddenCard = h.instanceCards.findLast(
+      (card) => String(card.instanceId) === "claudeAgent",
+    )!;
+    (capableHiddenCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+    await flush();
+    expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(0);
+
+    // 2. Older server with fallback consent "allow", and "claude" hidden from statusBarItems.
+    setFallbackUsageAccess(ENVIRONMENT_ID, "claude", "allow");
+    h.primaryEnvironment = {
+      environmentId: ENVIRONMENT_ID,
+      label: "Legacy",
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: false } },
+        settings: { ...settings, usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    h.settings = {
+      ...settings,
+      usageAccess: { claude: "allow", codex: "allow" },
+      statusBarItems: ["codex"],
+      providerInstances: {
+        ...settings.providerInstances,
+        [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+      },
+    };
+    h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+    h.refreshProviderUsageCommand.mockClear();
+
+    h.instanceCards.length = 0;
+    render(<ProviderSettingsPanel />);
+    const legacyHiddenCard = h.instanceCards.findLast(
+      (card) => String(card.instanceId) === "claudeAgent",
+    )!;
+    (legacyHiddenCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+    await flush();
+    expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(0);
+
+    // 3. Unhydrated client settings also skip refresh even when statusBarItems defaults to including "claude".
+    h.clientSettingsHydrated = false;
+    h.settings = {
+      ...h.settings,
+      statusBarItems: ["claude", "codex"],
+    };
+    h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+    h.refreshProviderUsageCommand.mockClear();
+
+    h.instanceCards.length = 0;
+    render(<ProviderSettingsPanel />);
+    const unhydratedCard = h.instanceCards.findLast(
+      (card) => String(card.instanceId) === "claudeAgent",
+    )!;
+    (unhydratedCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+    await flush();
+    expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(0);
+
+    // 4. When hydrated and "claude" IS visible in statusBarItems and consent is "allow", enabling Claude refreshes once.
+    h.clientSettingsHydrated = true;
+    h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+    h.refreshProviderUsageCommand.mockClear();
+
+    h.instanceCards.length = 0;
+    render(<ProviderSettingsPanel />);
+    const legacyVisibleCard = h.instanceCards.findLast(
+      (card) => String(card.instanceId) === "claudeAgent",
+    )!;
+    (legacyVisibleCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+    await flush();
+    expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(1);
   });
 
   it("does not refresh Claude usage for failed or unrelated provider transitions", async () => {

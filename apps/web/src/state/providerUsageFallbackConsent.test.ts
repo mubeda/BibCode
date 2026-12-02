@@ -213,4 +213,98 @@ describe("providerUsageFallbackConsent", () => {
     expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
     expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(false);
   });
+
+  it("keeps revoked watermark suppressed when older-server reread updates readAt with the same snapshot updatedAt until authoritative purge or newer updatedAt", async () => {
+    const u1 = DateTime.makeUnsafe("2026-11-10T11:50:00.000Z");
+    const t1 = DateTime.makeUnsafe("2026-11-10T11:55:00.000Z");
+    const t2 = DateTime.makeUnsafe("2026-11-10T11:56:00.000Z");
+    const u2 = DateTime.makeUnsafe("2026-11-10T11:57:00.000Z");
+    const claudeSnapshot = {
+      provider: "claude" as const,
+      status: "ok" as const,
+      session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+      weekly: null,
+      fableWeekly: null,
+      windowGroups: [],
+      planType: null,
+      rateLimitResetCredits: null,
+      updatedAt: u1,
+      error: null,
+      metadata: {},
+    };
+    const codexSnapshot = {
+      provider: "codex" as const,
+      status: "ok" as const,
+      session: { usedPercent: 25, windowMinutes: 300, resetsAt: null, resetDescription: null },
+      weekly: null,
+      fableWeekly: null,
+      windowGroups: [],
+      planType: null,
+      rateLimitResetCredits: null,
+      updatedAt: u1,
+      error: null,
+      metadata: {},
+    };
+
+    const invalidate = vi.fn();
+    let currentUsage: ServerProviderUsageResult | null = {
+      readAt: t1,
+      isFetching: false,
+      providers: [claudeSnapshot, codexSnapshot],
+    };
+    setFallbackUsageAccess(ENV_ID, "claude", "allow");
+
+    function HookProbe() {
+      const access = useFallbackUsageAccess(ENV_ID);
+      useInvalidateUsageOnConsentRevoke(ENV_ID, access, invalidate, currentUsage);
+      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage);
+      return createElement("pre", null, JSON.stringify(visible?.providers.map((p) => p.provider)));
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
+
+    // Revoke consent, then deliver older-server cache reread with newer readAt T2 but SAME updatedAt U1.
+    act(() => {
+      setFallbackUsageAccess(ENV_ID, "claude", "deny");
+    });
+    currentUsage = {
+      readAt: t2,
+      isFetching: false,
+      providers: [claudeSnapshot, codexSnapshot],
+    };
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+
+    // Re-allow while fresh provider fetch is still pending -> stale U1 snapshot MUST stay suppressed.
+    act(() => {
+      setFallbackUsageAccess(ENV_ID, "claude", "allow");
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["codex"]);
+
+    // Authoritative server purge (status !== "ok") clears the watermark, and a fresh updatedAt U2 shows again.
+    currentUsage = {
+      readAt: t2,
+      isFetching: false,
+      providers: [{ ...claudeSnapshot, status: "unavailable" }, codexSnapshot],
+    };
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+    currentUsage = {
+      readAt: u2,
+      isFetching: false,
+      providers: [{ ...claudeSnapshot, updatedAt: u2 }, codexSnapshot],
+    };
+    await act(async () => {
+      root?.render(createElement(HookProbe));
+    });
+    expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
+  });
 });

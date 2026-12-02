@@ -346,4 +346,75 @@ describe("ChatSendToAgentControl", () => {
     render();
     expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
   });
+
+  it("keeps 100% Claude Out-of-usage hint suppressed on older servers across revoke -> cache reread with newer readAt and same updatedAt -> re-allow", () => {
+    const nowMs = Date.now();
+    const u1 = DateTime.makeUnsafe(nowMs - 120_000);
+    const t1 = DateTime.makeUnsafe(nowMs - 60_000);
+    const t2 = DateTime.makeUnsafe(nowMs - 30_000);
+    const u2 = DateTime.makeUnsafe(nowMs);
+    const claudeSnapshot = {
+      provider: "claude",
+      status: "ok",
+      session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+      weekly: null,
+      fableWeekly: null,
+      windowGroups: [],
+      planType: null,
+      rateLimitResetCredits: null,
+      updatedAt: u1,
+      error: null,
+      metadata: {},
+    };
+    h.usageData = {
+      readAt: t1,
+      isFetching: false,
+      providers: [claudeSnapshot],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: false } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "allow");
+    });
+    const claudeRow = {
+      key: "claude-1",
+      terminalId: null,
+      providerDriverKind: "claudeAgent",
+      shell: { session: { status: "ready", lastErrorClass: null } },
+    };
+
+    h.menuOpen = true;
+    render();
+    expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
+
+    // Revoke consent, then older server returns a cache reread with newer readAt T2 but SAME updatedAt U1.
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "deny");
+    });
+    h.usageData = {
+      readAt: t2,
+      isFetching: false,
+      providers: [claudeSnapshot],
+    };
+    render();
+
+    // Re-allow consent while fresh provider fetch is still pending -> hint must STAY suppressed.
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "allow");
+    });
+    expect(h.liveHints?.(claudeRow)).toBeNull();
+
+    // Fresh snapshot with newer updatedAt U2 restores fresh hint.
+    h.usageData = {
+      readAt: u2,
+      isFetching: false,
+      providers: [{ ...claudeSnapshot, updatedAt: u2 }],
+    };
+    render();
+    expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
+  });
 });
