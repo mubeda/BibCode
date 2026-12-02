@@ -839,6 +839,54 @@ function containsAnchorName(symbolName: string, anchor: string): boolean {
   return extractSymbolSegments(symbolName).includes(anchor);
 }
 
+export function functionDirectlyCallsAnyRva(
+  image: ParsedPeImage,
+  funcBeginRva: number,
+  funcEndRva: number,
+  targetRvas: ReadonlySet<number>,
+): boolean {
+  if (targetRvas.size === 0 || funcEndRva <= funcBeginRva) {
+    return false;
+  }
+  const code = image.sliceRva(funcBeginRva, funcEndRva - funcBeginRva);
+  if (!code) {
+    throw new WindowsStackBudgetError({
+      code: "TRUNCATED_CODE_SECTION",
+      arch: image.arch,
+      category: "pe",
+      message: `Unable to read ${image.arch} function bytes [0x${funcBeginRva.toString(16)}, 0x${funcEndRva.toString(16)})`,
+    });
+  }
+  if (image.arch === "arm64") {
+    for (let off = 0; off <= code.length - 4; off += 4) {
+      const insn = code.readUInt32LE(off);
+      if ((insn & 0xfc000000) >>> 0 !== 0x94000000) {
+        continue;
+      }
+      const callRva = funcBeginRva + off;
+      const imm26 = (insn << 6) >> 6;
+      const targetRva = (callRva + imm26 * 4) >>> 0;
+      if (targetRvas.has(targetRva)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  for (let i = 0; i <= code.length - 5; i += 1) {
+    if (code[i] !== 0xe8) {
+      continue;
+    }
+    const callRva = funcBeginRva + i;
+    const rel32 = code.readInt32LE(i + 1);
+    const targetRva = (callRva + 5 + rel32) >>> 0;
+    if (targetRvas.has(targetRva)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function verifyWindowsStackBudget(
   input:
     | VerifyWindowsStackBudgetInput
@@ -1356,13 +1404,43 @@ export async function verifyWindowsStackBudget(
       message: `Missing required startup anchor bibcode_desktop_lib::setup_desktop_app (${image.arch})`,
     });
   }
+  const setupTargetRvas = new Set<number>();
+  for (const frame of setupAppFrames) {
+    setupTargetRvas.add(frame.beginAddress);
+    setupTargetRvas.add(frame.functionRva);
+  }
+  for (const fn of sym.funcs) {
+    if (
+      !isWorkerPollSymbolName(fn.name) &&
+      (containsAnchorName(fn.name, "startup_backend_task") ||
+        containsAnchorName(fn.name, "startup_update_checks_task"))
+    ) {
+      setupTargetRvas.add(fn.rva);
+      const m = measureAt(fn.rva, fn.name, "ui-startup");
+      setupTargetRvas.add(m.beginAddress);
+    }
+  }
   for (const closure of topRunClosures) {
     if (closure.rva === dispatcherFn.rva) {
       continue;
     }
     const closureInlines = inlinesByParentRva.get(closure.rva) ?? [];
-    if (closureInlines.some((i) => i.name && containsAnchorName(i.name, "setup_desktop_app"))) {
-      setupAppFrames.push(measureAt(closure.rva, closure.name, "ui-startup"));
+    const matchesByInline = closureInlines.some(
+      (i) =>
+        i.name &&
+        (containsAnchorName(i.name, "setup_desktop_app") ||
+          containsAnchorName(i.name, "startup_backend_task") ||
+          containsAnchorName(i.name, "startup_update_checks_task")),
+    );
+    const closureMeasured = measureAt(closure.rva, closure.name, "ui-startup");
+    const matchesByCall = functionDirectlyCallsAnyRva(
+      image,
+      closureMeasured.beginAddress,
+      closureMeasured.endAddress,
+      setupTargetRvas,
+    );
+    if (matchesByInline || matchesByCall) {
+      setupAppFrames.push(closureMeasured);
     }
   }
 
@@ -1463,21 +1541,47 @@ export async function verifyWindowsStackBudget(
       message: `Missing required exit anchor bibcode_desktop_lib::handle_desktop_run_event (${image.arch})`,
     });
   }
+  const prepareExitFrames = collectAnchorFrames(
+    (name) => containsAnchorName(name, "prepare_desktop_runtime_for_exit"),
+    "ui-exit",
+    false,
+  );
+  if (prepareExitFrames.length === 0) {
+    throw new WindowsStackBudgetError({
+      code: "MISSING_EXIT_PREPARE",
+      arch: image.arch,
+      category: "ui-exit",
+      symbolName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit",
+      message: `Missing required exit anchor bibcode_desktop_lib::prepare_desktop_runtime_for_exit (${image.arch})`,
+    });
+  }
+
+  const exitCallTargetRvas = new Set<number>();
+  for (const frame of [...runEventFrames, ...prepareExitFrames]) {
+    exitCallTargetRvas.add(frame.beginAddress);
+    exitCallTargetRvas.add(frame.functionRva);
+  }
   const outerRunFrames: PeFunctionStackMeasurement[] = [];
   for (const closure of topRunClosures) {
     if (closure.rva === dispatcherFn.rva) {
       continue;
     }
     const closureInlines = inlinesByParentRva.get(closure.rva) ?? [];
-    if (
-      closureInlines.some(
-        (i) =>
-          i.name &&
-          (containsAnchorName(i.name, "handle_desktop_run_event") ||
-            containsAnchorName(i.name, "prepare_desktop_runtime_for_exit")),
-      )
-    ) {
-      outerRunFrames.push(measureAt(closure.rva, closure.name, "ui-exit"));
+    const matchesByInline = closureInlines.some(
+      (i) =>
+        i.name &&
+        (containsAnchorName(i.name, "handle_desktop_run_event") ||
+          containsAnchorName(i.name, "prepare_desktop_runtime_for_exit")),
+    );
+    const closureMeasured = measureAt(closure.rva, closure.name, "ui-exit");
+    const matchesByCall = functionDirectlyCallsAnyRva(
+      image,
+      closureMeasured.beginAddress,
+      closureMeasured.endAddress,
+      exitCallTargetRvas,
+    );
+    if (matchesByInline || matchesByCall) {
+      outerRunFrames.push(closureMeasured);
     }
   }
 
@@ -1492,21 +1596,6 @@ export async function verifyWindowsStackBudget(
       category: "ui-exit",
       symbolName: "tauri::async_runtime::block_on",
       message: `Missing required exit anchor tauri::async_runtime::block_on (${image.arch})`,
-    });
-  }
-
-  const prepareExitFrames = collectAnchorFrames(
-    (name) => containsAnchorName(name, "prepare_desktop_runtime_for_exit"),
-    "ui-exit",
-    false,
-  );
-  if (prepareExitFrames.length === 0) {
-    throw new WindowsStackBudgetError({
-      code: "MISSING_EXIT_PREPARE",
-      arch: image.arch,
-      category: "ui-exit",
-      symbolName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit",
-      message: `Missing required exit anchor bibcode_desktop_lib::prepare_desktop_runtime_for_exit (${image.arch})`,
     });
   }
 
