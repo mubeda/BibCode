@@ -1068,7 +1068,7 @@ export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstr
       (op2 >= 0xc8 && op2 <= 0xcf)
     ) {
       const modifiesRsp =
-        op2 === 0x77 || op2 === 0xa2
+        op2 === 0x0b || op2 === 0x77 || op2 === 0xa2
           ? false
           : op2 >= 0xc8 && op2 <= 0xcf
             ? (op2 & 7) === 4 && !rexB
@@ -1360,7 +1360,8 @@ export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstr
     return okResult(cursor + 1, { kind, modifiesRsp });
   }
   if ((op >= 0x70 && op <= 0x7f) || op === 0xa8 || op === 0xcd || (op >= 0xe0 && op <= 0xe7)) {
-    return okResult(cursor + 2, { modifiesRsp: op === 0xcd });
+    const modifiesRsp = op === 0xcd && code[cursor + 1] !== 0x29;
+    return okResult(cursor + 2, { modifiesRsp });
   }
   if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6) {
     const modrm = readModRm(cursor + 1);
@@ -2963,6 +2964,148 @@ export function isVerifiedFramelessLeaf(
     }
   }
   return sawTerminator;
+}
+
+function isX64ConditionalBranchAt(code: Buffer, pos: number): boolean {
+  let cursor = pos;
+  while (cursor < code.length) {
+    const b = code[cursor]!;
+    if (
+      b === 0x66 ||
+      b === 0x67 ||
+      b === 0xf2 ||
+      b === 0xf3 ||
+      b === 0xf0 ||
+      b === 0x26 ||
+      b === 0x2e ||
+      b === 0x36 ||
+      b === 0x3e ||
+      b === 0x64 ||
+      b === 0x65
+    ) {
+      cursor += 1;
+      continue;
+    }
+    if (b >= 0x40 && b <= 0x4f) {
+      cursor += 1;
+    }
+    break;
+  }
+  if (cursor >= code.length) {
+    return false;
+  }
+  const op = code[cursor]!;
+  if ((op >= 0x70 && op <= 0x7f) || (op >= 0xe0 && op <= 0xe3)) {
+    return true;
+  }
+  if (op === 0x0f && cursor + 1 < code.length) {
+    const op2 = code[cursor + 1]!;
+    return op2 >= 0x80 && op2 <= 0x8f;
+  }
+  return false;
+}
+
+export function resolveVerifiedFramelessTailThunkTarget(
+  image: ParsedPeImage,
+  rva: number,
+  funcSizeBytes: number,
+): number | undefined {
+  if (funcSizeBytes <= 0 || !isExecutableCodeRva(image, rva, funcSizeBytes)) {
+    return undefined;
+  }
+  const code = image.sliceRva(rva, funcSizeBytes);
+  if (!code) {
+    return undefined;
+  }
+
+  if (image.arch === "x64") {
+    let pos = 0;
+    let externalTarget: number | undefined;
+    while (pos < code.length) {
+      if (externalTarget !== undefined) {
+        if (code[pos] === 0xcc) {
+          pos += 1;
+          continue;
+        }
+        const decodedPad = decodeX64Instruction(code, pos);
+        if (!decodedPad.ok || decodedPad.kind !== "nop") {
+          return undefined;
+        }
+        pos = decodedPad.nextPos;
+        continue;
+      }
+      if (isX64ConditionalBranchAt(code, pos)) {
+        return undefined;
+      }
+      const decoded = decodeX64Instruction(code, pos);
+      if (!decoded.ok) {
+        return undefined;
+      }
+      if (
+        decoded.kind === "call-rel32" ||
+        decoded.kind === "call-indirect" ||
+        decoded.kind === "jmp-indirect" ||
+        decoded.kind === "ret" ||
+        decoded.modifiesRsp
+      ) {
+        return undefined;
+      }
+      if (decoded.kind === "jmp-rel32" || decoded.kind === "jmp-rel8") {
+        const targetSigned = rva + decoded.nextPos + (decoded.rel ?? 0);
+        if (targetSigned < 0) {
+          return undefined;
+        }
+        const targetRva = targetSigned >>> 0;
+        if (targetRva >= rva && targetRva < rva + funcSizeBytes) {
+          return undefined;
+        }
+        externalTarget = targetRva;
+      }
+      pos = decoded.nextPos;
+    }
+    return externalTarget;
+  }
+
+  if (funcSizeBytes % 4 !== 0) {
+    return undefined;
+  }
+  for (let off = 0; off <= code.length - 4; off += 4) {
+    const insn = code.readUInt32LE(off);
+    if (
+      (insn & 0xffff0000) >>> 0 === 0 ||
+      (insn & 0xffe0001f) >>> 0 === 0xd4200000 ||
+      (insn & 0xffe0001f) >>> 0 === 0xd4400000 ||
+      (insn & 0xfc000000) >>> 0 === 0x94000000 ||
+      (insn & 0xfffffc1f) >>> 0 === 0xd63f0000 ||
+      (insn & 0xfefff800) >>> 0 === 0xd63f0800 ||
+      (insn & 0xfffffc1f) >>> 0 === 0xd65f0000 ||
+      insn === 0xd65f0bff ||
+      insn === 0xd65f0fff ||
+      (insn & 0xfffffc1f) >>> 0 === 0xd61f0000 ||
+      (insn & 0xfefff800) >>> 0 === 0xd61f0800 ||
+      (insn & 0xff000010) >>> 0 === 0x54000000 ||
+      (insn & 0x7e000000) >>> 0 === 0x34000000 ||
+      (insn & 0x7e000000) >>> 0 === 0x36000000 ||
+      arm64InsnModifiesSp(insn)
+    ) {
+      return undefined;
+    }
+    if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
+      if (off !== code.length - 4) {
+        return undefined;
+      }
+      const targetOffset = off + ((insn << 6) >> 6) * 4;
+      if (targetOffset >= 0 && targetOffset < code.length) {
+        return undefined;
+      }
+      const targetSigned = rva + targetOffset;
+      if (targetSigned < 0) {
+        return undefined;
+      }
+      return targetSigned >>> 0;
+    }
+  }
+  return undefined;
 }
 
 export function measurePeFunctionStackBytes(

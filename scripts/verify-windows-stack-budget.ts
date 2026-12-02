@@ -16,6 +16,7 @@ import {
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
+  resolveVerifiedFramelessTailThunkTarget,
 } from "./lib/windows-pe-stack.ts";
 
 export const UI_STACK_BUDGET_BYTES = 262_144;
@@ -716,6 +717,11 @@ function splitWhitespaceLimit(line: string, count: number): string[] {
   return tokens;
 }
 
+function isChkstkSymbolName(name: string): boolean {
+  const base = stripTrailingParens(name.trim());
+  return base === "__chkstk" || base === "_chkstk";
+}
+
 function isRelevantPublicSymbol(name: string): boolean {
   return (
     name.includes("bibcode_desktop_lib::") ||
@@ -727,6 +733,7 @@ function isRelevantPublicSymbol(name: string): boolean {
     name.includes("box_desktop_command") ||
     name.startsWith("tokio::runtime::task::raw::") ||
     name.includes("drop_in_place<tokio::runtime::task::core::Cell<") ||
+    (name.includes("drop_glue<") && name.includes("tokio::runtime::task::core::Cell<")) ||
     name.includes("setup_desktop_app") ||
     name.includes("handle_desktop_run_event") ||
     name.includes("prepare_desktop_runtime_for_exit") ||
@@ -736,7 +743,10 @@ function isRelevantPublicSymbol(name: string): boolean {
 
 export async function indexSymFunctionsStream(
   symPath: string,
-  options?: { readonly highWaterMark?: number },
+  options?: {
+    readonly highWaterMark?: number;
+    readonly isRelevantInlineOrigin?: (name: string) => boolean;
+  },
 ): Promise<IndexedSymSymbols> {
   if (!NodeFS.existsSync(symPath)) {
     throw new WindowsStackBudgetError({
@@ -774,7 +784,7 @@ export async function indexSymFunctionsStream(
       const rec: SymFuncRecord = { rva, size, name };
       funcs.push(rec);
       currentFunc = rec;
-      if (name === "__chkstk") {
+      if (Number.isFinite(rva) && isChkstkSymbolName(name)) {
         chkstkRvas.add(rva);
       }
       return;
@@ -794,6 +804,9 @@ export async function indexSymFunctionsStream(
       }
       const originId = Number.parseInt(parts[4]!, 10);
       const inlineName = inlineOrigins.get(originId);
+      if (options?.isRelevantInlineOrigin && inlineName === undefined) {
+        return;
+      }
       for (let i = 5; i + 1 < parts.length; i += 2) {
         const rva = Number.parseInt(parts[i]!, 16);
         const size = Number.parseInt(parts[i + 1]!, 16);
@@ -818,7 +831,10 @@ export async function indexSymFunctionsStream(
       if (parts.length >= 3) {
         const originId = Number.parseInt(parts[1]!, 10);
         if (Number.isFinite(originId)) {
-          inlineOrigins.set(originId, parts[2]!);
+          const originName = parts[2]!;
+          if (!options?.isRelevantInlineOrigin || options.isRelevantInlineOrigin(originName)) {
+            inlineOrigins.set(originId, originName);
+          }
         }
       }
       return;
@@ -832,7 +848,7 @@ export async function indexSymFunctionsStream(
         const rva = Number.parseInt(parts[1 + offset]!, 16);
         const name = parts[3 + offset]!;
         if (Number.isFinite(rva)) {
-          if (name === "__chkstk") {
+          if (isChkstkSymbolName(name)) {
             chkstkRvas.add(rva);
           } else if (isRelevantPublicSymbol(name)) {
             publics.push({ rva, name });
@@ -1096,7 +1112,10 @@ function isDropInPlaceCellSymbol(execPath: string, fullName: string): boolean {
   return (
     (isExactQualifiedFunctionPath(execPath, "core::ptr::drop_in_place") ||
       isExactQualifiedFunctionPath(execPath, "std::ptr::drop_in_place") ||
-      isExactQualifiedFunctionPath(execPath, "drop_in_place")) &&
+      isExactQualifiedFunctionPath(execPath, "drop_in_place") ||
+      isExactQualifiedFunctionPath(execPath, "core::ptr::drop_glue") ||
+      isExactQualifiedFunctionPath(execPath, "std::ptr::drop_glue") ||
+      isExactQualifiedFunctionPath(execPath, "drop_glue")) &&
     fullName.includes("tokio::runtime::task::core::Cell<")
   );
 }
@@ -1157,7 +1176,9 @@ export function classifyPollFutureArg(symbolName: string): PollFutureClassificat
       head === "Pin" ||
       head === "alloc::boxed::Box" ||
       head === "std::boxed::Box" ||
-      head === "Box"
+      head === "Box" ||
+      head === "enum2$" ||
+      head === "enum$"
     ) {
       const inner = extractFirstGenericArg(current);
       if (inner === undefined) {
@@ -1489,7 +1510,30 @@ export async function verifyWindowsStackBudget(
   }
 
   const matchedSymPath = resolveMatchingSymPath(image, input.symbolsStore, input.sym);
-  const sym = await indexSymFunctionsStream(matchedSymPath);
+  const inventory = extractDesktopCommandInventory(commandsDir);
+  const allCommands = new Set<string>([...inventory.sync, ...inventory.async]);
+  const allCommandList = [...allCommands];
+  const relevantInlineSubstrings = [
+    "bibcode_desktop_lib",
+    "bibcode_server",
+    "tauri::ipc",
+    "tauri::async_runtime",
+    "tokio::runtime::task",
+    "InvokeResolver",
+    "__cmd__",
+    "box_desktop_command",
+    "setup_desktop_app",
+    "handle_desktop_run_event",
+    "prepare_desktop_runtime_for_exit",
+    "startup_backend_task",
+    "startup_update_checks_task",
+    "tokio::runtime::task::core::Cell<",
+  ] as const;
+  const sym = await indexSymFunctionsStream(matchedSymPath, {
+    isRelevantInlineOrigin: (name) =>
+      relevantInlineSubstrings.some((sub) => name.includes(sub)) ||
+      allCommandList.some((cmd) => name.includes(cmd)),
+  });
   const codeView = image.codeView!;
 
   if (sym.module.os !== "windows" || sym.module.arch !== image.arch) {
@@ -1516,9 +1560,6 @@ export async function verifyWindowsStackBudget(
       message: `.sym module name ${sym.module.moduleName} does not match PE CodeView PDB ${codeView.pdbName}`,
     });
   }
-
-  const inventory = extractDesktopCommandInventory(commandsDir);
-  const allCommands = new Set<string>([...inventory.sync, ...inventory.async]);
 
   const seenFuncKeys = new Set<string>();
   const sortedFuncs = [...sym.funcs].sort((a, b) => a.rva - b.rva);
@@ -1563,16 +1604,81 @@ export async function verifyWindowsStackBudget(
       return result;
     } catch (error) {
       if (error instanceof PeStackDecodeError) {
-        if (allowFramelessLeaf && error.code === "MISSING_PDATA_ENTRY") {
+        if (error.code === "MISSING_PDATA_ENTRY") {
           const covering = findCoveringFunc(rva);
           const leafRva = covering ? covering.rva : rva;
           const leafSize = covering ? covering.size : (options?.funcSizeBytes ?? 0);
-          if (isVerifiedFramelessLeaf(image, leafRva, leafSize)) {
+          let curRva = leafRva;
+          let curSize = leafSize;
+          const seen = new Set<number>([curRva]);
+          let sawThunkCycle = false;
+          let exceededTailDepth = false;
+
+          for (let depth = 0; depth < 4; depth += 1) {
+            const targetRva = resolveVerifiedFramelessTailThunkTarget(image, curRva, curSize);
+            if (targetRva === undefined) {
+              break;
+            }
+            if (seen.has(targetRva)) {
+              sawThunkCycle = true;
+              break;
+            }
+            seen.add(targetRva);
+            try {
+              const targetResult = measurePeFunctionStackBytes(
+                image,
+                targetRva,
+                symbolName,
+                sym.chkstkRvas,
+              );
+              const resolved: PeFunctionStackMeasurement = {
+                ...targetResult,
+                symbolName,
+                functionRva: rva,
+              };
+              measuredByBegin.set(resolved.beginAddress, resolved);
+              return resolved;
+            } catch (targetError) {
+              if (targetError instanceof PeStackDecodeError) {
+                if (targetError.code === "MISSING_PDATA_ENTRY") {
+                  if (depth === 3) {
+                    exceededTailDepth = true;
+                    break;
+                  }
+                  const nextCovering = findCoveringFunc(targetRva);
+                  if (!nextCovering) {
+                    curRva = targetRva;
+                    curSize = 0;
+                    break;
+                  }
+                  curRva = targetRva;
+                  curSize = nextCovering.rva + nextCovering.size - targetRva;
+                  continue;
+                }
+                throw new WindowsStackBudgetError({
+                  code: targetError.code,
+                  arch: image.arch,
+                  category,
+                  symbolName,
+                  message: `Failed to decode ${image.arch} unwind metadata for ${symbolName} (${category}): ${targetError.message}`,
+                  cause: targetError,
+                });
+              }
+              throw targetError;
+            }
+          }
+
+          if (
+            !sawThunkCycle &&
+            !exceededTailDepth &&
+            allowFramelessLeaf &&
+            isVerifiedFramelessLeaf(image, curRva, curSize)
+          ) {
             const leaf: PeFunctionStackMeasurement = {
               symbolName,
               functionRva: rva,
-              beginAddress: leafRva,
-              endAddress: leafRva + leafSize,
+              beginAddress: curRva,
+              endAddress: curRva + curSize,
               prologueSaveBytes: 0,
               fixedAllocBytes: 0,
               probedBytes: undefined,
@@ -1680,6 +1786,56 @@ export async function verifyWindowsStackBudget(
     funcSizeBytes: dispatcherFn.size,
   });
   const dispatcherPrefix = `${stripTrailingParens(dispatcherFn.name)}::`;
+  const dispatcherClosureToAsyncCmds = new Map<string, Set<string>>();
+  const escapedDispatcherPrefix = dispatcherPrefix.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`);
+  const dispatcherClosureRe = new RegExp(`${escapedDispatcherPrefix}closure\\$\\d+`, "g");
+  for (const fn of sym.funcs) {
+    if (!fn.name.includes("respond_async_serialized_inner::async_block")) {
+      continue;
+    }
+    const closureKeys = fn.name.match(dispatcherClosureRe);
+    if (!closureKeys || closureKeys.length === 0) {
+      continue;
+    }
+    const matchedAsyncCmds = new Set<string>();
+    for (const inl of inlinesByParentRva.get(fn.rva) ?? []) {
+      if (!inl.name) {
+        continue;
+      }
+      for (const cmd of findExecutingCommandNames(inl.name, inventory.async)) {
+        matchedAsyncCmds.add(cmd);
+      }
+    }
+    if (matchedAsyncCmds.size === 0) {
+      continue;
+    }
+    for (const closureKey of closureKeys) {
+      let set = dispatcherClosureToAsyncCmds.get(closureKey);
+      if (!set) {
+        set = new Set();
+        dispatcherClosureToAsyncCmds.set(closureKey, set);
+      }
+      for (const cmd of matchedAsyncCmds) {
+        set.add(cmd);
+      }
+    }
+  }
+  const findMappedClosureCommands = (symbolName: string): string[] => {
+    const keys = symbolName.match(dispatcherClosureRe);
+    if (!keys || keys.length === 0) {
+      return [];
+    }
+    const mappedCmds = new Set<string>();
+    for (const key of keys) {
+      const cmds = dispatcherClosureToAsyncCmds.get(key);
+      if (cmds) {
+        for (const cmd of cmds) {
+          mappedCmds.add(cmd);
+        }
+      }
+    }
+    return [...mappedCmds];
+  };
 
   // Index UI wrappers, UI resolvers, UI boxing wrappers, UI spawns, and worker symbols per command and anchor.
   const uiCmdFrames = new Map<string, PeFunctionStackMeasurement[]>();
@@ -1701,6 +1857,18 @@ export async function verifyWindowsStackBudget(
     readonly symbol: string;
     readonly measurement: PeFunctionStackMeasurement;
   }[] = [];
+  const workerSingleTargetKeys = new Set<string>();
+  const pushWorkerSingleTarget = (
+    symbol: string,
+    measurement: PeFunctionStackMeasurement,
+  ): void => {
+    const key = `${symbol}@${measurement.beginAddress}`;
+    if (workerSingleTargetKeys.has(key)) {
+      return;
+    }
+    workerSingleTargetKeys.add(key);
+    workerAllSingleTargets.push({ symbol, measurement });
+  };
   const workerPollFrames: {
     readonly symbol: string;
     readonly measurement: PeFunctionStackMeasurement;
@@ -1786,6 +1954,11 @@ export async function verifyWindowsStackBudget(
     for (const cmd of findExecutingCommandNames(fn.name, allCommands)) {
       addUiPhysicalCommand(fn.rva, cmd);
     }
+    if (stripGenericArgs(fn.name).startsWith(dispatcherPrefix)) {
+      for (const cmd of findMappedClosureCommands(fn.name)) {
+        addUiPhysicalCommand(fn.rva, cmd);
+      }
+    }
   }
   for (const pub of coveredPublicAliases) {
     if (isWorkerPollSymbolName(pub.name) || isTokioRuntimeTaskSymbol(pub.name)) {
@@ -1849,11 +2022,12 @@ export async function verifyWindowsStackBudget(
       if (
         pollClass.kind === "untyped-generic" ||
         pollClass.kind === "erased-dyn-future" ||
-        isDesktopOrServerExecPath(pollClass.headPath)
+        isDesktopOrServerExecPath(pollClass.headPath) ||
+        findMappedClosureCommands(pollClass.unwrappedType).length > 0
       ) {
         const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
@@ -1867,7 +2041,7 @@ export async function verifyWindowsStackBudget(
       ) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerShutdownFrames.push(m);
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
@@ -1880,27 +2054,30 @@ export async function verifyWindowsStackBudget(
       ) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerDropCellFrames.push(m);
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
 
     if (isWorker) {
       const ufcsSelf = extractUfcsSelf(name);
+      const mappedWorkerCmds = findMappedClosureCommands(name);
       const isOwnedWorker =
         isDesktopOrServerExecPath(execPath) ||
         (ufcsSelf !== undefined && isDesktopOrServerExecPath(stripGenericArgs(ufcsSelf))) ||
-        execCmds.length > 0;
+        execCmds.length > 0 ||
+        mappedWorkerCmds.length > 0;
       if (isOwnedWorker) {
+        const workerCmdSet = new Set<string>([...execCmds, ...mappedWorkerCmds]);
         const isRequiredWorker =
-          execCmds.some((cmd) => inventory.async.has(cmd)) ||
+          [...workerCmdSet].some((cmd) => inventory.async.has(cmd)) ||
           executingPathContainsAnchor(name, "startup_backend_task") ||
           executingPathContainsAnchor(name, "startup_update_checks_task");
         const m = measureAt(rva, name, "worker-single", {
           allowFramelessLeaf: !isRequiredWorker,
         });
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
-        for (const cmd of execCmds) {
+        pushWorkerSingleTarget(name, m);
+        for (const cmd of workerCmdSet) {
           let list = workerCmdBodies.get(cmd);
           if (!list) {
             list = [];
@@ -1941,7 +2118,11 @@ export async function verifyWindowsStackBudget(
         isInline && parentFuncRva !== undefined && parentFuncRva !== dispatcherFn.rva
           ? [...(uiCommandsByPhysicalRva.get(parentFuncRva) ?? [])]
           : [];
-      const associatedCmds = new Set<string>([...matchedCmds, ...wrapperParentCmds]);
+      const associatedCmds = new Set<string>([
+        ...matchedCmds,
+        ...wrapperParentCmds,
+        ...findMappedClosureCommands(name),
+      ]);
       if (associatedCmds.size > 0) {
         for (const cmd of associatedCmds) {
           appendToCommandMap(cmdMap, cmd, m);
@@ -1971,11 +2152,23 @@ export async function verifyWindowsStackBudget(
       return;
     }
 
+    if (isInline && parentFuncRva === dispatcherFn.rva && execPath.startsWith(dispatcherPrefix)) {
+      const mappedInlineCmds = findMappedClosureCommands(name);
+      if (mappedInlineCmds.length > 0) {
+        const m = measureAt(rva, name, "ui-ipc");
+        for (const cmd of mappedInlineCmds) {
+          appendToCommandMap(uiCmdFrames, cmd, m);
+        }
+        return;
+      }
+    }
+
     const isDispatcherChild = !isInline && execPath.startsWith(dispatcherPrefix);
     if (isDispatcherChild) {
       const m = measureAt(rva, name, "ui-ipc");
-      if (execCmds.length > 0) {
-        for (const cmd of execCmds) {
+      const childCmds = new Set<string>([...execCmds, ...findMappedClosureCommands(name)]);
+      if (childCmds.size > 0) {
+        for (const cmd of childCmds) {
           appendToCommandMap(uiCmdFrames, cmd, m);
         }
       } else if (!isPublicAlias) {
@@ -2616,7 +2809,7 @@ export async function verifyWindowsStackBudget(
         if (executingPathContainsAnchor(name, anchorName)) {
           const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
           workerBodies.push(m);
-          workerAllSingleTargets.push({ symbol: name, measurement: m });
+          pushWorkerSingleTarget(name, m);
         }
         return;
       }
@@ -3324,7 +3517,12 @@ export async function verifyWindowsStackBudget(
       pollClass.kind === "untyped-generic" || pollClass.kind === "erased-dyn-future";
     const pollCmds =
       pollClass.kind === "concrete"
-        ? findExecutingCommandNames(pollClass.unwrappedType, allCommands)
+        ? [
+            ...new Set([
+              ...findExecutingCommandNames(pollClass.unwrappedType, allCommands),
+              ...findMappedClosureCommands(pollClass.unwrappedType),
+            ]),
+          ]
         : [];
     const pollHasStartupBackend =
       pollClass.kind === "concrete" &&
@@ -3339,7 +3537,12 @@ export async function verifyWindowsStackBudget(
     }
 
     for (const bodyEntry of bodyTargets) {
-      const bodyExecCmds = findExecutingCommandNames(bodyEntry.symbol, allCommands);
+      const bodyExecCmds = [
+        ...new Set([
+          ...findExecutingCommandNames(bodyEntry.symbol, allCommands),
+          ...findMappedClosureCommands(bodyEntry.symbol),
+        ]),
+      ];
       const bodyHasStartupBackend = executingPathContainsAnchor(
         bodyEntry.symbol,
         "startup_backend_task",
