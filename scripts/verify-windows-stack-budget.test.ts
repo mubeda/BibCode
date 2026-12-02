@@ -16,6 +16,7 @@ import {
 import { parsePeImage, PeStackDecodeError } from "./lib/windows-pe-stack.ts";
 import {
   WindowsStackBudgetError,
+  classifyPollFutureArg,
   extractDesktopCommandInventory,
   functionDirectlyCallsAnyRva,
   indexSymFunctionsStream,
@@ -55,9 +56,13 @@ interface SyntheticFnSpec {
     readonly inlineDepth?: number;
   }[];
   readonly useChkstk?: boolean;
+  readonly chkstkProbeMismatchBytes?: number;
   readonly probeOnlyChkstk?: boolean;
   readonly corruptArm64AllocZ?: boolean;
+  readonly corruptX64Unwind?: boolean;
   readonly framelessLeaf?: boolean;
+  readonly spModifyingThunk?: boolean;
+  readonly exactSize?: number;
   readonly customRva?: number;
   readonly callTargetSym?: string;
   readonly tailCallTargetSym?: string;
@@ -216,6 +221,14 @@ function buildCompliantFixture(options: {
   readonly rawPollOverrideSymbol?: string;
   readonly extraSpecs?: readonly SyntheticFnSpec[];
   readonly omitPublicChkstk?: boolean;
+  readonly chkstkFuncSym?: string;
+  readonly omitDefaultWorkerAnchors?: boolean;
+  readonly useDropGlueCell?: boolean;
+  readonly dispatcherExtraInlines?: readonly {
+    readonly name: string;
+    readonly offsetInFn?: number;
+    readonly size?: number;
+  }[];
   readonly corruptAllocZFn?: string;
   readonly includeStackCfi?: boolean;
 }): BuiltStackFixture {
@@ -395,7 +408,7 @@ function buildCompliantFixture(options: {
       symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}`,
       stackBytes: stackOf("dispatcher", 8_192),
       framelessLeaf: options.framelessAnchors?.has("dispatcher") ?? false,
-      inlines: dispatcherInlines,
+      inlines: [...dispatcherInlines, ...(options.dispatcherExtraInlines ?? [])],
     });
   }
   if (options.secondDispatcher) {
@@ -407,21 +420,24 @@ function buildCompliantFixture(options: {
   }
 
   // Worker vtable + boxed closure + server async anchors
-  specs.push({
-    symName:
-      options.rawPollOverrideSymbol ??
-      "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
-    stackBytes: stackOf("raw_poll", 16_384),
-  });
-  specs.push({
-    symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
-    stackBytes: stackOf("raw_shutdown", 8_192),
-  });
-  specs.push({
-    symName:
-      "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
-    stackBytes: stackOf("drop_cell", 8_192),
-  });
+  if (!options.omitDefaultWorkerAnchors) {
+    specs.push({
+      symName:
+        options.rawPollOverrideSymbol ??
+        "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+      stackBytes: stackOf("raw_poll", 16_384),
+    });
+    specs.push({
+      symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+      stackBytes: stackOf("raw_shutdown", 8_192),
+    });
+    specs.push({
+      symName: options.useDropGlueCell
+        ? "core::ptr::drop_glue<alloc::boxed::Box<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>>"
+        : "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+      stackBytes: stackOf("drop_cell", 8_192),
+    });
+  }
   if (!options.omitWorkerCommands?.has("desktop_bridge_apply_server_exposure")) {
     specs.push({
       symName: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_block$0",
@@ -478,7 +494,7 @@ function buildCompliantFixture(options: {
     symNameToRva.set(spec.symName, rva);
     rvaToSpec.set(rva, spec);
     rvaToSize.set(rva, slotSize);
-    placed.push({ spec, rva, size: slotSize });
+    placed.push({ spec, rva, size: spec.exactSize ?? slotSize });
   }
   for (const spec of specs) {
     if (spec.publicAliasForSym !== undefined) {
@@ -520,11 +536,40 @@ function buildCompliantFixture(options: {
   for (const [rva, spec] of rvaToSpec) {
     const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
     if (spec.framelessLeaf) {
+      const targetRva = spec.tailCallTargetSym
+        ? placed.find((p) => p.spec.symName === spec.tailCallTargetSym)?.rva
+        : undefined;
+      if (spec.tailCallTargetSym && targetRva === undefined) {
+        throw new Error(`Missing target symbol in synthetic fixture: ${spec.tailCallTargetSym}`);
+      }
       if (options.arch === "x64") {
-        text.writeUInt8(0x33, textOff); // xor eax, eax
-        text.writeUInt8(0xc0, textOff + 1);
-        text.writeUInt8(0xc3, textOff + 2); // ret
-        text.writeUInt8(0xc3, textOff + 31);
+        if (targetRva !== undefined) {
+          let cursor = textOff;
+          if (spec.spModifyingThunk) {
+            text.writeUInt8(0x48, cursor);
+            text.writeUInt8(0x83, cursor + 1);
+            text.writeUInt8(0xec, cursor + 2);
+            text.writeUInt8(0x10, cursor + 3);
+            cursor += 4;
+          }
+          const insnRva = rva + (cursor - textOff);
+          text.writeUInt8(0xe9, cursor);
+          text.writeInt32LE((targetRva - (insnRva + 5)) | 0, cursor + 1);
+        } else {
+          text.writeUInt8(0x33, textOff); // xor eax, eax
+          text.writeUInt8(0xc0, textOff + 1);
+          text.writeUInt8(0xc3, textOff + 2); // ret
+          text.writeUInt8(0xc3, textOff + 31);
+        }
+      } else if (targetRva !== undefined) {
+        let cursor = textOff;
+        if (spec.spModifyingThunk) {
+          text.writeUInt32LE(0xd10043ff, cursor); // sub sp, sp, #16
+          cursor += 4;
+        }
+        const insnRva = rva + (cursor - textOff);
+        const delta = ((targetRva - insnRva) / 4) | 0;
+        text.writeUInt32LE((0x14000000 | (delta & 0x03ffffff)) >>> 0, cursor);
       } else {
         text.writeUInt32LE(0x52800000, textOff); // mov w0, #0
         text.writeUInt32LE(0xd65f03c0, textOff + 4); // ret
@@ -544,7 +589,7 @@ function buildCompliantFixture(options: {
       if (spec.useChkstk) {
         const callRva = rva + 5;
         text.writeUInt8(0xb8, cursor);
-        text.writeUInt32LE(spec.stackBytes >>> 0, cursor + 1);
+        text.writeUInt32LE((spec.chkstkProbeMismatchBytes ?? spec.stackBytes) >>> 0, cursor + 1);
         text.writeUInt8(0xe8, cursor + 5);
         text.writeInt32LE((chkstkRva - (callRva + 5)) | 0, cursor + 6);
         text.writeUInt8(0x48, cursor + 10);
@@ -598,7 +643,9 @@ function buildCompliantFixture(options: {
         text.writeUInt8(0xc3, cursor); // ret
         text.writeUInt8(0xc3, textOff + 31);
       }
-      const xdata = packX64UnwindAlloc(spec.stackBytes, prologLen);
+      const xdata = spec.corruptX64Unwind
+        ? Buffer.from([0x01, 0x04, 0x01, 0x00, 0x04, 0x0b, 0x00, 0x00])
+        : packX64UnwindAlloc(spec.stackBytes, prologLen);
       const pdata = Buffer.alloc(12);
       if (!options.zeroPdataSymbols?.has(spec.symName)) {
         pdata.writeUInt32LE(rva >>> 0, 0);
@@ -717,7 +764,10 @@ function buildCompliantFixture(options: {
   for (const [name, id] of inlineIds) {
     lines.push(`INLINE_ORIGIN ${id} ${name}`);
   }
-  if (!options.omitPublicChkstk) {
+  if (options.chkstkFuncSym) {
+    lines.push(`FUNC ${chkstkRva.toString(16)} 10 0 ${options.chkstkFuncSym}`);
+    lines.push(`${chkstkRva.toString(16)} 4 10 0`);
+  } else if (!options.omitPublicChkstk) {
     lines.push(`PUBLIC ${chkstkRva.toString(16)} 0 __chkstk`);
   }
   for (const item of placed) {
@@ -4625,5 +4675,673 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toMatchObject({ code: "MISSING_EXIT_BLOCK_ON" });
+  });
+
+  it("indexes FUNC and PUBLIC __chkstk() and _chkstk() with trailing parens and fails closed on probe/unwind mismatch", async () => {
+    const dir = makeTempDir("chkstk-parens-");
+    const symPath = NodePath.join(dir, "chkstk-parens.sym");
+    NodeFS.writeFileSync(
+      symPath,
+      [
+        "MODULE windows x86_64 112233445566778899AABBCCDDEEFF001a bibcode_desktop.pdb",
+        "FUNC 1000 4e 0 __chkstk()",
+        "PUBLIC 1060 0 __chkstk()",
+        "FUNC 1080 10 0 _chkstk()",
+        "PUBLIC 10a0 0 _chkstk",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const indexed = await indexSymFunctionsStream(symPath);
+    expect([...indexed.chkstkRvas].sort((a, b) => a - b)).toEqual([0x1000, 0x1060, 0x1080, 0x10a0]);
+
+    const passFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "pass"),
+      arch: "x64",
+      chkstkFuncSym: "__chkstk()",
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 200_000]]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    const passReport = await verifyWindowsStackBudget({
+      binary: passFixture.binaryPath,
+      symbolsStore: passFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(passReport.workerSingle.worstBytes).toBe(200_000);
+
+    // Unwind/probe mismatch when symbol is FUNC ... __chkstk()
+    const mismatchFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "mismatch"),
+      arch: "x64",
+      chkstkFuncSym: "__chkstk()",
+      omitWorkerCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+          stackBytes: 16_384,
+          useChkstk: true,
+          chkstkProbeMismatchBytes: 24_576,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: mismatchFixture.binaryPath,
+        symbolsStore: mismatchFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "CHKSTK_ALLOC_MISMATCH" });
+  });
+
+  it("fails closed on call __chkstk() inside SizeOfProlog without sub rsp, rax when __chkstk() is emitted as FUNC", async () => {
+    const dir = makeTempDir("chkstk-parens-nosub-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      chkstkFuncSym: "__chkstk()",
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 16_384]]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const workerFn = sym.funcs.find(
+      (f) =>
+        f.name === "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+    )!;
+    // Overwrite `sub rsp, rax` (48 29 c4) at offset 10 with `nop; nop; nop` (90 90 90) so call __chkstk() lacks sub rsp, rax.
+    const pe = NodeFS.readFileSync(fixture.binaryPath);
+    const parsed = parsePeImage(pe);
+    const workerOff = parsed.rvaToFileOffset(workerFn.rva)!;
+    pe[workerOff + 10] = 0x90;
+    pe[workerOff + 11] = 0x90;
+    pe[workerOff + 12] = 0x90;
+    NodeFS.writeFileSync(fixture.binaryPath, pe);
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_CHKSTK_PROLOGUE" });
+  });
+
+  it("resolves verified x64 and ARM64 frameless tail-call thunks for raw::poll/raw::shutdown and fails closed on over-budget, corrupt unwind, cycles, and SP-modifying thunks", async () => {
+    const dir = makeTempDir("tail-thunks-");
+
+    // 1. x64 compliant 2-hop chained thunk raw::poll -> hop -> Harness::poll (200_000 B) and 1-hop raw::shutdown -> Harness::shutdown (8_192 B)
+    const x64PollTarget =
+      "tokio::runtime::task::harness::Harness::poll<enum2$<bibcode_desktop_lib::Task>,alloc::sync::Arc<bibcode_desktop_lib::Runtime>>";
+    const x64PollHop = "bibcode_desktop_lib::thunk_hop_poll";
+    const x64ShutdownTarget =
+      "tokio::runtime::task::harness::Harness::shutdown<enum2$<bibcode_desktop_lib::Task>,alloc::sync::Arc<bibcode_desktop_lib::Runtime>>";
+    const x64Ok = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-ok"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64PollHop,
+        },
+        {
+          symName: x64PollHop,
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64PollTarget,
+        },
+        {
+          symName: x64PollTarget,
+          stackBytes: 200_000,
+          useChkstk: true,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64ShutdownTarget,
+        },
+        {
+          symName: x64ShutdownTarget,
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_glue<alloc::boxed::Box<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    const x64Report = await verifyWindowsStackBudget({
+      binary: x64Ok.binaryPath,
+      symbolsStore: x64Ok.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(x64Report.workerSingle.worstBytes).toBe(200_000);
+    expect(x64Report.workerPair.worstBytes).toBe(216_384);
+
+    // 2. ARM64 compliant 4-byte b rel26 thunk raw::poll -> Harness::poll (180_000 B) and raw::shutdown -> Harness::shutdown
+    const armOk = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-ok"),
+      arch: "arm64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 4,
+          tailCallTargetSym: x64PollTarget,
+        },
+        {
+          symName: x64PollTarget,
+          stackBytes: 180_000,
+          useChkstk: true,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 4,
+          tailCallTargetSym: x64ShutdownTarget,
+        },
+        {
+          symName: x64ShutdownTarget,
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_glue<alloc::boxed::Box<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    const armReport = await verifyWindowsStackBudget({
+      binary: armOk.binaryPath,
+      symbolsStore: armOk.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(armReport.workerSingle.worstBytes).toBe(180_000);
+    expect(armReport.workerPair.worstBytes).toBe(196_384);
+
+    // 3. Thunk target exceeds worker-pair budget -> fails closed
+    const x64OverBudget = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-over"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 262_000]]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64PollTarget,
+        },
+        {
+          symName: x64PollTarget,
+          stackBytes: 263_000,
+          useChkstk: true,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64OverBudget.binaryPath,
+        symbolsStore: x64OverBudget.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "WORKER_PAIR_STACK_EXCEEDED" });
+
+    // 4. Thunk target has corrupt unwind metadata -> fails closed
+    const x64CorruptTarget = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-corrupt"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64PollTarget,
+        },
+        {
+          symName: x64PollTarget,
+          stackBytes: 16_384,
+          corruptX64Unwind: true,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64CorruptTarget.binaryPath,
+        symbolsStore: x64CorruptTarget.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UNSUPPORTED_X64_UNWIND_OPCODE" });
+
+    // 5. Cyclic thunks fail closed (both on allowFramelessLeaf=false and allowFramelessLeaf=true)
+    const rawPollSym =
+      "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>";
+    const x64Cycle = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-cycle"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName: rawPollSym,
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: x64PollHop,
+        },
+        {
+          symName: x64PollHop,
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: rawPollSym,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64Cycle.binaryPath,
+        symbolsStore: x64Cycle.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_PDATA_ENTRY" });
+
+    const x64LeafCycle = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-leaf-cycle"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$3::closure$99",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: "bibcode_desktop_lib::thunk_cycle_hop",
+        },
+        {
+          symName: "bibcode_desktop_lib::thunk_cycle_hop",
+          stackBytes: 0,
+          framelessLeaf: true,
+          exactSize: 5,
+          tailCallTargetSym: "bibcode_desktop_lib::run::closure$3::closure$99",
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64LeafCycle.binaryPath,
+        symbolsStore: x64LeafCycle.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_PDATA_ENTRY" });
+
+    // 6. SP-modifying thunk fails closed
+    const x64SpThunk = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-sp-thunk"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName: rawPollSym,
+          stackBytes: 0,
+          framelessLeaf: true,
+          spModifyingThunk: true,
+          exactSize: 9,
+          tailCallTargetSym: x64PollTarget,
+        },
+        {
+          symName: x64PollTarget,
+          stackBytes: 8_192,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64SpThunk.binaryPath,
+        symbolsStore: x64SpThunk.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_PDATA_ENTRY" });
+  });
+
+  it("recognizes Windows MSVC core::ptr::drop_glue Cell anchors and unwraps enum2$/enum$ wrappers in classifyPollFutureArg", async () => {
+    const enum2Poll =
+      "tokio::runtime::task::raw::poll<enum2$<bibcode_desktop_lib::startup_backend_task::async_fn_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> > > >,alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()";
+    expect(classifyPollFutureArg(enum2Poll)).toEqual({
+      kind: "concrete",
+      unwrappedType:
+        "bibcode_desktop_lib::startup_backend_task::async_fn_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> > >",
+      headPath: "bibcode_desktop_lib::startup_backend_task::async_fn_env$0",
+    });
+
+    const pinBoxEnumPoll =
+      "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<enum$<bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0<tauri_runtime_wry::Wry<enum$<tauri::EventLoopMessage> > > >,alloc::alloc::Global> >,alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle,alloc::alloc::Global> >()";
+    expect(classifyPollFutureArg(pinBoxEnumPoll)).toEqual({
+      kind: "concrete",
+      unwrappedType:
+        "bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0<tauri_runtime_wry::Wry<enum$<tauri::EventLoopMessage> > >",
+      headPath: "bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0",
+    });
+
+    const dir = makeTempDir("msvc-drop-glue-enum2-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      useDropGlueCell: true,
+      rawPollOverrideSymbol: enum2Poll,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<enum2$<bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> > > >,alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 8_192,
+        },
+      ],
+    });
+    const report = await verifyWindowsStackBudget({
+      binary: fixture.binaryPath,
+      symbolsStore: fixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.asyncCommandsCovered).toBe(40);
+  });
+
+  it("maps Tauri 2.x dispatcher closure$N inlines and out-of-line closures via respond_async_serialized_inner::async_block$0 and enforces UI spawn and worker-pair budgets", async () => {
+    const dir = makeTempDir("tauri2-closure-map-");
+    const buildTauri2Case = (options: {
+      readonly subDir: string;
+      readonly spawn53Bytes?: number;
+      readonly harnessPoll53Bytes?: number;
+      readonly body53Bytes?: number;
+    }) => {
+      const closure53Type =
+        "enum2$<bibcode_desktop_lib::run::closure$3::closure$53::async_block_env$0>";
+      const closure54Type =
+        "enum2$<bibcode_desktop_lib::run::closure$3::closure$54::async_block_env$0>";
+      const respond53Env = `enum2$<tauri::ipc::impl$20::respond_async_serialized_inner::async_block_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}> >`;
+      const respond54Env = `enum2$<tauri::ipc::impl$20::respond_async_serialized_inner::async_block_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure54Type}> >`;
+      const harnessPoll53 = `tokio::runtime::task::harness::Harness::poll<${respond53Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`;
+      const harnessPoll54 = `tokio::runtime::task::harness::Harness::poll<${respond54Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`;
+
+      return buildCompliantFixture({
+        workDir: NodePath.join(dir, options.subDir),
+        arch: "x64",
+        omitUiCommands: new Set([
+          "desktop_bridge_ensure_ssh_environment",
+          "desktop_bridge_apply_server_exposure",
+        ]),
+        omitWorkerCommands: new Set([
+          "desktop_bridge_ensure_ssh_environment",
+          "desktop_bridge_apply_server_exposure",
+        ]),
+        dispatcherExtraInlines: [
+          { name: "bibcode_desktop_lib::run::closure$3::closure$53()", offsetInFn: 12 },
+        ],
+        extraSpecs: [
+          // Out-of-line UI dispatcher child closure$54 (no command name in symbol or inline!)
+          {
+            symName: "bibcode_desktop_lib::run::closure$3::closure$54()",
+            stackBytes: 4_096,
+          },
+          // UI InvokeResolver & spawn for closure$53 and closure$54
+          {
+            symName: `tauri::ipc::InvokeResolver::respond_async_serialized<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}>()`,
+            stackBytes: 4_096,
+          },
+          {
+            symName: `tauri::async_runtime::spawn<${respond53Env}>()`,
+            stackBytes: options.spawn53Bytes ?? 8_192,
+            useChkstk: (options.spawn53Bytes ?? 8_192) > 65_536,
+          },
+          {
+            symName: `tauri::async_runtime::spawn<${respond54Env}>()`,
+            stackBytes: 8_192,
+          },
+          // Worker 5-byte thunks -> Harness::poll + respond_async_serialized_inner::async_block$0 + boxed command async_block$0
+          {
+            symName: `tokio::runtime::task::raw::poll<${respond53Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`,
+            stackBytes: 0,
+            framelessLeaf: true,
+            exactSize: 5,
+            tailCallTargetSym: harnessPoll53,
+          },
+          {
+            symName: harnessPoll53,
+            stackBytes: options.harnessPoll53Bytes ?? 16_384,
+            useChkstk: (options.harnessPoll53Bytes ?? 16_384) > 65_536,
+          },
+          {
+            symName: `tauri::ipc::impl$20::respond_async_serialized_inner::async_block$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}>()`,
+            stackBytes: 12_288,
+            inlines: [
+              {
+                name: "bibcode_desktop_lib::run::closure$3::closure$53::async_block$0()",
+                offsetInFn: 4,
+              },
+              {
+                name: "bibcode_desktop_lib::bridge::desktop_bridge_ensure_ssh_environment::async_fn$0()",
+                offsetInFn: 8,
+              },
+            ],
+          },
+          {
+            symName:
+              "bibcode_desktop_lib::bridge::desktop_bridge_ensure_ssh_environment::async_fn$0::async_block$0()",
+            stackBytes: options.body53Bytes ?? 24_576,
+            useChkstk: (options.body53Bytes ?? 24_576) > 65_536,
+          },
+          {
+            symName: `tokio::runtime::task::raw::poll<${respond54Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`,
+            stackBytes: 0,
+            framelessLeaf: true,
+            exactSize: 5,
+            tailCallTargetSym: harnessPoll54,
+          },
+          {
+            symName: harnessPoll54,
+            stackBytes: 16_384,
+          },
+          {
+            symName: `tauri::ipc::impl$20::respond_async_serialized_inner::async_block$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure54Type}>()`,
+            stackBytes: 12_288,
+            inlines: [
+              {
+                name: "bibcode_desktop_lib::run::closure$3::closure$54::async_block$0()",
+                offsetInFn: 4,
+              },
+              {
+                name: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0()",
+                offsetInFn: 8,
+              },
+            ],
+          },
+          {
+            symName:
+              "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0::async_block$0()",
+            stackBytes: 24_576,
+          },
+        ],
+      });
+    };
+
+    const okFixture = buildTauri2Case({ subDir: "ok" });
+    const okReport = await verifyWindowsStackBudget({
+      binary: okFixture.binaryPath,
+      symbolsStore: okFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(okReport.asyncCommandsCovered).toBe(40);
+    expect(okReport.workerPair.worstBytes).toBe(40_960);
+
+    const overUiSpawn = buildTauri2Case({ subDir: "over-ui-spawn", spawn53Bytes: 256_000 });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overUiSpawn.binaryPath,
+        symbolsStore: overUiSpawn.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_IPC_STACK_EXCEEDED" });
+
+    const overWorkerPair = buildTauri2Case({
+      subDir: "over-worker-pair",
+      harnessPoll53Bytes: 262_000,
+      body53Bytes: 262_400,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overWorkerPair.binaryPath,
+        symbolsStore: overWorkerPair.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "WORKER_PAIR_STACK_EXCEEDED" });
+  });
+
+  it("filters irrelevant INLINE_ORIGIN records during streaming when isRelevantInlineOrigin is supplied and deduplicates workerAllSingleTargets", async () => {
+    const dir = makeTempDir("inline-origin-filter-");
+    const symPath = NodePath.join(dir, "filter.sym");
+    NodeFS.writeFileSync(
+      symPath,
+      [
+        "MODULE windows x86_64 112233445566778899AABBCCDDEEFF001a bibcode_desktop.pdb",
+        "INLINE_ORIGIN 0 core::slice::cmp::impl$5::equal_same_length()",
+        "INLINE_ORIGIN 1 alloc::vec::Vec::push()",
+        "INLINE_ORIGIN 2 bibcode_desktop_lib::run::closure$2::closure$53()",
+        "INLINE_ORIGIN 3 tauri::ipc::InvokeResolver::respond_async_serialized()",
+        "INLINE_ORIGIN 4 custom_desktop_cmd()",
+        "FUNC 1000 40 0 bibcode_desktop_lib::run::closure$2()",
+        "INLINE 0 10 0 0 1004 4",
+        "INLINE 0 11 0 1 1008 4",
+        "INLINE 0 12 0 2 100c 4",
+        "INLINE 0 13 0 3 1010 4",
+        "INLINE 0 14 0 4 1014 4",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const unfiltered = await indexSymFunctionsStream(symPath);
+    expect(unfiltered.inlineOrigins.size).toBe(5);
+    expect(unfiltered.inlines.length).toBe(5);
+
+    const customCmds = new Set(["custom_desktop_cmd"]);
+    const filtered = await indexSymFunctionsStream(symPath, {
+      isRelevantInlineOrigin: (name) =>
+        name.includes("bibcode_desktop_lib") ||
+        name.includes("tauri::ipc") ||
+        [...customCmds].some((cmd) => name.includes(cmd)),
+    });
+    expect([...filtered.inlineOrigins.values()]).toEqual([
+      "bibcode_desktop_lib::run::closure$2::closure$53()",
+      "tauri::ipc::InvokeResolver::respond_async_serialized()",
+      "custom_desktop_cmd()",
+    ]);
+    expect(filtered.inlines.map((i) => i.name)).toEqual([
+      "bibcode_desktop_lib::run::closure$2::closure$53()",
+      "tauri::ipc::InvokeResolver::respond_async_serialized()",
+      "custom_desktop_cmd()",
+    ]);
+
+    // Duplicate INLINE records inside one worker .pdata entry deduplicate without distorting verifyWindowsStackBudget
+    const dupWorkerFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "dup-worker-inlines"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::worker_with_duplicate_inlines::async_fn$0",
+          stackBytes: 8_192,
+          inlines: [
+            {
+              name: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+              offsetInFn: 4,
+              size: 4,
+            },
+            {
+              name: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+              offsetInFn: 8,
+              size: 4,
+            },
+            {
+              name: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+              offsetInFn: 12,
+              size: 4,
+            },
+          ],
+        },
+      ],
+    });
+    const dupReport = await verifyWindowsStackBudget({
+      binary: dupWorkerFixture.binaryPath,
+      symbolsStore: dupWorkerFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(dupReport.asyncCommandsCovered).toBe(40);
   });
 });
