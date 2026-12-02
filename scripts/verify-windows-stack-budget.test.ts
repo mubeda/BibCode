@@ -733,7 +733,9 @@ function buildCompliantFixture(options: {
       const originId = inlineIds.get(inl.name)!;
       const inlRva = item.rva + (inl.offsetInFn ?? 4);
       const inlSize = (inl.size ?? 4).toString(16);
-      lines.push(`INLINE ${inl.inlineDepth ?? 0} 1 0 ${originId} ${inlRva.toString(16)} ${inlSize}`);
+      lines.push(
+        `INLINE ${inl.inlineDepth ?? 0} 1 0 ${originId} ${inlRva.toString(16)} ${inlSize}`,
+      );
     }
     lines.push(`${item.rva.toString(16)} 4 10 0`);
   }
@@ -884,7 +886,7 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
       "1020 4 1 0",
       "STACK WIN 4 1020 20 0 0 0 0 0 0 0 0",
       "FUNC m 1050 10 0 bibcode_desktop_lib::setup_desktop_app",
-      "INLINE 0 10 0 1 1054 4",
+      "INLINE 1 10 0 1 1054 4",
       "PUBLIC 1050 0 bibcode_desktop_lib::bridge::desktop_preview_go_forward",
       "",
     ].join("\r\n");
@@ -907,6 +909,8 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
       true,
     );
     expect(indexed.inlines.filter((inl) => inl.parentFuncRva === 0x1020).length).toBe(2);
+    expect(indexed.inlines.find((inl) => inl.parentFuncRva === 0x1020)?.inlineDepth).toBe(0);
+    expect(indexed.inlines.find((inl) => inl.parentFuncRva === 0x1050)?.inlineDepth).toBe(1);
   });
 });
 
@@ -4394,14 +4398,20 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     expect(patched).toBe(true);
     NodeFS.writeFileSync(fixture.binaryPath, pe);
 
-    await expect(
-      verifyWindowsStackBudget({
+    let caught: unknown;
+    try {
+      await verifyWindowsStackBudget({
         binary: fixture.binaryPath,
         symbolsStore: fixture.symbolsStore,
         arch: "arm64",
         commandsDir: REAL_COMMANDS_DIR,
-      }),
-    ).rejects.toBeInstanceOf(PeStackDecodeError);
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(WindowsStackBudgetError);
+    expect((caught as WindowsStackBudgetError).code).toBe("INVALID_ARM64_PDATA_FLAG");
+    expect((caught as WindowsStackBudgetError).cause).toBeInstanceOf(PeStackDecodeError);
   });
 
   it("scopes isWorkerParent exclusion to the physical .pdata entry for spanning Breakpad worker FUNCs (R9 Codex #4)", async () => {
@@ -4573,6 +4583,44 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       verifyWindowsStackBudget({
         binary: reversedFixture.binaryPath,
         symbolsStore: reversedFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_EXIT_BLOCK_ON" });
+
+    const equalDepthFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "equal-depth"),
+      arch: "x64",
+      omitAnchors: new Set([
+        "handle_desktop_run_event",
+        "block_on",
+        "prepare_desktop_runtime_for_exit",
+      ]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 16_384,
+          inlines: [
+            { name: "tauri::async_runtime::block_on", offsetInFn: 4, size: 8, inlineDepth: 0 },
+            {
+              name: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+              offsetInFn: 4,
+              size: 8,
+              inlineDepth: 0,
+            },
+          ],
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: equalDepthFixture.binaryPath,
+        symbolsStore: equalDepthFixture.symbolsStore,
         arch: "x64",
         commandsDir: REAL_COMMANDS_DIR,
       }),

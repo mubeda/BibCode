@@ -12,7 +12,7 @@ import {
   type PeFunctionStackMeasurement,
   PeStackDecodeError,
   decodeX64Instruction,
-  findCoveringPdataBeginAddress,
+  findCoveringPdataCandidate,
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
@@ -95,6 +95,7 @@ export interface SymPublicRecord {
 
 export interface SymInlineRecord {
   readonly originId: number;
+  readonly inlineDepth: number;
   readonly name: string | undefined;
   readonly rva: number;
   readonly size: number;
@@ -787,6 +788,10 @@ export async function indexSymFunctionsStream(
       if (parts.length < 7) {
         return;
       }
+      const inlineDepth = Number.parseInt(parts[1]!, 10);
+      if (!Number.isFinite(inlineDepth) || inlineDepth < 0) {
+        return;
+      }
       const originId = Number.parseInt(parts[4]!, 10);
       const inlineName = inlineOrigins.get(originId);
       for (let i = 5; i + 1 < parts.length; i += 2) {
@@ -797,6 +802,7 @@ export async function indexSymFunctionsStream(
         }
         inlines.push({
           originId,
+          inlineDepth,
           name: inlineName,
           rva,
           size: Number.isFinite(size) ? size : 0,
@@ -1738,10 +1744,27 @@ export async function verifyWindowsStackBudget(
       workerPhysicalRvas.add(fn.rva);
     }
   }
-  const isWorkerParent = (parentFuncName?: string, parentFuncRva?: number): boolean =>
-    (parentFuncName !== undefined &&
-      (isWorkerPollSymbolName(parentFuncName) || isTokioRuntimeTaskSymbol(parentFuncName))) ||
-    (parentFuncRva !== undefined && workerPhysicalRvas.has(parentFuncRva));
+  const isWorkerParent = (
+    parentFuncName?: string,
+    parentFuncRva?: number,
+    inlineRva?: number,
+  ): boolean => {
+    const parentIsWorker =
+      (parentFuncName !== undefined &&
+        (isWorkerPollSymbolName(parentFuncName) || isTokioRuntimeTaskSymbol(parentFuncName))) ||
+      (parentFuncRva !== undefined && workerPhysicalRvas.has(parentFuncRva));
+    if (!parentIsWorker) {
+      return false;
+    }
+    if (inlineRva !== undefined && parentFuncRva !== undefined) {
+      const inlPdata = findCoveringPdataCandidate(image, inlineRva)?.beginAddress;
+      const parentPdata = findCoveringPdataCandidate(image, parentFuncRva)?.beginAddress;
+      if (inlPdata !== undefined && parentPdata !== undefined && inlPdata !== parentPdata) {
+        return false;
+      }
+    }
+    return true;
+  };
 
   const coveredPublicAliases = sym.publics.filter(
     (pub) => !seenFuncKeys.has(`${pub.rva}:${pub.name}`) && isCoveredByFuncRecord(pub.rva),
@@ -1793,12 +1816,17 @@ export async function verifyWindowsStackBudget(
       !inl.name ||
       isWorkerPollSymbolName(inl.name) ||
       isTokioRuntimeTaskSymbol(inl.name) ||
-      isWorkerParent(inl.parentFuncName, inl.parentFuncRva)
+      isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva)
     ) {
       continue;
     }
-    for (const cmd of findExecutingCommandNames(inl.name, allCommands)) {
-      addUiPhysicalCommand(inl.parentFuncRva, cmd);
+    const physicalTargetRva = isWorkerParent(inl.parentFuncName, inl.parentFuncRva)
+      ? findCoveringPdataCandidate(image, inl.rva)?.beginAddress
+      : inl.parentFuncRva;
+    if (physicalTargetRva !== undefined) {
+      for (const cmd of findExecutingCommandNames(inl.name, allCommands)) {
+        addUiPhysicalCommand(physicalTargetRva, cmd);
+      }
     }
   }
 
@@ -1885,7 +1913,7 @@ export async function verifyWindowsStackBudget(
     }
 
     // Worker-side inlines (for example spawn inside a worker future) never supply UI evidence.
-    if (isInline && isWorkerParent(parentFuncName, parentFuncRva)) {
+    if (isInline && isWorkerParent(parentFuncName, parentFuncRva, rva)) {
       return;
     }
 
@@ -2117,7 +2145,7 @@ export async function verifyWindowsStackBudget(
     if (
       inl.name &&
       !isWorkerPollSymbolName(inl.name) &&
-      !isWorkerParent(inl.parentFuncName, inl.parentFuncRva) &&
+      !isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva) &&
       executingPathContainsAnchor(inl.name, "setup_desktop_app")
     ) {
       setupCoreFrames.push(
@@ -2367,6 +2395,42 @@ export async function verifyWindowsStackBudget(
         });
       }
     }
+    const liveWithoutCaller = callerEntry.liveStack.filter(
+      (f) => f.beginAddress !== callerEntry.caller.beginAddress,
+    );
+    for (const activeFrame of callerEntry.liveStack) {
+      if (physicalStartupHelperBegins.has(activeFrame.beginAddress)) {
+        continue;
+      }
+      const activeSummary = inspectCallsInBudget(
+        callerEntry.caller.beginAddress,
+        callerEntry.caller.endAddress,
+        new Set([activeFrame.beginAddress, activeFrame.functionRva]),
+        "ui-startup",
+        callerEntry.caller.symbolName,
+      );
+      if (activeSummary.hasDirectCall) {
+        throw new WindowsStackBudgetError({
+          code: "RECURSIVE_STARTUP_HELPER",
+          arch: image.arch,
+          category: "ui-startup",
+          symbolName: activeFrame.symbolName,
+          message: `Recursive direct call to active startup frame ${activeFrame.symbolName} from ${callerEntry.caller.symbolName} (${image.arch})`,
+        });
+      }
+      if (
+        activeSummary.hasTailCall &&
+        liveWithoutCaller.some((f) => f.beginAddress === activeFrame.beginAddress)
+      ) {
+        throw new WindowsStackBudgetError({
+          code: "RECURSIVE_STARTUP_HELPER",
+          arch: image.arch,
+          category: "ui-startup",
+          symbolName: activeFrame.symbolName,
+          message: `Recursive tail call to active startup frame ${activeFrame.symbolName} from ${callerEntry.caller.symbolName} (${image.arch})`,
+        });
+      }
+    }
   }
 
   interface StartupDirectCallPath {
@@ -2556,7 +2620,7 @@ export async function verifyWindowsStackBudget(
         }
         return;
       }
-      if (isInline && isWorkerParent(parentFuncName, parentFuncRva)) {
+      if (isInline && isWorkerParent(parentFuncName, parentFuncRva, rva)) {
         return;
       }
       const execPath = stripGenericArgs(name);
@@ -2740,7 +2804,7 @@ export async function verifyWindowsStackBudget(
     for (const inl of sym.inlines) {
       if (
         inl.name &&
-        !isWorkerParent(inl.parentFuncName, inl.parentFuncRva) &&
+        !isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva) &&
         anchorPredicate(inl.name)
       ) {
         out.push(measureAt(inl.rva, inl.name, category, { allowFramelessLeaf }));
@@ -2783,6 +2847,7 @@ export async function verifyWindowsStackBudget(
   const allBlockOnRecords: {
     readonly rva: number;
     readonly size: number | undefined;
+    readonly inlineDepth: number | undefined;
     readonly name: string;
     readonly isInline: boolean;
     readonly parentFuncRva: number | undefined;
@@ -2795,6 +2860,7 @@ export async function verifyWindowsStackBudget(
       allBlockOnRecords.push({
         rva: fn.rva,
         size: undefined,
+        inlineDepth: undefined,
         name: fn.name,
         isInline: false,
         parentFuncRva: undefined,
@@ -2809,6 +2875,7 @@ export async function verifyWindowsStackBudget(
       allBlockOnRecords.push({
         rva: pub.rva,
         size: undefined,
+        inlineDepth: undefined,
         name: pub.name,
         isInline: false,
         parentFuncRva: undefined,
@@ -2818,12 +2885,13 @@ export async function verifyWindowsStackBudget(
   for (const inl of sym.inlines) {
     if (
       inl.name &&
-      !isWorkerParent(inl.parentFuncName, inl.parentFuncRva) &&
+      !isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva) &&
       isExactQualifiedFunctionPath(stripGenericArgs(inl.name), "tauri::async_runtime::block_on")
     ) {
       allBlockOnRecords.push({
         rva: inl.rva,
         size: inl.size,
+        inlineDepth: inl.inlineDepth,
         name: inl.name,
         isInline: true,
         parentFuncRva: inl.parentFuncRva,
@@ -2838,15 +2906,19 @@ export async function verifyWindowsStackBudget(
   }
   for (const rec of allBlockOnRecords) {
     if (containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit")) {
+      const coveringPdataBegin = findCoveringPdataCandidate(image, rec.rva)?.beginAddress;
+      const matchesInlinePdata = (addr: number): boolean =>
+        !rec.isInline ||
+        coveringPdataBegin === undefined ||
+        findCoveringPdataCandidate(image, addr)?.beginAddress === coveringPdataBegin;
       exitCallTargetRvas.add(rec.rva);
-      if (rec.parentFuncRva !== undefined) {
+      if (rec.parentFuncRva !== undefined && matchesInlinePdata(rec.parentFuncRva)) {
         exitCallTargetRvas.add(rec.parentFuncRva);
       }
       const coveringRva = findCoveringFuncRva(rec.rva);
-      if (coveringRva !== undefined) {
+      if (coveringRva !== undefined && matchesInlinePdata(coveringRva)) {
         exitCallTargetRvas.add(coveringRva);
       }
-      const coveringPdataBegin = findCoveringPdataBeginAddress(image, rec.rva);
       if (coveringPdataBegin !== undefined) {
         exitCallTargetRvas.add(coveringPdataBegin);
       }
@@ -2913,7 +2985,7 @@ export async function verifyWindowsStackBudget(
 
   for (const rec of allBlockOnRecords) {
     const refsPrepare = containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit");
-    const coveringPdataBegin = findCoveringPdataBeginAddress(image, rec.rva);
+    const coveringPdataBegin = findCoveringPdataCandidate(image, rec.rva)?.beginAddress;
     const callerCoversRec = (caller: PeFunctionStackMeasurement): boolean =>
       (rec.rva >= caller.beginAddress && rec.rva < caller.endAddress) ||
       ((coveringPdataBegin === undefined || coveringPdataBegin === caller.beginAddress) &&
@@ -2936,10 +3008,15 @@ export async function verifyWindowsStackBudget(
     }
 
     const coveringRva = findCoveringFuncRva(rec.rva);
+    const includeInlineAddr = (addr: number): boolean =>
+      coveringPdataBegin === undefined ||
+      findCoveringPdataCandidate(image, addr)?.beginAddress === coveringPdataBegin;
     const targetSet = rec.isInline
       ? new Set([
-          ...(rec.parentFuncRva !== undefined ? [rec.parentFuncRva] : []),
-          ...(coveringRva !== undefined ? [coveringRva] : []),
+          ...(rec.parentFuncRva !== undefined && includeInlineAddr(rec.parentFuncRva)
+            ? [rec.parentFuncRva]
+            : []),
+          ...(coveringRva !== undefined && includeInlineAddr(coveringRva) ? [coveringRva] : []),
           ...(coveringPdataBegin !== undefined ? [coveringPdataBegin] : []),
         ])
       : new Set([
@@ -3042,9 +3119,12 @@ export async function verifyWindowsStackBudget(
       const hasNestedPrepareInline = sym.inlines.some((inl) => {
         if (
           !inl.name ||
-          isWorkerParent(inl.parentFuncName, inl.parentFuncRva) ||
+          isWorkerParent(inl.parentFuncName, inl.parentFuncRva, inl.rva) ||
           !executingPathContainsAnchor(inl.name, "prepare_desktop_runtime_for_exit")
         ) {
+          return false;
+        }
+        if (rec.inlineDepth === undefined || inl.inlineDepth <= rec.inlineDepth) {
           return false;
         }
         if (inl.rva < recMeasurement.beginAddress || inl.rva >= recMeasurement.endAddress) {
