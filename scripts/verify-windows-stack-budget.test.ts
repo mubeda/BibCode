@@ -6036,4 +6036,346 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       }),
     ).rejects.toMatchObject({ code: "UI_IPC_STACK_EXCEEDED" });
   });
+
+  it("fails closed on unverifiable or indirect tail transfers inside 0-byte .pdata functions while keeping verified 0-byte leaves and direct tail thunks passing (R2 Claude #1, Codex #2)", async () => {
+    const dir = makeTempDir("r2-zero-pdata-fail-closed-");
+    const rawPollSym =
+      "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>";
+
+    // 1. 0-byte .pdata raw::poll with indirect tail jump (mov rax, [rcx]; jmp rax = 48 8b 01 ff e0) -> UNRESOLVED_TAIL_THUNK
+    const indirectRawPollFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "indirect-raw-poll"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName: rawPollSym,
+          stackBytes: 0,
+          exactSize: 5,
+          rawCodeBytes: Buffer.from([0x48, 0x8b, 0x01, 0xff, 0xe0]),
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: indirectRawPollFixture.binaryPath,
+        symbolsStore: indirectRawPollFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "UNRESOLVED_TAIL_THUNK",
+      symbolName: rawPollSym,
+    });
+
+    // 2. 0-byte .pdata sync command with indirect tail jump (48 8b 01 ff e0) -> UNRESOLVED_TAIL_THUNK
+    const indirectSyncFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "indirect-sync"),
+      arch: "x64",
+      omitUiCommands: new Set(["desktop_bridge_get_linux_software_rendering"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::bridge::desktop_bridge_get_linux_software_rendering",
+          stackBytes: 0,
+          exactSize: 5,
+          rawCodeBytes: Buffer.from([0x48, 0x8b, 0x01, 0xff, 0xe0]),
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: indirectSyncFixture.binaryPath,
+        symbolsStore: indirectSyncFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "UNRESOLVED_TAIL_THUNK",
+      symbolName: "bibcode_desktop_lib::bridge::desktop_bridge_get_linux_software_rendering",
+    });
+
+    // 3. Genuine 0-byte .pdata pure-ret leaf sync command + direct-jmp 0-byte .pdata tail thunk pass cleanly
+    const targetSym = "bibcode_desktop_lib::direct_tail_target";
+    const genuineZeroPdataFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "genuine-zero-pdata"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      omitUiCommands: new Set(["desktop_bridge_get_linux_software_rendering"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::bridge::desktop_bridge_get_linux_software_rendering",
+          stackBytes: 0,
+          exactSize: 3,
+          rawCodeBytes: Buffer.from([0x33, 0xc0, 0xc3]), // xor eax, eax; ret
+        },
+        {
+          symName: rawPollSym,
+          stackBytes: 0,
+          exactSize: 5,
+          tailCallTargetSym: targetSym,
+        },
+        {
+          symName: targetSym,
+          stackBytes: 200_000,
+          useChkstk: true,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    const genuineReport = await verifyWindowsStackBudget({
+      binary: genuineZeroPdataFixture.binaryPath,
+      symbolsStore: genuineZeroPdataFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(genuineReport.syncCommandsCovered).toBe(32);
+    expect(genuineReport.workerSingle.worstBytes).toBe(200_000);
+  });
+
+  it("measures wrapped closure raw::poll frames like Ready<closure$53> for the 256 KiB single-frame ceiling while keeping pairing responder-only (R2 Claude #2)", async () => {
+    const dir = makeTempDir("r2-wrapped-poll-single-ceiling-");
+    const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    const closure53Type =
+      "enum2$<bibcode_desktop_lib::run::closure$3::closure$53::async_block_env$0>";
+    const respond53Env = `enum2$<tauri::ipc::impl$20::respond_async_serialized_inner::async_block_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}> >`;
+
+    const otherCommandPolls = [...inventory.async]
+      .filter((cmd) => cmd !== "desktop_bridge_ensure_ssh_environment")
+      .map((cmd) => ({
+        symName: `tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::${cmd}::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>`,
+        stackBytes: 8_192,
+      }));
+
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitUiCommands: new Set(["desktop_bridge_ensure_ssh_environment"]),
+      omitWorkerCommands: new Set(["desktop_bridge_ensure_ssh_environment"]),
+      rawPollOverrideSymbol:
+        "tokio::runtime::task::raw::poll<bibcode_desktop_lib::startup_backend_task::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<bibcode_desktop_lib::startup_update_checks_task::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 8_192,
+        },
+        ...otherCommandPolls,
+        // Valid responder poll satisfies pairing for desktop_bridge_ensure_ssh_environment
+        {
+          symName: `tokio::runtime::task::raw::poll<${respond53Env}, alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`,
+          stackBytes: 8_192,
+        },
+        // Oversized wrapper Ready<closure$53> raw::poll MUST still be measured for single-frame ceiling (300,000 > 262,144)
+        {
+          symName: `tokio::runtime::task::raw::poll<core::future::ready::Ready<${closure53Type}>, alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`,
+          stackBytes: 300_000,
+          useChkstk: true,
+        },
+        {
+          symName: "bibcode_desktop_lib::run::closure$3::closure$53()",
+          stackBytes: 4_096,
+        },
+        {
+          symName: `tauri::async_runtime::spawn<${respond53Env}>()`,
+          stackBytes: 8_192,
+        },
+        {
+          symName: `tauri::ipc::impl$20::respond_async_serialized_inner::async_block$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}>()`,
+          stackBytes: 12_288,
+          inlines: [
+            {
+              name: "bibcode_desktop_lib::bridge::desktop_bridge_ensure_ssh_environment::async_fn$0()",
+              offsetInFn: 4,
+            },
+          ],
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      measuredBytes: 300_000,
+    });
+  });
+
+  it("rejects INLINE records referencing undefined INLINE_ORIGIN IDs at EOF while discarding filtered origins (R2 Codex #5)", async () => {
+    const dir = makeTempDir("r2-undefined-inline-origin-");
+    const undefinedSym = NodePath.join(dir, "undefined-origin.sym");
+    NodeFS.writeFileSync(
+      undefinedSym,
+      [
+        "MODULE windows x86_64 112233445566778899AABBCCDDEEFF001a bibcode_desktop.pdb",
+        "FUNC 1000 40 0 bibcode_desktop_lib::caller()",
+        "INLINE 0 10 0 999 1004 4",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await expect(
+      indexSymFunctionsStream(undefinedSym, {
+        isRelevantInlineOrigin: (n) => n.includes("bibcode_desktop_lib"),
+      }),
+    ).rejects.toMatchObject({
+      code: "CORRUPT_SYM_INLINE_ORIGIN",
+      symbolName: "bibcode_desktop_lib::caller()",
+    });
+    await expect(indexSymFunctionsStream(undefinedSym)).rejects.toMatchObject({
+      code: "CORRUPT_SYM_INLINE_ORIGIN",
+      symbolName: "bibcode_desktop_lib::caller()",
+    });
+
+    // Full verifyWindowsStackBudget regression: remove ONLY the INLINE_ORIGIN line for the 300,000-byte forward-origin worker fixture -> CORRUPT_SYM_INLINE_ORIGIN
+    const fixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "e2e-missing-origin"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "tokio::runtime::task::harness::Harness::poll<bibcode_server::ForwardTask>()",
+          stackBytes: 300_000,
+          useChkstk: true,
+          inlines: [{ name: "bibcode_server::extra_worker::async_fn$0", offsetInFn: 16 }],
+        },
+      ],
+    });
+    const origLines = NodeFS.readFileSync(fixture.symPath, "utf8").split("\n").filter(Boolean);
+    let removedCount = 0;
+    const strippedLines = origLines.filter((line) => {
+      if (
+        line.startsWith("INLINE_ORIGIN ") &&
+        line.includes("bibcode_server::extra_worker::async_fn$0")
+      ) {
+        removedCount += 1;
+        return false;
+      }
+      return true;
+    });
+    expect(removedCount).toBe(1);
+    NodeFS.writeFileSync(fixture.symPath, `${strippedLines.join("\n")}\n`, "utf8");
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "CORRUPT_SYM_INLINE_ORIGIN",
+    });
+  });
+
+  it("resolves 8-byte frameless x64 tail thunks with trailing INT3 padding (e9 <rel32> cc cc cc) in full verifyWindowsStackBudget (R2 Codex #9)", async () => {
+    const dir = makeTempDir("r2-padded-tail-thunk-");
+    const closure53Type =
+      "enum2$<bibcode_desktop_lib::run::closure$3::closure$53::async_block_env$0>";
+    const respond53Env = `enum2$<tauri::ipc::impl$20::respond_async_serialized_inner::async_block_env$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}> >`;
+    const harnessPoll53 = `tokio::runtime::task::harness::Harness::poll<${respond53Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`;
+    const rawPoll53 = `tokio::runtime::task::raw::poll<${respond53Env},alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle,alloc::alloc::Global> >()`;
+
+    const buildPaddedThunkFixture = (subDir: string, withZeroPdata: boolean) => {
+      const fixture = buildCompliantFixture({
+        workDir: NodePath.join(dir, subDir),
+        arch: "x64",
+        omitUiCommands: new Set(["desktop_bridge_ensure_ssh_environment"]),
+        omitWorkerCommands: new Set(["desktop_bridge_ensure_ssh_environment"]),
+        extraSpecs: [
+          {
+            symName: "bibcode_desktop_lib::run::closure$3::closure$53()",
+            stackBytes: 4_096,
+          },
+          {
+            symName: `tauri::async_runtime::spawn<${respond53Env}>()`,
+            stackBytes: 8_192,
+          },
+          {
+            symName: rawPoll53,
+            stackBytes: 0,
+            framelessLeaf: !withZeroPdata,
+            exactSize: 8,
+            tailCallTargetSym: harnessPoll53,
+          },
+          {
+            symName: harnessPoll53,
+            stackBytes: 200_000,
+            useChkstk: true,
+          },
+          {
+            symName: `tauri::ipc::impl$20::respond_async_serialized_inner::async_block$0<tauri_runtime_wry::Wry<enum2$<tauri::EventLoopMessage> >,${closure53Type}>()`,
+            stackBytes: 12_288,
+            inlines: [
+              {
+                name: "bibcode_desktop_lib::bridge::desktop_bridge_ensure_ssh_environment::async_fn$0()",
+                offsetInFn: 4,
+              },
+            ],
+          },
+        ],
+      });
+      const pe = NodeFS.readFileSync(fixture.binaryPath);
+      const parsed = parsePeImage(pe);
+      const symText = NodeFS.readFileSync(fixture.symPath, "utf8");
+      const findRva = (name: string): number => {
+        for (const line of symText.split("\n")) {
+          if (line.startsWith("FUNC ") && line.endsWith(` ${name}`)) {
+            return Number.parseInt(line.split(" ")[1]!, 16);
+          }
+        }
+        throw new Error(`Missing FUNC ${name}`);
+      };
+      const pollRva = findRva(rawPoll53);
+      const harnessRva = findRva(harnessPoll53);
+      const pollOff = parsed.rvaToFileOffset(pollRva)!;
+      // Exact 8-byte MSVC padded tail thunk: e9 <rel32> cc cc cc
+      pe[pollOff] = 0xe9;
+      pe.writeInt32LE((harnessRva - (pollRva + 5)) | 0, pollOff + 1);
+      pe[pollOff + 5] = 0xcc;
+      pe[pollOff + 6] = 0xcc;
+      pe[pollOff + 7] = 0xcc;
+      NodeFS.writeFileSync(fixture.binaryPath, pe);
+      return fixture;
+    };
+
+    const framelessPadded = buildPaddedThunkFixture("frameless-padded", false);
+    const framelessReport = await verifyWindowsStackBudget({
+      binary: framelessPadded.binaryPath,
+      symbolsStore: framelessPadded.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(framelessReport.workerSingle.worstBytes).toBe(200_000);
+    expect(framelessReport.workerPair.worstBytes).toBe(212_288);
+
+    const zeroPdataPadded = buildPaddedThunkFixture("zero-pdata-padded", true);
+    const zeroPdataReport = await verifyWindowsStackBudget({
+      binary: zeroPdataPadded.binaryPath,
+      symbolsStore: zeroPdataPadded.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(zeroPdataReport.workerSingle.worstBytes).toBe(200_000);
+    expect(zeroPdataReport.workerPair.worstBytes).toBe(212_288);
+  });
 });

@@ -1165,6 +1165,83 @@ describe("x64 PE stack decoding", () => {
     ).toBeUndefined();
     expect(resolveVerifiedFramelessTailThunkTarget(armImg, 0x90000, 4)).toBeUndefined();
   });
+
+  it("allows trailing INT3/NOP alignment padding after an unconditional terminal external jump while still rejecting reachable or non-padding bytes (R2 Codex #9)", () => {
+    const targetA = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const targetB = SYNTHETIC_PE_TEXT_RVA + 0x420;
+    const writeJmpRel32 = (buf: Buffer, atOff: number, fromRva: number, toRva: number): void => {
+      buf.writeUInt8(0xe9, atOff);
+      buf.writeInt32LE((toRva - (fromRva + 5)) | 0, atOff + 1);
+    };
+
+    const x64Text = Buffer.alloc(0x460, 0x90);
+    // +0x00: 8-byte frameless tail thunk with trailing INT3 alignment padding (e9 rel32 cc cc cc)
+    writeJmpRel32(x64Text, 0x00, SYNTHETIC_PE_TEXT_RVA + 0x00, targetA);
+    x64Text.writeUInt8(0xcc, 0x05);
+    x64Text.writeUInt8(0xcc, 0x06);
+    x64Text.writeUInt8(0xcc, 0x07);
+
+    // +0x20: short external jmp + mixed NOP/INT3 alignment padding (eb rel8 90 cc 90 cc)
+    const rel8Target = SYNTHETIC_PE_TEXT_RVA + 0x60;
+    x64Text.writeUInt8(0xeb, 0x20);
+    x64Text.writeInt8(rel8Target - (SYNTHETIC_PE_TEXT_RVA + 0x22), 0x21);
+    x64Text.writeUInt8(0x90, 0x22);
+    x64Text.writeUInt8(0xcc, 0x23);
+    x64Text.writeUInt8(0x90, 0x24);
+    x64Text.writeUInt8(0xcc, 0x25);
+
+    // +0x40: external jmp followed by INT3 then indirect jmp rax (NOT padding -> MUST reject)
+    writeJmpRel32(x64Text, 0x40, SYNTHETIC_PE_TEXT_RVA + 0x40, targetA);
+    x64Text.writeUInt8(0xcc, 0x45);
+    x64Text.writeUInt8(0xff, 0x46);
+    x64Text.writeUInt8(0xe0, 0x47);
+
+    // +0x60: internal jcc jumping over unconditional external jmp to trailing indirect jmp rax -> MUST reject
+    x64Text.writeUInt8(0x74, 0x60); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0x61);
+    writeJmpRel32(x64Text, 0x62, SYNTHETIC_PE_TEXT_RVA + 0x62, targetA);
+    x64Text.writeUInt8(0xff, 0x67); // jmp rax at offset 7
+    x64Text.writeUInt8(0xe0, 0x68);
+
+    // +0x80: internal jcc jumping over unconditional external jmp to second external jmp -> follows BOTH targets
+    x64Text.writeUInt8(0x74, 0x80); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0x81);
+    writeJmpRel32(x64Text, 0x82, SYNTHETIC_PE_TEXT_RVA + 0x82, targetA);
+    writeJmpRel32(x64Text, 0x87, SYNTHETIC_PE_TEXT_RVA + 0x87, targetB);
+    x64Text.writeUInt8(0xcc, 0x8c);
+    x64Text.writeUInt8(0xcc, 0x8d);
+
+    // +0xa0: internal jcc jumping into INT3 padding after external jmp -> MUST reject
+    x64Text.writeUInt8(0x74, 0xa0); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0xa1);
+    writeJmpRel32(x64Text, 0xa2, SYNTHETIC_PE_TEXT_RVA + 0xa2, targetA);
+    x64Text.writeUInt8(0xcc, 0xa7);
+    x64Text.writeUInt8(0xcc, 0xa8);
+
+    x64Text.writeUInt8(0xc3, 0x400);
+    x64Text.writeUInt8(0xc3, 0x420);
+
+    const img = parsePeImage(syntheticPeX64({ text: x64Text }));
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x00, 8)).toEqual([
+      targetA,
+    ]);
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x20, 6)).toEqual([
+      rel8Target,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x40, 8),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x60, 9),
+    ).toBeUndefined();
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x80, 14)).toEqual([
+      targetA,
+      targetB,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0xa0, 9),
+    ).toBeUndefined();
+  });
 });
 
 describe("ARM64 PE stack decoding", () => {
