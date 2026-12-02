@@ -839,6 +839,51 @@ function containsAnchorName(symbolName: string, anchor: string): boolean {
   return extractSymbolSegments(symbolName).includes(anchor);
 }
 
+function extractUfcsSelf(symbolName: string): string | undefined {
+  const trimmed = stripTrailingParens(symbolName.trim());
+  if (!trimmed.startsWith("<")) {
+    return undefined;
+  }
+  let depth = 1;
+  let j = 1;
+  while (j < trimmed.length && depth > 0) {
+    const ch = trimmed[j]!;
+    if ((ch === "-" || ch === "=") && trimmed[j + 1] === ">") {
+      j += 2;
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">") {
+      depth -= 1;
+    }
+    j += 1;
+  }
+  if (depth !== 0 || !trimmed.startsWith("::", j)) {
+    return undefined;
+  }
+  const inner = trimmed.slice(1, j - 1);
+  const asIndex = findTopLevelAsSeparator(inner);
+  if (asIndex < 0) {
+    return undefined;
+  }
+  return inner.slice(0, asIndex);
+}
+
+function executingPathContainsAnchor(symbolName: string, anchor: string): boolean {
+  const execPath = stripGenericArgs(symbolName);
+  if (containsAnchorName(execPath, anchor)) {
+    return true;
+  }
+  if (isWorkerPollSymbolName(symbolName)) {
+    const ufcsSelf = extractUfcsSelf(symbolName);
+    if (ufcsSelf && containsAnchorName(ufcsSelf, anchor)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function functionDirectlyCallsAnyRva(
   image: ParsedPeImage,
   funcBeginRva: number,
@@ -1378,7 +1423,10 @@ export async function verifyWindowsStackBudget(
   // 2. Startup path: setup_desktop_app (+ outer .setup closure if distinct) + max(startup_backend_task spawn, startup_update_checks_task spawn)
   const setupAppFrames: PeFunctionStackMeasurement[] = [];
   for (const fn of sym.funcs) {
-    if (!isWorkerPollSymbolName(fn.name) && containsAnchorName(fn.name, "setup_desktop_app")) {
+    if (
+      !isWorkerPollSymbolName(fn.name) &&
+      executingPathContainsAnchor(fn.name, "setup_desktop_app")
+    ) {
       setupAppFrames.push(
         measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }),
       );
@@ -1388,7 +1436,7 @@ export async function verifyWindowsStackBudget(
     if (
       inl.name &&
       !isWorkerPollSymbolName(inl.name) &&
-      containsAnchorName(inl.name, "setup_desktop_app")
+      executingPathContainsAnchor(inl.name, "setup_desktop_app")
     ) {
       setupAppFrames.push(
         measureAt(inl.rva, inl.name, "ui-startup", { allowFramelessLeaf: false }),
@@ -1528,7 +1576,9 @@ export async function verifyWindowsStackBudget(
   };
 
   const runEventFrames = collectAnchorFrames(
-    (name) => !isWorkerPollSymbolName(name) && containsAnchorName(name, "handle_desktop_run_event"),
+    (name) =>
+      !isWorkerPollSymbolName(name) &&
+      executingPathContainsAnchor(name, "handle_desktop_run_event"),
     "ui-exit",
     false,
   );
@@ -1542,7 +1592,7 @@ export async function verifyWindowsStackBudget(
     });
   }
   const prepareExitFrames = collectAnchorFrames(
-    (name) => containsAnchorName(name, "prepare_desktop_runtime_for_exit"),
+    (name) => executingPathContainsAnchor(name, "prepare_desktop_runtime_for_exit"),
     "ui-exit",
     false,
   );
@@ -1556,10 +1606,43 @@ export async function verifyWindowsStackBudget(
     });
   }
 
+  const allBlockOnRecords: {
+    readonly rva: number;
+    readonly name: string;
+    readonly isInline: boolean;
+    readonly measurement: PeFunctionStackMeasurement;
+  }[] = [];
+  for (const fn of sym.funcs) {
+    if (stripGenericArgs(fn.name).includes("tauri::async_runtime::block_on")) {
+      allBlockOnRecords.push({
+        rva: fn.rva,
+        name: fn.name,
+        isInline: false,
+        measurement: measureAt(fn.rva, fn.name, "ui-exit"),
+      });
+    }
+  }
+  for (const inl of sym.inlines) {
+    if (inl.name && stripGenericArgs(inl.name).includes("tauri::async_runtime::block_on")) {
+      allBlockOnRecords.push({
+        rva: inl.rva,
+        name: inl.name,
+        isInline: true,
+        measurement: measureAt(inl.rva, inl.name, "ui-exit"),
+      });
+    }
+  }
+
   const exitCallTargetRvas = new Set<number>();
   for (const frame of [...runEventFrames, ...prepareExitFrames]) {
     exitCallTargetRvas.add(frame.beginAddress);
     exitCallTargetRvas.add(frame.functionRva);
+  }
+  for (const rec of allBlockOnRecords) {
+    if (containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit")) {
+      exitCallTargetRvas.add(rec.rva);
+      exitCallTargetRvas.add(rec.measurement.beginAddress);
+    }
   }
   const outerRunFrames: PeFunctionStackMeasurement[] = [];
   for (const closure of topRunClosures) {
@@ -1570,8 +1653,8 @@ export async function verifyWindowsStackBudget(
     const matchesByInline = closureInlines.some(
       (i) =>
         i.name &&
-        (containsAnchorName(i.name, "handle_desktop_run_event") ||
-          containsAnchorName(i.name, "prepare_desktop_runtime_for_exit")),
+        (executingPathContainsAnchor(i.name, "handle_desktop_run_event") ||
+          executingPathContainsAnchor(i.name, "prepare_desktop_runtime_for_exit")),
     );
     const closureMeasured = measureAt(closure.rva, closure.name, "ui-exit");
     const matchesByCall = functionDirectlyCallsAnyRva(
@@ -1585,11 +1668,28 @@ export async function verifyWindowsStackBudget(
     }
   }
 
-  const blockOnFrames = collectAnchorFrames(
-    (name) => name.includes("tauri::async_runtime::block_on"),
-    "ui-exit",
-  );
-  if (blockOnFrames.length === 0) {
+  const exitCallers = [...runEventFrames, ...outerRunFrames];
+  const exitCallerBeginAddresses = new Set(exitCallers.map((f) => f.beginAddress));
+  const exitBlockOnFrames: PeFunctionStackMeasurement[] = [];
+  for (const rec of allBlockOnRecords) {
+    const refsPrepare = containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit");
+    const inlinedInExitCaller =
+      rec.isInline && exitCallerBeginAddresses.has(rec.measurement.beginAddress);
+    const directlyCalledByExitCaller =
+      !rec.isInline &&
+      exitCallers.some((caller) =>
+        functionDirectlyCallsAnyRva(
+          image,
+          caller.beginAddress,
+          caller.endAddress,
+          new Set([rec.rva, rec.measurement.beginAddress]),
+        ),
+      );
+    if (refsPrepare || inlinedInExitCaller || directlyCalledByExitCaller) {
+      exitBlockOnFrames.push(rec.measurement);
+    }
+  }
+  if (exitBlockOnFrames.length === 0) {
     throw new WindowsStackBudgetError({
       code: "MISSING_EXIT_BLOCK_ON",
       arch: image.arch,
@@ -1599,10 +1699,17 @@ export async function verifyWindowsStackBudget(
     });
   }
 
+  const exitNonBlockOnBegins = new Set<number>([
+    ...runEventFrames.map((f) => f.beginAddress),
+    ...outerRunFrames.map((f) => f.beginAddress),
+    ...prepareExitFrames.map((f) => f.beginAddress),
+  ]);
+  const worstBlockOnFrame = pickWorstMeasurement(exitBlockOnFrames, exitNonBlockOnBegins);
+
   const exitTotalBytes = sumDistinctMeasurements([
     ...runEventFrames,
     ...outerRunFrames,
-    ...blockOnFrames,
+    ...(worstBlockOnFrame ? [worstBlockOnFrame] : []),
     ...prepareExitFrames,
   ]);
   if (exitTotalBytes > UI_STACK_BUDGET_BYTES) {
