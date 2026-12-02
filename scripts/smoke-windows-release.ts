@@ -1627,18 +1627,124 @@ export async function connectBoundedCdpPage(
   };
 }
 
-const WM_CLOSE_SCRIPT = [
+export const WM_CLOSE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  "$targetPid = [int]$env:BIBCODE_SHUTDOWN_PID",
+  "[uint32]$targetPid = 0",
+  "if (-not [uint32]::TryParse($env:BIBCODE_SHUTDOWN_PID, [ref]$targetPid) -or $targetPid -eq 0) {",
+  "  throw \"Invalid BIBCODE_SHUTDOWN_PID: '$($env:BIBCODE_SHUTDOWN_PID)'\"",
+  "}",
   "$proc = Get-Process -Id $targetPid -ErrorAction Stop",
-  'if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { throw "MainWindowHandle is zero for PID $targetPid" }',
-  'if (-not $proc.CloseMainWindow()) { throw "CloseMainWindow returned false for PID $targetPid" }',
+  'if (-not ("BibCodeWinClose" -as [type])) {',
+  "  Add-Type -TypeDefinition @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "using System.Text;",
+  "",
+  "public static class BibCodeWinClose {",
+  "  private const uint WM_CLOSE = 0x0010;",
+  "  private const uint GW_OWNER = 4;",
+  "",
+  "  private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+  "",
+  '  [DllImport("user32.dll", SetLastError = true)]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool IsWindowVisible(IntPtr hWnd);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);",
+  "",
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
+  "  private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);",
+  "",
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
+  "  private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);",
+  "",
+  '  [DllImport("user32.dll", SetLastError = true)]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);",
+  "",
+  "  public static int CloseTauriMainWindow(uint pid) {",
+  "    if (pid == 0) {",
+  "      return 0;",
+  "    }",
+  "    IntPtr p1 = IntPtr.Zero;",
+  "    IntPtr p2 = IntPtr.Zero;",
+  "    IntPtr p3 = IntPtr.Zero;",
+  "    IntPtr p4 = IntPtr.Zero;",
+  "    EnumWindowsProc callback = delegate(IntPtr hWnd, IntPtr lParam) {",
+  "      uint winPid = 0;",
+  "      GetWindowThreadProcessId(hWnd, out winPid);",
+  "      if (winPid == 0 || winPid != pid) {",
+  "        return true;",
+  "      }",
+  "      bool visible = IsWindowVisible(hWnd);",
+  "      bool unowned = GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;",
+  "      StringBuilder classBuf = new StringBuilder(256);",
+  "      int classLen = GetClassName(hWnd, classBuf, classBuf.Capacity);",
+  "      string className = classLen > 0 ? classBuf.ToString(0, classLen) : string.Empty;",
+  "      StringBuilder titleBuf = new StringBuilder(512);",
+  "      int titleLen = GetWindowText(hWnd, titleBuf, titleBuf.Capacity);",
+  "      string title = titleLen > 0 ? titleBuf.ToString(0, titleLen).Trim() : string.Empty;",
+  "      bool hasTitle = title.Length > 0;",
+  '      bool isTauri = string.Equals(className, "Tauri Window", StringComparison.Ordinal);',
+  "      if (visible && unowned && isTauri && hasTitle) {",
+  "        p1 = hWnd;",
+  "        return false;",
+  "      }",
+  "      if (visible && isTauri && p2 == IntPtr.Zero) {",
+  "        p2 = hWnd;",
+  "      }",
+  "      if (!visible && unowned && isTauri && p3 == IntPtr.Zero) {",
+  "        p3 = hWnd;",
+  "      }",
+  "      if (",
+  "        visible &&",
+  "        unowned &&",
+  "        hasTitle &&",
+  '        !className.EndsWith("-sic", StringComparison.OrdinalIgnoreCase) &&',
+  '        !string.Equals(className, "UAC_InputIndicatorOverlayWnd", StringComparison.OrdinalIgnoreCase) &&',
+  "        p4 == IntPtr.Zero",
+  "      ) {",
+  "        p4 = hWnd;",
+  "      }",
+  "      return true;",
+  "    };",
+  "    EnumWindows(callback, IntPtr.Zero);",
+  "    GC.KeepAlive(callback);",
+  "    IntPtr target = p1 != IntPtr.Zero ? p1 : (p2 != IntPtr.Zero ? p2 : (p3 != IntPtr.Zero ? p3 : p4));",
+  "    if (target == IntPtr.Zero) {",
+  "      return 0;",
+  "    }",
+  "    if (!PostMessage(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) {",
+  "      int win32Err = Marshal.GetLastWin32Error();",
+  '      throw new InvalidOperationException("PostMessage(WM_CLOSE) failed for PID " + pid + " HWND 0x" + target.ToInt64().ToString("x") + " (Win32 error " + win32Err + ")");',
+  "    }",
+  "    return 1;",
+  "  }",
+  "}",
+  "'@",
+  "}",
+  "$closeStatus = [BibCodeWinClose]::CloseTauriMainWindow($targetPid)",
+  "if ($closeStatus -eq 0) {",
+  "  $proc.Refresh()",
+  '  if ($proc.MainWindowHandle -eq [IntPtr]::Zero -or -not $proc.CloseMainWindow()) { throw "Failed to post WM_CLOSE to main window for PID $targetPid" }',
+  "}",
 ].join("\n");
 
 export function sendWindowsWmClose(
   pid: number,
   powerShell: PowerShellRunner = runWindowsPowerShell,
 ): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) {
+    throw new WindowsReleaseSmokeError(`Invalid PID for WM_CLOSE: ${String(pid)}`);
+  }
   const result = powerShell(WM_CLOSE_SCRIPT, { BIBCODE_SHUTDOWN_PID: String(pid) });
   if (result.status !== 0) {
     throw new WindowsReleaseSmokeError(
@@ -3795,6 +3901,39 @@ export async function runWindowsReleaseSmokeScenarios(
   }
 
   // 3. Native SSH discovery and connection initiation via test-user@127.0.0.1:<refused-port>.
+  const FIND_ADD_SERVER_DIALOG_JS = `(() => {
+    const isDialogPopup = (el) => el.getAttribute("data-slot") === "dialog-popup";
+    const isRoleDialog = (el) => el.getAttribute("role") === "dialog";
+    const isExcluded = (el) =>
+      el.getAttribute("data-slot") === "popover-popup" ||
+      el.hidden === true ||
+      el.hasAttribute("hidden") ||
+      el.getAttribute("aria-hidden") === "true" ||
+      el.hasAttribute("data-closed");
+    const candidates = Array.from(
+      document.querySelectorAll('[data-slot="dialog-popup"], [role="dialog"]'),
+    ).filter((el) => !isExcluded(el));
+    if (candidates.length === 0) return null;
+    const hasAddServerText = (el) => (el.textContent || "").includes("Add Server");
+    const hasAddServerSshControls = (el) =>
+      Array.from(el.querySelectorAll("label")).some((l) =>
+        (l.textContent || "").includes("SSH host or alias"),
+      ) ||
+      Array.from(el.querySelectorAll("button")).some((b) => {
+        const txt = (b.textContent || "").trim();
+        return txt === "Refresh" || txt.includes("SSH");
+      });
+    return (
+      candidates.find((el) => isDialogPopup(el) && hasAddServerText(el)) ||
+      candidates.find((el) => isDialogPopup(el) && hasAddServerSshControls(el)) ||
+      candidates.find((el) => isRoleDialog(el) && hasAddServerText(el)) ||
+      candidates.find((el) => isRoleDialog(el) && hasAddServerSshControls(el)) ||
+      candidates.find((el) => isDialogPopup(el)) ||
+      candidates.find((el) => isRoleDialog(el)) ||
+      null
+    );
+  })`;
+
   if (!processOrCdpDead && !capabilities.signal?.aborted) {
     try {
       throwIfAborted();
@@ -3805,6 +3944,7 @@ export async function runWindowsReleaseSmokeScenarios(
         `/* smokeStep:discoverSshHosts */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const findAddServerDialog = ${FIND_ADD_SERVER_DIALOG_JS};
           const connectTab = Array.from(document.querySelectorAll('[role="tab"]')).find((node) => (node.textContent || "").includes("Connect to a host"));
           if (connectTab) connectTab.click();
           while (Date.now() < deadline) {
@@ -3813,13 +3953,13 @@ export async function runWindowsReleaseSmokeScenarios(
             await sleep(50);
           }
           while (Date.now() < deadline) {
-            const dialog = document.querySelector('[role="dialog"]');
+            const dialog = findAddServerDialog();
             const sshBtn = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").includes("SSH"));
             if (sshBtn) { sshBtn.click(); break; }
             await sleep(50);
           }
           while (Date.now() < deadline) {
-            const dialog = document.querySelector('[role="dialog"]');
+            const dialog = findAddServerDialog();
             const refresh = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Refresh");
             if (refresh && !refresh.disabled) {
               const scope = refresh.closest('.overflow-hidden') || dialog;
@@ -3896,13 +4036,14 @@ export async function runWindowsReleaseSmokeScenarios(
         `/* smokeStep:submitManualSsh */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const findAddServerDialog = ${FIND_ADD_SERVER_DIALOG_JS};
           const setReactInput = (input, value) => {
             const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
             setter.call(input, value);
             input.dispatchEvent(new Event("input", { bubbles: true }));
             input.dispatchEvent(new Event("change", { bubbles: true }));
           };
-          const dialog = document.querySelector('[role="dialog"]');
+          const dialog = findAddServerDialog();
           if (!dialog) throw new Error("Add Server dialog is not open.");
           const findInput = (labelText) => {
             const label = Array.from(dialog.querySelectorAll('label')).find((l) => (l.textContent || "").includes(labelText));
