@@ -5,6 +5,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeNet from "node:net";
@@ -8414,6 +8415,1146 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
         acquired.release();
         expect(NodeFS.existsSync(acquired.lockPath)).toBe(false);
+      }
+    });
+  });
+
+  describe("R6 cross-vendor safety polish regression tests (Findings 1-5)", () => {
+    it("[R6 Finding 1] skips Use only WSL and records wsl-live-restart unavailable when BiBCode Remote Access rule exists or query throws even with allowElevatedFirewall=false", async () => {
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+      const makeWslDriver = () => {
+        const clickedButtons: string[] = [];
+        let toggleWslOnEvaluated = false;
+        const dom = createFakeDomHarness();
+        const rowContent = dom.el({ tag: "div" });
+        const wslRow = dom.el({
+          tag: "div",
+          className: "border-t border-border/60",
+          children: [rowContent],
+        });
+        const trigger = dom.el({
+          tag: "button",
+          attrs: { "aria-label": "WSL backend" },
+          text: "Off",
+          onClick: () => {
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Ubuntu (default)",
+                onClick: () => {
+                  trigger.textContent = "Ubuntu";
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Use only WSL",
+                      onClick: () => {
+                        clickedButtons.push("Use only WSL");
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                          dom.el({
+                            tag: "span",
+                            attrs: {
+                              role: "switch",
+                              "aria-label": "Run WSL only",
+                              "aria-checked": "true",
+                              "data-checked": "",
+                            },
+                          }),
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Off",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Switch to Windows",
+                      onClick: () => {
+                        clickedButtons.push("Switch to Windows");
+                        trigger.textContent = "Off";
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+          },
+        });
+        rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
+        dom.body.appendChild(wslRow);
+
+        const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: true,
+            } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+              errorText: "",
+            } as T;
+          }
+          if (expr.includes("toggleWslOn")) {
+            toggleWslOnEvaluated = true;
+          }
+          return await dom.evaluate<T>(expr);
+        });
+
+        return {
+          driver,
+          clickedButtons,
+          didEvaluateToggleOn: () => toggleWslOnEvaluated,
+        };
+      };
+
+      const wslRunner = (args: ReadonlyArray<string>) => {
+        if (args[0] === "-l") {
+          return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+        }
+        if (args.includes("wslpath")) {
+          return {
+            status: 0,
+            stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+            stderr: "",
+          };
+        }
+        if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+        if (args.includes("env")) {
+          return {
+            status: 0,
+            stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-r6\n",
+            stderr: "",
+          };
+        }
+        return { status: 1, stdout: "", stderr: "unexpected" };
+      };
+
+      // Case A: Existing "BiBCode Remote Access" rule for a different executable while allowElevatedFirewall=false.
+      const foreignFixture = makeWslDriver();
+      const removeCallsA: string[] = [];
+      const resA = await runWindowsReleaseSmokeScenarios(foreignFixture.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        stepTimeoutMs: 300,
+        cwd: String.raw`C:\ci-build`,
+        env: {},
+        fileExists: (candidate) => candidate === linuxBin,
+        wslRunner,
+        powerShell: (script, env = {}) => {
+          if (script.includes("Remove-NetFirewallRule")) {
+            removeCallsA.push(env.BIBCODE_FIREWALL_RULE_NAMES ?? "");
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              {
+                name: "{installed-copy-rule}",
+                displayName: "BiBCode Remote Access",
+                direction: "Inbound",
+                action: "Allow",
+                enabled: "True",
+                profile: "Domain, Private",
+                protocol: "TCP",
+                program: String.raw`C:\Program Files\BiBCode\bibcode-desktop.exe`,
+              },
+            ]),
+            stderr: "",
+          };
+        },
+      });
+      const scenarioA = resA.scenarios.find((s) => s.id === "wsl-live-restart");
+      expect(resA.hasFailures).toBe(false);
+      expect(scenarioA?.status).toBe("unavailable");
+      expect(scenarioA?.evidenceClass).toBe("unavailable");
+      expect(scenarioA?.unavailableReason).toMatch(/BiBCode Remote Access/i);
+      expect(foreignFixture.clickedButtons).toEqual([]);
+      expect(foreignFixture.didEvaluateToggleOn()).toBe(false);
+      expect(removeCallsA).toEqual([]);
+
+      // Case B: Firewall query fails/throws -> also records unavailable without clicking Use only WSL.
+      const errorFixture = makeWslDriver();
+      const removeCallsB: string[] = [];
+      const resB = await runWindowsReleaseSmokeScenarios(errorFixture.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        stepTimeoutMs: 300,
+        cwd: String.raw`C:\ci-build`,
+        env: {},
+        fileExists: (candidate) => candidate === linuxBin,
+        wslRunner,
+        powerShell: (script, env = {}) => {
+          if (script.includes("Remove-NetFirewallRule")) {
+            removeCallsB.push(env.BIBCODE_FIREWALL_RULE_NAMES ?? "");
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return {
+            status: 1,
+            stdout: "",
+            stderr: "Get-NetFirewallRule : Access is denied.",
+          };
+        },
+      });
+      const scenarioB = resB.scenarios.find((s) => s.id === "wsl-live-restart");
+      expect(resB.hasFailures).toBe(false);
+      expect(scenarioB?.status).toBe("unavailable");
+      expect(scenarioB?.evidenceClass).toBe("unavailable");
+      expect(scenarioB?.unavailableReason).toMatch(/BiBCode Remote Access|firewall/i);
+      expect(errorFixture.clickedButtons).toEqual([]);
+      expect(errorFixture.didEvaluateToggleOn()).toBe(false);
+      expect(removeCallsB).toEqual([]);
+    });
+
+    it("[R6 Finding 2] guards fresh empty .recover and main lockPath with staleEmptyGraceMs while recovering stale empty locks", () => {
+      const lockDir = makeTempDir("bibcode-r6-empty-guard-");
+      const deadPid = 999_991;
+
+      // Case A: Freshly opened empty .recover under ENOTSUP fallback (age < 5000ms) MUST fail closed and NOT unlink or steal guard.
+      const guardAccount = "r6-fresh-recover";
+      const guardLockPath = NodePath.join(
+        lockDir,
+        `bibcode-windows-release-smoke-${guardAccount}.lock`,
+      );
+      const guardRecoverPath = `${guardLockPath}.recover`;
+      const deadLockPayload = `${JSON.stringify({ pid: deadPid, token: "dead-token-1", createdAtMs: 1_000 })}\n`;
+      NodeFS.writeFileSync(guardLockPath, deadLockPayload, "utf8");
+      NodeFS.writeFileSync(guardRecoverPath, "", "utf8");
+      const recoverStatMtime = NodeFS.statSync(guardRecoverPath).mtimeMs;
+      const enotsupLink = () => {
+        throw Object.assign(new Error("ENOTSUP"), { code: "ENOTSUP" });
+      };
+
+      let freshRecoverErr: unknown;
+      try {
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: guardAccount,
+          pid: 6101,
+          isPidAlive: () => false,
+          linkSync: enotsupLink,
+        });
+      } catch (err) {
+        freshRecoverErr = err;
+      }
+      expect(freshRecoverErr).toBeInstanceOf(WindowsReleaseSmokeError);
+      expect((freshRecoverErr as Error).message).toContain(guardRecoverPath);
+      expect((freshRecoverErr as Error).message).toMatch(/holds lock/i);
+      expect(NodeFS.existsSync(guardRecoverPath)).toBe(true);
+      expect(NodeFS.readFileSync(guardRecoverPath, "utf8")).toBe("");
+      expect(NodeFS.readFileSync(guardLockPath, "utf8")).toBe(deadLockPayload);
+      expect(
+        NodeFS.readdirSync(lockDir).some((name) => name.includes(".recover.clean.")),
+      ).toBe(false);
+
+      // Boundary check via injected nowMs: 4999ms still blocks; 5000ms recovers cleanly.
+      expect(() =>
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: guardAccount,
+          pid: 6102,
+          isPidAlive: () => false,
+          linkSync: enotsupLink,
+          nowMs: () => recoverStatMtime + 4_999,
+        } as Parameters<typeof acquireSmokeAccountLock>[0]),
+      ).toThrow(/holds lock/i);
+
+      const recoveredAfterGrace = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: guardAccount,
+        pid: 6103,
+        isPidAlive: () => false,
+        linkSync: enotsupLink,
+        nowMs: () => recoverStatMtime + 5_000,
+      } as Parameters<typeof acquireSmokeAccountLock>[0]);
+      expect(NodeFS.existsSync(guardRecoverPath)).toBe(false);
+      expect((JSON.parse(NodeFS.readFileSync(guardLockPath, "utf8")) as { pid: number }).pid).toBe(
+        6103,
+      );
+      recoveredAfterGrace.release();
+      expect(NodeFS.existsSync(guardLockPath)).toBe(false);
+
+      // Case B: Freshly opened empty main lockPath blocks under EPERM; abandoned empty main lockPath (> staleEmptyGraceMs) recovers cleanly.
+      const mainAccount = "r6-empty-main";
+      const mainLockPath = NodePath.join(
+        lockDir,
+        `bibcode-windows-release-smoke-${mainAccount}.lock`,
+      );
+      NodeFS.writeFileSync(mainLockPath, "", "utf8");
+      const epermLink = () => {
+        throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      };
+
+      expect(() =>
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: mainAccount,
+          pid: 6104,
+          isPidAlive: () => false,
+          linkSync: epermLink,
+        }),
+      ).toThrow(/holds lock/i);
+      expect(NodeFS.existsSync(mainLockPath)).toBe(true);
+      expect(NodeFS.readFileSync(mainLockPath, "utf8")).toBe("");
+
+      const staleDate = new Date(Date.now() - 10_000);
+      NodeFS.utimesSync(mainLockPath, staleDate, staleDate);
+
+      const recoveredMain = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: mainAccount,
+        pid: 6105,
+        isPidAlive: () => false,
+        linkSync: epermLink,
+      });
+      expect(NodeFS.existsSync(`${mainLockPath}.recover`)).toBe(false);
+      expect((JSON.parse(NodeFS.readFileSync(mainLockPath, "utf8")) as { pid: number }).pid).toBe(
+        6105,
+      );
+      recoveredMain.release();
+      expect(NodeFS.existsSync(mainLockPath)).toBe(false);
+    });
+
+    it("[R6 Finding 3] keeps ambiguous firewall teardown read-only when rule A disappears and skips cleanup arming when Generate DOM is not ready", async () => {
+      const parentDir = makeTempDir("bibcode-r6-fw-parent-");
+      const lockDir = makeTempDir("bibcode-r6-fw-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      // Case A: Ambiguous rules A + B at post-Generate -> rule A disappears during SSH -> outer teardown MUST NOT delete foreign rule B.
+      const jsonOutA = NodePath.join(parentDir, "r6-ambiguous-report.json");
+      let liveRulesA: Array<Record<string, unknown>> = [];
+      const removeCallsA: string[] = [];
+      const driverA = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("generateWideOffer")) {
+          liveRulesA = [
+            {
+              name: "{smoke-rule-a}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: exePath,
+            },
+            {
+              name: "{foreign-rule-b}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: exePath,
+            },
+          ];
+          return {
+            pairingCode: "bibcode://pair?code=TEST1234",
+            browserUrl: "http://192.168.1.50:3773/pair",
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("discoverSshHosts")) {
+          // Rule A vanishes before shutdown, leaving only foreign rule B!
+          liveRulesA = liveRulesA.filter((r) => r.name !== "{smoke-rule-a}");
+          return { settled: true, hostCount: 0 } as T;
+        }
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        }
+        return { ready: true } as T;
+      });
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+            jsonOut: jsonOutA,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "r6-ambig-a",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+            powerShell: (script, env = {}) => {
+              if (script.includes("Remove-NetFirewallRule")) {
+                for (const name of (env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|")) {
+                  if (name) removeCallsA.push(name);
+                }
+                return { status: 0, stdout: "", stderr: "" };
+              }
+              return { status: 0, stdout: JSON.stringify(liveRulesA), stderr: "" };
+            },
+            launchDesktop: async () => {
+              let exited = false;
+              return {
+                pid: 9601,
+                cdpPort: 9681,
+                backendPort: 46601,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9681/devtools/page/main",
+                },
+                driver: driverA,
+                getExitInfo: () => ({
+                  exited,
+                  code: exited ? 0 : null,
+                  signal: null,
+                  exitedAtMs: exited ? 2_000 : null,
+                }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => {
+                  exited = true;
+                  return { exitCode: 0, exitedAtMs: 2_000 };
+                },
+                dispose: async () => undefined,
+              };
+            },
+            queryEvent1000: async () => [],
+          },
+        ),
+      ).rejects.toThrow(/Windows release smoke failed.*\{foreign-rule-b\}/i);
+
+      expect(removeCallsA).toEqual([]);
+      expect(liveRulesA.map((r) => r.name)).toEqual(["{foreign-rule-b}"]);
+      const reportA = JSON.parse(NodeFS.readFileSync(jsonOutA, "utf8")) as {
+        passed: boolean;
+        teardownErrors: ReadonlyArray<string>;
+      };
+      expect(reportA.passed).toBe(false);
+      expect(reportA.teardownErrors.some((entry) => entry.includes("{foreign-rule-b}"))).toBe(true);
+
+      // Case B: Disabled Generate button before click -> fails scenario without arming outer firewall cleanup.
+      const jsonOutB = NodePath.join(parentDir, "r6-precheck-report.json");
+      let liveRulesB: Array<Record<string, unknown>> = [];
+      const removeCallsB: string[] = [];
+      let generateClickedB = false;
+
+      const domB = createFakeDomHarness();
+      domB.body.appendChild(
+        domB.el({
+          tag: "div",
+          children: [
+            domB.el({ tag: "button", attrs: { role: "tab" }, text: "Share this host" }),
+            domB.el({ tag: "input", attrs: { "aria-label": "Another device", type: "radio" } }),
+            domB.el({
+              tag: "select",
+              attrs: { "aria-label": "Share address" },
+              children: [domB.el({ tag: "option", value: "lan-1", text: "192.168.1.50 (LAN)" })],
+            }),
+            domB.el({ tag: "button", attrs: { "aria-label": "Refresh addresses" }, text: "Refresh" }),
+            domB.el({
+              tag: "button",
+              text: "Generate pairing offer",
+              disabled: true,
+              onClick: () => {
+                generateClickedB = true;
+              },
+            }),
+            domB.el({ tag: "span", text: "Limited to this machine." }),
+          ],
+        }),
+      );
+
+      const driverB = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("discoverSshHosts")) {
+          liveRulesB = [
+            {
+              name: "{foreign-rule-c}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: exePath,
+            },
+          ];
+          return { settled: true, hostCount: 0 } as T;
+        }
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        }
+        return await domB.evaluate<T>(expr);
+      });
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+            jsonOut: jsonOutB,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "r6-precheck-b",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+            powerShell: (script, env = {}) => {
+              if (script.includes("Remove-NetFirewallRule")) {
+                for (const name of (env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|")) {
+                  if (name) removeCallsB.push(name);
+                }
+                liveRulesB = liveRulesB.filter((r) => !removeCallsB.includes(String(r.name)));
+                return { status: 0, stdout: "", stderr: "" };
+              }
+              return { status: 0, stdout: JSON.stringify(liveRulesB), stderr: "" };
+            },
+            launchDesktop: async () => {
+              let exited = false;
+              return {
+                pid: 9602,
+                cdpPort: 9682,
+                backendPort: 46602,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9682/devtools/page/main",
+                },
+                driver: driverB,
+                getExitInfo: () => ({
+                  exited,
+                  code: exited ? 0 : null,
+                  signal: null,
+                  exitedAtMs: exited ? 2_000 : null,
+                }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => {
+                  exited = true;
+                  return { exitCode: 0, exitedAtMs: 2_000 };
+                },
+                dispose: async () => undefined,
+              };
+            },
+            queryEvent1000: async () => [],
+          },
+        ),
+      ).rejects.toThrow(/Windows release smoke failed.*\{foreign-rule-c\}/i);
+
+      expect(generateClickedB).toBe(false);
+      expect(removeCallsB).toEqual([]);
+      expect(liveRulesB.map((r) => r.name)).toEqual(["{foreign-rule-c}"]);
+      const reportB = JSON.parse(NodeFS.readFileSync(jsonOutB, "utf8")) as {
+        passed: boolean;
+        scenarios: ReadonlyArray<{ id: string; status: string }>;
+        teardownErrors: ReadonlyArray<string>;
+      };
+      expect(reportB.scenarios.find((s) => s.id === "elevated-generate-firewall")?.status).toBe(
+        "failed",
+      );
+      expect(reportB.passed).toBe(false);
+      expect(reportB.teardownErrors.some((entry) => entry.includes("{foreign-rule-c}"))).toBe(true);
+    });
+
+    it("[R6 Finding 4] verifies selected WSL distro trigger text and live isolated primary backend HTTP readiness before toggling WSL off", async () => {
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+      const wslRunner = (args: ReadonlyArray<string>) => {
+        if (args[0] === "-l") {
+          return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+        }
+        if (args.includes("wslpath")) {
+          return {
+            status: 0,
+            stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+            stderr: "",
+          };
+        }
+        if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+        if (args.includes("env")) {
+          return {
+            status: 0,
+            stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-r6\n",
+            stderr: "",
+          };
+        }
+        return { status: 1, stdout: "", stderr: "unexpected" };
+      };
+      const emptyFirewallPs = () => ({ status: 0, stdout: "[]", stderr: "" });
+
+      const buildWslUiDriver = (triggerTextAfterEnable: string) => {
+        const clickedButtons: string[] = [];
+        const dom = createFakeDomHarness();
+        const rowContent = dom.el({ tag: "div" });
+        const wslRow = dom.el({
+          tag: "div",
+          className: "border-t border-border/60",
+          children: [rowContent],
+        });
+        const trigger = dom.el({
+          tag: "button",
+          attrs: { "aria-label": "WSL backend" },
+          text: "Off",
+          onClick: () => {
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Ubuntu (default)",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Use only WSL",
+                      onClick: () => {
+                        clickedButtons.push("Use only WSL");
+                        trigger.textContent = triggerTextAfterEnable;
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                          dom.el({
+                            tag: "span",
+                            attrs: {
+                              role: "switch",
+                              "aria-label": "Run WSL only",
+                              "aria-checked": "true",
+                              "data-checked": "",
+                            },
+                          }),
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Off",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Switch to Windows",
+                      onClick: () => {
+                        clickedButtons.push("Switch to Windows");
+                        trigger.textContent = "Off";
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+          },
+        });
+        rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
+        dom.body.appendChild(wslRow);
+
+        const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: true,
+            } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+              errorText: "",
+            } as T;
+          }
+          return await dom.evaluate<T>(expr);
+        });
+        return { driver, clickedButtons };
+      };
+
+      // Case A: Wrong-distro trigger text ("DifferentDistro") with checked "Run WSL only" switch MUST fail.
+      const wrongDistro = buildWslUiDriver("DifferentDistro");
+      const wrongDistroRes = await runWindowsReleaseSmokeScenarios(wrongDistro.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        stepTimeoutMs: 250,
+        cwd: String.raw`C:\ci-build`,
+        env: { BIBCODE_PORT: "45123" },
+        fileExists: (candidate) => candidate === linuxBin,
+        powerShell: emptyFirewallPs,
+        wslRunner,
+        verifyWslPrimaryBackendReady: async () => undefined,
+      } as Parameters<typeof runWindowsReleaseSmokeScenarios>[1] & {
+        verifyWslPrimaryBackendReady?: (args: {
+          readonly backendPort: number;
+          readonly distro: string;
+          readonly signal?: AbortSignal;
+        }) => Promise<void>;
+      });
+      expect(wrongDistroRes.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
+        "failed",
+      );
+      expect(wrongDistro.clickedButtons).toEqual(["Use only WSL"]);
+
+      // Case B: Unreachable primary backend on isolated backendPort MUST fail default HTTP readiness check.
+      const unreachablePort = await reserveFreeLoopbackPort();
+      const unreachableUi = buildWslUiDriver("Ubuntu");
+      const unreachableRes = await runWindowsReleaseSmokeScenarios(unreachableUi.driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        stepTimeoutMs: 250,
+        cwd: String.raw`C:\ci-build`,
+        env: { BIBCODE_PORT: String(unreachablePort) },
+        fileExists: (candidate) => candidate === linuxBin,
+        powerShell: emptyFirewallPs,
+        wslRunner,
+      });
+      const unreachableScenario = unreachableRes.scenarios.find(
+        (s) => s.id === "wsl-live-restart",
+      );
+      expect(unreachableScenario?.status).toBe("failed");
+      expect(unreachableScenario?.error).toMatch(/127\.0\.0\.1|backend|environment|ready/i);
+      expect(unreachableUi.clickedButtons).toEqual(["Use only WSL"]);
+
+      // Case C: Matching distro text ("Ubuntu (default)") + healthy isolated backend HTTP endpoint passes.
+      let envDescriptorHits = 0;
+      const server = NodeHttp.createServer((req, res) => {
+        if (req.url === "/.well-known/bibcode/environment") {
+          envDescriptorHits += 1;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              environmentId: "wsl-smoke",
+              platform: { os: "linux", arch: "x86_64" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end("Not Found");
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      try {
+        const addr = server.address();
+        const serverPort = typeof addr === "object" && addr ? addr.port : 0;
+        expect(serverPort).toBeGreaterThan(0);
+        expect(serverPort).not.toBe(3773);
+
+        const healthyUi = buildWslUiDriver("Ubuntu (default)");
+        const healthyRes = await runWindowsReleaseSmokeScenarios(healthyUi.driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: true,
+          stepTimeoutMs: 1_000,
+          cwd: String.raw`C:\ci-build`,
+          env: { BIBCODE_PORT: String(serverPort) },
+          fileExists: (candidate) => candidate === linuxBin,
+          powerShell: emptyFirewallPs,
+          wslRunner,
+        });
+        expect(healthyRes.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
+          "passed",
+        );
+        expect(envDescriptorHits).toBeGreaterThanOrEqual(1);
+        expect(healthyUi.clickedButtons).toEqual(["Use only WSL", "Switch to Windows"]);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    });
+
+    it("[R6 Finding 5] normalizes duplicate case-variant Windows env keys once before launch so prerequisite probes and child spawn agree with zero duplicate keys", async () => {
+      const parentDir = makeTempDir("bibcode-r6-env-parent-");
+      const lockDir = makeTempDir("bibcode-r6-env-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      const firstBin = String.raw`C:\custom\wsl\first-bibcode`;
+      const secondBin = String.raw`C:\custom\wsl\second-bibcode`;
+
+      // Direct launchIsolatedShippedDesktop with duplicate case-variant keys MUST emit zero duplicate case keys.
+      let directSpawnEnv: NodeJS.ProcessEnv | undefined;
+      const directChild = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+        pid: number;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        stdout: null;
+        stderr: null;
+      };
+      directChild.pid = 9605;
+      directChild.exitCode = null;
+      directChild.signalCode = null;
+      directChild.stdout = null;
+      directChild.stderr = null;
+
+      const directSession = await launchIsolatedShippedDesktop(
+        {
+          executable: VALID_EXE,
+          bibcodeHome: String.raw`C:\smoke\r6-env\bibcode-home`,
+          webview2UserDataDir: String.raw`C:\smoke\r6-env\webview2`,
+          timeoutMs: 500,
+        },
+        {
+          baseEnv: {
+            BIBCODE_WSL_SERVER_BINARY: firstBin,
+            Bibcode_Wsl_Server_Binary: secondBin,
+          },
+          spawn: (_exe, _args, spawnOpts) => {
+            directSpawnEnv = spawnOpts.env;
+            return directChild as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+          },
+          discoverTarget: async ({ cdpPort }) => ({
+            id: "main",
+            type: "page",
+            title: "BiBCode",
+            url: "http://tauri.localhost/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+          }),
+          connectCdp: async () => ({
+            page: {} as never,
+            send: vi.fn(),
+            evaluate: vi.fn(),
+            waitFor: vi.fn(),
+            click: vi.fn(),
+            typeCharacter: vi.fn(),
+            pressKey: vi.fn(),
+            close: vi.fn(),
+          }),
+          killProcessTree: () => {
+            directChild.exitCode = 0;
+            directChild.emit("exit", 0, null);
+          },
+        },
+      );
+      await directSession.dispose();
+
+      const directUpperKeys = Object.keys(directSpawnEnv ?? {}).map((k) => k.toUpperCase());
+      expect(new Set(directUpperKeys).size).toBe(directUpperKeys.length);
+      expect(resolveWindowsSideWslBinaryCandidates(String.raw`C:\repo`, directSpawnEnv ?? {})[0]).toBe(
+        secondBin,
+      );
+
+      // End-to-end runWindowsReleaseSmoke with both duplicate variants and uppercase undefined + mixed-case path.
+      for (const rawBaseEnv of [
+        {
+          BIBCODE_WSL_SERVER_BINARY: firstBin,
+          Bibcode_Wsl_Server_Binary: secondBin,
+          WSLENV: "BIBCODE_HOME/p",
+        },
+        {
+          BIBCODE_WSL_SERVER_BINARY: undefined,
+          Bibcode_Wsl_Server_Binary: secondBin,
+          WSLENV: "BIBCODE_HOME/p",
+        },
+      ] as const) {
+        const wslpathTargets: string[] = [];
+        const probeEnvs: Array<Readonly<Record<string, string | undefined>> | undefined> = [];
+        const dom = createFakeDomHarness();
+        const rowContent = dom.el({ tag: "div" });
+        const wslRow = dom.el({
+          tag: "div",
+          className: "border-t border-border/60",
+          children: [rowContent],
+        });
+        const trigger = dom.el({
+          tag: "button",
+          attrs: { "aria-label": "WSL backend" },
+          text: "Off",
+          onClick: () => {
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Ubuntu (default)",
+                onClick: () => {
+                  trigger.textContent = "Ubuntu";
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Use only WSL",
+                      onClick: () => {
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                          dom.el({
+                            tag: "span",
+                            attrs: {
+                              role: "switch",
+                              "aria-label": "Run WSL only",
+                              "aria-checked": "true",
+                              "data-checked": "",
+                            },
+                          }),
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+            dom.body.appendChild(
+              dom.el({
+                tag: "div",
+                attrs: { role: "option" },
+                text: "Off",
+                onClick: () => {
+                  dom.body.appendChild(
+                    dom.el({
+                      tag: "button",
+                      text: "Switch to Windows",
+                      onClick: () => {
+                        trigger.textContent = "Off";
+                        rowContent.replaceChildren(
+                          dom.el({ tag: "h3", text: "WSL backend" }),
+                          trigger,
+                        );
+                      },
+                    }),
+                  );
+                },
+              }),
+            );
+          },
+        });
+        rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
+        dom.body.appendChild(wslRow);
+
+        const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: true,
+            } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+              errorText: "",
+            } as T;
+          }
+          return await dom.evaluate<T>(expr);
+        });
+
+        let spawnedChildEnv: NodeJS.ProcessEnv | undefined;
+        let runLaunchedSession:
+          | Awaited<ReturnType<typeof launchIsolatedShippedDesktop>>
+          | undefined;
+        const report = await runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: true,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "r6-env-smoke",
+            baseEnv: rawBaseEnv,
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+            fileExists: (candidate) => candidate === secondBin,
+            verifyWslPrimaryBackendReady: async () => undefined,
+            wslRunner: (args, env) => {
+              probeEnvs.push(env);
+              if (args[0] === "-l") {
+                return {
+                  status: 0,
+                  stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n",
+                  stderr: "",
+                };
+              }
+              if (args.includes("wslpath")) {
+                const targetArg = args[args.length - 1] ?? "";
+                wslpathTargets.push(targetArg);
+                if (targetArg.includes("bibcode-home")) {
+                  return { status: 0, stdout: "/tmp/bibcode-smoke-wsl-r6\n", stderr: "" };
+                }
+                return { status: 0, stdout: "/mnt/c/custom/wsl/second-bibcode\n", stderr: "" };
+              }
+              if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+              if (args.includes("env")) {
+                return {
+                  status: 0,
+                  stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-r6\n",
+                  stderr: "",
+                };
+              }
+              return { status: 1, stdout: "", stderr: "unexpected" };
+            },
+            launchDesktop: async (paths, launchOpts) => {
+              const fakeChild = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                pid: number;
+                exitCode: number | null;
+                signalCode: NodeJS.Signals | null;
+                stdout: null;
+                stderr: null;
+              };
+              fakeChild.pid = 9606;
+              fakeChild.exitCode = null;
+              fakeChild.signalCode = null;
+              fakeChild.stdout = null;
+              fakeChild.stderr = null;
+
+              runLaunchedSession = await launchIsolatedShippedDesktop(
+                {
+                  executable: paths.executable,
+                  bibcodeHome: paths.bibcodeHome,
+                  webview2UserDataDir: paths.webview2UserDataDir,
+                  timeoutMs: 1_000,
+                },
+                {
+                  baseEnv: launchOpts?.baseEnv,
+                  spawn: (_exe, _args, spawnOpts) => {
+                    spawnedChildEnv = spawnOpts.env;
+                    return fakeChild as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+                  },
+                  discoverTarget: async ({ cdpPort }) => ({
+                    id: "main",
+                    type: "page",
+                    title: "BiBCode",
+                    url: "http://tauri.localhost/",
+                    webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+                  }),
+                  connectCdp: async () => driver,
+                  killProcessTree: () => {
+                    fakeChild.exitCode = 0;
+                    fakeChild.emit("exit", 0, null);
+                  },
+                },
+              );
+              return runLaunchedSession;
+            },
+            queryEvent1000: async () => [],
+          } as Parameters<typeof runWindowsReleaseSmoke>[1] & {
+            baseEnv?: Readonly<Record<string, string | undefined>>;
+            verifyWslPrimaryBackendReady?: () => Promise<void>;
+          },
+        );
+
+        expect(report.passed).toBe(true);
+        const childKeysUpper = Object.keys(spawnedChildEnv ?? {}).map((k) => k.toUpperCase());
+        expect(new Set(childKeysUpper).size).toBe(childKeysUpper.length);
+        expect(Object.values(spawnedChildEnv ?? {}).every((v) => v !== undefined)).toBe(true);
+        expect(
+          resolveWindowsSideWslBinaryCandidates(String.raw`C:\repo`, spawnedChildEnv ?? {})[0],
+        ).toBe(secondBin);
+        expect(wslpathTargets).toContain(secondBin);
+        expect(wslpathTargets).not.toContain(firstBin);
+        for (const probeEnv of probeEnvs) {
+          const probeUpper = Object.keys(probeEnv ?? {}).map((k) => k.toUpperCase());
+          expect(new Set(probeUpper).size).toBe(probeUpper.length);
+        }
       }
     });
   });
