@@ -2223,7 +2223,7 @@ describe("ARM64 PE stack decoding", () => {
     const arm64Bne = (offsetInsns: number): Buffer =>
       arm64Insn((0x54000001 | ((offsetInsns & 0x7ffff) << 5)) >>> 0);
 
-    // (a) Post-prologue mov x29, sp between probe and mov sp, x29 -> UNBOUNDED_LOOP_CHKSTK_PROBE
+    // (a) Post-prologue mov x29, sp between probe and mov sp, x29 -> UNRESOLVED_CHKSTK_PROBE
     const fnClobberX29Rva = chkstkRva + 0x20;
     const fnClobberX29Insns = Buffer.concat([
       arm64Insn(0xa9be7bfd), // +0: stp x29, x30, [sp, #-32]!
@@ -2232,7 +2232,7 @@ describe("ARM64 PE stack decoding", () => {
       arm64Bl(fnClobberX29Rva + 12, chkstkRva), // +12
       ARM64_SUB_SP_X15_LSL4, // +16 (150,000)
       ARM64_MOV_X29_SP, // +20: post-prologue write to x29
-      ARM64_MOV_SP_X29, // +24: MUST NOT reset liveAfter = 0
+      ARM64_MOV_SP_X29, // +24: MUST fail closed when x29 was clobbered
       arm64Bne(-5), // +28: b.ne -20 (-> +8)
       ARM64_RET, // +32
     ]);
@@ -2271,7 +2271,7 @@ describe("ARM64 PE stack decoding", () => {
       clobberError = error;
     }
     expect(clobberError).toBeInstanceOf(PeStackDecodeError);
-    expect((clobberError as PeStackDecodeError).code).toBe("UNBOUNDED_LOOP_CHKSTK_PROBE");
+    expect((clobberError as PeStackDecodeError).code).toBe("UNRESOLVED_CHKSTK_PROBE");
 
     const validLoop = measurePeFunctionStackBytes(
       image,

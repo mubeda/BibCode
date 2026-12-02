@@ -1791,7 +1791,8 @@ function computePackedArm64PrologBytes(unwindInfo: number): number {
   const locSz = Math.max(0, frameSizeBytes - savSz);
 
   const pacInsns = cr === 2 ? 1 : 0;
-  const intInsns = Math.ceil(intSaveCount / 2);
+  // CoreCLR unwinder.cpp:821-830: RegI === 1 && CR === 1 emits `sub sp, sp, #savSz` + `stp x19, lr, [sp]` (2 insns).
+  const intInsns = regI === 1 && cr === 1 ? 2 : Math.ceil(intSaveCount / 2);
   const fpInsns = Math.ceil(fpSaveCount / 2);
   const hInsns = hasPrologHomeArea ? 4 : 0;
 
@@ -1980,22 +1981,19 @@ function arm64InsnCanSkipForX15BackwardWalk(insn: number): boolean {
   if ((insn & 0x0e000000) >>> 0 === 0x0a000000 && (insn & 0x1f) !== 15) {
     return true;
   }
-  // GPR store pair (stp/stnp) whose stored Rt/Rt2 != 15 and writeback base Rn != 15
+  // GPR store pair (stp/stnp) with L=0, V=0, opc!=3 and writeback base Rn != 15 (Rt/Rt2 are read-only sources)
   if (
-    (insn & 0x3a400000) >>> 0 === 0x28000000 &&
-    (insn & 0x1f) !== 15 &&
-    ((insn >>> 10) & 0x1f) !== 15 &&
-    ((insn >>> 5) & 0x1f) !== 15
+    (insn & 0x3e400000) >>> 0 === 0x28000000 &&
+    (insn & 0x40000000) === 0 &&
+    ((insn & 0x00800000) === 0 || ((insn >>> 5) & 0x1f) !== 15)
   ) {
     return true;
   }
-  // GPR store single (str/stur) with opc=00, V=0, Rt != 15, and writeback base Rn != 15
+  // GPR store single (str/stur) with opc=00, V=0 and writeback base Rn != 15 (Rt is a read-only source)
   if (
-    ((insn & 0x3fc00000) >>> 0 === 0x39000000 && (insn & 0x1f) !== 15) ||
-    ((insn & 0x3fe00c00) >>> 0 === 0x38000000 && (insn & 0x1f) !== 15) ||
-    ((insn & 0x3fe00400) >>> 0 === 0x38000400 &&
-      (insn & 0x1f) !== 15 &&
-      ((insn >>> 5) & 0x1f) !== 15)
+    (insn & 0x3fc00000) >>> 0 === 0x39000000 ||
+    (insn & 0x3fe00c00) >>> 0 === 0x38000000 ||
+    ((insn & 0x3fe00400) >>> 0 === 0x38000400 && ((insn >>> 5) & 0x1f) !== 15)
   ) {
     return true;
   }
@@ -2030,7 +2028,7 @@ function arm64InsnWritesX29(insn: number): boolean {
     }
   }
   // Single-register load/store, atomics, PAC load: writeback writes Rn; GPR loads/atomics write Rt.
-  if ((u & 0x3b000000) >>> 0 === 0x38000000) {
+  if ((u & 0x3a000000) >>> 0 === 0x38000000) {
     const isUnsignedOffset = (u & 0x01000000) !== 0;
     const isBit21 = (u & 0x00200000) !== 0;
     const isPreOrPostWriteback = !isUnsignedOffset && !isBit21 && (u & 0x00000400) !== 0;
@@ -2389,7 +2387,8 @@ function scanArm64ChkstkProbe(
       );
     }
     const blOffset = off - 4;
-    const subPreds = predsByOffsetAll.get(off) ?? [];
+    const subPreds =
+      (reachableFromEntry.has(off) ? predsByOffsetReachable : predsByOffsetAll).get(off) ?? [];
     if (subPreds.length === 0 || subPreds.some((p) => p !== blOffset)) {
       throw new PeStackDecodeError(
         "UNRESOLVED_CHKSTK_PROBE",
@@ -2430,14 +2429,25 @@ function scanArm64ChkstkProbe(
     }
   }
 
-  if (postPrologProbes.size === 0) {
+  let bodySubSpImmCount = 0;
+  let hasUnmodeledBodySpWrite = false;
+  for (let off = effectivePrologLen; off <= funcBytes.length - 4; off += 4) {
+    const insn = funcBytes.readUInt32LE(off);
+    if (isArm64SubSpImm(insn)) {
+      bodySubSpImmCount += 1;
+    } else if (isArm64UnmodeledSpWrite(insn)) {
+      hasUnmodeledBodySpWrite = true;
+    }
+  }
+
+  if (postPrologProbes.size === 0 && bodySubSpImmCount === 0 && !hasUnmodeledBodySpWrite) {
     return { inPrologProbedBytes, postPrologProbedBytes: undefined };
   }
 
   if (indirectBranchRva !== undefined) {
     throw new PeStackDecodeError(
       "UNRESOLVED_CHKSTK_PROBE",
-      `ARM64 function ${symbolName} contains unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)} alongside post-prologue __chkstk probes`,
+      `ARM64 function ${symbolName} contains unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)} alongside post-prologue SP adjustments`,
       { symbolName, rva: indirectBranchRva },
     );
   }
@@ -2466,7 +2476,7 @@ function scanArm64ChkstkProbe(
   let sumAllPostPrologImmAllocs = 0;
   for (const off of reachableFromProlog) {
     const insn = funcBytes.readUInt32LE(off);
-    if ((insn & 0xff8003ff) >>> 0 === 0xd10003ff) {
+    if (isArm64SubSpImm(insn)) {
       const sh = (insn >>> 22) & 1;
       const imm12 = (insn >>> 10) & 0xfff;
       sumAllPostPrologImmAllocs += imm12 << (sh ? 12 : 0);
@@ -2505,7 +2515,7 @@ function scanArm64ChkstkProbe(
   let relaxCount = 0;
   const maxRelax = Math.max(
     256,
-    Math.floor(funcBytes.length / 4) * (postPrologProbes.size + 4) * 8,
+    Math.floor(funcBytes.length / 4) * (postPrologProbes.size + bodySubSpImmCount + 4) * 8,
   );
   let qHead = 0;
   while (qHead < queue.length) {
@@ -2521,15 +2531,22 @@ function scanArm64ChkstkProbe(
         peak = liveAfter;
       }
     } else if (insn === 0x910003bf) {
-      // mov sp, x29 resets dynamic stack allocation only when x29 was not modified post-prologue on a reaching path.
-      liveAfter = x29ClobberedIn.has(off) ? live : 0;
-    } else if ((insn & 0xff8003ff) >>> 0 === 0x910003ff) {
+      // Fail closed when mov sp, x29 is reached with x29 potentially clobbered post-prologue.
+      if (x29ClobberedIn.has(off)) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_CHKSTK_PROBE",
+          `ARM64 mov sp, x29 at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} uses a possibly clobbered x29`,
+          { symbolName, rva: beginAddress + off },
+        );
+      }
+      liveAfter = 0;
+    } else if (isArm64AddSpImm(insn)) {
       // add sp, sp, #imm12{, lsl #12} deallocates dynamic stack space.
       const sh = (insn >>> 22) & 1;
       const imm12 = (insn >>> 10) & 0xfff;
       const restoreBytes = imm12 << (sh ? 12 : 0);
       liveAfter = Math.max(0, live - restoreBytes);
-    } else if ((insn & 0xff8003ff) >>> 0 === 0xd10003ff) {
+    } else if (isArm64SubSpImm(insn)) {
       // sub sp, sp, #imm12{, lsl #12} allocates additional post-prologue stack space.
       const sh = (insn >>> 22) & 1;
       const imm12 = (insn >>> 10) & 0xfff;
@@ -2538,6 +2555,12 @@ function scanArm64ChkstkProbe(
       if (liveAfter > peak) {
         peak = liveAfter;
       }
+    } else if (isArm64UnmodeledSpWrite(insn)) {
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 post-prologue unmodeled SP write at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName}`,
+        { symbolName, rva: beginAddress + off },
+      );
     } else {
       liveAfter = live;
     }
@@ -2581,7 +2604,46 @@ function scanArm64ChkstkProbe(
     peak = Math.max(peak, sumAllProbes);
   }
 
-  return { inPrologProbedBytes, postPrologProbedBytes: peak };
+  return {
+    inPrologProbedBytes,
+    postPrologProbedBytes: postPrologProbes.size > 0 || peak > 0 ? peak : undefined,
+  };
+}
+
+function isArm64SubSpImm(insn: number): boolean {
+  return (insn & 0xff8003ff) >>> 0 === 0xd10003ff;
+}
+
+function isArm64AddSpImm(insn: number): boolean {
+  return (insn & 0xff8003ff) >>> 0 === 0x910003ff;
+}
+
+function isArm64PostIndexSpRestore(insn: number): boolean {
+  const u = insn >>> 0;
+  // Post-indexed LDP/LDPSW (GPR or SIMD/FP) with Rn=31 (SP), non-negative imm7, and opc != 3
+  if (
+    (u & 0x3bc003e0) >>> 0 === 0x28c003e0 &&
+    (u & 0xc0000000) >>> 0 !== 0xc0000000 &&
+    (u & 0x00200000) === 0
+  ) {
+    return true;
+  }
+  // Post-indexed single-register LDR (GPR or SIMD/FP) with Rn=31 (SP) and non-negative imm9
+  if ((u & 0x3b600fe0) >>> 0 === 0x384007e0 && (u & 0x00100000) === 0) {
+    return true;
+  }
+  return false;
+}
+
+function isArm64UnmodeledSpWrite(insn: number): boolean {
+  const u = insn >>> 0;
+  return (
+    arm64InsnModifiesSp(u) &&
+    u !== 0x910003bf &&
+    !isArm64SubSpImm(u) &&
+    !isArm64AddSpImm(u) &&
+    !isArm64PostIndexSpRestore(u)
+  );
 }
 
 function arm64InsnModifiesSp(insn: number): boolean {
