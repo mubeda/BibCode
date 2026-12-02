@@ -309,47 +309,61 @@ re-paired credential, and profile `expiresAt` backfill uses
 `ConnectionProfileStore.compareAndSwapExpiresAt` (keyed on matching the
 authenticated bearer token inside the catalog transaction) so it never restores
 stale endpoints or host keys. Re-pair replacements (`replaceBearerConnection`)
-also guard `expectedHostKey` and `expectedAcceptedIdentity`, keep the new
-supervisor stopped (`desired: false`) until `identities.transition` verifies
-`currentStorageInstanceId === previousAccepted` and writes the accepted identity,
-and only then wake the supervisor (`retryNow`) or restore the prior snapshot and
-desired intent on rollback.
+also guard `expectedHostKey`, `expectedAcceptedIdentity`, and
+`nextAcceptedIdentity`, atomically verifying
+`currentStorageInstanceId === previousAccepted` and writing the accepted identity
+in the same catalog transaction as the profile and credential while keeping the
+new supervisor stopped (`desired: false`), and then uninterruptibly marking
+authority owned and waking the supervisor (`retryNow`) or restoring the prior
+entry and accepted identity on rollback.
 
-When a saved remote bearer connection has a finite `expiresAt` within 15 days
-and either has no pending `stagedBearerToken` or authenticated via the fallback
-slot, `ConnectionDriver` computes a single renewal decision right after
-authentication and reports `configuring` immediately (so `EnvironmentSupervisor`
-switches from the 15-second establishment deadline to the 120-second settings
-budget) with `session: null` so consumer subscriptions wait until storage
-identity verification and sliding renewal finish (publishing `gate.session` at
+When a saved remote bearer connection has post-auth catalog work (promotion,
+expiry backfill, or renewal eligibility), `ConnectionDriver` reports
+`configuring` with `session: null` immediately upon authentication before those
+catalog operations so slow persistence stays under the 120-second settings
+budget instead of the 15-second establishment deadline. It computes a single
+renewal decision right after authentication: when within 15 days and either
+lacking a pending `stagedBearerToken` or authenticated via the fallback slot,
+consumer subscriptions stay withheld (`session: null`) until storage identity
+verification and sliding renewal finish (publishing `gate.session` at
 `synchronizing` if renewal is skipped or fails without reconnect). Connections
-outside the 15-day window (including `expiresAt === null`) publish
-`gate.session` at `configuring` and never start renewal on that socket. When
+that do not attempt renewal (outside the 15-day window, including
+`expiresAt === null`, or non-bearer targets) publish `gate.session` at
+`configuring` and never start renewal on that socket. When
 `capabilities.sessionRenewal` is enabled and the saved credential still matches,
 `ConnectionDriver` runs `auth.renewSession`, stages the replacement token via
 CAS, and sends `auth.confirmSessionRenewal`. Because confirmation atomically
 promotes the replacement, revokes the superseded session, and closes the live
 socket, the driver requests an immediate zero-backoff reconnect in
-`EnvironmentSupervisor` on confirmation success or ambiguous `RpcClientError`
-transport failure, and `ConnectionResolver` prepares the staged token first
-with the active token as `fallbackBearerCredential`. On a typed non-ambiguous
-`auth.confirmSessionRenewal` rejection (`AuthSessionRenewalError`), the driver
-CAS-clears `stagedBearerToken` so the next connect can retry renewal cleanly,
-keeps the connection open, and sets `renewalFailed` on the lease so the UI keeps
-pre-expiry Pair again warnings visible rather than suppressing them. It likewise
-sets `renewalFailed` when `auth.renewSession` fails, when fallback recovery fails
-while `stagedBearerToken` remains present, or when an unresolved staged token
-remains inside the renewal window. On reconnect, `RpcSessionFactory` promotes
-`stagedBearerToken` only when `authenticatedSlot === "primary"`, discards the
-staged slot only on signature-verified `revoked`, `unknown_session`, or `expired`
-rejections, and preserves both slots when `authenticatedSlot === "fallback"`
-after `pending_delivery` or transient errors. Staged `store_error` preserves its
-retry classification and `traceId` if fallback is rejected, staged
-`pending_delivery` followed by an active authentication rejection (such as
-`expired` or `revoked`) surfaces `ConnectionBlockedError` directly (after the
-cross-tab freshness check), double authoritative rejections surface
-`ConnectionBlockedError`, and before blocking any bearer attempt
-`RpcSessionFactory` checks whether another tab already updated the saved
+`EnvironmentSupervisor` on confirmation success, or on an initial normal
+confirmation hitting an ambiguous `RpcClientError` transport failure (whereas a
+fallback-recovery confirmation hitting `RpcClientError` omits
+`immediateReconnect` so normal supervisor backoff applies), and
+`ConnectionResolver` prepares the staged token first with the active token as
+`fallbackBearerCredential`. On a definitive `auth.confirmSessionRenewal`
+rejection (`AuthSessionRenewalError` with `reason: "invalid-replacement"` or
+`"ineligible"`), and only when this attempt originally transitioned
+`stagedBearerToken` from empty (`stagedFromEmpty`), the driver CAS-clears
+`stagedBearerToken` so the next connect can retry renewal cleanly; on
+`store-error` or any fallback-recovery failure it leaves `stagedBearerToken`
+intact, keeps the connection open, and sets `renewalFailed` on the lease so the
+UI keeps pre-expiry Pair again warnings visible rather than suppressing them. It
+likewise sets `renewalFailed` when `auth.renewSession` fails, when fallback
+recovery fails while `stagedBearerToken` remains present, or when an unresolved
+staged token remains inside the renewal window. On reconnect,
+`RpcSessionFactory` promotes `stagedBearerToken` only when
+`authenticatedSlot === "primary"`, discards the staged slot only on
+signature-verified `revoked`, `unknown_session`, or `expired` rejections, and
+preserves both slots when `authenticatedSlot === "fallback"` after
+`pending_delivery` or transient errors. Staged `store_error` preserves its retry
+classification and `traceId` if fallback is rejected; when staged
+`pending_delivery` is followed by an active `revoked` or `unknown_session`
+rejection (and no newer saved credential exists), `RpcSessionFactory` runs one
+bounded re-probe of the staged token (connecting on `primary` if a concurrent
+tab just confirmed it, or failing with the active rejection otherwise, while
+active `expired` blocks immediately without re-probing); double authoritative
+rejections surface `ConnectionBlockedError`, and before blocking any bearer
+attempt `RpcSessionFactory` checks whether another tab already updated the saved
 credential and converts stale-credential rejections to `immediateReconnect: true`.
 
 Structured `e2ee_error` frames carry optional `reason`, `expiredAt`, and
