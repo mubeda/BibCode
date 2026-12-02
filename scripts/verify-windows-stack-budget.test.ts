@@ -6378,4 +6378,220 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     expect(zeroPdataReport.workerSingle.worstBytes).toBe(200_000);
     expect(zeroPdataReport.workerPair.worstBytes).toBe(212_288);
   });
+
+  it("includes standalone owned drop_glue and tokio harness Guard drop frames in worker-single budget checks", async () => {
+    const dir = makeTempDir("standalone-drop-glue-");
+
+    const buildDropGlueCase = (subDir: string, symName: string, stackBytes: number) =>
+      buildCompliantFixture({
+        workDir: NodePath.join(dir, subDir),
+        arch: "x64",
+        useDropGlueCell: true,
+        extraSpecs: [
+          {
+            symName,
+            stackBytes,
+            useChkstk: stackBytes > 8_192,
+          },
+        ],
+      });
+
+    const overCommandDrop = buildDropGlueCase(
+      "command-drop-over",
+      "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::bridge::desktop_bridge_set_wsl_only::async_fn$0::async_block_env$0> >",
+      270_000,
+    );
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overCommandDrop.binaryPath,
+        symbolsStore: overCommandDrop.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    const overStartupDrop = buildDropGlueCase(
+      "startup-drop-over",
+      "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::startup_backend_task::async_fn$0::async_block_env$0> >",
+      270_000,
+    );
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overStartupDrop.binaryPath,
+        symbolsStore: overStartupDrop.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    const overHarnessGuardDrop = buildDropGlueCase(
+      "harness-guard-drop-over",
+      "core::ptr::drop_glue<tokio::runtime::task::harness::poll_future::closure$0::Guard<hyper::proto::h2::server::Server<alloc::boxed::Box<dyn core::future::future::Future> > > >",
+      270_000,
+    );
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overHarnessGuardDrop.binaryPath,
+        symbolsStore: overHarnessGuardDrop.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    const underFutureDrop = buildDropGlueCase(
+      "startup-drop-under",
+      "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::startup_backend_task::async_fn$0::async_block_env$0> >",
+      200_000,
+    );
+    const underReport = await verifyWindowsStackBudget({
+      binary: underFutureDrop.binaryPath,
+      symbolsStore: underFutureDrop.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(underReport.workerSingle.worstBytes).toBe(200_000);
+
+    const nonFutureDrop = buildDropGlueCase(
+      "plain-type-drop",
+      "core::ptr::drop_glue<bibcode_desktop_lib::PlainConfig>",
+      270_000,
+    );
+    const plainReport = await verifyWindowsStackBudget({
+      binary: nonFutureDrop.binaryPath,
+      symbolsStore: nonFutureDrop.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(plainReport.workerSingle.worstBytes).toBeLessThan(262_144);
+  });
+
+  it("ignores #[cfg(test)] items, comments, and string literals when extracting desktop commands and rejects conflicting active declarations", () => {
+    const baseInventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    expect(baseInventory.sync.size).toBe(32);
+    expect(baseInventory.async.size).toBe(40);
+
+    const copyCommandsTree = (targetDir: string): void => {
+      NodeFS.mkdirSync(NodePath.join(targetDir, "preview"), { recursive: true });
+      NodeFS.copyFileSync(
+        NodePath.join(REAL_COMMANDS_DIR, "lib.rs"),
+        NodePath.join(targetDir, "lib.rs"),
+      );
+      NodeFS.copyFileSync(
+        NodePath.join(REAL_COMMANDS_DIR, "bridge.rs"),
+        NodePath.join(targetDir, "bridge.rs"),
+      );
+      NodeFS.copyFileSync(
+        NodePath.join(REAL_COMMANDS_DIR, "preview", "commands.rs"),
+        NodePath.join(targetDir, "preview", "commands.rs"),
+      );
+    };
+
+    const dirCfgTest = makeTempDir("cmd-inv-cfg-test-");
+    copyCommandsTree(dirCfgTest);
+    NodeFS.appendFileSync(
+      NodePath.join(dirCfgTest, "preview", "commands.rs"),
+      [
+        "",
+        "#[cfg(test)]",
+        "#[allow(dead_code)]",
+        "mod command_fixtures {",
+        "    #[tauri::command]",
+        "    fn desktop_preview_create_tab() {}",
+        "}",
+        "#[cfg(all(unix, test))]",
+        "fn test_only_helper() {",
+        "    #[tauri::command]",
+        "    fn desktop_preview_create_tab() {}",
+        "}",
+        "#[cfg(test)] mod external_command_tests;",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const invAfterCfgTest = extractDesktopCommandInventory(dirCfgTest);
+    expect(invAfterCfgTest.sync).toEqual(baseInventory.sync);
+    expect(invAfterCfgTest.async).toEqual(baseInventory.async);
+
+    const dirLiterals = makeTempDir("cmd-inv-literals-");
+    copyCommandsTree(dirLiterals);
+    const origLib = NodeFS.readFileSync(NodePath.join(dirLiterals, "lib.rs"), "utf8");
+    NodeFS.writeFileSync(
+      NodePath.join(dirLiterals, "lib.rs"),
+      `const DOC_FAKE: &str = r#"tauri::generate_handler![fake_never_called]"#;\n${origLib}`,
+      "utf8",
+    );
+    NodeFS.appendFileSync(
+      NodePath.join(dirLiterals, "preview", "commands.rs"),
+      [
+        "",
+        'const CMD_STR: &str = "#[tauri::command] fn desktop_preview_create_tab() {}";',
+        'const CMD_RAW: &str = r#"#[tauri::command] fn desktop_preview_create_tab() {}"#;',
+        "// #[tauri::command] fn desktop_preview_create_tab() {}",
+        "/* outer comment /* inner comment */ #[tauri::command] fn desktop_preview_create_tab() {} */",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const invAfterLiterals = extractDesktopCommandInventory(dirLiterals);
+    expect(invAfterLiterals.sync).toEqual(baseInventory.sync);
+    expect(invAfterLiterals.async).toEqual(baseInventory.async);
+
+    const dirConflict = makeTempDir("cmd-inv-conflict-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirConflict, "lib.rs"),
+      [
+        "mod bridge;",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![bridge::desktop_conflict_cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirConflict, "bridge.rs"),
+      [
+        "#[tauri::command]",
+        "pub fn desktop_conflict_cmd() {}",
+        "",
+        "#[tauri::command]",
+        "pub async fn desktop_conflict_cmd() {}",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(() => extractDesktopCommandInventory(dirConflict)).toThrowError(WindowsStackBudgetError);
+
+    const dirInlineModScope = makeTempDir("cmd-inv-mod-scope-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirInlineModScope, "lib.rs"),
+      [
+        "mod bridge;",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![bridge::desktop_scoped_cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirInlineModScope, "bridge.rs"),
+      [
+        "pub mod nested {",
+        "    #[tauri::command]",
+        "    pub async fn desktop_scoped_cmd() {}",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(() => extractDesktopCommandInventory(dirInlineModScope)).toThrowError(
+      WindowsStackBudgetError,
+    );
+  });
 });
