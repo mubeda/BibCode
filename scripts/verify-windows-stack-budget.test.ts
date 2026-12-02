@@ -51,6 +51,8 @@ interface SyntheticFnSpec {
   readonly corruptArm64AllocZ?: boolean;
   readonly framelessLeaf?: boolean;
   readonly customRva?: number;
+  readonly callTargetSym?: string;
+  readonly tailCallTargetSym?: string;
   /** Optional explicit shared RVA slot key so two symbols fold onto one physical .pdata RVA. */
   readonly foldGroup?: string | undefined;
 }
@@ -387,6 +389,13 @@ function buildCompliantFixture(options: {
     }
     const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
     const xdataRva = SYNTHETIC_PE_XDATA_RVA + xdataCursor;
+    const targetSym = spec.callTargetSym ?? spec.tailCallTargetSym;
+    const targetRva = targetSym
+      ? placed.find((p) => p.spec.symName === targetSym)?.rva
+      : undefined;
+    if (targetSym && targetRva === undefined) {
+      throw new Error(`Missing target symbol in synthetic fixture: ${targetSym}`);
+    }
     if (options.arch === "x64") {
       let prologLen = 0;
       if (spec.useChkstk) {
@@ -401,6 +410,12 @@ function buildCompliantFixture(options: {
         prologLen = 13;
       } else {
         prologLen = 4;
+      }
+      if (targetRva !== undefined) {
+        const insnOff = textOff + prologLen;
+        const insnRva = rva + prologLen;
+        text.writeUInt8(spec.callTargetSym ? 0xe8 : 0xe9, insnOff);
+        text.writeInt32LE((targetRva - (insnRva + 5)) | 0, insnOff + 1);
       }
       const xdata = packX64UnwindAlloc(spec.stackBytes, prologLen);
       const pdata = Buffer.alloc(12);
@@ -431,6 +446,13 @@ function buildCompliantFixture(options: {
         text.writeUInt32LE((0x94000000 | (delta & 0x03ffffff)) >>> 0, textOff + insnOff);
         insnOff += 4;
         text.writeUInt32LE(0xcb2f73ff, textOff + insnOff);
+      }
+      if (targetRva !== undefined) {
+        const insnOff = textOff + 20;
+        const insnRva = rva + 20;
+        const delta = ((targetRva - insnRva) / 4) | 0;
+        const opcode = spec.callTargetSym ? 0x94000000 : 0x14000000;
+        text.writeUInt32LE((opcode | (delta & 0x03ffffff)) >>> 0, insnOff);
       }
       const xdata = packArm64XdataAlloc({
         funcLenBytes: 32,
@@ -1195,5 +1217,117 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/MISSING_ASYNC_COMMAND_SPAWN|spawn/i);
+  });
+
+  it("accounts out-of-line outer .setup and .run closures via direct call (e8/bl) while ignoring tail calls (jmp/b)", async () => {
+    const dir = makeTempDir("outer-callbacks-");
+
+    // x64: 140,000 run::closure$1 calling 130,000 setup_desktop_app via e8 (no inline) -> 270,000 > 262,144 MUST FAIL
+    const x64OutOfLineSetup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-ool-setup"),
+      arch: "x64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          callTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64OutOfLineSetup.binaryPath,
+        symbolsStore: x64OutOfLineSetup.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_STARTUP_STACK_EXCEEDED|270000|262144/);
+
+    // ARM64: 140,000 run::closure$1 calling 130,000 setup_desktop_app via bl (no inline) -> 270,000 > 262,144 MUST FAIL
+    const arm64OutOfLineSetup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-ool-setup"),
+      arch: "arm64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          callTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: arm64OutOfLineSetup.binaryPath,
+        symbolsStore: arm64OutOfLineSetup.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_STARTUP_STACK_EXCEEDED|270000|262144/);
+
+    // x64 tail call (jmp rel32) does NOT add caller frame
+    const x64TailSetup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-tail-setup"),
+      arch: "x64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          tailCallTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    const x64TailReport = await verifyWindowsStackBudget({
+      binary: x64TailSetup.binaryPath,
+      symbolsStore: x64TailSetup.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(x64TailReport.uiStartup.totalBytes).toBe(130_000);
+
+    // ARM64 tail call (b imm26) does NOT add caller frame
+    const arm64TailSetup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-tail-setup"),
+      arch: "arm64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          tailCallTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    const arm64TailReport = await verifyWindowsStackBudget({
+      binary: arm64TailSetup.binaryPath,
+      symbolsStore: arm64TailSetup.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(arm64TailReport.uiStartup.totalBytes).toBe(130_000);
+
+    // x64 out-of-line outer .run closure calling handle_desktop_run_event via e8 -> MUST FAIL exit budget
+    const x64OutOfLineRun = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64-ool-run"),
+      arch: "x64",
+      stackOverrides: new Map([["handle_desktop_run_event", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$2",
+          stackBytes: 140_000,
+          callTargetSym: "bibcode_desktop_lib::handle_desktop_run_event",
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: x64OutOfLineRun.binaryPath,
+        symbolsStore: x64OutOfLineRun.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_EXIT_STACK_EXCEEDED|274096|262144/);
   });
 });
