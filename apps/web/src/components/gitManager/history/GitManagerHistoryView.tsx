@@ -4,13 +4,15 @@ import type {
   GitManagerBlockedReason,
   GitManagerCommitEntry,
   GitManagerCommitPage,
+  GitManagerRefsSnapshot,
+  GitManagerSearchCommitsResult,
   ScopedProjectRef,
 } from "@bibcode/contracts";
 import { GitManagerOperationError } from "@bibcode/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
-import { RefreshCwIcon } from "lucide-react";
+import { RefreshCwIcon, SearchIcon, XIcon } from "lucide-react";
 import {
   memo,
   useCallback,
@@ -20,6 +22,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type FormEvent,
   type MouseEvent,
 } from "react";
 
@@ -34,7 +37,7 @@ import {
 import type { GitManagerCommitDropResolution } from "../rewrite/gitManagerCommitDrag";
 import { createCommitLookup, spliceCommitGeneration, mergeCommitDecorations } from "./commitPaging";
 import { GitManagerCommitDetail } from "./GitManagerCommitDetail";
-import { GitManagerCommitList } from "./GitManagerCommitList";
+import { GitManagerCommitList, type GitManagerHistoryScope } from "./GitManagerCommitList";
 import { Button } from "../../ui/button";
 import { RetryButton } from "../../ui/retry-button";
 import { LoadingState, RefreshRegion } from "../../ui/loading-state";
@@ -42,11 +45,21 @@ import { Skeleton } from "../../ui/skeleton";
 import { cn } from "../../../lib/utils";
 
 const HISTORY_PAGE_SIZE = 100;
+const SEARCH_DEBOUNCE_MS = 200;
 const REFRESH_STATUS = "Refreshing history…";
 const COMMIT_LOOKUP_MAX_ENTRIES = 1_000;
 const COMMIT_LOOKUP_MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 const EMPTY_COMMITS: ReadonlyArray<GitManagerCommitEntry> = Object.freeze([]);
 const EMPTY_TIPS: ReadonlyArray<string> = Object.freeze([]);
+const EMPTY_CURSORS: ReadonlyArray<string> = Object.freeze([]);
+const HISTORY_SCOPE_OPTIONS: ReadonlyArray<{
+  readonly value: GitManagerHistoryScope;
+  readonly label: string;
+}> = Object.freeze([
+  { value: "branch", label: "This branch" },
+  { value: "all", label: "All branches" },
+  { value: "head", label: "HEAD" },
+]);
 const isGitManagerOperationError = Schema.is(GitManagerOperationError);
 
 export type GitManagerHistoryAction =
@@ -77,6 +90,9 @@ interface GitManagerHistoryViewProps {
   readonly branchSyncDisabledReason: string | null;
   readonly rewriteDisabledReason: string | null;
   readonly tagDisabledReason: string | null;
+  readonly commitSearchDisabledReason?: string | null | undefined;
+  readonly refsSnapshot?: GitManagerRefsSnapshot | null | undefined;
+  readonly selectedBranchName?: string | null | undefined;
   /**
    * The repository generation the panel's refs snapshot last observed. History
    * pages share that counter, so a generation past the loaded pages means a
@@ -95,6 +111,86 @@ interface GitManagerHistoryViewProps {
    */
   readonly signalPending: boolean;
   readonly onAction: (action: GitManagerHistoryAction) => void;
+}
+
+interface ResolvedHistoryScope {
+  readonly pinnedTips: ReadonlyArray<string> | undefined;
+  readonly includesNonHead: boolean;
+}
+
+function resolveHistoryScopeTips(
+  scope: GitManagerHistoryScope,
+  refsSnapshot: GitManagerRefsSnapshot | null | undefined,
+  selectedBranchName: string | null | undefined,
+): ResolvedHistoryScope {
+  if (refsSnapshot == null) {
+    return {
+      pinnedTips: undefined,
+      includesNonHead: scope === "all",
+    };
+  }
+  if (scope === "all") {
+    return {
+      pinnedTips: undefined,
+      includesNonHead: true,
+    };
+  }
+  const currentBranch = refsSnapshot.localBranches.find((branch) => branch.current) ?? null;
+  const headSha = currentBranch?.tipSha ?? refsSnapshot.detachedSha ?? null;
+  if (scope === "head") {
+    return {
+      pinnedTips: headSha === null ? undefined : [headSha],
+      includesNonHead: false,
+    };
+  }
+  const targetBranch =
+    (selectedBranchName != null
+      ? refsSnapshot.localBranches.find((branch) => branch.name === selectedBranchName)
+      : null) ?? currentBranch;
+  if (targetBranch === null) {
+    return {
+      pinnedTips: refsSnapshot.detachedSha === null ? undefined : [refsSnapshot.detachedSha],
+      includesNonHead: false,
+    };
+  }
+  const upstreamEntry =
+    targetBranch.upstream === null
+      ? null
+      : (refsSnapshot.remoteBranches.find((branch) => branch.name === targetBranch.upstream) ??
+        refsSnapshot.localBranches.find((branch) => branch.name === targetBranch.upstream) ??
+        null);
+  const pinnedTips =
+    upstreamEntry !== null && upstreamEntry.tipSha !== targetBranch.tipSha
+      ? [targetBranch.tipSha, upstreamEntry.tipSha]
+      : [targetBranch.tipSha];
+  const includesNonHead =
+    !targetBranch.current ||
+    refsSnapshot.headRef === null ||
+    targetBranch.behind > 0 ||
+    (upstreamEntry !== null &&
+      upstreamEntry.tipSha !== targetBranch.tipSha &&
+      targetBranch.ahead === 0);
+  return { pinnedTips, includesNonHead };
+}
+
+interface HistorySearchState {
+  readonly sessionKey: string | null;
+  readonly commits: ReadonlyArray<GitManagerCommitEntry>;
+  readonly nextCursor: string | null;
+  readonly exhausted: boolean;
+  readonly processedCursors: ReadonlyArray<string>;
+  readonly processedResult: GitManagerSearchCommitsResult | null;
+}
+
+function emptySearchState(): HistorySearchState {
+  return {
+    sessionKey: null,
+    commits: EMPTY_COMMITS,
+    nextCursor: null,
+    exhausted: false,
+    processedCursors: EMPTY_CURSORS,
+    processedResult: null,
+  };
 }
 
 /** What the current first-page read accounts for; advanced during render. */
@@ -215,6 +311,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   branchSyncDisabledReason,
   rewriteDisabledReason,
   tagDisabledReason,
+  commitSearchDisabledReason = null,
+  refsSnapshot,
+  selectedBranchName = null,
   repositoryGeneration,
   signalGeneration,
   signalPending,
@@ -225,6 +324,15 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const projectId = projectRef.projectId;
   const storeKey = projectKey(projectRef);
   const viewId = useId();
+  const searchInputId = useId();
+  const searchDisabledHintId = useId();
+  const [historyScope, setHistoryScope] = useState<GitManagerHistoryScope>("branch");
+  const [draftQuery, setDraftQuery] = useState("");
+  const [committedQuery, setCommittedQuery] = useState("");
+  const [searchCursor, setSearchCursor] = useState<string | null>(null);
+  const [searchEpoch, setSearchEpoch] = useState(0);
+  const [searchState, setSearchState] = useState<HistorySearchState>(emptySearchState);
+  const searchStateRef = useRef(searchState);
   const [pages, setPages] = useState<HistoryPagesState>(emptyHistoryPages);
   // The page the user asked for; persisted cursors load without it.
   const [loadingOffset, setLoadingOffset] = useState<number | null>(null);
@@ -293,6 +401,27 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const setLoadedPageCount = useGitManagerStore((state) => state.setLoadedPageCount);
   const setLoadedPageCursors = useGitManagerStore((state) => state.setLoadedPageCursors);
   const setScrollAnchor = useGitManagerStore((state) => state.setScrollAnchor);
+  const resolvedScope = useMemo(
+    () => resolveHistoryScopeTips(historyScope, refsSnapshot, selectedBranchName),
+    [historyScope, refsSnapshot, selectedBranchName],
+  );
+  const scopedPinnedTips = resolvedScope.pinnedTips;
+  const pinnedTipsKey = scopedPinnedTips === undefined ? "all" : scopedPinnedTips.join(",");
+  const scopeGroupKey = `${cwd}\u0000${historyScope}\u0000${selectedBranchName ?? ""}`;
+  const [activeScopeGroupKey, setActiveScopeGroupKey] = useState(scopeGroupKey);
+  const isSearchActive = commitSearchDisabledReason === null && committedQuery.length > 0;
+  const nonHeadDragDisabledReason =
+    historyScope === "branch" && resolvedScope.includesNonHead
+      ? "History rewriting is disabled because this scope includes non-HEAD commits. Switch to HEAD to rewrite commits."
+      : null;
+  const effectiveDragRewriteDisabledReason =
+    rewriteDisabledReason ??
+    (isSearchActive
+      ? "History rewriting is disabled while commit search is active."
+      : historyScope === "all"
+        ? "History rewriting is disabled in All branches view."
+        : nonHeadDragDisabledReason);
+
   const loadedPageCursorsRef = useRef(loadedPageCursors);
   useLayoutEffect(() => {
     loadedPageCursorsRef.current = loadedPageCursors;
@@ -306,6 +435,29 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   // panel re-reads refs on every signal change, so a real change still arrives
   // as a repository generation past the loaded pages.
   let firstPageRefresh = refresh;
+  if (scopeGroupKey !== activeScopeGroupKey) {
+    setActiveScopeGroupKey(scopeGroupKey);
+    const reset = emptyHistoryPages();
+    setPages(reset);
+    setLoadingOffset(null);
+    setTipsResetRequest(null);
+    commitLookup.clear();
+    setSearchState(emptySearchState());
+    setSearchCursor(null);
+    setSearchEpoch((epoch) => epoch + 1);
+    if (firstPageRefresh.sequence !== null) {
+      firstPageRefresh = { ...firstPageRefresh, sequence: firstPageRefresh.sequence + 1 };
+    }
+  }
+  const syncedScopeGroupKeyRef = useRef(activeScopeGroupKey);
+  useLayoutEffect(() => {
+    if (syncedScopeGroupKeyRef.current === activeScopeGroupKey) return;
+    syncedScopeGroupKeyRef.current = activeScopeGroupKey;
+    pagesRef.current = pages;
+    processedNextPageSignatureRef.current = null;
+    handledTipsResetRequestRef.current = null;
+    searchStateRef.current = searchState;
+  }, [activeScopeGroupKey, pages, searchState]);
   if (firstPageRefresh.sequence === null) {
     if (!signalPending) {
       firstPageRefresh = {
@@ -322,24 +474,125 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   }
   if (firstPageRefresh !== refresh) setRefresh(firstPageRefresh);
   const firstPageSequence = firstPageRefresh.sequence;
-  const firstPageAtom = useMemo(
-    () =>
-      firstPageSequence === null
-        ? null
-        : gitManagerEnvironment.getHistoryFirstPage({
-            environmentId,
-            input: {
-              cwd,
-              limit: HISTORY_PAGE_SIZE,
-              refreshCacheKey: historyRefreshCacheKey(viewId, firstPageSequence),
-            },
-          }),
-    [cwd, environmentId, firstPageSequence, viewId],
+  const firstPageRequestMeta = useMemo(
+    () => ({
+      scopeGroupKey,
+      atom:
+        firstPageSequence === null
+          ? null
+          : gitManagerEnvironment.getHistoryFirstPage({
+              environmentId,
+              input: {
+                cwd,
+                ...(refsSnapshot == null
+                  ? {}
+                  : {
+                      historyScope,
+                      ...(scopedPinnedTips === undefined ? {} : { pinnedTips: scopedPinnedTips }),
+                    }),
+                limit: HISTORY_PAGE_SIZE,
+                refreshCacheKey: historyRefreshCacheKey(viewId, firstPageSequence),
+              },
+            }),
+    }),
+    [
+      cwd,
+      environmentId,
+      firstPageSequence,
+      historyScope,
+      refsSnapshot,
+      scopeGroupKey,
+      scopedPinnedTips,
+      viewId,
+    ],
   );
+  const firstPageAtom = firstPageRequestMeta.atom;
   const firstPageQuery = useEnvironmentQuery(firstPageAtom);
   const refreshFirstPage = firstPageQuery.refresh;
   const revalidateFirstPage = firstPageQuery.revalidate;
   const firstPage = firstPageQuery.data;
+
+  useEffect(() => {
+    const trimmed = draftQuery.trim();
+    if (trimmed.length === 0) return;
+    const timer = globalThis.setTimeout(() => {
+      setCommittedQuery((prev) => (prev === trimmed ? prev : trimmed));
+      setSearchCursor(null);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => globalThis.clearTimeout(timer);
+  }, [draftQuery]);
+
+  const searchSessionKey = isSearchActive
+    ? `${scopeGroupKey}\u0000${pinnedTipsKey}\u0000${committedQuery}\u0000${searchEpoch}`
+    : null;
+  const searchRequestMeta = useMemo(
+    () => ({
+      sessionKey: searchSessionKey,
+      cursorKey: searchCursor ?? "__initial__",
+      atom:
+        searchSessionKey === null
+          ? null
+          : gitManagerEnvironment.searchCommits({
+              environmentId,
+              input: {
+                cwd,
+                query: committedQuery,
+                ...(scopedPinnedTips === undefined ? {} : { pinnedTips: scopedPinnedTips }),
+                ...(searchCursor === null ? {} : { cursor: searchCursor }),
+                limit: HISTORY_PAGE_SIZE,
+                refreshCacheKey: `${viewId}:s:${searchSessionKey}:${searchCursor ?? "0"}`,
+              },
+            }),
+    }),
+    [committedQuery, cwd, environmentId, scopedPinnedTips, searchCursor, searchSessionKey, viewId],
+  );
+  const searchQuery = useEnvironmentQuery(searchRequestMeta.atom);
+  const searchData = searchQuery.data;
+  useEffect(() => {
+    if (
+      searchData === null ||
+      searchQuery.isPending ||
+      searchRequestMeta.sessionKey === null ||
+      searchRequestMeta.sessionKey !== searchSessionKey
+    ) {
+      return;
+    }
+    const current = searchStateRef.current;
+    const isSameSession = current.sessionKey === searchSessionKey;
+    if (
+      isSameSession &&
+      current.processedResult === searchData &&
+      current.processedCursors.includes(searchRequestMeta.cursorKey)
+    ) {
+      return;
+    }
+    if (isSameSession && current.processedCursors.includes(searchRequestMeta.cursorKey)) {
+      return;
+    }
+    for (const commit of searchData.commits) commitLookup.set(commit);
+    const nextCommits = isSameSession
+      ? appendUniqueCommits(current.commits, searchData.commits)
+      : searchData.commits;
+    const nextState: HistorySearchState = {
+      sessionKey: searchSessionKey,
+      commits: nextCommits,
+      nextCursor: searchData.nextCursor,
+      exhausted: searchData.exhausted,
+      processedCursors: isSameSession
+        ? [...current.processedCursors, searchRequestMeta.cursorKey]
+        : [searchRequestMeta.cursorKey],
+      processedResult: searchData,
+    };
+    searchStateRef.current = nextState;
+    setSearchState(nextState);
+  }, [
+    commitLookup,
+    searchData,
+    searchQuery.isPending,
+    searchRequestMeta.cursorKey,
+    searchRequestMeta.sessionKey,
+    searchSessionKey,
+  ]);
   // A repository generation past everything loaded or returned (the loaded
   // pages lag the latest response by one effect) refreshes once no first-page
   // read is in flight. Each repository generation requests at most one read.
@@ -369,7 +622,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const pageLoadOffset = loadingOffset ?? persistedNextOffset;
   const nextPageAtom = useMemo(() => {
     if (pageLoadOffset === null) return null;
-    const pinnedTips = pages.pinnedTips;
+    const pinnedTips = pages.pinnedTips.length > 0 ? pages.pinnedTips : scopedPinnedTips;
     return gitManagerEnvironment.getCommits({
       environmentId,
       input: {
@@ -378,10 +631,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         limit: HISTORY_PAGE_SIZE,
         // The commit detail shows changedFilesOmitted, so a huge first commit may be cut.
         fitFirstCommit: true,
-        ...(pinnedTips.length > 0 ? { pinnedTips } : {}),
+        ...(pinnedTips !== undefined && pinnedTips.length > 0 ? { pinnedTips } : {}),
       },
     });
-  }, [cwd, environmentId, pageLoadOffset, pages.pinnedTips]);
+  }, [cwd, environmentId, pageLoadOffset, pages.pinnedTips, scopedPinnedTips]);
   const nextPageQuery = useEnvironmentQuery(nextPageAtom);
   const nextPage = nextPageQuery.data;
   const retryNextPage = nextPageQuery.refresh;
@@ -463,6 +716,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   useEffect(() => {
     const page = firstPage;
     if (page === null) return;
+    if (firstPageRequestMeta.scopeGroupKey !== activeScopeGroupKey) return;
     const current = pagesRef.current;
     const explicitRefresh = refreshEpoch !== consumedRefreshEpochRef.current;
     if (current.processedFirstPage === page && !explicitRefresh) {
@@ -551,8 +805,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       setLoadedPageCount(currentProjectRef, cursors.length);
     }
   }, [
+    activeScopeGroupKey,
     commitLookup,
     firstPage,
+    firstPageRequestMeta.scopeGroupKey,
     projectEnvironmentId,
     projectId,
     refreshEpoch,
@@ -601,9 +857,14 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     setLoadedPageCursors,
   ]);
 
+  const activeCommits = isSearchActive
+    ? searchState.sessionKey === searchSessionKey
+      ? searchState.commits
+      : EMPTY_COMMITS
+    : pages.commits;
   const loadedCommitIndex = useMemo(
-    () => new Map(pages.commits.map((commit) => [commit.sha, commit])),
-    [pages.commits],
+    () => new Map(activeCommits.map((commit) => [commit.sha, commit])),
+    [activeCommits],
   );
   // A failed first page outranks a failed retained batch: its successful retry
   // captures a fresh batch. Retrying keeps the failure visible until it settles.
@@ -625,7 +886,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const selectedCommit =
     (selectedSha === null ? null : loadedCommitIndex.get(selectedSha)) ??
     (selectedSha === null ? null : commitLookup.get(selectedSha)) ??
-    pages.commits[0] ??
+    activeCommits[0] ??
     null;
   const effectiveSelectedSha = selectedCommit?.sha ?? null;
   const effectiveSelectedFilePath =
@@ -767,7 +1028,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       setActionError(null);
       const items: ReadonlyArray<ContextMenuItem<GitManagerCommitMenuItemId>> =
         buildCommitMenuItems(selection, {
-          loadedCommits: pagesRef.current.commits,
+          loadedCommits: activeCommits,
           blockedReasons,
           branchSyncDisabledReason,
           rewriteDisabledReason,
@@ -791,6 +1052,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         });
     },
     [
+      activeCommits,
       blockedReasons,
       branchSyncDisabledReason,
       emitMenuAction,
@@ -804,8 +1066,8 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const handleCommitDrop = useCallback(
     (resolution: GitManagerCommitDropResolution) => {
       setActionError(null);
-      if (rewriteDisabledReason !== null) {
-        setActionError(rewriteDisabledReason);
+      if (effectiveDragRewriteDisabledReason !== null) {
+        setActionError(effectiveDragRewriteDisabledReason);
         return;
       }
       switch (resolution._tag) {
@@ -828,7 +1090,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         }
       }
     },
-    [onAction, orderedSelection, rewriteDisabledReason, squashMessage],
+    [effectiveDragRewriteDisabledReason, onAction, orderedSelection, squashMessage],
   );
   const handleSelectFile = useCallback(
     (path: string) =>
@@ -836,6 +1098,19 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     [projectEnvironmentId, projectId, setSelectedFile],
   );
   const handleReachEnd = useCallback(() => {
+    if (isSearchActive) {
+      const currentSearch = searchStateRef.current;
+      if (
+        searchQuery.isPending ||
+        currentSearch.sessionKey !== searchSessionKey ||
+        currentSearch.exhausted ||
+        currentSearch.nextCursor === null
+      ) {
+        return;
+      }
+      setSearchCursor(currentSearch.nextCursor);
+      return;
+    }
     if (pageLoadOffset !== null) {
       // Reaching the end again is how the user retries a failed page.
       if (loadMoreError !== null) retryNextPage();
@@ -844,7 +1119,14 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     const current = pagesRef.current;
     if (current.exhausted || current.nextOffset === null) return;
     setLoadingOffset(current.nextOffset);
-  }, [loadMoreError, pageLoadOffset, retryNextPage]);
+  }, [
+    isSearchActive,
+    loadMoreError,
+    pageLoadOffset,
+    retryNextPage,
+    searchQuery.isPending,
+    searchSessionKey,
+  ]);
   const resetForRefresh = useCallback(() => {
     commitLookup.clear();
     const reset = emptyHistoryPages();
@@ -876,11 +1158,40 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   ]);
   // A manual Refresh keeps the loaded commits, selection and scroll until its read
   // succeeds; a failed read leaves them, and the reset waits for the next success.
+  const handleClearSearch = useCallback(() => {
+    setDraftQuery("");
+    setCommittedQuery("");
+    setSearchCursor(null);
+    const cleared = emptySearchState();
+    searchStateRef.current = cleared;
+    setSearchState(cleared);
+  }, []);
+  const handleSearchSubmit = useCallback(
+    (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (commitSearchDisabledReason !== null) return;
+      const trimmed = draftQuery.trim();
+      setCommittedQuery(trimmed);
+      setSearchCursor(null);
+      if (trimmed.length === 0) {
+        const cleared = emptySearchState();
+        searchStateRef.current = cleared;
+        setSearchState(cleared);
+      } else {
+        setSearchEpoch((epoch) => epoch + 1);
+      }
+    },
+    [commitSearchDisabledReason, draftQuery],
+  );
   const refreshFromRef = useRef<{ readonly page: unknown } | null>(null);
   const handleRefresh = useCallback(() => {
+    if (isSearchActive) {
+      searchQuery.refresh();
+      return;
+    }
     refreshFromRef.current = { page: firstPage };
     refreshFirstPage();
-  }, [firstPage, refreshFirstPage]);
+  }, [firstPage, isSearchActive, refreshFirstPage, searchQuery]);
   useEffect(() => {
     const from = refreshFromRef.current;
     if (from === null || firstPageQuery.isPending || firstPageQuery.error !== null) return;
@@ -891,7 +1202,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
 
   // A settled empty history is a result, not a first load: Refresh keeps it on screen.
   const firstLoad = pages.commits.length === 0 && pages.processedFirstPage === null;
-  if ((firstPageAtom === null || firstPageQuery.isPending) && firstLoad) {
+  if (!isSearchActive && (firstPageAtom === null || firstPageQuery.isPending) && firstLoad) {
     return (
       <LoadingState label="Loading commit history…">
         <Skeleton className="h-8 w-full" />
@@ -900,7 +1211,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       </LoadingState>
     );
   }
-  if (firstPageQuery.error !== null && pages.commits.length === 0) {
+  if (!isSearchActive && firstPageQuery.error !== null && pages.commits.length === 0) {
     return (
       <div className="space-y-2 p-4">
         <p className="text-sm text-destructive">Couldn’t load history: {firstPageQuery.error}</p>
@@ -912,29 +1223,114 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   }
 
   // The retained pages are reread too: the line stays until both reads settle.
-  const rereading = firstPageQuery.isPending || retainedQuery.isPending;
+  const rereading = isSearchActive
+    ? searchQuery.isPending
+    : firstPageQuery.isPending || retainedQuery.isPending;
+  const searchLoadingMore = isSearchActive && activeCommits.length > 0 && searchQuery.isPending;
   return (
     <section aria-label="Repository history" className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
-        <div>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <div className="min-w-0">
           <h1 className="text-balance text-xs font-semibold">History</h1>
           <p className="text-xs text-muted-foreground tabular-nums">
-            {pages.commits.length} commit{pages.commits.length === 1 ? "" : "s"} loaded
+            {isSearchActive
+              ? `${activeCommits.length} matching commit${activeCommits.length === 1 ? "" : "s"}`
+              : `${pages.commits.length} commit${pages.commits.length === 1 ? "" : "s"} loaded`}
           </p>
         </div>
-        <button
-          type="button"
-          aria-label="Refresh history"
-          className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-          onClick={handleRefresh}
-        >
-          <RefreshCwIcon
-            aria-hidden="true"
-            className={cn("size-3.5", rereading && "motion-safe:animate-spin")}
-          />
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            aria-label="History scope"
+            className="inline-flex items-center rounded-md border border-border bg-muted/50 p-0.5"
+            role="group"
+          >
+            {HISTORY_SCOPE_OPTIONS.map((option) => {
+              const active = historyScope === option.value;
+              return (
+                <button
+                  key={option.value}
+                  aria-pressed={active}
+                  className={cn(
+                    "rounded px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                    active
+                      ? "bg-background text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  type="button"
+                  onClick={() => setHistoryScope(option.value)}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
+          </div>
+          <form className="flex items-center gap-1" onSubmit={handleSearchSubmit}>
+            <label className="sr-only" htmlFor={searchInputId}>
+              Search commits
+            </label>
+            <div className="relative flex items-center">
+              <SearchIcon
+                aria-hidden="true"
+                className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground"
+              />
+              <input
+                aria-describedby={
+                  commitSearchDisabledReason === null ? undefined : searchDisabledHintId
+                }
+                aria-label="Search commits"
+                className="h-7 w-48 rounded-md border border-input bg-background pr-7 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-60"
+                disabled={commitSearchDisabledReason !== null}
+                id={searchInputId}
+                placeholder="Search commits…"
+                title={commitSearchDisabledReason ?? undefined}
+                type="search"
+                value={draftQuery}
+                onChange={(event) => {
+                  const nextDraft = event.target.value;
+                  setDraftQuery(nextDraft);
+                  if (nextDraft.trim().length === 0) {
+                    setCommittedQuery("");
+                    setSearchCursor(null);
+                    const cleared = emptySearchState();
+                    searchStateRef.current = cleared;
+                    setSearchState(cleared);
+                  }
+                }}
+              />
+              {draftQuery.length > 0 && commitSearchDisabledReason === null ? (
+                <button
+                  aria-label="Clear commit search"
+                  className="absolute right-1 inline-flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  type="button"
+                  onClick={handleClearSearch}
+                >
+                  <XIcon aria-hidden="true" className="size-3" />
+                </button>
+              ) : null}
+            </div>
+          </form>
+          <button
+            type="button"
+            aria-label="Refresh history"
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+            onClick={handleRefresh}
+          >
+            <RefreshCwIcon
+              aria-hidden="true"
+              className={cn("size-3.5", rereading && "motion-safe:animate-spin")}
+            />
+          </button>
+        </div>
       </div>
-      {pages.degradedToAllPaging ? (
+      {commitSearchDisabledReason === null ? null : (
+        <p
+          className="shrink-0 border-b border-border bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground"
+          id={searchDisabledHintId}
+        >
+          Commit search unavailable: {commitSearchDisabledReason}
+        </p>
+      )}
+      {!isSearchActive && pages.degradedToAllPaging ? (
         <p
           role="status"
           className="shrink-0 border-b border-warning/30 bg-warning/10 px-3 py-2 text-xs"
@@ -943,7 +1339,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           limit.
         </p>
       ) : null}
-      {refreshFailure === null ? null : (
+      {!isSearchActive && refreshFailure !== null ? (
         <div
           role="status"
           className="flex shrink-0 items-center gap-2 border-b border-destructive/30 px-3 py-2 text-xs text-destructive"
@@ -954,8 +1350,17 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           </span>
           <RetryButton retrying={refreshFailure.retrying} onRetry={refreshFailure.retry} />
         </div>
-      )}
-      {loadMoreError !== null ? (
+      ) : null}
+      {isSearchActive && searchQuery.error !== null ? (
+        <div
+          role="status"
+          className="flex shrink-0 items-center gap-2 border-b border-destructive/30 px-3 py-2 text-xs text-destructive"
+        >
+          <span className="min-w-0 flex-1">Couldn’t search commits: {searchQuery.error}</span>
+          <RetryButton retrying={searchQuery.isPending} onRetry={() => searchQuery.refresh()} />
+        </div>
+      ) : null}
+      {!isSearchActive && loadMoreError !== null ? (
         <p
           role="status"
           className="shrink-0 border-b border-destructive/30 px-3 py-2 text-xs text-destructive"
@@ -971,7 +1376,23 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           {actionError}
         </p>
       )}
-      {pages.commits.length === 0 ? (
+      {isSearchActive && activeCommits.length === 0 && searchQuery.isPending ? (
+        <LoadingState label="Searching commits…">
+          <Skeleton className="h-8 w-full" />
+          <Skeleton className="h-8 w-full" />
+          <Skeleton className="h-8 w-full" />
+        </LoadingState>
+      ) : isSearchActive && activeCommits.length === 0 ? (
+        <div className="space-y-2 p-4">
+          <p className="text-xs text-muted-foreground">
+            No commits matched &ldquo;{committedQuery}&rdquo;. Try a message keyword, author, file
+            path, SHA prefix, or ref name.
+          </p>
+          <Button size="xs" variant="outline" onClick={handleClearSearch}>
+            Clear search
+          </Button>
+        </div>
+      ) : activeCommits.length === 0 ? (
         <RefreshRegion refreshing={rereading} status={REFRESH_STATUS}>
           <p className="p-4 text-sm text-muted-foreground">This repository has no commits yet.</p>
         </RefreshRegion>
@@ -982,19 +1403,25 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
             <RefreshRegion
               className="flex min-h-0 flex-1 flex-col"
               refreshing={rereading}
-              status={REFRESH_STATUS}
+              status={isSearchActive ? "Searching commits…" : REFRESH_STATUS}
             >
               <GitManagerCommitList
-                commits={pages.commits}
+                commits={activeCommits}
+                dragRewriteDisabledReason={nonHeadDragDisabledReason}
+                historyScope={historyScope}
+                isLoadingMore={isSearchActive ? searchLoadingMore : isLoadingMore}
+                isSearchActive={isSearchActive}
+                multiCommitSelection={multiCommitSelection}
                 rewriteDisabledReason={rewriteDisabledReason}
                 selectedSha={effectiveSelectedSha}
-                onSelect={handleSelectCommit}
-                onReachEnd={handleReachEnd}
-                isLoadingMore={isLoadingMore}
-                multiCommitSelection={multiCommitSelection}
+                {...(refsSnapshot?.remotes === undefined
+                  ? {}
+                  : { remoteNames: refsSnapshot.remotes })}
                 onCommitDrop={handleCommitDrop}
                 onContextMenu={handleContextMenu}
                 onMultiSelect={handleMultiSelect}
+                onReachEnd={handleReachEnd}
+                onSelect={handleSelectCommit}
               />
             </RefreshRegion>
           </div>

@@ -88,10 +88,12 @@ export function createGitManagerEnvironmentAtoms<R, E>(
         transportCutoffKey: (input) => ({
           cwd: input.cwd,
           limit: input.limit,
+          ...(input.historyScope === undefined ? {} : { historyScope: input.historyScope }),
           ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
         }),
         execute: (input: {
           readonly cwd: string;
+          readonly historyScope?: "branch" | "all" | "head" | undefined;
           readonly pinnedTips?: ReadonlyArray<string> | undefined;
           readonly limit: number;
           /** Local query-cache identity, unique per read and never reused; never sent over RPC. */

@@ -93,6 +93,7 @@ vi.mock("../../state/entities", () => ({
           environment: {
             capabilities: makeTestExecutionEnvironmentCapabilities({
               gitManagerReads: true,
+              gitManagerCommitSearch: true,
               gitManagerBranchSyncOperations: true,
               gitManagerStashMergeOperations: true,
               gitManagerRewriteOperations: true,

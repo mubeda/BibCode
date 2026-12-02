@@ -325,6 +325,7 @@ function config(
     environment: {
       capabilities: makeTestExecutionEnvironmentCapabilities({
         gitManagerReads,
+        gitManagerCommitSearch: true,
         gitManagerBranchSyncOperations: true,
         gitManagerStashMergeOperations: true,
         gitManagerRewriteOperations: true,
@@ -615,6 +616,19 @@ describe("GitManagerPanel", () => {
     expect(markup).toContain("Graph");
     expect(markup).not.toContain("Git Manager Unavailable");
     expect(h.refsAtom).toHaveBeenCalled();
+  });
+
+  it("passes commitSearchDisabledReason and refsSnapshot to History when gitManagerCommitSearch is false", () => {
+    h.serverConfig = config(true, { gitManagerCommitSearch: false });
+
+    const markup = renderPanel();
+
+    expect(markup).toContain("Graph");
+    expect(markup).not.toContain("Git Manager Unavailable");
+    expect(h.historyProps.at(-1)?.commitSearchDisabledReason).toBe(
+      "Requires a newer BiBCode server",
+    );
+    expect(h.historyProps.at(-1)?.refsSnapshot).toEqual(h.refsSnapshot);
   });
 
   it("uses explicit reads without a live subscription or timer when live updates are unsupported", () => {

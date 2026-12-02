@@ -233,6 +233,7 @@ interface GitManagerRepositorySurfacesProps {
   readonly tagDisabledReason: string | null;
   readonly pullRequestsDisabledReason: string | null;
   readonly liveSignalDisabledReason: string | null;
+  readonly commitSearchDisabledReason: string | null;
   readonly activeTab: GitManagerTab;
   readonly tabTransitionBaselineRef: RefObject<GitManagerTabTransitionBaseline | null>;
   readonly onSelectedWorktreeChange: (cwd: string) => void;
@@ -263,6 +264,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   tagDisabledReason,
   pullRequestsDisabledReason,
   liveSignalDisabledReason,
+  commitSearchDisabledReason,
   activeTab,
   tabTransitionBaselineRef,
   onSelectedWorktreeChange,
@@ -1525,6 +1527,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
               <GitManagerHistoryView
                 blockedReasons={repositoryBlockedReasons}
                 branchSyncDisabledReason={branchSyncDisabledReason}
+                commitSearchDisabledReason={commitSearchDisabledReason}
+                refsSnapshot={snapshot}
                 repositoryGeneration={snapshot?.generation ?? null}
                 signalGeneration={signalGeneration}
                 signalPending={signalPending}
@@ -1926,6 +1930,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
               : catalog.error
           }
           catalogPending={catalog.isPending && catalog.data === null}
+          commitSearchDisabledReason={capabilityDisabledReasons.commitSearch}
           liveSignalDisabledReason={capabilityDisabledReasons.liveSignal}
           mainCheckoutCwd={mainCheckoutCwd}
           mergeIntoDisabledReason={capabilityDisabledReasons.mergeInto}

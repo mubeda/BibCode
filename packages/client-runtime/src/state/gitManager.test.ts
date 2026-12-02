@@ -3,6 +3,8 @@ import {
   WS_METHODS,
   type GitManagerCommitPage,
   type GitManagerGetCommitsInput,
+  type GitManagerSearchCommitsInput,
+  type GitManagerSearchCommitsResult,
   type GitManagerSignalEvent,
 } from "@bibcode/contracts";
 import { afterEach, vi } from "vite-plus/test";
@@ -28,6 +30,9 @@ const TARGET = { environmentId: ENVIRONMENT_ID, input: { cwd: "/repo" } };
 const makeHarness = Effect.fn("TestGitManager.makeHarness")(function* (
   watcherDegraded?: boolean,
   getCommits?: (input: GitManagerGetCommitsInput) => Effect.Effect<GitManagerCommitPage>,
+  searchCommits?: (
+    input: GitManagerSearchCommitsInput,
+  ) => Effect.Effect<GitManagerSearchCommitsResult>,
 ) {
   const calls: string[] = [];
   const wakeups = yield* PubSub.unbounded<void>();
@@ -79,6 +84,13 @@ const makeHarness = Effect.fn("TestGitManager.makeHarness")(function* (
           nextOffset: null,
           exhausted: true,
           degradedToAllPaging: false,
+        }),
+      [WS_METHODS.gitManagerSearchCommits]:
+        searchCommits ??
+        read("searchCommits", {
+          commits: [],
+          nextCursor: null,
+          exhausted: true,
         }),
       [WS_METHODS.gitManagerGetStashes]: read("stashes", []),
       [WS_METHODS.subscribeGitManagerSignal]: () => SubscriptionRef.changes(health),
@@ -340,5 +352,107 @@ describe("retained Git Manager history pages", () => {
         h.registry.dispose();
       }
     }),
+  );
+
+  it.effect(
+    "forwards scope-keyed pinnedTips on first page and invokes searchCommits without local cache metadata",
+    () =>
+      Effect.gen(function* () {
+        const commitRequests: GitManagerGetCommitsInput[] = [];
+        const searchRequests: GitManagerSearchCommitsInput[] = [];
+        const h = yield* makeHarness(
+          false,
+          (input) =>
+            Effect.sync(() => {
+              commitRequests.push(input);
+              return {
+                generation: commitRequests.length,
+                pinnedTips: [...(input.pinnedTips ?? [])],
+                commits: [],
+                nextOffset: null,
+                exhausted: true,
+                degradedToAllPaging: false,
+              };
+            }),
+          (input) =>
+            Effect.sync(() => {
+              searchRequests.push(input);
+              return {
+                commits: [],
+                nextCursor: null,
+                exhausted: true,
+              };
+            }),
+        );
+        try {
+          const branchAtom = h.atoms.getHistoryFirstPage({
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              cwd: "/repo",
+              historyScope: "branch",
+              pinnedTips: ["a".repeat(40), "b".repeat(40)],
+              limit: 100,
+              refreshCacheKey: "_r_scope_0",
+            },
+          });
+          const allAtom = h.atoms.getHistoryFirstPage({
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              cwd: "/repo",
+              historyScope: "all",
+              limit: 100,
+              refreshCacheKey: "_r_scope_1",
+            },
+          });
+          h.registry.mount(branchAtom);
+          h.registry.mount(allAtom);
+          yield* Effect.promise(() =>
+            vi.waitFor(() => {
+              expect(AsyncResult.isSuccess(h.registry.get(branchAtom))).toBe(true);
+              expect(AsyncResult.isSuccess(h.registry.get(allAtom))).toBe(true);
+            }),
+          );
+          expect(commitRequests).toEqual([
+            {
+              cwd: "/repo",
+              pinnedTips: ["a".repeat(40), "b".repeat(40)],
+              limit: 100,
+              fitFirstCommit: true,
+            },
+            {
+              cwd: "/repo",
+              limit: 100,
+              fitFirstCommit: true,
+            },
+          ]);
+
+          const searchAtom = h.atoms.searchCommits({
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              cwd: "/repo",
+              query: "needle",
+              pinnedTips: ["a".repeat(40)],
+              cursor: "cursor-1",
+              limit: 100,
+              refreshCacheKey: "_s_0",
+            },
+          });
+          h.registry.mount(searchAtom);
+          yield* Effect.promise(() =>
+            vi.waitFor(() => expect(AsyncResult.isSuccess(h.registry.get(searchAtom))).toBe(true)),
+          );
+          expect(searchRequests).toEqual([
+            {
+              cwd: "/repo",
+              query: "needle",
+              pinnedTips: ["a".repeat(40)],
+              cursor: "cursor-1",
+              limit: 100,
+            },
+          ]);
+        } finally {
+          h.registry.dispose();
+        }
+      }),
   );
 });
