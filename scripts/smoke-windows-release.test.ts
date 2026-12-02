@@ -14256,14 +14256,39 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         String.raw`D:\Fallback\Alice\AppData\Local\Temp\bibcode-windows-release-smoke-fallbackuser.lock`,
       );
 
-      // Falls back to os.tmpdir() only when both LOCALAPPDATA and USERPROFILE are absent.
-      const fallbackOsTmp = resolveWindowsSmokeLockPath({
-        platform: "win32",
-        env: { USERNAME: "MinimalUser" },
-      });
-      expect(fallbackOsTmp).toBe(
-        NodePath.join(NodeOS.tmpdir(), "bibcode-windows-release-smoke-minimaluser.lock"),
+      // Fail closed on win32 when both LOCALAPPDATA and USERPROFILE are unset/empty and no explicit lockDir/tempDir is supplied.
+      expect(() =>
+        resolveWindowsSmokeLockPath({
+          platform: "win32",
+          env: { USERNAME: "MinimalUser", TEMP: String.raw`D:\Mutable\Temp` },
+        }),
+      ).toThrow(WindowsReleaseSmokeError);
+      expect(() =>
+        resolveWindowsSmokeLockPath({
+          platform: "win32",
+          env: { LOCALAPPDATA: "   ", USERPROFILE: "", USERNAME: "MinimalUser" },
+        }),
+      ).toThrow(WindowsReleaseSmokeError);
+
+      // Explicit tempDir/lockDir on win32 and non-win32 platforms still resolve cleanly.
+      expect(
+        resolveWindowsSmokeLockPath({
+          platform: "win32",
+          tempDir: String.raw`D:\ExplicitTemp`,
+          env: { USERNAME: "MinimalUser" },
+        }),
+      ).toBe(
+        NodePath.join(
+          String.raw`D:\ExplicitTemp`,
+          "bibcode-windows-release-smoke-minimaluser.lock",
+        ),
       );
+      expect(
+        resolveWindowsSmokeLockPath({
+          platform: "linux",
+          env: { USERNAME: "MinimalUser" },
+        }),
+      ).toBe(NodePath.join(NodeOS.tmpdir(), "bibcode-windows-release-smoke-minimaluser.lock"));
 
       const localAppData = makeTempDir("bibcode-f3-localappdata-");
       const tempA = makeTempDir("bibcode-f3-temp-a-");
@@ -14453,7 +14478,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const sha = NodeCrypto.createHash("sha256").update("ORIGINAL-BINARY-BYTES").digest("hex");
       let preLaunchCalled = 0;
 
-      for (const badTarget of [exePath, exePath.toUpperCase(), workDir]) {
+      const badTargets =
+        HOST_PATH_STYLE === "win32"
+          ? [exePath, exePath.toUpperCase(), workDir]
+          : [exePath, workDir];
+      for (const badTarget of badTargets) {
         await expect(
           runWindowsReleaseSmoke(
             {
@@ -14467,6 +14496,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             },
             {
               platform: "win32",
+              pathStyle: HOST_PATH_STYLE,
               lockDir: makeTempDir("bibcode-f6-lock-"),
               assertNoRunning: () => {
                 preLaunchCalled += 1;
@@ -14490,6 +14520,14 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const exePath = NodePath.join(workDir, "bibcode-desktop.exe");
       NodeFS.writeFileSync(exePath, "smoke-bin", "utf8");
       const sha = NodeCrypto.createHash("sha256").update("smoke-bin").digest("hex");
+      const rawRealExe =
+        HOST_PATH_STYLE === "win32"
+          ? NodeFS.realpathSync.native(exePath)
+          : NodeFS.realpathSync(exePath);
+      const expectedCanonicalExe =
+        HOST_PATH_STYLE === "win32"
+          ? NodePath.win32.resolve(rawRealExe.replace(/^\\\\\?\\/, "").replaceAll("/", "\\"))
+          : NodePath.posix.resolve(rawRealExe);
 
       const dom = createFakeDomHarness();
       const driver = makeDomBackedDriver(async <_T = unknown>() => {
@@ -14519,6 +14557,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           dom.body.appendChild(dom.el({ tag: "div" }));
           return await runWindowsReleaseSmoke(runArgs, {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "f7-user",
             assertNoRunning: () => undefined,
@@ -14556,7 +14595,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         scenarios: ReadonlyArray<{ id: string; status: string }>;
       };
       expect(cliParsed.passed).toBe(false);
-      expect(cliParsed.executable).toBe(exePath);
+      expect(cliParsed.executable).toBe(expectedCanonicalExe);
       expect(cliParsed.cleanShutdown.passed).toBe(true);
       expect(cliParsed.scenarios.length).toBeGreaterThan(0);
 
@@ -14574,6 +14613,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           dom.body.replaceChildren();
           return await runWindowsReleaseSmoke(runArgs, {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "f7-shutdown-user",
             assertNoRunning: () => undefined,
@@ -14608,9 +14648,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(shutdownOut.length).toBe(1);
       const shutdownParsed = JSON.parse(shutdownOut[0]!) as {
         passed: boolean;
+        executable: string;
         cleanShutdown: { passed: boolean };
       };
       expect(shutdownParsed.passed).toBe(false);
+      expect(shutdownParsed.executable).toBe(expectedCanonicalExe);
       expect(shutdownParsed.cleanShutdown.passed).toBe(false);
 
       // Also verify runWindowsReleaseSmokeMain delegates cleanly to runWindowsReleaseSmokeCli
@@ -14642,6 +14684,319 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         logSpy.mockRestore();
         errorSpy.mockRestore();
       }
+    });
+  });
+
+  describe("R1 review findings (codex #1, #10)", () => {
+    it("[R1 | codex #1] rejects --json-out sharing file identity (hard link) with --executable via real hard link and stat injection", async () => {
+      const workDir = makeTempDir("bibcode-r1-hardlink-");
+      const exePath = NodePath.join(workDir, "bibcode-desktop.exe");
+      const hardLinkedJsonOut = NodePath.join(workDir, "hardlinked-report.json");
+      NodeFS.writeFileSync(exePath, "ORIGINAL-BINARY-BYTES", "utf8");
+      NodeFS.linkSync(exePath, hardLinkedJsonOut);
+      const sha = NodeCrypto.createHash("sha256").update("ORIGINAL-BINARY-BYTES").digest("hex");
+      const hostEnv =
+        HOST_PATH_STYLE === "win32"
+          ? normalizeWindowsEnv({
+              LOCALAPPDATA: makeTempDir("bibcode-r1-local-"),
+              USERPROFILE: makeTempDir("bibcode-r1-user-"),
+              USERNAME: "r1user",
+            })
+          : { HOME: makeTempDir("bibcode-r1-home-"), USER: "r1user" };
+
+      expect(() =>
+        validateWindowsSmokePaths(
+          {
+            executable: exePath,
+            bibcodeHomeParent: workDir,
+            jsonOut: hardLinkedJsonOut,
+          },
+          { env: hostEnv, pathStyle: HOST_PATH_STYLE },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
+
+      let preLaunchCalled = 0;
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: makeTempDir("bibcode-r1-home-parent-"),
+            jsonOut: hardLinkedJsonOut,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            timeoutMs: 10_000,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir: makeTempDir("bibcode-r1-lock-"),
+            assertNoRunning: () => {
+              preLaunchCalled += 1;
+            },
+            launchDesktop: async () => {
+              preLaunchCalled += 1;
+              throw new Error("launchDesktop must not run on hard-linked --json-out");
+            },
+          },
+        ),
+      ).rejects.toThrow(WindowsReleaseSmokeError);
+      expect(preLaunchCalled).toBe(0);
+      expect(NodeFS.readFileSync(exePath, "utf8")).toBe("ORIGINAL-BINARY-BYTES");
+
+      // Also verify injected statSync detection for virtual win32 paths.
+      const statMemFs: SmokePathFs = {
+        ...makeInMemorySmokeFs({
+          existingPaths: new Set([
+            String.raw`D:\SafePayload\bibcode-desktop.exe`,
+            String.raw`D:\Reports\alias-report.json`,
+            String.raw`D:\Reports\separate-report.json`,
+          ]),
+        }),
+        statSync: (target: string) => {
+          if (
+            target === String.raw`D:\SafePayload\bibcode-desktop.exe` ||
+            target === String.raw`D:\Reports\alias-report.json`
+          ) {
+            return { dev: 77n, ino: 9001n };
+          }
+          if (target === String.raw`D:\Reports\separate-report.json`) {
+            return { dev: 77n, ino: 9002n };
+          }
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+      } as SmokePathFs;
+      const winEnv = normalizeWindowsEnv({
+        LOCALAPPDATA: String.raw`D:\Env\Local`,
+        USERPROFILE: String.raw`D:\Env\User`,
+        USERNAME: "r1user",
+      });
+      expect(() =>
+        validateWindowsSmokePaths(
+          {
+            executable: String.raw`D:\SafePayload\bibcode-desktop.exe`,
+            bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+            jsonOut: String.raw`D:\Reports\alias-report.json`,
+          },
+          { env: winEnv, fs: statMemFs, pathStyle: "win32" },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
+      const distinct = validateWindowsSmokePaths(
+        {
+          executable: String.raw`D:\SafePayload\bibcode-desktop.exe`,
+          bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+          jsonOut: String.raw`D:\Reports\separate-report.json`,
+        },
+        { env: winEnv, fs: statMemFs, pathStyle: "win32" },
+      );
+      expect(distinct.jsonOut).toBe(String.raw`D:\Reports\separate-report.json`);
+    });
+
+    it("[R1 | codex #1] publishes --json-out atomically so racing hard links never truncate --executable and temp files are cleaned on error", async () => {
+      const makePassingDriver = (): BoundedCdpDriver => ({
+        page: {} as never,
+        send: vi.fn(async <T = unknown>() => ({}) as T) as BoundedCdpDriver["send"],
+        click: vi.fn(async () => undefined),
+        typeCharacter: vi.fn(async () => undefined),
+        pressKey: vi.fn(async () => undefined),
+        close: vi.fn(),
+        waitFor: vi.fn(async () => Date.now()),
+        evaluate: vi.fn(async <T = unknown>(expr: string): Promise<T> => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: false,
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) {
+            return { settled: true, hostCount: 0 } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+            } as T;
+          }
+          return true as T;
+        }) as BoundedCdpDriver["evaluate"],
+      });
+
+      const workDir = makeTempDir("bibcode-r1-atomic-");
+      const outDir = makeTempDir("bibcode-r1-out-");
+      const exePath = NodePath.join(workDir, "bibcode-desktop.exe");
+      const jsonOutPath = NodePath.join(outDir, "smoke-report.json");
+      NodeFS.writeFileSync(exePath, "ORIGINAL-BINARY-BYTES", "utf8");
+      const sha = NodeCrypto.createHash("sha256").update("ORIGINAL-BINARY-BYTES").digest("hex");
+      const driver = makePassingDriver();
+
+      const report = await runWindowsReleaseSmoke(
+        {
+          executable: exePath,
+          expectedSha256: sha,
+          bibcodeHomeParent: makeTempDir("bibcode-r1-atomic-home-"),
+          jsonOut: jsonOutPath,
+          allowElevatedFirewall: false,
+          allowLiveWsl: false,
+          timeoutMs: 10_000,
+        },
+        {
+          platform: "win32",
+          pathStyle: HOST_PATH_STYLE,
+          lockDir: makeTempDir("bibcode-r1-atomic-lock-"),
+          accountKey: "r1-atomic-user",
+          assertNoRunning: () => undefined,
+          snapshotDeepLink: () => () => undefined,
+          powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+          launchDesktop: async () => {
+            // Simulate a TOCTOU racing hard link created after pre-launch validation.
+            NodeFS.linkSync(exePath, jsonOutPath);
+            return {
+              pid: 9921,
+              cdpPort: 9922,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9922/devtools/page/main",
+              },
+              driver,
+              getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+              waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+              shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+              dispose: async () => undefined,
+            };
+          },
+          queryEvent1000: async () => [],
+        },
+      );
+
+      expect(report.passed).toBe(true);
+      expect(NodeFS.readFileSync(exePath, "utf8")).toBe("ORIGINAL-BINARY-BYTES");
+      const written = JSON.parse(NodeFS.readFileSync(jsonOutPath, "utf8")) as { passed: boolean };
+      expect(written.passed).toBe(true);
+      expect(NodeFS.readdirSync(outDir)).toEqual(["smoke-report.json"]);
+
+      // Also verify temp file cleanup when renameSync fails (target replaced mid-run by a non-empty directory).
+      const failDir = makeTempDir("bibcode-r1-atomic-fail-");
+      const badJsonOutPath = NodePath.join(failDir, "blocked-report.json");
+      const failDriver = makePassingDriver();
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: makeTempDir("bibcode-r1-atomic-fail-home-"),
+            jsonOut: badJsonOutPath,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            timeoutMs: 10_000,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir: makeTempDir("bibcode-r1-atomic-fail-lock-"),
+            accountKey: "r1-atomic-fail-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+            launchDesktop: async () => {
+              NodeFS.mkdirSync(NodePath.join(badJsonOutPath, "nested"), { recursive: true });
+              return {
+                pid: 9923,
+                cdpPort: 9924,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9924/devtools/page/main",
+                },
+                driver: failDriver,
+                getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+                dispose: async () => undefined,
+              };
+            },
+            queryEvent1000: async () => [],
+          },
+        ),
+      ).rejects.toThrow(/jsonOut/i);
+      expect(NodeFS.readdirSync(failDir)).toEqual(["blocked-report.json"]);
+    });
+
+    it("[R1 | codex #10] rejects --json-out colliding with resolved smoke account lock path or .recover sibling", () => {
+      const memFs = makeInMemorySmokeFs({
+        existingPaths: new Set([String.raw`D:\LinkLocal`, String.raw`D:\RealLocal`]),
+        realpaths: new Map([[String.raw`D:\LinkLocal`, String.raw`D:\RealLocal`]]),
+      });
+      const envLocal = normalizeWindowsEnv({
+        LOCALAPPDATA: String.raw`D:\LinkLocal`,
+        USERPROFILE: String.raw`D:\Env\User`,
+        USERNAME: "LockUser",
+      });
+      const safeExe = String.raw`D:\SafePayload\bibcode-desktop.exe`;
+
+      for (const badLockTarget of [
+        String.raw`D:\LinkLocal\Temp\bibcode-windows-release-smoke-lockuser.lock`,
+        String.raw`d:\reallocal\temp\BIBCODE-WINDOWS-RELEASE-SMOKE-LOCKUSER.LOCK`,
+        String.raw`D:\RealLocal\Temp\..\Temp\bibcode-windows-release-smoke-lockuser.lock.recover`,
+      ]) {
+        expect(() =>
+          validateWindowsSmokePaths(
+            {
+              executable: safeExe,
+              bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+              jsonOut: badLockTarget,
+            },
+            { env: envLocal, fs: memFs, pathStyle: "win32" },
+          ),
+        ).toThrow(WindowsReleaseSmokeError);
+      }
+
+      // USERPROFILE fallback lock path + .recover sibling must also be rejected when LOCALAPPDATA is unset.
+      const envProfileOnly = normalizeWindowsEnv({
+        USERPROFILE: String.raw`D:\Env\User`,
+        USERNAME: "LockUser",
+      });
+      for (const badProfileTarget of [
+        String.raw`D:\Env\User\AppData\Local\Temp\bibcode-windows-release-smoke-lockuser.lock`,
+        String.raw`D:\Env\User\AppData\Local\Temp\bibcode-windows-release-smoke-lockuser.lock.recover`,
+      ]) {
+        expect(() =>
+          validateWindowsSmokePaths(
+            {
+              executable: safeExe,
+              bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+              jsonOut: badProfileTarget,
+            },
+            { env: envProfileOnly, fs: memFs, pathStyle: "win32" },
+          ),
+        ).toThrow(WindowsReleaseSmokeError);
+      }
+
+      // Non-colliding sibling file in the same Temp directory remains allowed.
+      const ok = validateWindowsSmokePaths(
+        {
+          executable: safeExe,
+          bibcodeHomeParent: String.raw`D:\SafeSmoke`,
+          jsonOut: String.raw`D:\RealLocal\Temp\smoke-report.json`,
+        },
+        { env: envLocal, fs: memFs, pathStyle: "win32" },
+      );
+      expect(ok.jsonOut).toBe(String.raw`D:\RealLocal\Temp\smoke-report.json`);
     });
   });
 });

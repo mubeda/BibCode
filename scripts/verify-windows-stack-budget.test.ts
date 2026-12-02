@@ -6502,7 +6502,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       extraSpecs: [
         {
           symName:
-            "core::ptr::drop_glue<tokio::sync::mpsc::bounded::WakeReceiverOnDrop<enum2$<bibcode_server::WriterMessage> > >()",
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0> >()",
           stackBytes: 0,
           framelessLeaf: true,
           rawCodeBytes: Buffer.from([0x74, 0x01, 0xc3, 0x48, 0xff, 0x60, 0x20]),
@@ -6721,5 +6721,378 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     expect(() => extractDesktopCommandInventory(dirInlineModScope)).toThrowError(
       WindowsStackBudgetError,
     );
+  });
+
+  it("[R1 | claude #2, codex #3] rejects third-party Cell<hyper::...> from satisfying the mandatory Cell drop anchor", async () => {
+    const dir = makeTempDir("r1-cell-ownership-");
+    const hyperOnlyCell = buildCompliantFixture({
+      workDir: NodePath.join(dir, "hyper-only-cell"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 16_384,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName: "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<hyper::ExampleTask>>",
+          stackBytes: 8_192,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: hyperOnlyCell.binaryPath,
+        symbolsStore: hyperOnlyCell.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_TOKIO_DROP_CELL",
+      category: "worker-single",
+    });
+  });
+
+  it("[R1 | codex #2] enforces worker-single ceiling on drop_in_place/drop_glue of concrete worker futures seen in raw::poll", async () => {
+    const dir = makeTempDir("r1-poll-discovered-drop-");
+    const mcpOver = buildCompliantFixture({
+      workDir: NodePath.join(dir, "mcp-open-over"),
+      arch: "x64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        // Listed before raw::poll to prove .sym FUNC order does not hide the drop frame.
+        {
+          symName:
+            "core::ptr::drop_in_place<alloc::boxed::Box<bibcode_server::provider::codex::mcp_status::McpOpenCompletion>>",
+          stackBytes: 270_000,
+          useChkstk: true,
+        },
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<bibcode_server::provider::codex::mcp_status::McpOpenCompletion>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 8_192,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: mcpOver.binaryPath,
+        symbolsStore: mcpOver.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    const mcpUnder = buildCompliantFixture({
+      workDir: NodePath.join(dir, "mcp-open-under"),
+      arch: "x64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_in_place<alloc::boxed::Box<bibcode_server::provider::codex::mcp_status::McpOpenCompletion>>",
+          stackBytes: 16_384,
+        },
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<bibcode_server::provider::codex::mcp_status::McpOpenCompletion>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 8_192,
+        },
+      ],
+    });
+    const underReport = await verifyWindowsStackBudget({
+      binary: mcpUnder.binaryPath,
+      symbolsStore: mcpUnder.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(underReport.workerSingle.worstBytes).toBeLessThanOrEqual(262_144);
+  });
+
+  it("[R1 | codex #6] handles frameless ARM64 drop_glue indirect dispatch symmetrically while failing closed on SP writes or bl", async () => {
+    const dir = makeTempDir("r1-arm64-drop-dispatch-");
+    const packArm64Insns = (insns: readonly number[]): Buffer => {
+      const buf = Buffer.alloc(insns.length * 4);
+      insns.forEach((insn, idx) => {
+        buf.writeUInt32LE(insn >>> 0, idx * 4);
+      });
+      return buf;
+    };
+
+    // Positive: cbz x0, +8; ret; ldr x8, [x0]; ldr x8, [x8, #0x18]; br x8
+    const armIndirectOk = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-indirect-ok"),
+      arch: "arm64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::startup_update_checks_task::async_fn_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: packArm64Insns([
+            0xb4000040, // cbz x0, +8
+            0xd65f03c0, // ret
+            0xf9400008, // ldr x8, [x0]
+            0xf9400d08, // ldr x8, [x8, #0x18]
+            0xd61f0100, // br x8
+          ]),
+        },
+      ],
+    });
+    const okReport = await verifyWindowsStackBudget({
+      binary: armIndirectOk.binaryPath,
+      symbolsStore: armIndirectOk.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(okReport.workerSingle.worstBytes).toBeLessThan(262_144);
+
+    // Positive over-budget branch follow: b.eq <270KB callee>; br x8 -> WORKER_SINGLE_STACK_EXCEEDED
+    const calleeSym = "bibcode_server::arm64_cold_drop_target";
+    const armDispatchOver = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-dispatch-over"),
+      arch: "arm64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::updates::run_isolated_background_check::async_fn_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: packArm64Insns([0xd503201f, 0xd61f0100]),
+        },
+        {
+          symName: calleeSym,
+          stackBytes: 270_000,
+          useChkstk: true,
+        },
+      ],
+    });
+    const armOverPe = NodeFS.readFileSync(armDispatchOver.binaryPath);
+    const armOverParsed = parsePeImage(armOverPe);
+    const armOverSymText = NodeFS.readFileSync(armDispatchOver.symPath, "utf8");
+    const findArmRva = (needle: string): number => {
+      for (const line of armOverSymText.split("\n")) {
+        if (line.startsWith("FUNC ") && line.includes(needle)) {
+          return Number.parseInt(line.split(" ")[1]!, 16);
+        }
+      }
+      throw new Error(`Missing FUNC ${needle}`);
+    };
+    const armDispRva = findArmRva("run_isolated_background_check");
+    const armCalleeRva = findArmRva(calleeSym);
+    const armDispOff = armOverParsed.rvaToFileOffset(armDispRva)!;
+    const deltaInsns = ((armCalleeRva - armDispRva) / 4) | 0;
+    armOverPe.writeUInt32LE((0x54000000 | ((deltaInsns & 0x7ffff) << 5)) >>> 0, armDispOff); // b.eq callee
+    armOverPe.writeUInt32LE(0xd61f0100, armDispOff + 4); // br x8
+    NodeFS.writeFileSync(armDispatchOver.binaryPath, armOverPe);
+    await expect(
+      verifyWindowsStackBudget({
+        binary: armDispatchOver.binaryPath,
+        symbolsStore: armDispatchOver.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    // Negative: frameless ARM64 drop_glue modifying SP fails closed with MISSING_PDATA_ENTRY
+    const armSpModify = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-sp-modify"),
+      arch: "arm64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::bridge::desktop_bridge_restart_app::async_fn$0::async_block_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: packArm64Insns([
+            0xd10083ff, // sub sp, sp, #0x20
+            0x910083ff, // add sp, sp, #0x20
+            0xd65f03c0, // ret
+          ]),
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: armSpModify.binaryPath,
+        symbolsStore: armSpModify.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_PDATA_ENTRY",
+      category: "worker-single",
+    });
+
+    // Negative: frameless ARM64 drop_glue containing BL fails closed with MISSING_PDATA_ENTRY
+    const armBlReject = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-bl-reject"),
+      arch: "arm64",
+      useDropGlueCell: true,
+      extraSpecs: [
+        {
+          symName:
+            "core::ptr::drop_glue<enum2$<bibcode_desktop_lib::bridge::desktop_bridge_restart_app::async_fn$0::async_block_env$0> >()",
+          stackBytes: 0,
+          framelessLeaf: true,
+          rawCodeBytes: packArm64Insns([
+            0x94000001, // bl +4
+            0xd65f03c0, // ret
+          ]),
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: armBlReject.binaryPath,
+        symbolsStore: armBlReject.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_PDATA_ENTRY",
+      category: "worker-single",
+    });
+  });
+
+  it("[R1 | claude #1] skips #[cfg(test)] const unsafe fn and const extern C fn without swallowing subsequent #[tauri::command]", () => {
+    const dirConstUnsafe = makeTempDir("r1-const-unsafe-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirConstUnsafe, "lib.rs"),
+      [
+        "mod bridge;",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![bridge::desktop_sync_ok, bridge::desktop_after_const_unsafe];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirConstUnsafe, "bridge.rs"),
+      [
+        "#[cfg(test)]",
+        "pub const unsafe fn helper() -> usize { 1 }",
+        "",
+        "#[cfg(test)]",
+        'const extern "C" fn ffi_helper() -> usize { 2 }',
+        "",
+        "#[tauri::command]",
+        "pub async fn desktop_after_const_unsafe() {}",
+        "",
+        "#[tauri::command]",
+        "pub fn desktop_sync_ok() {}",
+      ].join("\n"),
+      "utf8",
+    );
+    const invConstUnsafe = extractDesktopCommandInventory(dirConstUnsafe);
+    expect(invConstUnsafe.async.has("desktop_after_const_unsafe")).toBe(true);
+    expect(invConstUnsafe.sync.has("desktop_sync_ok")).toBe(true);
+  });
+
+  it("[R1 | codex #5] resolves active inline mod instead of inactive external <name>.rs module file", () => {
+    const dirInlineVsExternal = makeTempDir("r1-inline-vs-ext-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirInlineVsExternal, "lib.rs"),
+      [
+        "#[cfg(windows)]",
+        "mod bridge {",
+        "    #[tauri::command]",
+        "    pub async fn desktop_bridge_get_app_branding() {}",
+        "}",
+        "#[cfg(not(windows))]",
+        "mod bridge;",
+        "#[tauri::command]",
+        "pub fn desktop_root_sync() {}",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![desktop_root_sync, bridge::desktop_bridge_get_app_branding];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirInlineVsExternal, "bridge.rs"),
+      ["#[tauri::command]", "pub fn desktop_bridge_get_app_branding() {}"].join("\n"),
+      "utf8",
+    );
+    const invInlineMod = extractDesktopCommandInventory(dirInlineVsExternal);
+    expect(invInlineMod.async.has("desktop_bridge_get_app_branding")).toBe(true);
+    expect(invInlineMod.sync.has("desktop_bridge_get_app_branding")).toBe(false);
+  });
+
+  it("[R1 | codex #8] scopes inner #![cfg(test)] inside mod fixture_only { ... } to that module block only", () => {
+    const baseInventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    const dirInnerCfgMod = makeTempDir("r1-inner-cfg-mod-");
+    NodeFS.mkdirSync(NodePath.join(dirInnerCfgMod, "preview"), { recursive: true });
+    NodeFS.copyFileSync(
+      NodePath.join(REAL_COMMANDS_DIR, "bridge.rs"),
+      NodePath.join(dirInnerCfgMod, "bridge.rs"),
+    );
+    NodeFS.copyFileSync(
+      NodePath.join(REAL_COMMANDS_DIR, "preview", "commands.rs"),
+      NodePath.join(dirInnerCfgMod, "preview", "commands.rs"),
+    );
+    const origLib = NodeFS.readFileSync(NodePath.join(REAL_COMMANDS_DIR, "lib.rs"), "utf8");
+    NodeFS.writeFileSync(
+      NodePath.join(dirInnerCfgMod, "lib.rs"),
+      [
+        "mod fixture_only {",
+        "    #![cfg(test)]",
+        "    fn fake_runner() { let _ = tauri::generate_handler![fake_ignored_cmd]; }",
+        "}",
+        origLib,
+      ].join("\n"),
+      "utf8",
+    );
+    const invInnerCfg = extractDesktopCommandInventory(dirInnerCfgMod);
+    expect(invInnerCfg.sync).toEqual(baseInventory.sync);
+    expect(invInnerCfg.async).toEqual(baseInventory.async);
+  });
+
+  it("[R1 | codex #9] excludes items with active #[cfg_attr(windows, cfg(test))] and nested cfg_attr", () => {
+    const baseInventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    const dirCfgAttrCfg = makeTempDir("r1-cfg-attr-cfg-");
+    NodeFS.mkdirSync(NodePath.join(dirCfgAttrCfg, "preview"), { recursive: true });
+    NodeFS.copyFileSync(
+      NodePath.join(REAL_COMMANDS_DIR, "lib.rs"),
+      NodePath.join(dirCfgAttrCfg, "lib.rs"),
+    );
+    NodeFS.copyFileSync(
+      NodePath.join(REAL_COMMANDS_DIR, "preview", "commands.rs"),
+      NodePath.join(dirCfgAttrCfg, "preview", "commands.rs"),
+    );
+    const origBridge = NodeFS.readFileSync(NodePath.join(REAL_COMMANDS_DIR, "bridge.rs"), "utf8");
+    NodeFS.writeFileSync(
+      NodePath.join(dirCfgAttrCfg, "bridge.rs"),
+      [
+        origBridge,
+        "",
+        "#[cfg_attr(windows, cfg(test))]",
+        "#[tauri::command]",
+        "fn desktop_bridge_restore_project_data() {}",
+        "",
+        "#[cfg_attr(windows, cfg_attr(not(unix), cfg(test)))]",
+        "#[tauri::command]",
+        "fn desktop_bridge_apply_server_exposure() {}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const invCfgAttrCfg = extractDesktopCommandInventory(dirCfgAttrCfg);
+    expect(invCfgAttrCfg.sync).toEqual(baseInventory.sync);
+    expect(invCfgAttrCfg.async).toEqual(baseInventory.async);
   });
 });
