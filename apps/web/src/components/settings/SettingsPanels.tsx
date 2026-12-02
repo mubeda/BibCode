@@ -77,11 +77,12 @@ import {
 } from "../../providerInstances";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { canPreviewAnyUrlInRuntime } from "../../previewStateStore";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";
 import { usePrimaryEnvironment } from "../../state/environments";
 import {
+  getFallbackUsageAccess,
   resolveEffectiveUsageAccess,
-  useFallbackUsageAccess,
 } from "../../state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "../../state/query";
 import { useProjects, useServerConfigs } from "../../state/entities";
@@ -1714,28 +1715,48 @@ function EnvironmentScopedProviderSettingsPanel({
     })();
   }, [primaryEnvironment, refreshServerProviders]);
 
-  const fallbackConsent = useFallbackUsageAccess(primaryEnvironment?.environmentId ?? null);
-  const claudeUsageAccess = resolveEffectiveUsageAccess(
-    primaryEnvironment?.environmentId ?? null,
-    "claude",
-    primaryEnvironment?.serverConfig?.environment.capabilities,
-    settings,
-    fallbackConsent,
-  );
+  const primaryEnvironmentId = primaryEnvironment?.environmentId ?? null;
+  const primaryEnvironmentIdRef = useRef<EnvironmentId | null>(primaryEnvironmentId);
+  useEffect(() => {
+    primaryEnvironmentIdRef.current = primaryEnvironmentId;
+  }, [primaryEnvironmentId]);
   const refreshProviderUsageQuery = providerUsage.refresh;
-  const refreshClaudeUsage = useCallback(async () => {
-    if (!primaryEnvironment || claudeUsageAccess !== "allow") return;
-    try {
-      await refreshProviderUsage({
-        environmentId: primaryEnvironment.environmentId,
-        input: { providers: ["claude"], force: true },
-      });
-    } catch {
-      // Command failures are represented by the command layer. Always re-read
-      // the query so the status bar observes any snapshot the server committed.
-    }
-    refreshProviderUsageQuery();
-  }, [claudeUsageAccess, primaryEnvironment, refreshProviderUsage, refreshProviderUsageQuery]);
+  const refreshClaudeUsage = useCallback(
+    async (targetEnvironmentId: EnvironmentId) => {
+      const latestConfig = appAtomRegistry.get(
+        serverEnvironment.configValueAtom(targetEnvironmentId),
+      );
+      if (latestConfig === null) return;
+      const latestUsageAccess = resolveEffectiveUsageAccess(
+        targetEnvironmentId,
+        "claude",
+        latestConfig.environment.capabilities,
+        latestConfig.settings,
+        getFallbackUsageAccess(targetEnvironmentId),
+      );
+      if (latestUsageAccess !== "allow") return;
+      try {
+        await refreshProviderUsage({
+          environmentId: targetEnvironmentId,
+          input: { providers: ["claude"], force: true },
+        });
+      } catch {
+        // Command failures are represented by the command layer. Always re-read
+        // the query so the status bar observes any snapshot the server committed.
+      }
+      if (primaryEnvironmentIdRef.current === targetEnvironmentId) {
+        refreshProviderUsageQuery();
+      } else {
+        appAtomRegistry.refresh(
+          serverEnvironment.providerUsage({
+            environmentId: targetEnvironmentId,
+            input: {},
+          }),
+        );
+      }
+    },
+    [refreshProviderUsage, refreshProviderUsageQuery],
+  );
 
   const runProviderUpdate = useCallback(
     async (candidate: ProviderUpdateCandidate) => {
@@ -2108,6 +2129,7 @@ function EnvironmentScopedProviderSettingsPanel({
                   wasEnabled === false &&
                   (next.enabled ?? true) === true;
                 const shouldClearTextGen = isDisabling && textGenInstanceId === row.instanceId;
+                const targetEnvironmentId = primaryEnvironment?.environmentId ?? null;
                 updateProviderInstance(row, next, {
                   ...(shouldClearTextGen
                     ? {
@@ -2115,7 +2137,9 @@ function EnvironmentScopedProviderSettingsPanel({
                           DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
                       }
                     : {}),
-                  ...(isEnablingClaude ? { onSuccess: refreshClaudeUsage } : {}),
+                  ...(isEnablingClaude && targetEnvironmentId !== null
+                    ? { onSuccess: () => refreshClaudeUsage(targetEnvironmentId) }
+                    : {}),
                 });
               }}
               onDelete={row.isDefault ? undefined : () => deleteProviderInstance(row.instanceId)}
