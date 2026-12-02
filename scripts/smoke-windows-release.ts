@@ -763,9 +763,8 @@ function tryResolveSmokeLockCollisionTargets(options: {
 
 function writeTextFileAtomically(targetPath: string, content: string): void {
   const targetDir = NodePath.dirname(targetPath);
-  const targetBase = NodePath.basename(targetPath);
   NodeFS.mkdirSync(targetDir, { recursive: true });
-  const tmpPath = NodePath.join(targetDir, `.${targetBase}.tmp-${NodeCrypto.randomUUID()}`);
+  const tmpPath = NodePath.join(targetDir, `.bibcode-smoke-${NodeCrypto.randomUUID()}.tmp`);
   const fd = NodeFS.openSync(
     tmpPath,
     NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
