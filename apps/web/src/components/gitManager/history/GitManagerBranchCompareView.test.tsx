@@ -1,0 +1,314 @@
+// @vitest-environment happy-dom
+
+import type {
+  EnvironmentId,
+  GitManagerCommitEntry,
+  GitManagerCompareBranchResult,
+  GitManagerDiff,
+  ProjectId,
+  ScopedProjectRef,
+} from "@bibcode/contracts";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { textSizesBelowTextXs } from "~/test/uiTypography";
+
+const h = vi.hoisted(() => ({
+  compareResult: null as GitManagerCompareBranchResult | null,
+  compareError: null as string | null,
+  comparePending: false,
+  diffResult: null as GitManagerDiff | null,
+  diffError: null as string | null,
+  diffPending: false,
+  compareCalls: [] as Array<unknown>,
+  diffCalls: [] as Array<unknown>,
+  parser: vi.fn(() => ({ kind: "raw" as const, text: "parsed", reason: "test" })),
+}));
+
+vi.mock("@legendapp/list/react", () => ({
+  LegendList: (props: {
+    data: ReadonlyArray<unknown>;
+    keyExtractor?: (item: unknown) => string;
+    renderItem: (input: { item: unknown; index: number }) => React.ReactNode;
+  }) => (
+    <div>
+      {props.data.map((item, index) => (
+        <div key={props.keyExtractor ? props.keyExtractor(item) : `row-${String(index)}`}>
+          {props.renderItem({ item, index })}
+        </div>
+      ))}
+    </div>
+  ),
+}));
+
+vi.mock("../../../state/gitManager", () => ({
+  gitManagerEnvironment: {
+    compareBranch: vi.fn((input: unknown) => {
+      h.compareCalls.push(input);
+      return { kind: "compare", input };
+    }),
+    getDiff: vi.fn((input: unknown) => {
+      h.diffCalls.push(input);
+      return { kind: "diff", input };
+    }),
+  },
+}));
+
+vi.mock("../../../state/query", () => ({
+  useEnvironmentQuery: (atom: { kind?: string } | null) => {
+    if (atom?.kind === "compare") {
+      return {
+        data: h.compareResult,
+        emission: { _tag: "Success" },
+        error: h.compareError,
+        isPending: h.comparePending,
+        refresh: vi.fn(),
+        revalidate: vi.fn(),
+      };
+    }
+    if (atom?.kind === "diff") {
+      return {
+        data: h.diffResult,
+        emission: { _tag: "Success" },
+        error: h.diffError,
+        isPending: h.diffPending,
+        refresh: vi.fn(),
+        revalidate: vi.fn(),
+      };
+    }
+    return {
+      data: null,
+      emission: { _tag: "Initial" },
+      error: null,
+      isPending: false,
+      refresh: vi.fn(),
+      revalidate: vi.fn(),
+    };
+  },
+}));
+
+vi.mock("../../../hooks/useTheme", () => ({
+  useTheme: () => ({ resolvedTheme: "dark" }),
+}));
+
+vi.mock("../../../lib/diffRendering", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/diffRendering")>();
+  return { ...actual, getRenderablePatch: h.parser };
+});
+
+vi.mock("../../DiffWorkerPoolProvider", () => ({
+  DiffWorkerPoolProvider: ({ children }: { children?: React.ReactNode }) => children,
+}));
+
+vi.mock("@pierre/diffs/react", () => ({
+  FileDiff: () => <div data-testid="file-diff" />,
+}));
+
+import { GitManagerBranchCompareView } from "./GitManagerBranchCompareView";
+
+const scope = {
+  environmentId: "environment-1" as EnvironmentId,
+  cwd: "/repo/main",
+};
+const projectRef = {
+  environmentId: "environment-1" as EnvironmentId,
+  projectId: "project-1" as ProjectId,
+} as ScopedProjectRef;
+
+function makeCommit(sha: string, subject: string): GitManagerCommitEntry {
+  return {
+    sha: sha.padEnd(40, "0"),
+    shortSha: sha.slice(0, 7),
+    parents: [],
+    decorations: [],
+    subject,
+    body: "",
+    authorName: "Test User",
+    authorEmail: "test@example.test",
+    authoredAtMs: 1_700_000_000_000,
+    committerName: "Test User",
+    committerEmail: "test@example.test",
+    committedAtMs: 1_700_000_000_000,
+    changedFiles: ["src/app.ts"],
+  };
+}
+
+let container: HTMLDivElement;
+let root: Root | null;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  h.compareResult = null;
+  h.compareError = null;
+  h.comparePending = false;
+  h.diffResult = null;
+  h.diffError = null;
+  h.diffPending = false;
+  h.compareCalls.length = 0;
+  h.diffCalls.length = 0;
+  h.parser.mockClear();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  root = null;
+  container.remove();
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+});
+
+describe("GitManagerBranchCompareView", () => {
+  it("renders ahead/behind commits, changed files, and loads selected file diff via getDiff range source", async () => {
+    h.compareResult = {
+      status: "ok",
+      mergeBaseSha: "1".repeat(40),
+      aheadCount: 2,
+      behindCount: 1,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("aaa1111", "Add feature"), makeCommit("bbb2222", "Polish feature")],
+      behindCommits: [makeCommit("ccc3333", "Main hotfix")],
+      files: [{ path: "src/feature.ts", status: "added", insertions: 12, deletions: 0 }],
+    };
+    h.diffResult = {
+      _tag: "patch",
+      generation: 1,
+      source: {
+        _tag: "range",
+        baseRef: "main",
+        headRef: "feature/test",
+        path: "src/feature.ts",
+      },
+      byteLength: 128,
+      longestLineLength: 24,
+      patch: "diff --git a/src/feature.ts b/src/feature.ts",
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          branchCompareDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="feature/test"
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+
+    expect(container.textContent).toContain("Add feature");
+    expect(container.textContent).toContain("Main hotfix");
+    expect(container.textContent).toContain("src/feature.ts");
+    expect(h.compareCalls[0]).toEqual({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        baseBranch: "main",
+        targetBranch: "feature/test",
+        commitLimit: 200,
+      },
+    });
+    expect(h.diffCalls[0]).toEqual({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        source: {
+          _tag: "range",
+          baseRef: "main",
+          headRef: "feature/test",
+          path: "src/feature.ts",
+        },
+      },
+    });
+    expect(h.parser).toHaveBeenCalledOnce();
+    expect(textSizesBelowTextXs(container.innerHTML)).toEqual([]);
+  });
+
+  it("handles no-merge-base and missing default branch cleanly", async () => {
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch={null}
+          branchCompareDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="feature/test"
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("No default branch");
+    expect(h.compareCalls).toHaveLength(0);
+
+    h.compareResult = {
+      status: "no-merge-base",
+      mergeBaseSha: null,
+      aheadCount: 0,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [],
+      behindCommits: [],
+      files: [],
+    };
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          branchCompareDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="orphan"
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("No common ancestor");
+  });
+
+  it("enforces pre-parser size ladder for oversized range diffs", async () => {
+    h.compareResult = {
+      status: "ok",
+      mergeBaseSha: "1".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("aaa1111", "Large diff")],
+      behindCommits: [],
+      files: [{ path: "src/huge.bin", status: "modified", insertions: 1000, deletions: 0 }],
+    };
+    h.diffResult = {
+      _tag: "large-text",
+      generation: 1,
+      source: {
+        _tag: "range",
+        baseRef: "main",
+        headRef: "feature/test",
+        path: "src/huge.bin",
+      },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          branchCompareDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="feature/test"
+          onClose={vi.fn()}
+        />,
+      ),
+    );
+
+    expect(h.parser).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("too large");
+  });
+});

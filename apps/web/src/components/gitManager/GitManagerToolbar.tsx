@@ -37,6 +37,10 @@ import { DEFAULT_GIT_MANAGER_VIEW_STATE, useGitManagerStore } from "../../gitMan
 import { gitManagerEnvironment } from "../../state/gitManager";
 import { useEnvironment, usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
+import type {
+  BranchMenuActionId,
+  GitManagerBranchMenuContext,
+} from "./branches/GitManagerBranchContextMenu";
 import {
   GitManagerBranchDialogs,
   type GitManagerBranchDialog,
@@ -213,6 +217,10 @@ export interface GitManagerToolbarProps {
   readonly mergeDisabledReason?: string | null;
   readonly onOpenRebaseDialog?: () => void;
   readonly rebaseDisabledReason?: string | null;
+  readonly branchMenuContext?: GitManagerBranchMenuContext | undefined;
+  readonly onBranchMenuAction?:
+    | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
+    | undefined;
 }
 
 export const GitManagerToolbar = memo(function GitManagerToolbar({
@@ -246,6 +254,8 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   mergeDisabledReason,
   onOpenRebaseDialog,
   rebaseDisabledReason,
+  branchMenuContext,
+  onBranchMenuAction,
 }: GitManagerToolbarProps) {
   const { environmentId, projectId } = projectRef;
   const stableProjectRef = useMemo(
@@ -925,6 +935,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
           <div className="min-w-0">
             <GitManagerBranchDropdown
               branchDisabledReason={branchSyncDisabledReason}
+              branchMenuContext={branchMenuContext}
               currentBranchName={currentBranchName}
               mergeDisabledReason={stashMergeDisabledReason}
               noBranchLabel={noBranchLabel}
@@ -936,6 +947,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               refs={localBranches}
               remoteRefs={snapshot?.remoteBranches ?? EMPTY_BRANCHES}
               selectedWorktreeCwd={selectedWorktreeCwd}
+              onBranchMenuAction={onBranchMenuAction}
               onCreateBranch={createBranch}
               remotes={remotes}
               onDeleteBranch={deleteBranch}

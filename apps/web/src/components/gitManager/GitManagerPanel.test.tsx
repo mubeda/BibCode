@@ -333,6 +333,8 @@ function config(
         gitManagerLiveSignal: true,
         gitManagerMergeIntoOperations: true,
         gitManagerPullRequests: true,
+        gitManagerSetUpstream: true,
+        gitManagerBranchCompare: true,
         ...overrides,
       }),
     },

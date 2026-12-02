@@ -428,7 +428,11 @@ function collectText(node: ReactNode): string {
   return "";
 }
 
-function render(open = true, defaultProjectRef?: ScopedProjectRef | null): string {
+function render(
+  open = true,
+  defaultProjectRef?: ScopedProjectRef | null,
+  initialBranch?: string | null,
+): string {
   const renderPass = () => {
     hooks.beginRender();
     return renderToStaticMarkup(
@@ -436,6 +440,7 @@ function render(open = true, defaultProjectRef?: ScopedProjectRef | null): strin
         open={open}
         onOpenChange={testState.onOpenChange}
         {...(defaultProjectRef === undefined ? {} : { defaultProjectRef })}
+        {...(initialBranch === undefined ? {} : { initialBranch })}
       />,
     );
   };
@@ -1310,6 +1315,18 @@ staticDescribe("CreateWorktreeDialog", () => {
     render();
     captured.dialogs[0]?.onOpenChange?.(false);
     expect(testState.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("pre-populates Branch mode and worktree name when initialBranch is supplied", () => {
+    testState.refs = [
+      { name: "main", current: true },
+      { name: "feature/branch-menu", current: false },
+    ];
+    render(true, PROJECT_REF, "feature/branch-menu");
+
+    expect(button("Branch")["aria-pressed"]).toBe(true);
+    expect(input("Search branches").value).toBe("feature/branch-menu");
+    expect(input("Worktree name").value).toBe("feature/branch-menu");
   });
 });
 
@@ -2989,6 +3006,40 @@ if (browserRuntime) {
       await React.act(async () => root.unmount());
       container.remove();
       testState.refsError = null;
+    });
+
+    it("pre-populates Branch mode and worktree name when initialBranch is supplied", async () => {
+      testState.refs = [
+        { name: "main", current: true },
+        { name: "feature/branch-menu", current: false },
+      ];
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      await React.act(async () => {
+        root.render(
+          <CreateWorktreeDialog
+            open
+            defaultProjectRef={PROJECT_REF}
+            initialBranch="feature/branch-menu"
+            onOpenChange={testState.onOpenChange}
+          />,
+        );
+      });
+
+      const branchTab = requiredButton(container, "Branch");
+      expect(branchTab.getAttribute("aria-pressed")).toBe("true");
+      const sourceInput = container.querySelector<HTMLInputElement>(
+        'input[placeholder="Search branches"]',
+      );
+      expect(sourceInput?.value).toBe("feature/branch-menu");
+      const nameInput = container.querySelector<HTMLInputElement>(
+        'input[placeholder="Worktree name"]',
+      );
+      expect(nameInput?.value).toBe("feature/branch-menu");
+
+      await React.act(async () => root.unmount());
+      container.remove();
     });
   });
 }

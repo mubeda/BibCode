@@ -175,6 +175,8 @@ function config(): ServerConfig {
         gitManagerTagOperations: true,
         gitManagerLiveSignal: true,
         gitManagerPullRequests: true,
+        gitManagerSetUpstream: true,
+        gitManagerBranchCompare: true,
       }),
     },
   } as ServerConfig;

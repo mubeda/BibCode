@@ -3,6 +3,7 @@ import {
   CheckIcon,
   ChevronRightIcon,
   GitBranchIcon,
+  MoreHorizontalIcon,
   PanelLeftCloseIcon,
   PlusIcon,
   Trash2Icon,
@@ -15,6 +16,11 @@ import { formatRelativeTimeLabel } from "~/timestampFormat";
 
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
 import { GUARD_CHECKOUT, GUARD_DELETE_BRANCH } from "../gitManagerGuardOperations";
+import {
+  type BranchMenuActionId,
+  GitManagerBranchContextMenu,
+  type GitManagerBranchMenuContext,
+} from "./GitManagerBranchContextMenu";
 
 export interface GitManagerBranchesSidebarProps {
   readonly open: boolean;
@@ -24,6 +30,7 @@ export interface GitManagerBranchesSidebarProps {
   readonly selectedWorktreeCwd: string;
   readonly branchDisabledReason: string | null;
   readonly mergeDisabledReason?: string | null;
+  readonly branchMenuContext?: GitManagerBranchMenuContext | undefined;
   readonly refsPending?: boolean;
   readonly onToggleOpen: () => void;
   readonly onCreateBranch: () => void;
@@ -33,6 +40,9 @@ export interface GitManagerBranchesSidebarProps {
   readonly onDeleteBranch: (ref: GitManagerRefEntry) => void;
   readonly onDeleteRemoteBranch?: (ref: GitManagerRefEntry) => void;
   readonly onMergeInto?: (ref: GitManagerRefEntry) => void;
+  readonly onBranchMenuAction?:
+    | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
+    | undefined;
 }
 
 function formatBranchAge(lastCommitAt: number | null | undefined): string | null {
@@ -49,10 +59,14 @@ interface BranchSidebarRowProps {
   readonly isRemote: boolean;
   readonly selectedWorktreeCwd: string;
   readonly branchDisabledReason: string | null;
+  readonly branchMenuContext: GitManagerBranchMenuContext | undefined;
   readonly onSelectBranch: (ref: GitManagerRefEntry, isRemote: boolean) => void;
   readonly onSwitchWorktree: (worktreePath: string) => void;
   readonly onDeleteBranch: (ref: GitManagerRefEntry) => void;
   readonly onDeleteRemoteBranch: ((ref: GitManagerRefEntry) => void) | undefined;
+  readonly onBranchMenuAction:
+    | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
+    | undefined;
 }
 
 const BranchSidebarRow = memo(function BranchSidebarRow({
@@ -60,11 +74,14 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
   isRemote,
   selectedWorktreeCwd,
   branchDisabledReason,
+  branchMenuContext,
   onSelectBranch,
   onSwitchWorktree,
   onDeleteBranch,
   onDeleteRemoteBranch,
+  onBranchMenuAction,
 }: BranchSidebarRowProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const redirectPath =
     !isRemote && branch.worktreePath !== null && branch.worktreePath !== selectedWorktreeCwd
       ? branch.worktreePath
@@ -108,6 +125,11 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
         "group/branch-row flex min-h-8 items-center gap-1 rounded-md px-1.5 py-1 text-xs",
         branch.current ? "bg-selected text-selected-foreground" : "hover:bg-accent/55",
       )}
+      onContextMenu={(event) => {
+        if (!branchMenuContext || !onBranchMenuAction) return;
+        event.preventDefault();
+        setMenuOpen(true);
+      }}
     >
       <button
         aria-label={isRemote ? `Check out remote branch ${branch.name}` : `Branch ${branch.name}`}
@@ -154,6 +176,30 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
           <span className="shrink-0 text-xs text-muted-foreground">{ageLabel}</span>
         )}
       </button>
+      {branchMenuContext && onBranchMenuAction ? (
+        <GitManagerBranchContextMenu
+          branch={branch}
+          context={branchMenuContext}
+          isRemote={isRemote}
+          open={menuOpen}
+          selectedWorktreeCwd={selectedWorktreeCwd}
+          onAction={(action, targetBranch) => {
+            setMenuOpen(false);
+            onBranchMenuAction(action, targetBranch, isRemote);
+          }}
+          onOpenChange={setMenuOpen}
+        >
+          <Button
+            aria-label={`Branch actions for ${branch.name}`}
+            className="shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within/branch-row:opacity-100 group-hover/branch-row:opacity-100"
+            size="icon-xs"
+            type="button"
+            variant="ghost"
+          >
+            <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
+          </Button>
+        </GitManagerBranchContextMenu>
+      ) : null}
       {!isRemote || onDeleteRemoteBranch !== undefined ? (
         <GitManagerDisabledReasonButton
           aria-label={
@@ -180,6 +226,7 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
   remoteBranches,
   selectedWorktreeCwd,
   branchDisabledReason,
+  branchMenuContext,
   refsPending = false,
   onToggleOpen,
   onCreateBranch,
@@ -187,6 +234,7 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
   onSwitchWorktree,
   onDeleteBranch,
   onDeleteRemoteBranch,
+  onBranchMenuAction,
 }: GitManagerBranchesSidebarProps) {
   const [remotesExpanded, setRemotesExpanded] = useState(false);
 
@@ -254,8 +302,10 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
                     key={branch.name}
                     branch={branch}
                     branchDisabledReason={branchDisabledReason}
+                    branchMenuContext={branchMenuContext}
                     isRemote={false}
                     selectedWorktreeCwd={selectedWorktreeCwd}
+                    onBranchMenuAction={onBranchMenuAction}
                     onDeleteBranch={onDeleteBranch}
                     onDeleteRemoteBranch={onDeleteRemoteBranch}
                     onSelectBranch={onSelectBranch}
@@ -292,8 +342,10 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
                       key={branch.name}
                       branch={branch}
                       branchDisabledReason={branchDisabledReason}
+                      branchMenuContext={branchMenuContext}
                       isRemote
                       selectedWorktreeCwd={selectedWorktreeCwd}
+                      onBranchMenuAction={onBranchMenuAction}
                       onDeleteBranch={onDeleteBranch}
                       onDeleteRemoteBranch={onDeleteRemoteBranch}
                       onSelectBranch={onSelectBranch}

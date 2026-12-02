@@ -95,6 +95,7 @@ export interface CreateWorktreeDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly defaultProjectRef?: ScopedProjectRef | null;
+  readonly initialBranch?: string | null;
 }
 
 interface WorktreeProjectSelection {
@@ -136,6 +137,7 @@ export function CreateWorktreeDialog({
   open,
   onOpenChange,
   defaultProjectRef = null,
+  initialBranch = null,
 }: CreateWorktreeDialogProps) {
   const navigate = useNavigate();
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -254,9 +256,10 @@ export function CreateWorktreeDialog({
     // Every opening starts a new creation (#346): the dialog stays mounted while closed, so the
     // last opening's input, including what Create more kept for its batch, is cleared here.
     if (!wasOpen) {
-      setMode("smart");
-      setName(EMPTY_WORKTREE_NAME);
-      setSourceText("");
+      const seededBranch = initialBranch?.trim() || null;
+      setMode(seededBranch ? "branch" : "smart");
+      setName(seededBranch ? { text: seededBranch, automatic: seededBranch } : EMPTY_WORKTREE_NAME);
+      setSourceText(seededBranch ?? "");
       setReuseSelectedBranch(false);
       setBaseBranchOverride("");
       setShowAdvanced(false);
@@ -282,7 +285,7 @@ export function CreateWorktreeDialog({
       nameInputRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [open, defaultProjectRef, projects]);
+  }, [open, defaultProjectRef, initialBranch, projects]);
 
   const project = useMemo(
     () =>

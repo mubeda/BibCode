@@ -65,6 +65,14 @@ import { LoadingState } from "~/components/ui/loading-state";
 import { Input } from "~/components/ui/input";
 import { GitManagerDisabledReasonButton } from "./GitManagerDisabledReasonButton";
 import { GitManagerBranchesSidebar } from "./branches/GitManagerBranchesSidebar";
+import {
+  type BranchMenuActionId,
+  type GitManagerBranchMenuContext,
+  GitManagerBranchWorktreeDialog,
+  type GitManagerReviewLauncher,
+} from "./branches/GitManagerBranchContextMenu";
+import { GitManagerSetUpstreamDialog } from "./dialogs/GitManagerSetUpstreamDialog";
+import { GitManagerCreatePullRequestDialog } from "./provider/GitManagerCreatePullRequestDialog";
 import { GitManagerMergeDialog } from "./merge/GitManagerMergeDialog";
 import { newBranchDialog } from "./toolbar/branchCreateBase";
 import { resolveUpstreamRemote, splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
@@ -156,6 +164,8 @@ function createMultiCommitState(
 
 export interface GitManagerPanelProps {
   readonly projectRef: ScopedProjectRef;
+  readonly reviewLauncher?: GitManagerReviewLauncher | undefined;
+  readonly onOpenCheckoutFile?: ((checkoutCwd: string, relativePath: string) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -234,10 +244,15 @@ interface GitManagerRepositorySurfacesProps {
   readonly pullRequestsDisabledReason: string | null;
   readonly liveSignalDisabledReason: string | null;
   readonly commitSearchDisabledReason: string | null;
+  readonly setUpstreamDisabledReason: string | null;
+  readonly branchCompareDisabledReason: string | null;
+  readonly codeReviewDisabledReason: string | null;
+  readonly reviewLauncher: GitManagerReviewLauncher | null;
   readonly activeTab: GitManagerTab;
   readonly tabTransitionBaselineRef: RefObject<GitManagerTabTransitionBaseline | null>;
   readonly onSelectedWorktreeChange: (cwd: string) => void;
   readonly onTabChange: (value: string | number | null) => void;
+  readonly onOpenCheckoutFile?: ((checkoutCwd: string, relativePath: string) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -265,10 +280,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   pullRequestsDisabledReason,
   liveSignalDisabledReason,
   commitSearchDisabledReason,
+  setUpstreamDisabledReason,
+  branchCompareDisabledReason,
+  codeReviewDisabledReason,
+  reviewLauncher,
   activeTab,
   tabTransitionBaselineRef,
   onSelectedWorktreeChange,
   onTabChange,
+  onOpenCheckoutFile: _onOpenCheckoutFile,
   onOpenPullRequest,
 }: GitManagerRepositorySurfacesProps) {
   const { environmentId, cwd } = scope;
@@ -345,6 +365,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly branch: GitManagerRefEntry;
     readonly isRemote: boolean;
   } | null>(null);
+  const [historySelectedBranchName, setHistorySelectedBranchName] = useState<string | null>(null);
+  const [compareTargetBranch, setCompareTargetBranch] = useState<string | null>(null);
+  const [worktreeDialogBranch, setWorktreeDialogBranch] = useState<string | null>(null);
+  const [setUpstreamBranch, setSetUpstreamBranch] = useState<GitManagerRefEntry | null>(null);
+  const [mergeRequestOpen, setMergeRequestOpen] = useState(false);
 
   const stashTabActive = activeTab === "stash";
   const refsAtom = useMemo(
@@ -1359,9 +1384,227 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       />
     );
 
+  const branchMenuContext = useMemo<GitManagerBranchMenuContext>(
+    () => ({
+      currentBranchName,
+      defaultBranchName: snapshot?.defaultBranch ?? null,
+      remotes,
+      branchSyncDisabledReason,
+      stashMergeDisabledReason,
+      rewriteDisabledReason,
+      setUpstreamDisabledReason,
+      branchCompareDisabledReason,
+      pullRequestsDisabledReason,
+      codeReviewDisabledReason,
+      reviewLauncher,
+    }),
+    [
+      branchCompareDisabledReason,
+      branchSyncDisabledReason,
+      codeReviewDisabledReason,
+      currentBranchName,
+      pullRequestsDisabledReason,
+      remotes,
+      reviewLauncher,
+      rewriteDisabledReason,
+      setUpstreamDisabledReason,
+      snapshot?.defaultBranch,
+      stashMergeDisabledReason,
+    ],
+  );
+  const handleBranchMenuAction = useCallback(
+    (action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => {
+      setHistoryActionMessage(null);
+      setOperationError(null);
+      switch (action) {
+        case "checkout":
+          handleSelectSidebarBranch(branch, isRemote);
+          return;
+        case "merge-into-current":
+          if (stashMergeDisabledReason !== null) {
+            setHistoryActionMessage(stashMergeDisabledReason);
+            return;
+          }
+          void executeOperation({
+            _tag: "merge",
+            cwd,
+            projectId,
+            source: isRemote ? `refs/remotes/${branch.name}` : branch.name,
+            noVerify: false,
+          });
+          return;
+        case "rebase": {
+          if (rewriteDisabledReason !== null) {
+            setHistoryActionMessage(rewriteDisabledReason);
+            return;
+          }
+          if (currentBranchName === null) return;
+          runMultiCommitOperation(
+            {
+              ...createMultiCommitState("rebase", "show-progress", []),
+              selectedBranch: branch.name,
+              commitsArePushed: rewriteNeedsForceWarning,
+            },
+            {
+              _tag: "rebase",
+              cwd,
+              projectId,
+              base: branch.name,
+              target: currentBranchName,
+            },
+          );
+          return;
+        }
+        case "new-branch":
+          setHistoryBranchDialog({
+            kind: "create",
+            baseBranch: isRemote ? null : branch.name,
+            baseCommit: isRemote ? branch.tipSha : null,
+            unborn: false,
+          });
+          return;
+        case "new-worktree":
+          setWorktreeDialogBranch(branch.name);
+          return;
+        case "show-history":
+          setCompareTargetBranch(null);
+          setHistorySelectedBranchName(branch.name);
+          onTabChange("history");
+          return;
+        case "compare-with-default":
+          if (branchCompareDisabledReason !== null) {
+            setHistoryActionMessage(branchCompareDisabledReason);
+            return;
+          }
+          setCompareTargetBranch(branch.name);
+          onTabChange("history");
+          return;
+        case "push": {
+          if (branchSyncDisabledReason !== null) {
+            setHistoryActionMessage(branchSyncDisabledReason);
+            return;
+          }
+          const upstreamRemote =
+            branch.upstream !== null ? resolveUpstreamRemote(branch, remotes) : null;
+          if (upstreamRemote === null) {
+            setSetUpstreamBranch(branch);
+            return;
+          }
+          void executeOperation({
+            _tag: "push",
+            cwd,
+            projectId,
+            remote: upstreamRemote,
+            localBranch: branch.name,
+            remoteBranch: null,
+          });
+          return;
+        }
+        case "set-upstream":
+          setSetUpstreamBranch(branch);
+          return;
+        case "rename":
+          setHistoryBranchDialog({ kind: "rename", branch });
+          return;
+        case "copy-name": {
+          const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+          if (clipboard) {
+            void clipboard.writeText(branch.name);
+          }
+          return;
+        }
+        case "delete":
+          if (isRemote) openDeleteRemoteBranchDialog(branch);
+          else openDeleteLocalBranchDialog(branch);
+          return;
+        case "merge-request":
+          if (pullRequestsDisabledReason !== null) {
+            setHistoryActionMessage(pullRequestsDisabledReason);
+            return;
+          }
+          setMergeRequestOpen(true);
+          return;
+        case "review-with-ai":
+          if (codeReviewDisabledReason !== null) {
+            setHistoryActionMessage(codeReviewDisabledReason);
+            return;
+          }
+          if (
+            reviewLauncher !== null &&
+            reviewLauncher.threadCwd === cwd &&
+            !isRemote &&
+            branch.current
+          ) {
+            reviewLauncher.onStartReview();
+          }
+      }
+    },
+    [
+      branchCompareDisabledReason,
+      branchSyncDisabledReason,
+      codeReviewDisabledReason,
+      currentBranchName,
+      cwd,
+      executeOperation,
+      handleSelectSidebarBranch,
+      onTabChange,
+      openDeleteLocalBranchDialog,
+      openDeleteRemoteBranchDialog,
+      projectId,
+      pullRequestsDisabledReason,
+      remotes,
+      reviewLauncher,
+      rewriteDisabledReason,
+      rewriteNeedsForceWarning,
+      runMultiCommitOperation,
+      setOperationError,
+      stashMergeDisabledReason,
+    ],
+  );
+  const handleSetUpstreamLink = useCallback(
+    async (branchName: string, upstreamRef: string) => {
+      const succeeded = await executeOperation({
+        _tag: "set-upstream",
+        cwd,
+        projectId,
+        branch: branchName,
+        upstream: upstreamRef,
+      });
+      if (succeeded) setSetUpstreamBranch(null);
+    },
+    [cwd, executeOperation, projectId],
+  );
+  const handleSetUpstreamPublish = useCallback(
+    async (input: {
+      readonly remote: string;
+      readonly localBranch: string;
+      readonly remoteBranch: string;
+    }) => {
+      const succeeded = await executeOperation({
+        _tag: "publish-branch",
+        cwd,
+        projectId,
+        remote: input.remote,
+        localBranch: input.localBranch,
+        remoteBranch: input.remoteBranch,
+      });
+      if (succeeded) setSetUpstreamBranch(null);
+    },
+    [cwd, executeOperation, projectId],
+  );
+  const handleSelectedWorktreeChangeFromSurface = useCallback(
+    (nextCwd: string) => {
+      setCompareTargetBranch(null);
+      setHistorySelectedBranchName(null);
+      onSelectedWorktreeChange(nextCwd);
+    },
+    [onSelectedWorktreeChange],
+  );
+
   return (
     <div ref={panelRef} className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
       <GitManagerToolbar
+        branchMenuContext={branchMenuContext}
         branchSyncDisabledReason={branchSyncDisabledReason}
         branchesSidebarOpen={branchesSidebarOpen}
         catalogError={catalogError}
@@ -1383,13 +1626,14 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         tagDisabledReason={tagDisabledReason}
         undoDisabledReason={undoDisabledReason}
         worktrees={worktrees}
+        onBranchMenuAction={handleBranchMenuAction}
         onMergeCurrentIntoBranch={openMergeFromSelected}
         onNewBranch={openNewBranchDialog}
         onOpenMergeDialog={openMergeDialog}
         onOpenRebaseDialog={openRebaseDialog}
         onOpenStashTab={openStashTab}
         onRefresh={handleRefreshRepository}
-        onSelectedWorktreeChange={onSelectedWorktreeChange}
+        onSelectedWorktreeChange={handleSelectedWorktreeChangeFromSurface}
         onToggleBranchesSidebar={toggleBranchesSidebar}
         onToggleProviderPane={toggleProviderPane}
         onUndoCommit={handleToolbarUndoCommit}
@@ -1439,17 +1683,19 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       <div className="relative flex min-h-0 flex-1">
         <GitManagerBranchesSidebar
           branchDisabledReason={branchSyncDisabledReason}
+          branchMenuContext={branchMenuContext}
           localBranches={localBranches}
           open={branchesSidebarOpen}
           overlay={isNarrow}
           refsPending={refsPending && snapshot === null}
           remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
           selectedWorktreeCwd={cwd}
+          onBranchMenuAction={handleBranchMenuAction}
           onCreateBranch={openNewBranchDialog}
           onDeleteBranch={openDeleteLocalBranchDialog}
           onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
           onSelectBranch={handleSelectSidebarBranch}
-          onSwitchWorktree={onSelectedWorktreeChange}
+          onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
           onToggleOpen={toggleBranchesSidebar}
         />
         <Tabs
@@ -1526,16 +1772,20 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
             ) : activeTab === "history" ? (
               <GitManagerHistoryView
                 blockedReasons={repositoryBlockedReasons}
+                branchCompareDisabledReason={branchCompareDisabledReason}
                 branchSyncDisabledReason={branchSyncDisabledReason}
                 commitSearchDisabledReason={commitSearchDisabledReason}
+                compareTargetBranch={compareTargetBranch}
                 refsSnapshot={snapshot}
                 repositoryGeneration={snapshot?.generation ?? null}
+                selectedBranchName={historySelectedBranchName}
                 signalGeneration={signalGeneration}
                 signalPending={signalPending}
                 projectRef={projectRef}
                 rewriteDisabledReason={rewriteDisabledReason}
                 scope={scope}
                 tagDisabledReason={tagDisabledReason}
+                onCloseCompare={() => setCompareTargetBranch(null)}
                 onRefreshRefs={refreshRefs}
                 onAction={handleHistoryAction}
               />
@@ -1775,6 +2025,38 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onOpenChange={setMergeDialogOpen}
         onRunningChange={setMergeRunning}
       />
+      <GitManagerBranchWorktreeDialog
+        branchName={worktreeDialogBranch}
+        projectRef={projectRef}
+        onClose={() => setWorktreeDialogBranch(null)}
+      />
+      {setUpstreamBranch !== null ? (
+        <GitManagerSetUpstreamDialog
+          open
+          branch={setUpstreamBranch}
+          branchSyncDisabledReason={branchSyncDisabledReason}
+          busy={operationRunning}
+          errorMessage={historyOperationError}
+          remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
+          remotes={remotes}
+          setUpstreamDisabledReason={setUpstreamDisabledReason}
+          signInPrompt={signInPrompt}
+          onClose={() => {
+            if (!operationRunning) setSetUpstreamBranch(null);
+          }}
+          onLinkRemote={handleSetUpstreamLink}
+          onPublishBranch={handleSetUpstreamPublish}
+        />
+      ) : null}
+      {mergeRequestOpen ? (
+        <GitManagerCreatePullRequestDialog
+          open
+          scope={scope}
+          sharedRefsSnapshot={snapshot}
+          onOpenChange={setMergeRequestOpen}
+          onSettled={refreshRefs}
+        />
+      ) : null}
     </div>
   );
 });
@@ -1791,6 +2073,8 @@ const VALID_GIT_MANAGER_TABS = new Set<GitManagerTab>([
 
 export const GitManagerPanel = memo(function GitManagerPanel({
   projectRef,
+  reviewLauncher,
+  onOpenCheckoutFile,
   onOpenPullRequest,
 }: GitManagerPanelProps) {
   // Reconnecting unmounts the surfaces, not the route: keep their transition memory here
@@ -1872,6 +2156,12 @@ export const GitManagerPanel = memo(function GitManagerPanel({
     stashMerge: repositoryDisabledReason ?? capabilityDisabledReasons.stashMerge,
     rewrite: repositoryDisabledReason ?? capabilityDisabledReasons.rewrite,
     tag: repositoryDisabledReason ?? capabilityDisabledReasons.tag,
+    setUpstream: repositoryDisabledReason ?? capabilityDisabledReasons.setUpstream,
+    branchCompare: repositoryDisabledReason ?? capabilityDisabledReasons.branchCompare,
+    codeReview:
+      serverConfig?.environment.capabilities?.codeReviews === true
+        ? null
+        : "Requires a newer BiBCode server.",
   };
   const signalAtom = useMemo(
     () =>
@@ -1924,6 +2214,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background">
         <GitManagerRepositorySurfaces
           activeTab={viewState.activeTab}
+          branchCompareDisabledReason={effectiveDisabledReasons.branchCompare}
           branchSyncDisabledReason={effectiveDisabledReasons.branchSync}
           catalogError={
             catalog.error !== null && repositoryUnavailable !== null
@@ -1931,6 +2222,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
               : catalog.error
           }
           catalogPending={catalog.isPending && catalog.data === null}
+          codeReviewDisabledReason={effectiveDisabledReasons.codeReview}
           commitSearchDisabledReason={capabilityDisabledReasons.commitSearch}
           liveSignalDisabledReason={capabilityDisabledReasons.liveSignal}
           mainCheckoutCwd={mainCheckoutCwd}
@@ -1938,14 +2230,17 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
           repositoryUnavailable={repositoryUnavailable}
+          reviewLauncher={reviewLauncher ?? null}
           rewriteDisabledReason={effectiveDisabledReasons.rewrite}
           scope={activeScope}
+          setUpstreamDisabledReason={effectiveDisabledReasons.setUpstream}
           signalGeneration={signalGeneration}
           signalPending={signalPending}
           stashMergeDisabledReason={effectiveDisabledReasons.stashMerge}
           tabTransitionBaselineRef={tabTransitionBaselineRef}
           tagDisabledReason={effectiveDisabledReasons.tag}
           worktrees={worktrees}
+          onOpenCheckoutFile={onOpenCheckoutFile}
           onOpenPullRequest={onOpenPullRequest}
           onSelectedWorktreeChange={handleWorktreeChange}
           onTabChange={handleTabChange}

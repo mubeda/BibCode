@@ -1,0 +1,368 @@
+import type {
+  GitManagerChangedFile,
+  GitManagerCommitEntry,
+  ScopedProjectRef,
+} from "@bibcode/contracts";
+import { LegendList } from "@legendapp/list/react";
+import { FileDiff } from "@pierre/diffs/react";
+import { ArrowLeftIcon, GitCompareArrowsIcon } from "lucide-react";
+import { memo, useCallback, useMemo, useState } from "react";
+
+import { Button } from "~/components/ui/button";
+import { useTheme } from "../../../hooks/useTheme";
+import { getRenderablePatch, resolveDiffThemeName } from "../../../lib/diffRendering";
+import { gitManagerEnvironment } from "../../../state/gitManager";
+import { useEnvironmentQuery } from "../../../state/query";
+import { DiffWorkerPoolProvider } from "../../DiffWorkerPoolProvider";
+import { classifyDiffPayload } from "./diffLadder";
+
+export interface GitManagerBranchCompareViewProps {
+  readonly scope: {
+    readonly environmentId: ScopedProjectRef["environmentId"];
+    readonly cwd: string;
+  };
+  readonly projectRef: ScopedProjectRef;
+  readonly baseBranch: string | null;
+  readonly targetBranch: string;
+  readonly branchCompareDisabledReason: string | null;
+  readonly onClose: () => void;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1_000_000) return `${(bytes / 1_000_000).toFixed(1)} MB`;
+  if (bytes >= 1_000) return `${(bytes / 1_000).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function statusBadge(status: GitManagerChangedFile["status"]): string {
+  switch (status) {
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "copied":
+      return "C";
+    case "untracked":
+      return "U";
+    case "unmerged":
+      return "!";
+    case "modified":
+      return "M";
+  }
+}
+
+export const GitManagerBranchCompareView = memo(function GitManagerBranchCompareView({
+  scope,
+  baseBranch,
+  targetBranch,
+  branchCompareDisabledReason,
+  onClose,
+}: GitManagerBranchCompareViewProps) {
+  const { resolvedTheme } = useTheme();
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
+
+  const canQueryCompare =
+    branchCompareDisabledReason === null && baseBranch !== null && targetBranch.trim().length > 0;
+
+  const compareAtom = useMemo(
+    () =>
+      !canQueryCompare || baseBranch === null
+        ? null
+        : gitManagerEnvironment.compareBranch({
+            environmentId: scope.environmentId,
+            input: {
+              cwd: scope.cwd,
+              baseBranch,
+              targetBranch,
+              commitLimit: 200,
+            },
+          }),
+    [baseBranch, canQueryCompare, scope.cwd, scope.environmentId, targetBranch],
+  );
+  const compareQuery = useEnvironmentQuery(compareAtom);
+  const compareResult = compareQuery.data;
+
+  const files = compareResult?.status === "ok" ? compareResult.files : [];
+  const effectiveSelectedPath = useMemo(() => {
+    if (selectedPath !== null && files.some((file) => file.path === selectedPath)) {
+      return selectedPath;
+    }
+    return files[0]?.path ?? null;
+  }, [files, selectedPath]);
+
+  const diffAtom = useMemo(
+    () =>
+      !canQueryCompare || baseBranch === null || effectiveSelectedPath === null
+        ? null
+        : gitManagerEnvironment.getDiff({
+            environmentId: scope.environmentId,
+            input: {
+              cwd: scope.cwd,
+              source: {
+                _tag: "range",
+                baseRef: baseBranch,
+                headRef: targetBranch,
+                path: effectiveSelectedPath,
+              },
+            },
+          }),
+    [
+      baseBranch,
+      canQueryCompare,
+      effectiveSelectedPath,
+      scope.cwd,
+      scope.environmentId,
+      targetBranch,
+    ],
+  );
+  const diffQuery = useEnvironmentQuery(diffAtom);
+  const diff = diffQuery.data;
+  const diffTag = diff?._tag ?? null;
+  const diffGeneration = diff?.generation ?? null;
+  const diffByteLength = diff?.byteLength ?? 0;
+  const diffLongestLineLength = diff?.longestLineLength ?? 0;
+  const diffPatch = diff?._tag === "patch" ? diff.patch : null;
+
+  const diffClassification = useMemo(() => {
+    if (diff === null) return null;
+    if (diffTag === "unrenderable") return "unrenderable" as const;
+    if (diffTag === "large-text") return "large-text" as const;
+    return classifyDiffPayload({
+      byteLength: diffByteLength,
+      longestLineLength: diffLongestLineLength,
+      ...(diffTag === "image" ? { kind: "image" as const } : {}),
+    });
+  }, [diff, diffByteLength, diffLongestLineLength, diffTag]);
+
+  const currentDiffKey =
+    effectiveSelectedPath === null || diffGeneration === null
+      ? null
+      : `${baseBranch ?? ""}\u0000${targetBranch}\u0000${effectiveSelectedPath}\u0000${diffGeneration}`;
+  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
+
+  const renderablePatch = useMemo(() => {
+    if (
+      diffPatch === null ||
+      diffClassification === "unrenderable" ||
+      (diffClassification === "large-text" && !largeDiffAllowed)
+    ) {
+      return null;
+    }
+    return getRenderablePatch(
+      diffPatch,
+      `git-manager-compare:${resolvedTheme}:${effectiveSelectedPath ?? ""}`,
+    );
+  }, [diffClassification, diffPatch, effectiveSelectedPath, largeDiffAllowed, resolvedTheme]);
+
+  const fileDiffOptions = useMemo(
+    () => ({
+      collapsed: false,
+      diffStyle: "unified" as const,
+      theme: resolveDiffThemeName(resolvedTheme),
+    }),
+    [resolvedTheme],
+  );
+
+  const showLargeDiff = useCallback(() => {
+    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
+  }, [currentDiffKey]);
+
+  const renderCommitRow = useCallback(
+    ({ item }: { item: GitManagerCommitEntry }) => (
+      <div className="flex items-baseline justify-between gap-2 border-b border-border/60 px-3 py-1.5 text-xs">
+        <span className="min-w-0 truncate text-foreground">{item.subject || "(no subject)"}</span>
+        <span className="shrink-0 font-mono text-xs text-muted-foreground">{item.shortSha}</span>
+      </div>
+    ),
+    [],
+  );
+
+  const renderFileRow = useCallback(
+    ({ item }: { item: GitManagerChangedFile }) => {
+      const selected = item.path === effectiveSelectedPath;
+      return (
+        <button
+          aria-pressed={selected}
+          className={`flex w-full items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5 text-left text-xs transition-colors ${
+            selected ? "bg-accent text-accent-foreground" : "text-foreground hover:bg-muted/50"
+          }`}
+          type="button"
+          onClick={() => setSelectedPath(item.path)}
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="w-4 shrink-0 font-mono text-xs text-muted-foreground">
+              {statusBadge(item.status)}
+            </span>
+            <span className="truncate font-mono text-xs">{item.path}</span>
+          </span>
+          <span className="shrink-0 font-mono text-xs text-muted-foreground">
+            +{item.insertions} -{item.deletions}
+          </span>
+        </button>
+      );
+    },
+    [effectiveSelectedPath],
+  );
+
+  return (
+    <section
+      aria-label={`Compare ${targetBranch} with default`}
+      className="flex min-h-0 flex-1 flex-col bg-background"
+    >
+      <header className="panel-separator flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Button size="sm" type="button" variant="ghost" onClick={onClose}>
+            <ArrowLeftIcon className="size-3.5" />
+            <span>Back to graph</span>
+          </Button>
+          <GitCompareArrowsIcon className="size-4 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 text-xs">
+            <span className="font-medium text-foreground">{targetBranch}</span>
+            <span className="mx-1.5 text-muted-foreground">vs</span>
+            <span className="font-medium text-foreground">{baseBranch ?? "No default branch"}</span>
+          </div>
+        </div>
+        {compareResult?.status === "ok" ? (
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="font-mono">
+              +{compareResult.aheadCount} ahead / -{compareResult.behindCount} behind
+            </span>
+            {compareResult.aheadTruncated || compareResult.behindTruncated ? (
+              <span className="rounded border border-border px-1.5 py-0.5 text-xs text-foreground">
+                Capped at 200 commits per side
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </header>
+
+      {branchCompareDisabledReason !== null ? (
+        <div className="p-4 text-xs text-muted-foreground">{branchCompareDisabledReason}</div>
+      ) : baseBranch === null ? (
+        <div className="p-4 text-xs text-foreground">
+          No default branch is configured for this repository. Set a default branch or compare two
+          commits directly.
+        </div>
+      ) : compareQuery.error ? (
+        <div className="p-4 text-xs text-destructive-foreground" role="alert">
+          {String(compareQuery.error)}
+        </div>
+      ) : compareQuery.isPending && !compareResult ? (
+        <div className="p-4 text-xs text-muted-foreground">Comparing {targetBranch}...</div>
+      ) : compareResult?.status === "no-merge-base" ? (
+        <div className="p-4 text-xs text-foreground">
+          No common ancestor exists between {baseBranch} and {targetBranch}. These branches have
+          unrelated commit histories.
+        </div>
+      ) : compareResult?.status === "ok" ? (
+        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(16rem,22rem)_1fr]">
+          <div className="flex min-h-0 flex-col border-b border-border lg:border-r lg:border-b-0">
+            <div className="border-b border-border px-3 py-1.5 text-xs font-medium text-foreground">
+              Ahead commits ({compareResult.aheadCommits.length})
+            </div>
+            <div className="max-h-40 min-h-0 overflow-y-auto">
+              {compareResult.aheadCommits.length === 0 ? (
+                <p className="px-3 py-2 text-xs text-muted-foreground">No commits ahead.</p>
+              ) : (
+                <LegendList
+                  data={compareResult.aheadCommits}
+                  estimatedItemSize={32}
+                  keyExtractor={(item) => item.sha}
+                  renderItem={renderCommitRow}
+                />
+              )}
+            </div>
+
+            <div className="border-y border-border px-3 py-1.5 text-xs font-medium text-foreground">
+              Behind commits ({compareResult.behindCommits.length})
+            </div>
+            <div className="max-h-36 min-h-0 overflow-y-auto">
+              {compareResult.behindCommits.length === 0 ? (
+                <p className="px-3 py-2 text-xs text-muted-foreground">No commits behind.</p>
+              ) : (
+                <LegendList
+                  data={compareResult.behindCommits}
+                  estimatedItemSize={32}
+                  keyExtractor={(item) => item.sha}
+                  renderItem={renderCommitRow}
+                />
+              )}
+            </div>
+
+            <div className="border-y border-border px-3 py-1.5 text-xs font-medium text-foreground">
+              Changed files ({files.length})
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {files.length === 0 ? (
+                <p className="px-3 py-2 text-xs text-muted-foreground">
+                  No file changes relative to {baseBranch}.
+                </p>
+              ) : (
+                <LegendList
+                  data={files}
+                  estimatedItemSize={32}
+                  keyExtractor={(item) => item.path}
+                  renderItem={renderFileRow}
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-text-surface="true">
+            {effectiveSelectedPath === null ? (
+              <div className="p-4 text-xs text-muted-foreground">
+                Select a changed file to inspect its three-dot branch diff.
+              </div>
+            ) : diffQuery.error ? (
+              <div className="p-4 text-xs text-destructive-foreground" role="alert">
+                {String(diffQuery.error)}
+              </div>
+            ) : diffQuery.isPending && !diff ? (
+              <div className="p-4 text-xs text-muted-foreground">
+                Loading diff for {effectiveSelectedPath}...
+              </div>
+            ) : diffClassification === "unrenderable" ? (
+              <div className="p-4 text-xs text-foreground">
+                Diff for {effectiveSelectedPath} ({formatBytes(diffByteLength)}) is too large to
+                render inline cleanly (70 MB limit).
+              </div>
+            ) : diffClassification === "large-text" && !largeDiffAllowed ? (
+              <div className="space-y-2 p-4 text-xs text-foreground">
+                <p>
+                  Diff for {effectiveSelectedPath} ({formatBytes(diffByteLength)}) is too large for
+                  automatic inline syntax highlighting.
+                </p>
+                {diffPatch !== null ? (
+                  <Button size="sm" type="button" variant="outline" onClick={showLargeDiff}>
+                    Show diff anyway
+                  </Button>
+                ) : null}
+              </div>
+            ) : diff?._tag === "image" ? (
+              <div className="p-4 text-xs text-muted-foreground">
+                Image file change ({diff.after.mimeType ?? diff.before.mimeType ?? "image"},{" "}
+                {formatBytes(diff.byteLength)}).
+              </div>
+            ) : renderablePatch?.kind === "files" && renderablePatch.files[0] ? (
+              <div className="min-h-0 flex-1 overflow-auto p-2">
+                <DiffWorkerPoolProvider>
+                  <FileDiff fileDiff={renderablePatch.files[0]} options={fileDiffOptions} />
+                </DiffWorkerPoolProvider>
+              </div>
+            ) : renderablePatch?.kind === "raw" ? (
+              <pre className="min-h-0 flex-1 overflow-auto p-3 font-mono text-xs text-foreground">
+                {renderablePatch.text}
+              </pre>
+            ) : (
+              <div className="p-4 text-xs text-muted-foreground">No diff content available.</div>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+});

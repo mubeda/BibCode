@@ -36,6 +36,7 @@ import {
 } from "../rewrite/GitManagerCommitContextMenu.logic";
 import type { GitManagerCommitDropResolution } from "../rewrite/gitManagerCommitDrag";
 import { createCommitLookup, spliceCommitGeneration, mergeCommitDecorations } from "./commitPaging";
+import { GitManagerBranchCompareView } from "./GitManagerBranchCompareView";
 import { GitManagerCommitDetail } from "./GitManagerCommitDetail";
 import { GitManagerCommitList, type GitManagerHistoryScope } from "./GitManagerCommitList";
 import { Button } from "../../ui/button";
@@ -93,6 +94,9 @@ interface GitManagerHistoryViewProps {
   readonly commitSearchDisabledReason?: string | null | undefined;
   readonly refsSnapshot?: GitManagerRefsSnapshot | null | undefined;
   readonly selectedBranchName?: string | null | undefined;
+  readonly compareTargetBranch?: string | null | undefined;
+  readonly branchCompareDisabledReason?: string | null | undefined;
+  readonly onCloseCompare?: (() => void) | undefined;
   /**
    * The repository generation the panel's refs snapshot last observed. History
    * pages share that counter, so a generation past the loaded pages means a
@@ -166,7 +170,8 @@ function resolveHistoryScopeTips(
   }
   const targetBranch =
     (selectedBranchName != null
-      ? refsSnapshot.localBranches.find((branch) => branch.name === selectedBranchName)
+      ? (refsSnapshot.localBranches.find((branch) => branch.name === selectedBranchName) ??
+        refsSnapshot.remoteBranches.find((branch) => branch.name === selectedBranchName))
       : null) ?? currentBranch;
   if (targetBranch === null) {
     return refsSnapshot.detachedSha === null
@@ -365,6 +370,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   commitSearchDisabledReason = null,
   refsSnapshot,
   selectedBranchName = null,
+  compareTargetBranch = null,
+  branchCompareDisabledReason = null,
+  onCloseCompare,
   repositoryGeneration,
   signalGeneration,
   signalPending,
@@ -1401,6 +1409,19 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     refreshFromRef.current = null;
     resetForRefresh();
   }, [firstPage, firstPageQuery.error, firstPageQuery.isPending, resetForRefresh]);
+
+  if (compareTargetBranch != null) {
+    return (
+      <GitManagerBranchCompareView
+        baseBranch={refsSnapshot?.defaultBranch ?? null}
+        branchCompareDisabledReason={branchCompareDisabledReason}
+        projectRef={projectRef}
+        scope={scope}
+        targetBranch={compareTargetBranch}
+        onClose={() => onCloseCompare?.()}
+      />
+    );
+  }
 
   // A settled empty history is a result, not a first load: Refresh keeps it on screen.
   const firstLoad = pages.commits.length === 0 && pages.processedFirstPage === null;

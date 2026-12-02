@@ -103,6 +103,8 @@ vi.mock("../../state/entities", () => ({
               gitManagerPullRequests: true,
               gitManagerCommitOperations: true,
               gitManagerPartialStaging: true,
+              gitManagerSetUpstream: true,
+              gitManagerBranchCompare: true,
             }),
           },
         } as unknown as ServerConfig,
