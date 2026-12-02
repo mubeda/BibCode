@@ -2249,20 +2249,26 @@ describe("EnvironmentSupervisor", () => {
             });
             let connectCalls = 0;
             let renewCalls = 0;
+            let latestRenewedExpiry = renewedExpiry;
             const sessions = RpcSession.RpcSessionFactory.of({
               connect: (connection) => {
                 connectCalls += 1;
                 const isStaged = connection.e2ee?.fallbackBearerCredential !== undefined;
                 return Effect.succeed({
                   client: {
-                    [WS_METHODS.authRenewSession]: () => {
-                      renewCalls += 1;
-                      return Effect.succeed({
-                        replacementSessionId: "sess-2",
-                        credential: "staged-2",
-                        expiresAt: DateTime.makeUnsafe(renewedExpiry),
-                      });
-                    },
+                    [WS_METHODS.authRenewSession]: () =>
+                      Effect.gen(function* () {
+                        renewCalls += 1;
+                        const currentMs = yield* Clock.currentTimeMillis;
+                        latestRenewedExpiry = DateTime.formatIso(
+                          DateTime.makeUnsafe(currentMs + 30 * 24 * 60 * 60 * 1_000),
+                        );
+                        return {
+                          replacementSessionId: "sess-2",
+                          credential: "staged-2",
+                          expiresAt: DateTime.makeUnsafe(latestRenewedExpiry),
+                        };
+                      }),
                     [WS_METHODS.authConfirmSessionRenewal]: () => Effect.succeed({}),
                   } as unknown as WsRpcProtocolClient,
                   connected: Effect.void,
@@ -2272,10 +2278,10 @@ describe("EnvironmentSupervisor", () => {
                   } as ServerConfig),
                   probe: Effect.void,
                   closed: Effect.never,
-                  e2eeAuthenticated: Effect.succeed({
-                    type: "e2ee_authenticated",
-                    expiresAt: isStaged ? renewedExpiry : initialExpiry,
-                  }),
+                  e2eeAuthenticated: Effect.sync(() => ({
+                    type: "e2ee_authenticated" as const,
+                    expiresAt: isStaged ? latestRenewedExpiry : initialExpiry,
+                  })),
                   authenticatedSlot: Effect.succeed("primary"),
                 } satisfies RpcSession.EstablishingRpcSession);
               },
