@@ -91,18 +91,34 @@ export function StatusBarSettingsSection() {
   const updateEnvironmentSettings = useUpdateEnvironmentSettings(hookEnvironmentId);
   const fallbackConsent = useFallbackUsageAccess(selectedEnvironment?.environmentId ?? null);
 
-  const capabilities = selectedEnvironment?.serverConfig?.environment.capabilities;
-  const supportsUsageAccess = capabilities?.usageAccess === true;
-  const isConnected =
-    selectedEnvironment !== null &&
-    (selectedEnvironment.connection?.phase ?? "connected") === "connected";
-  const controlsDisabled = selectedEnvironment === null || (supportsUsageAccess && !isConnected);
-  const disabledReason =
+  const serverConfig = selectedEnvironment?.serverConfig ?? null;
+  const capabilities = serverConfig?.environment.capabilities;
+  const capabilityState =
     selectedEnvironment === null
+      ? "none"
+      : serverConfig === null
+        ? "unknown"
+        : capabilities?.usageAccess === true
+          ? "server"
+          : "fallback";
+  const connectionPhase = selectedEnvironment?.connection?.phase ?? "connected";
+  const isConnected = selectedEnvironment !== null && connectionPhase === "connected";
+  const controlsDisabled =
+    capabilityState === "none" ||
+    capabilityState === "unknown" ||
+    (capabilityState === "server" && !isConnected);
+  const disabledReason =
+    capabilityState === "none"
       ? "No environment is available."
-      : supportsUsageAccess && !isConnected
-        ? `${selectedEnvironment.label} is not connected. Connect to change usage access.`
-        : undefined;
+      : capabilityState === "unknown"
+        ? connectionPhase === "connecting" ||
+          connectionPhase === "reconnecting" ||
+          connectionPhase === "connected"
+          ? "Loading environment capabilities..."
+          : "Connect to this environment to view or change usage access."
+        : capabilityState === "server" && !isConnected
+          ? `${selectedEnvironment.label} is not connected. Connect to change usage access.`
+          : undefined;
 
   const claudeUsageAccess = resolveEffectiveUsageAccess(
     selectedEnvironment?.environmentId ?? null,
@@ -118,22 +134,25 @@ export function StatusBarSettingsSection() {
     environmentSettings,
     fallbackConsent,
   );
+  const accessValueKnown = capabilityState === "server" || capabilityState === "fallback";
 
   const handleUsageAccessChange = async (
     provider: UsageConsentProvider,
     next: ProviderUsageAccess,
   ) => {
-    if (selectedEnvironment === null || controlsDisabled) return;
+    if (selectedEnvironment === null || controlsDisabled || !accessValueKnown) return;
     const previous = provider === "claude" ? claudeUsageAccess : codexUsageAccess;
     if (previous === next) return;
 
-    if (supportsUsageAccess) {
+    if (capabilityState === "server") {
       const result = await updateEnvironmentSettings({
         usageAccess: { [provider]: next },
       } as unknown as Partial<UnifiedSettings>);
       if (isFailedCommandResult(result)) return;
-    } else {
+    } else if (capabilityState === "fallback") {
       setFallbackUsageAccess(selectedEnvironment.environmentId, provider, next);
+    } else {
+      return;
     }
 
     if (previous === "allow" && next !== "allow") {
@@ -284,7 +303,7 @@ export function StatusBarSettingsSection() {
               disabled={controlsDisabled}
               variant="outline"
               size="xs"
-              value={[claudeUsageAccess]}
+              value={accessValueKnown ? [claudeUsageAccess] : []}
               onValueChange={(value) => {
                 const next = value[0];
                 if (isProviderUsageAccess(next)) {
@@ -308,7 +327,7 @@ export function StatusBarSettingsSection() {
               disabled={controlsDisabled}
               variant="outline"
               size="xs"
-              value={[codexUsageAccess]}
+              value={accessValueKnown ? [codexUsageAccess] : []}
               onValueChange={(value) => {
                 const next = value[0];
                 if (isProviderUsageAccess(next)) {
