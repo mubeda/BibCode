@@ -1977,7 +1977,8 @@ describe("EnvironmentSupervisor", () => {
           ],
         ]);
         const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
-          get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
+          get: (connectionId) =>
+            Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
           put: (connectionId, credential) =>
             Effect.sync(() => void credentials.set(connectionId, credential)),
           remove: (connectionId) => Effect.sync(() => void credentials.delete(connectionId)),
