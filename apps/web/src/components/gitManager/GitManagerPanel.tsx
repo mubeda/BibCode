@@ -1034,10 +1034,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     refreshStatus();
     if (stashTabActive) stashesQuery.refresh();
   }, [refreshRefs, refreshStatus, stashTabActive, stashesQuery]);
+  const liveBranch = snapshot?.headRef ?? currentBranchName;
   const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
   const performUndoCommit = useCallback(
     async (expected?: {
       readonly cwd: string;
+      readonly branch: string | null;
       readonly headSha: string | null;
     }): Promise<
       | { readonly ok: true; readonly value: GitManagerUndoCommitResult }
@@ -1046,6 +1048,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       if (expected !== undefined) {
         if (expected.cwd !== cwd) {
           return { ok: false, error: "The selected worktree changed before Undo ran." };
+        }
+        if (expected.branch !== liveBranch) {
+          return { ok: false, error: "The checked-out branch changed before Undo ran." };
         }
         if (expected.headSha !== liveHeadSha) {
           return { ok: false, error: "The repository HEAD changed before Undo ran." };
@@ -1079,6 +1084,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     [
       cwd,
       environmentId,
+      liveBranch,
       liveHeadSha,
       revalidateRepositoryReads,
       revalidateStatus,
@@ -1098,6 +1104,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const handleToolbarUndoCommit = useCallback(
     async (expected?: {
       readonly cwd: string;
+      readonly branch: string | null;
       readonly headSha: string | null;
     }): Promise<boolean | string> => {
       const outcome = await performUndoCommit(expected);

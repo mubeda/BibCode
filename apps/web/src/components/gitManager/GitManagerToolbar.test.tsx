@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 
 import type {
+  GitManagerCommitPage,
   GitManagerRefEntry,
   GitManagerOperationEvent,
   GitManagerRefsSnapshot,
@@ -17,11 +18,13 @@ const h = vi.hoisted(() => ({
   selectProps: null as Record<string, unknown> | null,
   itemProps: [] as Array<Record<string, unknown>>,
   snapshot: null as GitManagerRefsSnapshot | null,
+  commitPage: null as GitManagerCommitPage | null,
   refreshRefs: vi.fn(),
   tagDialogProps: [] as Array<Record<string, unknown>>,
   branchDialogProps: [] as Array<Record<string, unknown>>,
   menuItemProps: [] as Array<Record<string, unknown>>,
   refsAtom: vi.fn(() => ({ kind: "refs" })),
+  commitsAtom: vi.fn((_arg?: unknown) => ({ kind: "commits" })),
   signalAtom: vi.fn(() => ({ kind: "signal" })),
   runOperation: vi.fn(),
   failureMessage: null as string | null,
@@ -37,6 +40,7 @@ vi.mock("../../state/gitManager", () => ({
   runGitSignIn: h.runSignIn,
   gitManagerEnvironment: {
     getRefs: h.refsAtom,
+    getCommits: h.commitsAtom,
     signalWithDegradedFocusRefresh: h.signalAtom,
   },
 }));
@@ -82,7 +86,7 @@ vi.mock("../../state/environments", () => ({
 
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: (atom: { kind: string } | null) => ({
-    data: atom?.kind === "refs" ? h.snapshot : null,
+    data: atom?.kind === "refs" ? h.snapshot : atom?.kind === "commits" ? h.commitPage : null,
     error: null,
     isPending: false,
     refresh: h.refreshRefs,
@@ -222,11 +226,13 @@ beforeEach(() => {
   h.selectProps = null;
   h.itemProps.length = 0;
   h.snapshot = null;
+  h.commitPage = null;
   h.refreshRefs.mockClear();
   h.tagDialogProps.length = 0;
   h.branchDialogProps.length = 0;
   h.menuItemProps.length = 0;
   h.refsAtom.mockClear();
+  h.commitsAtom.mockClear();
   h.signalAtom.mockClear();
   h.runOperation.mockReset();
   h.failureMessage = null;
@@ -599,6 +605,11 @@ describe("GitManagerToolbar", () => {
       );
       await act(async () => confirmBtn?.click());
       expect(onUndoCommit).toHaveBeenCalledOnce();
+      expect(onUndoCommit).toHaveBeenCalledWith({
+        cwd: "/opaque/main",
+        branch: "main",
+        headSha: "a".repeat(40),
+      });
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -1475,6 +1486,158 @@ describe("GitManagerToolbar", () => {
       });
       expect(h.runOperation).not.toHaveBeenCalled();
       expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
+  });
+
+  it("closes Undo confirmation when the checked-out branch switches at the same HEAD SHA", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const sharedSha = "abc1234".padEnd(40, "0");
+    const onUndoCommit = vi.fn(async () => true);
+    const snapshotForBranch = (branchName: string): GitManagerRefsSnapshot => ({
+      ...refsSnapshot(),
+      headRef: branchName,
+      localBranches: [
+        ref("feature-a", {
+          current: branchName === "feature-a",
+          tipSha: sharedSha,
+          worktreePath: "/opaque/main",
+        }),
+        ref("feature-b", {
+          current: branchName === "feature-b",
+          tipSha: sharedSha,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      const renderWithSharedRefs = async (snapshot: GitManagerRefsSnapshot) => {
+        await act(async () =>
+          root.render(
+            <GitManagerToolbar
+              projectRef={currentProject}
+              mainCheckoutCwd="/opaque/main"
+              selectedWorktreeCwd="/opaque/main"
+              worktrees={worktrees}
+              catalogPending={false}
+              catalogError={null}
+              repositoryUnavailable={null}
+              branchSyncDisabledReason={null}
+              stashMergeDisabledReason={null}
+              tagDisabledReason={null}
+              sharedRefs={{
+                data: snapshot,
+                isPending: false,
+                revalidate: h.refreshRefs,
+              }}
+              onSelectedWorktreeChange={() => undefined}
+              onUndoCommit={onUndoCommit}
+            />,
+          ),
+        );
+      };
+
+      await renderWithSharedRefs(snapshotForBranch("feature-a"));
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]')?.click(),
+      );
+      expect(document.body.textContent).toContain("Undo Latest Commit?");
+      expect(document.body.textContent).toContain("feature-a");
+
+      await renderWithSharedRefs(snapshotForBranch("feature-b"));
+
+      expect(document.body.textContent).not.toContain("Undo Latest Commit?");
+      expect(onUndoCommit).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
+  });
+
+  it("queries Undo confirmation commit subject with pinnedTips set to the captured HEAD SHA", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const headSha = "d".repeat(40);
+    h.snapshot = {
+      ...refsSnapshot(),
+      headRef: "feature",
+      localBranches: [
+        ref("feature", {
+          current: true,
+          tipSha: headSha,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [headSha],
+      commits: [
+        {
+          sha: headSha,
+          shortSha: headSha.slice(0, 7),
+          parents: ["c".repeat(40)],
+          decorations: ["HEAD -> feature"],
+          subject: "Confirmed branch HEAD commit",
+          body: "",
+          authorName: "Test User",
+          authorEmail: "user@example.test",
+          authoredAtMs: 1_700_000_000_000,
+          committerName: "Test User",
+          committerEmail: "user@example.test",
+          committedAtMs: 1_700_000_000_000,
+          changedFiles: ["src/app.ts"],
+        },
+      ],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () =>
+        root.render(
+          <GitManagerToolbar
+            projectRef={currentProject}
+            mainCheckoutCwd="/opaque/main"
+            selectedWorktreeCwd="/opaque/main"
+            worktrees={worktrees}
+            catalogPending={false}
+            catalogError={null}
+            repositoryUnavailable={null}
+            branchSyncDisabledReason={null}
+            stashMergeDisabledReason={null}
+            tagDisabledReason={null}
+            onSelectedWorktreeChange={() => undefined}
+            onUndoCommit={vi.fn(async () => true)}
+          />,
+        ),
+      );
+
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]')?.click(),
+      );
+
+      expect(h.commitsAtom).toHaveBeenCalledWith({
+        environmentId: "env-a",
+        input: {
+          cwd: "/opaque/main",
+          pinnedTips: [headSha],
+          offset: 0,
+          limit: 1,
+        },
+      });
+      expect(document.body.textContent).toContain("Confirmed branch HEAD commit");
     } finally {
       await act(async () => root.unmount());
       container.remove();

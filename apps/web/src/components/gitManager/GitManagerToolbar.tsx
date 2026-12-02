@@ -134,6 +134,10 @@ const LOADING_SYNC_STATE: SyncState = Object.freeze({
   disabledReason: "Loading repository state.",
 });
 
+function undoContextKey(cwd: string, branch: string | null, headSha: string | null): string {
+  return `${cwd}\u0000${branch ?? ""}\u0000${headSha ?? ""}`;
+}
+
 function remoteForBranch(
   branch: GitManagerRefEntry | null,
   remotes: ReadonlyArray<string>,
@@ -193,6 +197,7 @@ export interface GitManagerToolbarProps {
   readonly onRefresh?: () => void;
   readonly onUndoCommit?: (expected?: {
     readonly cwd: string;
+    readonly branch: string | null;
     readonly headSha: string | null;
   }) => Promise<boolean | string>;
   readonly undoDisabledReason?: string | null;
@@ -329,12 +334,15 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const undoBusyRef = useRef(false);
   const latestOperationEventRef = useRef<unknown>(null);
 
+  const liveBranch = currentBranchName;
   const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
   const liveCheckoutLabel =
     worktreeOptions.find((option) => option.value === selectedWorktreeCwd)?.label ??
     selectedWorktreeCwd;
   const liveUndoContextKey =
-    repositoryUnavailable === null ? `${selectedWorktreeCwd}\u0000${liveHeadSha ?? ""}` : null;
+    repositoryUnavailable === null
+      ? undoContextKey(selectedWorktreeCwd, liveBranch, liveHeadSha)
+      : null;
   const undoTarget =
     undoState !== null && liveUndoContextKey !== null && undoState.contextKey === liveUndoContextKey
       ? undoState.target
@@ -348,7 +356,12 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     }
     return gitManagerEnvironment.getCommits({
       environmentId,
-      input: { cwd: undoTarget.cwd, offset: 0, limit: 1 },
+      input: {
+        cwd: undoTarget.cwd,
+        ...(undoTarget.headSha === null ? {} : { pinnedTips: [undoTarget.headSha] }),
+        offset: 0,
+        limit: 1,
+      },
     });
   }, [environmentId, undoTarget]);
   const undoTargetCommitsQuery = useEnvironmentQuery(undoTargetCommitsAtom);
@@ -357,15 +370,17 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const undoError = activeUndoTarget === null ? null : (undoState?.error ?? null);
   const undoAttemptFailed = activeUndoTarget !== null && undoState?.attemptFailed === true;
   const liveCwdRef = useRef(selectedWorktreeCwd);
+  const liveBranchRef = useRef(liveBranch);
   const liveHeadShaRef = useRef(liveHeadSha);
   const repositoryUnavailableRef = useRef(repositoryUnavailable);
   const undoTargetRef = useRef(activeUndoTarget);
   useLayoutEffect(() => {
     liveCwdRef.current = selectedWorktreeCwd;
+    liveBranchRef.current = liveBranch;
     liveHeadShaRef.current = liveHeadSha;
     repositoryUnavailableRef.current = repositoryUnavailable;
     undoTargetRef.current = activeUndoTarget;
-  }, [activeUndoTarget, liveHeadSha, repositoryUnavailable, selectedWorktreeCwd]);
+  }, [activeUndoTarget, liveBranch, liveHeadSha, repositoryUnavailable, selectedWorktreeCwd]);
 
   const setBranchDialog = useCallback((dialog: GitManagerBranchDialog | null) => {
     setBranchDialogState(
@@ -704,12 +719,13 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     if (
       repositoryUnavailableRef.current !== null ||
       target.cwd !== liveCwdRef.current ||
+      target.branch !== liveBranchRef.current ||
       target.headSha !== liveHeadShaRef.current
     ) {
       closeUndoDialog();
       return;
     }
-    const targetContextKey = `${target.cwd}\u0000${target.headSha ?? ""}`;
+    const targetContextKey = undoContextKey(target.cwd, target.branch, target.headSha);
     undoBusyRef.current = true;
     setUndoBusy(true);
     setUndoState((current) =>
@@ -718,7 +734,11 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         : { ...current, error: null, attemptFailed: false },
     );
     try {
-      const outcome = await onUndoCommit({ cwd: target.cwd, headSha: target.headSha });
+      const outcome = await onUndoCommit({
+        cwd: target.cwd,
+        branch: target.branch,
+        headSha: target.headSha,
+      });
       if (outcome === true) {
         setUndoState((current) =>
           current === null || current.contextKey !== targetContextKey ? current : null,
