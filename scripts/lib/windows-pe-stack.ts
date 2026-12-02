@@ -74,7 +74,10 @@ const IMAGE_DIRECTORY_ENTRY_DEBUG = 6;
 const IMAGE_DEBUG_TYPE_CODEVIEW = 2;
 const IMAGE_SCN_MEM_EXECUTE = 0x20000000;
 
-export function isExecutableCodeRva(image: ParsedPeImage, rva: number): boolean {
+export function isExecutableCodeRva(image: ParsedPeImage, rva: number, byteLength = 1): boolean {
+  if (byteLength <= 0) {
+    return false;
+  }
   for (const section of image.sections) {
     if ((section.characteristics & IMAGE_SCN_MEM_EXECUTE) === 0) {
       continue;
@@ -86,7 +89,7 @@ export function isExecutableCodeRva(image: ParsedPeImage, rva: number): boolean 
     if (mappedSpan === 0) {
       continue;
     }
-    if (rva >= section.virtualAddress && rva < section.virtualAddress + mappedSpan) {
+    if (rva >= section.virtualAddress && rva + byteLength <= section.virtualAddress + mappedSpan) {
       return image.rvaToFileOffset(rva) !== undefined;
     }
   }
@@ -692,56 +695,569 @@ function decodeX64UnwindChain(
   );
 }
 
-function readX64RaxImmediateBeforeCall(
-  prolog: Buffer,
-  callIndex: number,
-  symbolName: string,
-  callRva: number,
-): number {
-  if (callIndex >= 10 && prolog[callIndex - 10] === 0x48 && prolog[callIndex - 9] === 0xb8) {
-    const imm = prolog.readBigUInt64LE(callIndex - 8);
-    if (imm > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new PeStackDecodeError(
-        "UNSUPPORTED_CHKSTK_PROBE",
-        `x64 __chkstk probe exceeds safe integer in ${symbolName}`,
-        { symbolName, rva: callRva },
-      );
+export type X64DecodedInstruction =
+  | {
+      readonly ok: true;
+      readonly nextPos: number;
+      readonly kind:
+        | "call-rel32"
+        | "call-indirect"
+        | "jmp-rel32"
+        | "jmp-rel8"
+        | "jmp-indirect"
+        | "ret"
+        | "sub-rsp-rax"
+        | "mov-rax-imm"
+        | "nop"
+        | "other";
+      readonly rel: number | undefined;
+      readonly immediate: number | undefined;
+      readonly immediateError: string | undefined;
+      readonly modifiesRsp: boolean;
     }
-    return Number(imm);
+  | {
+      readonly ok: false;
+      readonly offset: number;
+      readonly byte: number | undefined;
+    };
+
+function decodeX64ModRmLength(code: Buffer, modrmPos: number): number | undefined {
+  if (modrmPos >= code.length) {
+    return undefined;
   }
-  if (
-    callIndex >= 7 &&
-    prolog[callIndex - 7] === 0x48 &&
-    prolog[callIndex - 6] === 0xc7 &&
-    prolog[callIndex - 5] === 0xc0
-  ) {
-    const imm = prolog.readInt32LE(callIndex - 4);
-    if (imm < 0) {
-      throw new PeStackDecodeError(
-        "UNSUPPORTED_CHKSTK_PROBE",
-        `Negative x64 __chkstk probe immediate ${imm} in ${symbolName}`,
-        { symbolName, rva: callRva },
-      );
+  const modrm = code[modrmPos]!;
+  const mod = (modrm >>> 6) & 3;
+  const rm = modrm & 7;
+  if (mod === 3) {
+    return 1;
+  }
+  let len = 1;
+  let hasSibDisp32 = false;
+  if (rm === 4) {
+    if (modrmPos + 1 >= code.length) {
+      return undefined;
     }
-    return imm;
+    const sib = code[modrmPos + 1]!;
+    len += 1;
+    if (mod === 0 && (sib & 7) === 5) {
+      hasSibDisp32 = true;
+    }
   }
-  if (callIndex >= 5 && prolog[callIndex - 5] === 0xb8) {
-    return prolog.readUInt32LE(callIndex - 4);
+  if (mod === 0) {
+    if (rm === 5 || hasSibDisp32) {
+      len += 4;
+    }
+  } else if (mod === 1) {
+    len += 1;
+  } else {
+    len += 4;
   }
-  throw new PeStackDecodeError(
-    "UNRESOLVED_CHKSTK_PROBE",
-    `Cannot statically resolve RAX probe size before call __chkstk at RVA 0x${callRva.toString(16)} in ${symbolName}`,
-    { symbolName, rva: callRva },
-  );
+  return modrmPos + len <= code.length ? len : undefined;
 }
 
-function isX64SubRspRax(prolog: Buffer, offset: number): boolean {
-  if (offset + 3 > prolog.length || prolog[offset] !== 0x48) {
-    return false;
+export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstruction {
+  if (pos < 0 || pos >= code.length) {
+    return { ok: false, offset: pos, byte: undefined };
   }
-  const mod = prolog[offset + 1];
-  const modrm = prolog[offset + 2];
-  return (mod === 0x29 && modrm === 0xc4) || (mod === 0x2b && modrm === 0xe0);
+
+  let cursor = pos;
+  let has66 = false;
+  let has67 = false;
+  let rex: number | undefined;
+  while (cursor < code.length) {
+    const b = code[cursor]!;
+    if (b === 0x66) {
+      has66 = true;
+      cursor += 1;
+      continue;
+    }
+    if (b === 0x67) {
+      has67 = true;
+      cursor += 1;
+      continue;
+    }
+    if (
+      b === 0xf0 ||
+      b === 0xf2 ||
+      b === 0xf3 ||
+      b === 0x26 ||
+      b === 0x2e ||
+      b === 0x36 ||
+      b === 0x3e ||
+      b === 0x64 ||
+      b === 0x65
+    ) {
+      cursor += 1;
+      continue;
+    }
+    if (b >= 0x40 && b <= 0x4f) {
+      rex = b;
+      cursor += 1;
+      break;
+    }
+    break;
+  }
+  if (cursor >= code.length) {
+    return { ok: false, offset: pos, byte: code[pos] };
+  }
+
+  const op = code[cursor]!;
+  const rexW = rex !== undefined && (rex & 0x08) !== 0;
+  const rexR = rex !== undefined && (rex & 0x04) !== 0;
+  const rexB = rex !== undefined && (rex & 0x01) !== 0;
+  const immZ = has66 && !rexW ? 2 : 4;
+
+  const fail = (byte: number | undefined = op): X64DecodedInstruction => ({
+    ok: false,
+    offset: pos,
+    byte,
+  });
+
+  const okResult = (
+    nextPos: number,
+    options?: {
+      readonly kind?: Extract<X64DecodedInstruction, { readonly ok: true }>["kind"];
+      readonly rel?: number;
+      readonly immediate?: number;
+      readonly immediateError?: string;
+      readonly modifiesRsp?: boolean;
+    },
+  ): X64DecodedInstruction => {
+    if (nextPos > code.length) {
+      return fail(code[pos]);
+    }
+    return {
+      ok: true,
+      nextPos,
+      kind: options?.kind ?? "other",
+      rel: options?.rel,
+      immediate: options?.immediate,
+      immediateError: options?.immediateError,
+      modifiesRsp: options?.modifiesRsp ?? false,
+    };
+  };
+
+  const readModRm = (
+    modrmPos: number,
+  ):
+    | {
+        readonly len: number;
+        readonly mod: number;
+        readonly reg: number;
+        readonly rm: number;
+        readonly modrm: number;
+      }
+    | undefined => {
+    const len = decodeX64ModRmLength(code, modrmPos);
+    if (len === undefined) {
+      return undefined;
+    }
+    const modrm = code[modrmPos]!;
+    return {
+      len,
+      mod: (modrm >>> 6) & 3,
+      reg: (modrm >>> 3) & 7,
+      rm: modrm & 7,
+      modrm,
+    };
+  };
+
+  // VEX 2-byte prefix (0xc5) and 3-byte prefix (0xc4); invalid when preceded by REX in 64-bit mode.
+  if (op === 0xc5) {
+    if (rex !== undefined || cursor + 3 > code.length) {
+      return fail(op);
+    }
+    const vexOp = code[cursor + 2]!;
+    if (vexOp === 0x77) {
+      return okResult(cursor + 3);
+    }
+    const modrm = readModRm(cursor + 3);
+    if (!modrm) {
+      return fail(vexOp);
+    }
+    const hasImm8 =
+      vexOp === 0xc2 ||
+      vexOp === 0xc4 ||
+      vexOp === 0xc5 ||
+      vexOp === 0xc6 ||
+      (vexOp >= 0x70 && vexOp <= 0x73);
+    return okResult(cursor + 3 + modrm.len + (hasImm8 ? 1 : 0));
+  }
+
+  if (op === 0xc4) {
+    if (rex !== undefined || cursor + 4 > code.length) {
+      return fail(op);
+    }
+    const map = code[cursor + 1]! & 0x1f;
+    if (map !== 1 && map !== 2 && map !== 3) {
+      return fail(code[cursor + 1]);
+    }
+    const vexOp = code[cursor + 3]!;
+    if (map === 1 && vexOp === 0x77) {
+      return okResult(cursor + 4);
+    }
+    const modrm = readModRm(cursor + 4);
+    if (!modrm) {
+      return fail(vexOp);
+    }
+    const hasImm8 =
+      map === 3 ||
+      (map === 1 &&
+        (vexOp === 0xc2 ||
+          vexOp === 0xc4 ||
+          vexOp === 0xc5 ||
+          vexOp === 0xc6 ||
+          (vexOp >= 0x70 && vexOp <= 0x73)));
+    return okResult(cursor + 4 + modrm.len + (hasImm8 ? 1 : 0));
+  }
+
+  // Two-byte and three-byte 0x0f escape map MUST dispatch before op <= 0x3f.
+  if (op === 0x0f) {
+    if (cursor + 2 > code.length) {
+      return fail(op);
+    }
+    const op2 = code[cursor + 1]!;
+    if (
+      op2 === 0x05 ||
+      op2 === 0x06 ||
+      op2 === 0x07 ||
+      op2 === 0x08 ||
+      op2 === 0x09 ||
+      op2 === 0x0b ||
+      (op2 >= 0x30 && op2 <= 0x35) ||
+      op2 === 0x77 ||
+      op2 === 0xa0 ||
+      op2 === 0xa1 ||
+      op2 === 0xa2 ||
+      op2 === 0xa8 ||
+      op2 === 0xa9 ||
+      op2 === 0xaa ||
+      (op2 >= 0xc8 && op2 <= 0xcf)
+    ) {
+      return okResult(cursor + 2, {
+        modifiesRsp: op2 === 0xa0 || op2 === 0xa1 || op2 === 0xa8 || op2 === 0xa9,
+      });
+    }
+    if (op2 >= 0x80 && op2 <= 0x8f) {
+      return okResult(cursor + 6);
+    }
+    if (op2 === 0x38 || op2 === 0x3a) {
+      if (cursor + 3 >= code.length) {
+        return fail(op2);
+      }
+      const modrm = readModRm(cursor + 3);
+      if (!modrm) {
+        return fail(code[cursor + 2]);
+      }
+      return okResult(cursor + 3 + modrm.len + (op2 === 0x3a ? 1 : 0));
+    }
+    if (
+      (op2 >= 0x70 && op2 <= 0x73) ||
+      op2 === 0xa4 ||
+      op2 === 0xac ||
+      op2 === 0xba ||
+      op2 === 0xc2 ||
+      (op2 >= 0xc4 && op2 <= 0xc6)
+    ) {
+      const modrm = readModRm(cursor + 2);
+      if (!modrm) {
+        return fail(op2);
+      }
+      const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+      return okResult(cursor + 2 + modrm.len + 1, {
+        modifiesRsp: (op2 === 0xa4 || op2 === 0xac || op2 === 0xba) && writesRmRsp,
+      });
+    }
+    if (
+      (op2 >= 0x00 && op2 <= 0x03) ||
+      op2 === 0x0d ||
+      (op2 >= 0x10 && op2 <= 0x1f) ||
+      (op2 >= 0x20 && op2 <= 0x23) ||
+      (op2 >= 0x28 && op2 <= 0x2f) ||
+      (op2 >= 0x40 && op2 <= 0x6f) ||
+      (op2 >= 0x74 && op2 <= 0x7f) ||
+      (op2 >= 0x90 && op2 <= 0x9f) ||
+      op2 === 0xa3 ||
+      op2 === 0xa5 ||
+      op2 === 0xab ||
+      op2 === 0xad ||
+      op2 === 0xae ||
+      op2 === 0xaf ||
+      (op2 >= 0xb0 && op2 <= 0xb9) ||
+      (op2 >= 0xbb && op2 <= 0xbf) ||
+      op2 === 0xc0 ||
+      op2 === 0xc1 ||
+      op2 === 0xc3 ||
+      op2 === 0xc7 ||
+      op2 >= 0xd0
+    ) {
+      const modrm = readModRm(cursor + 2);
+      if (!modrm) {
+        return fail(op2);
+      }
+      const writesRegRsp = modrm.reg === 4 && !rexR;
+      const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+      const modifiesReg =
+        (op2 >= 0x40 && op2 <= 0x4f) ||
+        op2 === 0xaf ||
+        (op2 >= 0xb2 && op2 <= 0xb7) ||
+        (op2 >= 0xbc && op2 <= 0xbf);
+      const modifiesRm =
+        op2 === 0xa5 ||
+        op2 === 0xab ||
+        op2 === 0xad ||
+        op2 === 0xb0 ||
+        op2 === 0xb1 ||
+        op2 === 0xbb ||
+        op2 === 0xc0 ||
+        op2 === 0xc1;
+      return okResult(cursor + 2 + modrm.len, {
+        kind: op2 === 0x1f ? "nop" : "other",
+        modifiesRsp: (modifiesReg && writesRegRsp) || (modifiesRm && writesRmRsp),
+      });
+    }
+    return fail(op2);
+  }
+
+  if (op <= 0x3f) {
+    const low3 = op & 0x07;
+    if (low3 <= 3) {
+      const modrm = readModRm(cursor + 1);
+      if (!modrm) {
+        return fail(op);
+      }
+      if (
+        rex === 0x48 &&
+        ((op === 0x29 && modrm.modrm === 0xc4) || (op === 0x2b && modrm.modrm === 0xe0))
+      ) {
+        return okResult(cursor + 1 + modrm.len, { kind: "sub-rsp-rax", modifiesRsp: true });
+      }
+      const writesRegRsp = modrm.reg === 4 && !rexR;
+      const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+      const modifiesRsp = op < 0x38 && (low3 <= 1 ? writesRmRsp : writesRegRsp);
+      return okResult(cursor + 1 + modrm.len, { modifiesRsp });
+    }
+    if (low3 === 4) {
+      return okResult(cursor + 2);
+    }
+    if (low3 === 5) {
+      return okResult(cursor + 1 + immZ);
+    }
+    return fail(op);
+  }
+
+  if (op >= 0x50 && op <= 0x5f) {
+    return okResult(cursor + 1, { modifiesRsp: true });
+  }
+  if (op === 0x63) {
+    const modrm = readModRm(cursor + 1);
+    return modrm
+      ? okResult(cursor + 1 + modrm.len, { modifiesRsp: modrm.reg === 4 && !rexR })
+      : fail(op);
+  }
+  if (op === 0x68) {
+    return okResult(cursor + 1 + immZ, { modifiesRsp: true });
+  }
+  if (op === 0x69) {
+    const modrm = readModRm(cursor + 1);
+    return modrm
+      ? okResult(cursor + 1 + modrm.len + immZ, { modifiesRsp: modrm.reg === 4 && !rexR })
+      : fail(op);
+  }
+  if (op === 0x6a) {
+    return okResult(cursor + 2, { modifiesRsp: true });
+  }
+  if (op === 0x6b) {
+    const modrm = readModRm(cursor + 1);
+    return modrm
+      ? okResult(cursor + 1 + modrm.len + 1, { modifiesRsp: modrm.reg === 4 && !rexR })
+      : fail(op);
+  }
+  if (
+    (op >= 0x6c && op <= 0x6f) ||
+    (op >= 0x90 && op <= 0x99) ||
+    (op >= 0x9b && op <= 0x9f) ||
+    (op >= 0xa4 && op <= 0xa7) ||
+    (op >= 0xaa && op <= 0xaf) ||
+    op === 0xc3 ||
+    op === 0xc9 ||
+    op === 0xcb ||
+    op === 0xcc ||
+    op === 0xcf ||
+    op === 0xd7 ||
+    (op >= 0xec && op <= 0xef) ||
+    op === 0xf1 ||
+    op === 0xf4 ||
+    op === 0xf5 ||
+    (op >= 0xf8 && op <= 0xfd)
+  ) {
+    const kind =
+      op === 0x90 && !rexB ? "nop" : op === 0xc3 || op === 0xcb || op === 0xcf ? "ret" : "other";
+    const modifiesRsp = (op === 0x94 && !rexB) || op === 0x9c || op === 0x9d || op === 0xc9;
+    return okResult(cursor + 1, { kind, modifiesRsp });
+  }
+  if ((op >= 0x70 && op <= 0x7f) || op === 0xa8 || op === 0xcd || (op >= 0xe0 && op <= 0xe7)) {
+    return okResult(cursor + 2);
+  }
+  if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6) {
+    const modrm = readModRm(cursor + 1);
+    if (!modrm) {
+      return fail(op);
+    }
+    const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+    const isCmp = (op === 0x80 || op === 0x83) && modrm.reg === 7;
+    return okResult(cursor + 1 + modrm.len + 1, { modifiesRsp: !isCmp && writesRmRsp });
+  }
+  if (op === 0x81 || op === 0xc7) {
+    const modrm = readModRm(cursor + 1);
+    if (!modrm) {
+      return fail(op);
+    }
+    const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+    const isCmp = op === 0x81 && modrm.reg === 7;
+    const isMovRaxImm32 =
+      op === 0xc7 &&
+      rexW &&
+      !rexB &&
+      !has66 &&
+      modrm.mod === 3 &&
+      modrm.reg === 0 &&
+      modrm.rm === 0 &&
+      cursor + 1 + modrm.len + 4 <= code.length;
+    if (isMovRaxImm32) {
+      const imm = code.readInt32LE(cursor + 1 + modrm.len);
+      return okResult(cursor + 1 + modrm.len + immZ, {
+        kind: "mov-rax-imm",
+        immediate: imm >= 0 ? imm : undefined,
+        immediateError: imm < 0 ? `Negative x64 __chkstk probe immediate ${imm}` : undefined,
+      });
+    }
+    return okResult(cursor + 1 + modrm.len + immZ, { modifiesRsp: !isCmp && writesRmRsp });
+  }
+  if (
+    (op >= 0x84 && op <= 0x8f) ||
+    (op >= 0xd0 && op <= 0xd3) ||
+    (op >= 0xd8 && op <= 0xdf) ||
+    op === 0xfe ||
+    op === 0xff
+  ) {
+    const modrm = readModRm(cursor + 1);
+    if (!modrm) {
+      return fail(op);
+    }
+    if (op === 0x8f && modrm.reg !== 0) {
+      return fail(op);
+    }
+    if (op === 0xfe && modrm.reg > 1) {
+      return fail(op);
+    }
+    if (op === 0xff && modrm.reg === 7) {
+      return fail(op);
+    }
+    const writesRegRsp = modrm.reg === 4 && !rexR;
+    const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+    let kind: Extract<X64DecodedInstruction, { readonly ok: true }>["kind"] = "other";
+    let modifiesRsp = false;
+    if (op === 0x86 || op === 0x87) {
+      modifiesRsp = writesRegRsp || writesRmRsp;
+    } else if (
+      op === 0x88 ||
+      op === 0x89 ||
+      op === 0x8c ||
+      (op >= 0xd0 && op <= 0xd3) ||
+      op === 0xfe
+    ) {
+      modifiesRsp = writesRmRsp;
+    } else if (op === 0x8a || op === 0x8b || op === 0x8d) {
+      modifiesRsp = writesRegRsp;
+    } else if (op === 0x8f) {
+      modifiesRsp = true;
+    } else if (op === 0xff) {
+      if (modrm.reg === 2 || modrm.reg === 3) {
+        kind = "call-indirect";
+        modifiesRsp = true;
+      } else if (modrm.reg === 4 || modrm.reg === 5) {
+        kind = "jmp-indirect";
+      } else if (modrm.reg === 6) {
+        modifiesRsp = true;
+      } else {
+        modifiesRsp = writesRmRsp;
+      }
+    }
+    return okResult(cursor + 1 + modrm.len, { kind, modifiesRsp });
+  }
+  if (op >= 0xa0 && op <= 0xa3) {
+    return okResult(cursor + 1 + (has67 ? 4 : 8));
+  }
+  if (op === 0xa9) {
+    return okResult(cursor + 1 + immZ);
+  }
+  if (op >= 0xb0 && op <= 0xb7) {
+    return okResult(cursor + 2);
+  }
+  if (op >= 0xb8 && op <= 0xbf) {
+    const movImm = rexW ? 8 : has66 ? 2 : 4;
+    if (cursor + 1 + movImm > code.length) {
+      return fail(op);
+    }
+    if (op === 0xb8 && !rexB && !has66) {
+      if (rexW) {
+        const big = code.readBigUInt64LE(cursor + 1);
+        return okResult(cursor + 1 + movImm, {
+          kind: "mov-rax-imm",
+          immediate: big <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(big) : undefined,
+          immediateError:
+            big > BigInt(Number.MAX_SAFE_INTEGER)
+              ? "x64 __chkstk probe exceeds safe integer"
+              : undefined,
+        });
+      }
+      return okResult(cursor + 1 + movImm, {
+        kind: "mov-rax-imm",
+        immediate: code.readUInt32LE(cursor + 1),
+      });
+    }
+    return okResult(cursor + 1 + movImm);
+  }
+  if (op === 0xc2 || op === 0xca) {
+    return okResult(cursor + 3, { kind: "ret" });
+  }
+  if (op === 0xc8) {
+    return okResult(cursor + 4, { modifiesRsp: true });
+  }
+  if (op === 0xe8 || op === 0xe9) {
+    if (cursor + 5 > code.length) {
+      return fail(op);
+    }
+    const rel32 = code.readInt32LE(cursor + 1);
+    return okResult(cursor + 5, {
+      kind: op === 0xe8 ? "call-rel32" : "jmp-rel32",
+      rel: rel32,
+      modifiesRsp: op === 0xe8,
+    });
+  }
+  if (op === 0xeb) {
+    if (cursor + 2 > code.length) {
+      return fail(op);
+    }
+    return okResult(cursor + 2, {
+      kind: "jmp-rel8",
+      rel: code.readInt8(cursor + 1),
+    });
+  }
+  if (op === 0xf6 || op === 0xf7) {
+    const modrm = readModRm(cursor + 1);
+    if (!modrm) {
+      return fail(op);
+    }
+    const imm = modrm.reg === 0 || modrm.reg === 1 ? (op === 0xf6 ? 1 : immZ) : 0;
+    const writesRmRsp = modrm.mod === 3 && modrm.rm === 4 && !rexB;
+    return okResult(cursor + 1 + modrm.len + imm, {
+      modifiesRsp: modrm.reg >= 2 && writesRmRsp,
+    });
+  }
+
+  return fail(op);
 }
 
 function scanX64ChkstkProbe(
@@ -756,7 +1272,7 @@ function scanX64ChkstkProbe(
     return undefined;
   }
   const prologLen = Math.min(sizeOfProlog, Math.max(0, endAddress - beginAddress));
-  if (prologLen < 3) {
+  if (prologLen === 0) {
     return undefined;
   }
   const prolog = image.sliceRva(beginAddress, prologLen);
@@ -769,13 +1285,34 @@ function scanX64ChkstkProbe(
   }
 
   let probedBytes: number | undefined;
-  for (let i = 0; i <= prolog.length - 3; i += 1) {
-    if (i <= prolog.length - 5 && prolog[i] === 0xe8) {
-      const callRva = beginAddress + i;
-      const rel32 = prolog.readInt32LE(i + 1);
-      const targetRva = (callRva + 5 + rel32) >>> 0;
+  let pos = 0;
+  let prevNonNop: Extract<X64DecodedInstruction, { readonly ok: true }> | undefined;
+  while (pos < prolog.length) {
+    const decoded = decodeX64Instruction(prolog, pos);
+    if (!decoded.ok) {
+      const badRva = beginAddress + decoded.offset;
+      throw new PeStackDecodeError(
+        "UNSUPPORTED_X64_PROLOG_OPCODE",
+        `Unsupported or truncated x64 opcode 0x${(decoded.byte ?? 0).toString(16)} at RVA 0x${badRva.toString(16)} inside prolog of ${symbolName}`,
+        { symbolName, rva: badRva },
+      );
+    }
+
+    if (decoded.kind === "call-rel32") {
+      const callRva = beginAddress + pos;
+      const targetRva = (beginAddress + decoded.nextPos + (decoded.rel ?? 0)) >>> 0;
       const isKnownChkstk = chkstkRvas.has(targetRva);
-      const hasSubRspRax = isX64SubRspRax(prolog, i + 5);
+      const nextDecoded =
+        decoded.nextPos < prolog.length ? decodeX64Instruction(prolog, decoded.nextPos) : undefined;
+      if (nextDecoded && !nextDecoded.ok) {
+        const badRva = beginAddress + nextDecoded.offset;
+        throw new PeStackDecodeError(
+          "UNSUPPORTED_X64_PROLOG_OPCODE",
+          `Unsupported or truncated x64 opcode 0x${(nextDecoded.byte ?? 0).toString(16)} at RVA 0x${badRva.toString(16)} inside prolog of ${symbolName}`,
+          { symbolName, rva: badRva },
+        );
+      }
+      const hasSubRspRax = nextDecoded?.ok === true && nextDecoded.kind === "sub-rsp-rax";
       if (isKnownChkstk && !hasSubRspRax) {
         throw new PeStackDecodeError(
           "INVALID_CHKSTK_PROLOGUE",
@@ -785,6 +1322,8 @@ function scanX64ChkstkProbe(
       }
       if (!isKnownChkstk) {
         if (!hasSubRspRax) {
+          prevNonNop = decoded;
+          pos = decoded.nextPos;
           continue;
         }
         if (chkstkRvas.size > 0) {
@@ -795,19 +1334,41 @@ function scanX64ChkstkProbe(
           );
         }
       }
-      const currentProbe = readX64RaxImmediateBeforeCall(prolog, i, symbolName, callRva);
-      probedBytes = (probedBytes ?? 0) + currentProbe;
-      i += 7;
-      continue;
+      if (prevNonNop?.kind === "mov-rax-imm") {
+        if (prevNonNop.immediateError) {
+          throw new PeStackDecodeError(
+            "UNSUPPORTED_CHKSTK_PROBE",
+            `${prevNonNop.immediateError} in ${symbolName}`,
+            { symbolName, rva: callRva },
+          );
+        }
+        if (prevNonNop.immediate !== undefined) {
+          probedBytes = (probedBytes ?? 0) + prevNonNop.immediate;
+          prevNonNop = nextDecoded;
+          pos = nextDecoded!.nextPos;
+          continue;
+        }
+      }
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `Cannot statically resolve RAX probe size before call __chkstk at RVA 0x${callRva.toString(16)} in ${symbolName}`,
+        { symbolName, rva: callRva },
+      );
     }
-    if (isX64SubRspRax(prolog, i)) {
-      const subRva = beginAddress + i;
+
+    if (decoded.kind === "sub-rsp-rax") {
+      const subRva = beginAddress + pos;
       throw new PeStackDecodeError(
         "UNRESOLVED_CHKSTK_PROBE",
         `x64 sub rsp, rax at RVA 0x${subRva.toString(16)} in ${symbolName} is not preceded by a direct call __chkstk`,
         { symbolName, rva: subRva },
       );
     }
+
+    if (decoded.kind !== "nop") {
+      prevNonNop = decoded;
+    }
+    pos = decoded.nextPos;
   }
   return probedBytes;
 }
@@ -816,7 +1377,8 @@ interface Arm64UnwindResult {
   readonly endAddress: number;
   readonly preIndexedSaveBytes: number;
   readonly fixedAllocBytes: number;
-  readonly prologByteLength: number;
+  readonly prologByteLength: number | undefined;
+  readonly isPacked: boolean;
 }
 
 function decodeArm64OpcodeStream(
@@ -988,6 +1550,40 @@ function decodeArm64OpcodeStream(
   );
 }
 
+function computePackedArm64PrologBytes(unwindInfo: number): number {
+  const regF = (unwindInfo >>> 13) & 0x7;
+  const regI = (unwindInfo >>> 16) & 0xf;
+  const h = (unwindInfo >>> 20) & 0x1;
+  const cr = (unwindInfo >>> 21) & 0x3;
+  const frameSizeBytes = ((unwindInfo >>> 23) & 0x1ff) * 16;
+
+  const intSaveCount = cr >= 2 ? regI : regI + (cr === 1 ? 1 : 0);
+  const fpSaveCount = regF > 0 ? regF + 1 : 0;
+  const intSz = intSaveCount * 8;
+  const fpSz = fpSaveCount * 8;
+  const crSz = cr >= 2 ? 16 : 0;
+  const savSz = (intSz + fpSz + crSz + 64 * h + 15) & ~15;
+  const locSz = Math.max(0, frameSizeBytes - savSz);
+
+  const crInsns = cr === 2 ? 3 : cr === 3 ? 2 : 0;
+  const intInsns = Math.ceil(intSaveCount / 2);
+  const fpInsns = Math.ceil(fpSaveCount / 2);
+  const hInsns = h === 1 ? 4 : 0;
+
+  let locInsns = 0;
+  if (locSz > 0) {
+    if (cr >= 2 && intSaveCount === 0 && fpSaveCount === 0 && h === 0 && locSz <= 496) {
+      locInsns = 0;
+    } else if (locSz <= 4080 || (locSz & 0xfff) === 0) {
+      locInsns = 1;
+    } else {
+      locInsns = 2;
+    }
+  }
+
+  return (crInsns + intInsns + fpInsns + hInsns + locInsns) * 4;
+}
+
 function decodeArm64UnwindInfo(
   image: ParsedPeImage,
   entry: PePdataEntry,
@@ -1005,11 +1601,22 @@ function decodeArm64UnwindInfo(
       );
     }
     const frameSizeBytes = ((entry.unwindInfo >>> 23) & 0x1ff) * 16;
+    if (flag === 2) {
+      return {
+        endAddress: entry.beginAddress + funcLenBytes,
+        preIndexedSaveBytes: 0,
+        fixedAllocBytes: frameSizeBytes,
+        prologByteLength: 0,
+        isPacked: true,
+      };
+    }
+    const canonicalPrologBytes = computePackedArm64PrologBytes(entry.unwindInfo);
     return {
       endAddress: entry.beginAddress + funcLenBytes,
       preIndexedSaveBytes: 0,
       fixedAllocBytes: frameSizeBytes,
-      prologByteLength: funcLenBytes,
+      prologByteLength: canonicalPrologBytes <= funcLenBytes ? canonicalPrologBytes : undefined,
+      isPacked: true,
     };
   }
   if (flag !== 0) {
@@ -1087,6 +1694,7 @@ function decodeArm64UnwindInfo(
       preIndexedSaveBytes: 0,
       fixedAllocBytes: 0,
       prologByteLength: 0,
+      isPacked: false,
     };
   }
 
@@ -1120,6 +1728,7 @@ function decodeArm64UnwindInfo(
     preIndexedSaveBytes: prolog.preIndexedSaveBytes,
     fixedAllocBytes: prolog.fixedAllocBytes,
     prologByteLength: Math.min(funcLenBytes, prolog.prologInsns * 4),
+    isPacked: false,
   };
 }
 
@@ -1186,44 +1795,78 @@ function readArm64X15ImmediateBeforeBl(
   );
 }
 
-interface Arm64BackwardBranch {
-  readonly branchOffset: number;
-  readonly targetOffset: number;
+interface Arm64ControlFlowEdgeInfo {
+  readonly targetOffset: number | undefined;
+  readonly fallsThrough: boolean;
+  readonly isIndirectBranch: boolean;
 }
 
-function collectArm64BackwardBranches(funcBytes: Buffer): readonly Arm64BackwardBranch[] {
-  const branches: Arm64BackwardBranch[] = [];
-  for (let off = 0; off <= funcBytes.length - 4; off += 4) {
-    const insn = funcBytes.readUInt32LE(off);
-    let deltaInsns: number | undefined;
-    if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
-      // b imm26
-      deltaInsns = (insn << 6) >> 6;
-    } else if ((insn & 0xff000010) >>> 0 === 0x54000000) {
-      // b.cond imm19
-      deltaInsns = (insn << 8) >> 13;
-    } else if ((insn & 0x7e000000) >>> 0 === 0x34000000) {
-      // cbz / cbnz imm19
-      deltaInsns = (insn << 8) >> 13;
-    } else if ((insn & 0x7e000000) >>> 0 === 0x36000000) {
-      // tbz / tbnz imm14
-      deltaInsns = (insn << 13) >> 18;
+function decodeArm64ControlFlow(insn: number, off: number): Arm64ControlFlowEdgeInfo {
+  if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
+    // b imm26
+    const deltaInsns = (insn << 6) >> 6;
+    return { targetOffset: off + deltaInsns * 4, fallsThrough: false, isIndirectBranch: false };
+  }
+  if ((insn & 0xff000010) >>> 0 === 0x54000000) {
+    // b.cond imm19
+    const deltaInsns = (insn << 8) >> 13;
+    return { targetOffset: off + deltaInsns * 4, fallsThrough: true, isIndirectBranch: false };
+  }
+  if ((insn & 0x7e000000) >>> 0 === 0x34000000) {
+    // cbz / cbnz imm19
+    const deltaInsns = (insn << 8) >> 13;
+    return { targetOffset: off + deltaInsns * 4, fallsThrough: true, isIndirectBranch: false };
+  }
+  if ((insn & 0x7e000000) >>> 0 === 0x36000000) {
+    // tbz / tbnz imm14
+    const deltaInsns = (insn << 13) >> 18;
+    return { targetOffset: off + deltaInsns * 4, fallsThrough: true, isIndirectBranch: false };
+  }
+  if ((insn & 0xfffffc1f) >>> 0 === 0xd65f0000 || insn === 0xd65f0bff || insn === 0xd65f0fff) {
+    // ret / retaa / retab
+    return { targetOffset: undefined, fallsThrough: false, isIndirectBranch: false };
+  }
+  if ((insn & 0xfffffc1f) >>> 0 === 0xd61f0000 || (insn & 0xfefff800) >>> 0 === 0xd61f0800) {
+    // br / braa / brab / braaz / brabz
+    return { targetOffset: undefined, fallsThrough: false, isIndirectBranch: true };
+  }
+  return { targetOffset: undefined, fallsThrough: true, isIndirectBranch: false };
+}
+
+function canReachOffsetInArm64Cfg(
+  startSuccs: readonly number[],
+  goalOffset: number,
+  succsByOffset: ReadonlyMap<number, readonly number[]>,
+): boolean {
+  const visited = new Set<number>();
+  const queue = [...startSuccs];
+  while (queue.length > 0) {
+    const curr = queue.pop()!;
+    if (curr === goalOffset) {
+      return true;
     }
-    if (deltaInsns !== undefined) {
-      const targetOffset = off + deltaInsns * 4;
-      if (targetOffset >= 0 && targetOffset <= off) {
-        branches.push({ branchOffset: off, targetOffset });
+    if (visited.has(curr)) {
+      continue;
+    }
+    visited.add(curr);
+    const nexts = succsByOffset.get(curr);
+    if (nexts) {
+      for (const next of nexts) {
+        if (!visited.has(next)) {
+          queue.push(next);
+        }
       }
     }
   }
-  return branches;
+  return false;
 }
 
 function scanArm64ChkstkProbe(
   image: ParsedPeImage,
   beginAddress: number,
   endAddress: number,
-  prologByteLength: number,
+  prologByteLength: number | undefined,
+  isPacked: boolean,
   chkstkRvas: ReadonlySet<number>,
   symbolName: string,
 ): {
@@ -1243,27 +1886,12 @@ function scanArm64ChkstkProbe(
     );
   }
 
-  const backwardBranches = collectArm64BackwardBranches(funcBytes);
   let inPrologProbedBytes: number | undefined;
-  let currentPostPrologBytes = 0;
-  let peakPostPrologBytes: number | undefined;
+  const postPrologProbes = new Map<number, number>();
+  const effectivePrologLen = prologByteLength ?? 0;
+
   for (let off = 0; off <= funcBytes.length - 4; off += 4) {
     const insn = funcBytes.readUInt32LE(off);
-    if (off >= prologByteLength) {
-      if (insn === 0x910003bf) {
-        // mov sp, x29 resets dynamic stack allocation to the fixed frame pointer.
-        currentPostPrologBytes = 0;
-        continue;
-      }
-      if ((insn & 0xff8003ff) >>> 0 === 0x910003ff) {
-        // add sp, sp, #imm12{, lsl #12} deallocates dynamic stack space.
-        const sh = (insn >>> 22) & 1;
-        const imm12 = (insn >>> 10) & 0xfff;
-        const restoreBytes = imm12 << (sh ? 12 : 0);
-        currentPostPrologBytes = Math.max(0, currentPostPrologBytes - restoreBytes);
-        continue;
-      }
-    }
     if ((insn & 0xfc000000) >>> 0 === 0x94000000) {
       const blRva = beginAddress + off;
       const imm26 = (insn << 6) >> 6;
@@ -1309,23 +1937,239 @@ function scanArm64ChkstkProbe(
       );
     }
     const probe = readArm64X15ImmediateBeforeBl(funcBytes, blOffset, symbolName, blRva);
+    if (prologByteLength === undefined) {
+      throw new PeStackDecodeError(
+        "INVALID_CHKSTK_PROLOGUE",
+        `ARM64 packed .pdata function ${symbolName} has an unverified prologue boundary and cannot host a __chkstk probe at RVA 0x${(beginAddress + off).toString(16)}`,
+        { symbolName, rva: beginAddress + off },
+      );
+    }
     if (off < prologByteLength) {
-      inPrologProbedBytes = (inPrologProbedBytes ?? 0) + probe;
-    } else {
-      if (backwardBranches.some((b) => b.targetOffset <= off && b.branchOffset >= off)) {
+      if (isPacked) {
         throw new PeStackDecodeError(
-          "UNBOUNDED_LOOP_CHKSTK_PROBE",
-          `ARM64 post-prologue __chkstk probe at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} lies inside a backward-branch loop`,
+          "INVALID_CHKSTK_PROLOGUE",
+          `ARM64 packed .pdata canonical prologue cannot contain bl __chkstk in ${symbolName} at RVA 0x${(beginAddress + off).toString(16)}`,
           { symbolName, rva: beginAddress + off },
         );
       }
-      currentPostPrologBytes += probe;
-      if (peakPostPrologBytes === undefined || currentPostPrologBytes > peakPostPrologBytes) {
-        peakPostPrologBytes = currentPostPrologBytes;
+      inPrologProbedBytes = (inPrologProbedBytes ?? 0) + probe;
+    } else {
+      postPrologProbes.set(off, probe);
+    }
+  }
+
+  if (postPrologProbes.size === 0) {
+    return { inPrologProbedBytes, postPrologProbedBytes: undefined };
+  }
+
+  // Build ARM64 direct CFG across the function body to detect loops and compute path-accurate peak stack.
+  const succsByOffset = new Map<number, number[]>();
+  let hasIndirectBranch = false;
+  for (let off = 0; off <= funcBytes.length - 4; off += 4) {
+    const insn = funcBytes.readUInt32LE(off);
+    const cf = decodeArm64ControlFlow(insn, off);
+    if (cf.isIndirectBranch && off >= effectivePrologLen) {
+      hasIndirectBranch = true;
+    }
+    const succs: number[] = [];
+    if (cf.fallsThrough && off + 4 < funcBytes.length) {
+      succs.push(off + 4);
+    }
+    if (
+      cf.targetOffset !== undefined &&
+      cf.targetOffset >= 0 &&
+      cf.targetOffset < funcBytes.length
+    ) {
+      succs.push(cf.targetOffset);
+    }
+    succsByOffset.set(off, succs);
+  }
+
+  for (const probeOff of postPrologProbes.keys()) {
+    const startSuccs = succsByOffset.get(probeOff) ?? [];
+    if (canReachOffsetInArm64Cfg(startSuccs, probeOff, succsByOffset)) {
+      throw new PeStackDecodeError(
+        "UNBOUNDED_LOOP_CHKSTK_PROBE",
+        `ARM64 post-prologue __chkstk probe at RVA 0x${(beginAddress + probeOff).toString(16)} in ${symbolName} lies inside a backward-branch loop`,
+        { symbolName, rva: beginAddress + probeOff },
+      );
+    }
+  }
+
+  const liveIn = new Map<number, number>();
+  if (effectivePrologLen < funcBytes.length) {
+    liveIn.set(effectivePrologLen, 0);
+  }
+  let peak = 0;
+  for (let off = effectivePrologLen; off <= funcBytes.length - 4; off += 4) {
+    const live = liveIn.get(off);
+    if (live === undefined) {
+      continue;
+    }
+    const insn = funcBytes.readUInt32LE(off);
+    const probe = postPrologProbes.get(off);
+    let liveAfter: number;
+    if (probe !== undefined) {
+      liveAfter = live + probe;
+      if (liveAfter > peak) {
+        peak = liveAfter;
+      }
+    } else if (insn === 0x910003bf) {
+      // mov sp, x29 resets dynamic stack allocation to the fixed frame pointer.
+      liveAfter = 0;
+    } else if ((insn & 0xff8003ff) >>> 0 === 0x910003ff) {
+      // add sp, sp, #imm12{, lsl #12} deallocates dynamic stack space.
+      const sh = (insn >>> 22) & 1;
+      const imm12 = (insn >>> 10) & 0xfff;
+      const restoreBytes = imm12 << (sh ? 12 : 0);
+      liveAfter = Math.max(0, live - restoreBytes);
+    } else {
+      liveAfter = live;
+    }
+
+    const cf = decodeArm64ControlFlow(insn, off);
+    const propagate = (targetOff: number): void => {
+      const prev = liveIn.get(targetOff);
+      if (prev === undefined || liveAfter > prev) {
+        liveIn.set(targetOff, liveAfter);
+      }
+    };
+    if (
+      cf.targetOffset !== undefined &&
+      cf.targetOffset > off &&
+      cf.targetOffset < funcBytes.length
+    ) {
+      propagate(cf.targetOffset);
+    }
+    if (cf.fallsThrough && off + 4 < funcBytes.length) {
+      propagate(off + 4);
+    }
+  }
+
+  let anyProbeUnreachable = false;
+  for (const probeOff of postPrologProbes.keys()) {
+    if (!liveIn.has(probeOff)) {
+      anyProbeUnreachable = true;
+      break;
+    }
+  }
+
+  if (hasIndirectBranch || anyProbeUnreachable) {
+    let conservativeSum = 0;
+    for (const probe of postPrologProbes.values()) {
+      conservativeSum += probe;
+    }
+    peak = Math.max(peak, conservativeSum);
+  }
+
+  return { inPrologProbedBytes, postPrologProbedBytes: peak };
+}
+
+function arm64InsnModifiesSp(insn: number): boolean {
+  // ADD / SUB (immediate) with S=0 and Rd=31 (SP)
+  if ((insn & 0x3f800000) >>> 0 === 0x11000000 && (insn & 0x1f) === 31) {
+    return true;
+  }
+  // ADD / SUB (extended register) with S=0 and Rd=31 (SP)
+  if ((insn & 0x3fe00000) >>> 0 === 0x0b200000 && (insn & 0x1f) === 31) {
+    return true;
+  }
+  // AND / ORR / EOR (immediate) with opc!=3 (not ANDS) and Rd=31 (SP)
+  if (
+    (insn & 0x1f800000) >>> 0 === 0x12000000 &&
+    (insn & 0x60000000) >>> 0 !== 0x60000000 &&
+    (insn & 0x1f) === 31
+  ) {
+    return true;
+  }
+  // LDP / STP pre-index or post-index writeback on Rn=31 (SP)
+  if ((insn & 0x3a800000) >>> 0 === 0x28800000 && ((insn >>> 5) & 0x1f) === 31) {
+    return true;
+  }
+  // LDR / STR pre-index or post-index writeback on Rn=31 (SP)
+  if ((insn & 0x3b200400) >>> 0 === 0x38000400 && ((insn >>> 5) & 0x1f) === 31) {
+    return true;
+  }
+  return false;
+}
+
+export function isVerifiedFramelessLeaf(
+  image: ParsedPeImage,
+  rva: number,
+  funcSizeBytes: number,
+): boolean {
+  if (funcSizeBytes <= 0 || !isExecutableCodeRva(image, rva, funcSizeBytes)) {
+    return false;
+  }
+  const code = image.sliceRva(rva, funcSizeBytes);
+  if (!code) {
+    return false;
+  }
+
+  if (image.arch === "x64") {
+    let pos = 0;
+    let sawTerminator = false;
+    while (pos < code.length) {
+      const decoded = decodeX64Instruction(code, pos);
+      if (!decoded.ok) {
+        return false;
+      }
+      if (
+        decoded.kind === "call-rel32" ||
+        decoded.kind === "call-indirect" ||
+        decoded.modifiesRsp
+      ) {
+        return false;
+      }
+      if (decoded.kind === "ret" || decoded.kind === "jmp-indirect") {
+        sawTerminator = true;
+      } else if (decoded.kind === "jmp-rel32" || decoded.kind === "jmp-rel8") {
+        const targetRva = (rva + decoded.nextPos + (decoded.rel ?? 0)) >>> 0;
+        if (targetRva < rva || targetRva >= rva + funcSizeBytes) {
+          sawTerminator = true;
+        }
+      }
+      pos = decoded.nextPos;
+    }
+    return sawTerminator;
+  }
+
+  if (funcSizeBytes % 4 !== 0) {
+    return false;
+  }
+  let sawTerminator = false;
+  for (let off = 0; off <= code.length - 4; off += 4) {
+    const insn = code.readUInt32LE(off);
+    // Reject UDF traps (0x0000....), BRK, HLT, BL, and BLR*
+    if (
+      (insn & 0xffff0000) >>> 0 === 0 ||
+      (insn & 0xffe0001f) >>> 0 === 0xd4200000 ||
+      (insn & 0xffe0001f) >>> 0 === 0xd4400000 ||
+      (insn & 0xfc000000) >>> 0 === 0x94000000 ||
+      (insn & 0xfffffc1f) >>> 0 === 0xd63f0000 ||
+      (insn & 0xfefff800) >>> 0 === 0xd63f0800
+    ) {
+      return false;
+    }
+    if (arm64InsnModifiesSp(insn)) {
+      return false;
+    }
+    if (
+      (insn & 0xfffffc1f) >>> 0 === 0xd65f0000 ||
+      insn === 0xd65f0bff ||
+      insn === 0xd65f0fff ||
+      (insn & 0xfffffc1f) >>> 0 === 0xd61f0000 ||
+      (insn & 0xfefff800) >>> 0 === 0xd61f0800
+    ) {
+      sawTerminator = true;
+    } else if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
+      const targetOffset = off + ((insn << 6) >> 6) * 4;
+      if (targetOffset < 0 || targetOffset >= code.length) {
+        sawTerminator = true;
       }
     }
   }
-  return { inPrologProbedBytes, postPrologProbedBytes: peakPostPrologBytes };
+  return sawTerminator;
 }
 
 export function measurePeFunctionStackBytes(
@@ -1376,6 +2220,7 @@ export function measurePeFunctionStackBytes(
     entry.beginAddress,
     decoded.endAddress,
     decoded.prologByteLength,
+    decoded.isPacked,
     chkstkRvas,
     symbolName,
   );

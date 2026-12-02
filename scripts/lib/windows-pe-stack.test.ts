@@ -9,6 +9,8 @@ import {
 } from "./binary-fixtures.ts";
 import {
   PeStackDecodeError,
+  decodeX64Instruction,
+  isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
 } from "./windows-pe-stack.ts";
@@ -782,9 +784,7 @@ describe("x64 PE stack decoding", () => {
   it("decodes x64 prologues at instruction boundaries so immediate bytes 48 29 c4 are not misread as sub rsp, rax, and rejects invalid opcodes", () => {
     const fnMovEdxRva = SYNTHETIC_PE_TEXT_RVA;
     // ba 48 29 c4 00 48 83 ec 28 -> mov edx, 0x00c42948 (5B); sub rsp, 40 (4B); ret (1B)
-    const fnMovEdxCode = Buffer.from([
-      0xba, 0x48, 0x29, 0xc4, 0x00, 0x48, 0x83, 0xec, 0x28, 0xc3,
-    ]);
+    const fnMovEdxCode = Buffer.from([0xba, 0x48, 0x29, 0xc4, 0x00, 0x48, 0x83, 0xec, 0x28, 0xc3]);
 
     const fnBadOpRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
     // 0x06 (PUSH ES) is invalid in 64-bit mode
@@ -830,6 +830,99 @@ describe("x64 PE stack decoding", () => {
       expect(error).toBeInstanceOf(PeStackDecodeError);
       expect((error as PeStackDecodeError).code).toBe("UNSUPPORTED_X64_PROLOG_OPCODE");
     }
+  });
+
+  it("decodes x64 0x0f SSE2, VEX2/VEX3, moffs, enter, x87, and string ops and verifies frameless leaves fail-closed", () => {
+    const ops = Buffer.from([
+      0x66,
+      0x0f,
+      0xd6,
+      0xc0, // movq xmm0, xmm0 (4B)
+      0xc5,
+      0xf8,
+      0x77, // vzeroupper (3B, no ModRM)
+      0xc5,
+      0xf9,
+      0xc2,
+      0xc1,
+      0x00, // vcmpeqpd xmm0, xmm0, xmm1 (5B)
+      0xc4,
+      0xe3,
+      0x7d,
+      0x04,
+      0xc1,
+      0x00, // vpermilps ymm0, ymm1, 0 (6B, map3 imm8)
+      0xc4,
+      0xe2,
+      0x7d,
+      0x18,
+      0x00, // vbroadcastss ymm0, [rax] (5B, map2)
+      0x48,
+      0xa1,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8, // movabs rax, moffs64 (10B)
+      0x67,
+      0xa1,
+      1,
+      2,
+      3,
+      4, // mov eax, moffs32 (6B)
+      0xc8,
+      0x10,
+      0x00,
+      0x00, // enter 16, 0 (4B)
+      0xdd,
+      0xd8, // fstp st(0) (2B)
+      0xa4, // movsb (1B)
+      0xc3, // ret (1B)
+    ]);
+    let pos = 0;
+    const lengths: number[] = [];
+    while (pos < ops.length) {
+      const dec = decodeX64Instruction(ops, pos);
+      expect(dec.ok).toBe(true);
+      if (!dec.ok) break;
+      lengths.push(dec.nextPos - pos);
+      pos = dec.nextPos;
+    }
+    expect(lengths).toEqual([4, 3, 5, 6, 5, 10, 6, 4, 2, 1, 1]);
+    expect(decodeX64Instruction(Buffer.from([0x82]), 0).ok).toBe(false);
+    expect(decodeX64Instruction(Buffer.from([0x0f, 0x04]), 0).ok).toBe(false);
+
+    // Frameless leaf checks on x64 and ARM64
+    const x64Text = Buffer.alloc(0x80, 0x90);
+    Buffer.from([0x33, 0xc0, 0xc3]).copy(x64Text, 0); // xor eax, eax; ret
+    Buffer.from([0x48, 0x83, 0xec, 0x08, 0xc3]).copy(x64Text, 0x20); // sub rsp, 8; ret
+    Buffer.from([0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3]).copy(x64Text, 0x40); // call; ret
+    Buffer.alloc(16, 0x00).copy(x64Text, 0x60); // zero buffer (no ret)
+    const x64Img = parsePeImage(syntheticPeX64({ text: x64Text }));
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA, 16)).toBe(true);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x20, 16)).toBe(false);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x40, 16)).toBe(false);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x60, 16)).toBe(false);
+
+    const armText = Buffer.alloc(0x80, 0);
+    for (let i = 0; i < armText.length; i += 4) {
+      ARM64_NOP.copy(armText, i);
+    }
+    Buffer.concat([arm64Insn(0x52800000), ARM64_RET]).copy(armText, 0); // mov w0, #0; ret
+    Buffer.concat([arm64Insn(0xa9bf7bfd), ARM64_RET]).copy(armText, 0x20); // stp x29, x30, [sp, #-16]!; ret
+    Buffer.concat([arm64Bl(SYNTHETIC_PE_TEXT_RVA + 0x40, SYNTHETIC_PE_TEXT_RVA), ARM64_RET]).copy(
+      armText,
+      0x40,
+    );
+    Buffer.alloc(16, 0).copy(armText, 0x60); // zero buffer (udf)
+    const armImg = parsePeImage(syntheticPeArm64({ text: armText }));
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA, 16)).toBe(true);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x20, 16)).toBe(false);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x40, 16)).toBe(false);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x60, 16)).toBe(false);
   });
 });
 
