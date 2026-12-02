@@ -14,6 +14,7 @@ import {
   __resetProviderUsageFallbackConsentForTests,
   fallbackUsageAccessStorageKey,
   getFallbackUsageAccess,
+  markPendingForcedProviderUsageRefresh,
   resolveEffectiveUsageAccess,
   setFallbackUsageAccess,
 } from "../../state/providerUsageFallbackConsent";
@@ -1406,20 +1407,27 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     });
     mountedHarness.refreshProviderUsage.mockClear();
 
-    // Re-showing an already allowed Codex meter triggers an immediate Codex-only refresh.
+    // Re-showing an already allowed Codex meter triggers an immediate Codex-only refresh and revalidates without clearing cut-off.
+    mountedHarness.usageQuery.refresh.mockClear();
+    mountedHarness.usageQuery.revalidate.mockClear();
     mountedHarness.clientSettings = {
       ...mountedHarness.clientSettings,
       statusBarItems: ["claude", "codex", "resource-usage"],
     };
     await mountStatusBar();
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
     expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
       environmentId,
       input: { providers: ["codex"], force: false },
     });
+    expect(mountedHarness.usageQuery.revalidate).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
     mountedHarness.refreshProviderUsage.mockClear();
 
-    // Hiding Codex and re-granting it from ask -> allow while Claude polls fires a forced Codex refresh.
+    // Hiding Codex and re-granting it externally from ask -> allow while Claude polls fires a soft Codex refresh in a visible focused window.
     mountedHarness.environment = {
       ...mountedHarness.environment!,
       serverConfig: {
@@ -1441,11 +1449,38 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
     expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
       environmentId,
+      input: { providers: ["codex"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // When this window initiated the grant in settings (marked pending forced refresh), it uses force: true.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    await mountStatusBar();
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    markPendingForcedProviderUsageRefresh(environmentId, "codex");
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
       input: { providers: ["codex"], force: true },
     });
   });
 
-  it("refreshes cached providerUsage immediately when consent is revoked externally", async () => {
+  it("revalidates cached providerUsage immediately without clearing retry latch when consent is revoked externally", async () => {
     const environmentId = setupEnvironment({
       claude: "allow",
       codex: "allow",
@@ -1453,6 +1488,7 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     });
     await mountStatusBar();
     mountedHarness.usageQuery.refresh.mockClear();
+    mountedHarness.usageQuery.revalidate.mockClear();
 
     // Another client revokes Claude via settingsUpdated (without clicking StatusBarSettingsSection).
     mountedHarness.environment = {
@@ -1463,10 +1499,12 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
       },
     };
     await mountStatusBar();
-    expect(mountedHarness.usageQuery.refresh).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.usageQuery.revalidate).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
 
     // Switching to another environment with deny must not count as a revocation.
     mountedHarness.usageQuery.refresh.mockClear();
+    mountedHarness.usageQuery.revalidate.mockClear();
     setupEnvironment({
       id: "env-other-legacy",
       usageAccessSupported: false,
@@ -1478,9 +1516,10 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     localStorage.setItem(storageKey, allowPayload);
     setFallbackUsageAccess(legacyId, "claude", "allow");
     await mountStatusBar();
+    expect(mountedHarness.usageQuery.revalidate).not.toHaveBeenCalled();
     expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
 
-    // Cross-window storage event revokes Claude on the older server -> refreshes immediately.
+    // Cross-window storage event revokes Claude on the older server -> revalidates immediately.
     const askPayload = JSON.stringify({ claude: "ask", codex: "ask" });
     localStorage.setItem(storageKey, askPayload);
     await act(async () => {
@@ -1492,7 +1531,8 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
         }),
       );
     });
-    expect(mountedHarness.usageQuery.refresh).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.usageQuery.revalidate).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
     expect(environmentId).not.toBe(legacyId);
   });
 
@@ -1639,5 +1679,320 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     const statusBar = host.querySelector('[data-testid="app-status-bar"]');
     expect(document.activeElement).not.toBe(document.body);
     expect(statusBar?.contains(document.activeElement)).toBe(true);
+  });
+
+  it("suppresses stale pre-revocation provider snapshot across rapid allow -> deny -> allow until fresh readAt arrives", async () => {
+    const t1 = DateTime.makeUnsafe("2026-07-07T18:00:00.000Z");
+    const t2 = DateTime.makeUnsafe("2026-07-07T18:01:00.000Z");
+    setupEnvironment({
+      claude: "allow",
+      codex: "allow",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    mountedHarness.usageQuery.data = {
+      ...usage,
+      readAt: t1,
+      providers: [
+        {
+          ...usage.providers[0]!,
+          session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+          updatedAt: t1,
+        },
+        {
+          ...usage.providers[1]!,
+          updatedAt: t1,
+        },
+      ],
+    };
+
+    const host = await mountStatusBar();
+    expect(host.querySelector('[data-provider="claude"]')).not.toBeNull();
+    expect(host.querySelector('[data-provider="codex"]')).not.toBeNull();
+
+    // Revoke Claude allow -> deny while shared query still holds pre-revocation T1.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(host.querySelector('[data-provider="claude"]')).toBeNull();
+    expect(host.querySelector('[data-provider="codex"]')).not.toBeNull();
+
+    // Re-allow rapidly while revalidation query is still pending and returning T1.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(host.querySelector('[data-provider="claude"]')).toBeNull();
+    expect(host.querySelector('[data-provider="codex"]')).not.toBeNull();
+
+    // Once fresh snapshot T2 settles, Claude reappears with the fresh reading.
+    mountedHarness.usageQuery.data = {
+      ...usage,
+      readAt: t2,
+      providers: [
+        { ...usage.providers[0]!, updatedAt: t2 },
+        { ...usage.providers[1]!, updatedAt: t2 },
+      ],
+    };
+    await mountStatusBar();
+    expect(host.querySelector('[data-provider="claude"]')).not.toBeNull();
+    expect(host.querySelector('[data-provider="codex"]')).not.toBeNull();
+  });
+
+  it("does not dispatch force: true or duplicate refreshes in an unfocused or hidden background window on external settingsUpdated grant", async () => {
+    const visibilitySpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+
+    setupEnvironment({
+      claude: "allow",
+      codex: "ask",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId: mountedHarness.environmentId,
+      input: { providers: ["claude"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // Another window grants Codex access; this background hidden/unfocused window receives settingsUpdated.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).not.toHaveBeenCalled();
+
+    // Also verify visible-but-unfocused background window dispatches 0 force: true or duplicate refreshes.
+    visibilitySpy.mockReturnValue("visible");
+    focusSpy.mockReturnValue(false);
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    await mountStatusBar();
+    mountedHarness.refreshProviderUsage.mockClear();
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).not.toHaveBeenCalled();
+
+    // When this window becomes active & focused again, soft polling resumes with force: false.
+    focusSpy.mockReturnValue(true);
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId: mountedHarness.environmentId,
+      input: { providers: ["claude", "codex"], force: false },
+    });
+  });
+
+  it("refreshes a newly visible allowed sibling provider immediately while another provider's Allow save is pending", async () => {
+    vi.useFakeTimers();
+    const environmentId = setupEnvironment({
+      claude: "ask",
+      codex: "allow",
+      statusBarItems: ["claude", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).not.toHaveBeenCalled();
+
+    const claudeTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    await act(async () => {
+      claudeTrigger?.click();
+    });
+    const allowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow",
+    );
+
+    let resolveWrite!: (value: unknown) => void;
+    mountedHarness.updateSettings.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveWrite = resolve;
+        }),
+    );
+
+    await act(async () => {
+      allowButton?.click();
+    });
+
+    // While Claude's Allow save is pending, show already-allowed Codex without advancing 30s timers.
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    };
+    await mountStatusBar();
+
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["codex"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // Resolve Claude's Allow save -> fires Claude's forced refresh once.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await act(async () => {
+      resolveWrite({ _tag: "Success", value: {} });
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["claude"], force: true },
+    });
+  });
+
+  it("keeps focus restoration armed when Don't allow resolves before the deny config push unmounts the trigger", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      rafCallbacks.push(callback);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    setupEnvironment({
+      claude: "ask",
+      codex: "allow",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+
+    const claudeTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    await act(async () => {
+      claudeTrigger?.click();
+    });
+    const dontAllowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Don't allow",
+    );
+    expect(dontAllowButton).toBeDefined();
+    dontAllowButton?.focus();
+    expect(document.activeElement).toBe(dontAllowButton);
+
+    // Resolve updateSettings without changing environment yet; Base UI returns focus to the
+    // still-mounted trigger when the popover closes before the server settingsUpdated push arrives.
+    mountedHarness.updateSettings.mockResolvedValue({ _tag: "Success", value: {} });
+    await act(async () => {
+      dontAllowButton?.click();
+      await Promise.resolve();
+    });
+    claudeTrigger?.focus();
+    expect(document.activeElement).toBe(claudeTrigger);
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+
+    // Now deliver the deny config update and re-render, unmounting the trigger.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(32);
+      }
+    });
+
+    const statusBar = host.querySelector('[data-testid="app-status-bar"]');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(statusBar?.contains(document.activeElement)).toBe(true);
+  });
+
+  it("moves focus to the status bar footer element when Don't allow removes the only focusable footer control", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      rafCallbacks.push(callback);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    setupEnvironment({
+      claude: "ask",
+      codex: "deny",
+      statusBarItems: ["claude"],
+    });
+    const host = await mountStatusBar();
+
+    const claudeTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    expect(claudeTrigger).toBeDefined();
+    await act(async () => {
+      claudeTrigger?.click();
+    });
+    const dontAllowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Don't allow",
+    );
+    expect(dontAllowButton).toBeDefined();
+    dontAllowButton?.focus();
+    expect(document.activeElement).toBe(dontAllowButton);
+
+    mountedHarness.updateSettings.mockImplementation(async () => {
+      mountedHarness.environment = {
+        ...mountedHarness.environment!,
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { usageAccess: { claude: "deny", codex: "deny" } },
+        },
+      };
+      return { _tag: "Success", value: {} };
+    });
+
+    await act(async () => {
+      dontAllowButton?.click();
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+
+    const statusBar = host.querySelector('[data-testid="app-status-bar"]');
+    expect(statusBar).not.toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(statusBar);
   });
 });

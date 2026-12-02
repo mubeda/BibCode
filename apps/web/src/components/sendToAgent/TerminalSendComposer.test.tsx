@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   },
   usageData: null as unknown,
   usageQueryRefresh: vi.fn(),
+  usageQueryRevalidate: vi.fn(),
   environment: null as {
     serverConfig: {
       environment: { capabilities: { usageAccess: boolean } };
@@ -43,7 +44,11 @@ vi.mock("~/state/environments", () => ({
   useEnvironment: () => h.environment,
 }));
 vi.mock("~/state/query", () => ({
-  useEnvironmentQuery: () => ({ data: h.usageData, refresh: h.usageQueryRefresh }),
+  useEnvironmentQuery: () => ({
+    data: h.usageData,
+    refresh: h.usageQueryRefresh,
+    revalidate: h.usageQueryRevalidate,
+  }),
 }));
 vi.mock("~/state/server", () => ({ serverEnvironment: { providerUsage: () => null } }));
 vi.mock("~/state/sendRequests", () => ({
@@ -164,6 +169,7 @@ beforeEach(() => {
   h.live = null;
   h.usageData = null;
   h.usageQueryRefresh.mockReset();
+  h.usageQueryRevalidate.mockReset();
   h.environment = null;
   h.menuOpen = false;
   h.terminalWrites = 0;
@@ -721,10 +727,11 @@ describe("TerminalSendComposer", () => {
     render();
     await act(async () => {});
     expect(h.live?.hintFor(claudeRow)).toBeNull();
-    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRevalidate).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
 
     // Older server fallback consent: allow -> deny drops hint and invalidates cache immediately.
-    h.usageQueryRefresh.mockClear();
+    h.usageQueryRevalidate.mockClear();
     h.environment = {
       serverConfig: {
         environment: { capabilities: { usageAccess: false } },
@@ -745,6 +752,85 @@ describe("TerminalSendComposer", () => {
       setFallbackUsageAccess(threadRef.environmentId, "claude", "deny");
     });
     expect(h.live?.hintFor(claudeRow)).toBeNull();
-    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRevalidate).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
+  });
+
+  it("suppresses stale 100% Claude hint across rapid allow -> deny -> allow while revalidation still returns pre-revocation readAt", async () => {
+    const nowMs = Date.now();
+    const t1 = DateTime.makeUnsafe(nowMs - 60_000);
+    const t2 = DateTime.makeUnsafe(nowMs);
+    const claudeSnapshot = {
+      provider: "claude",
+      status: "ok",
+      session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+      weekly: null,
+      fableWeekly: null,
+      windowGroups: [],
+      planType: null,
+      rateLimitResetCredits: null,
+      updatedAt: t1,
+      error: null,
+      metadata: {},
+    };
+    h.usageData = {
+      readAt: t1,
+      isFetching: false,
+      providers: [claudeSnapshot],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    const claudeRow = {
+      key: "claude-1",
+      terminalId: null,
+      providerDriverKind: "claudeAgent",
+      shell: { session: { status: "ready", lastErrorClass: null } },
+    };
+
+    h.menuOpen = true;
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
+
+    // Rapid revoke -> re-allow while the shared query still returns pre-revocation T1.
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "ask" } },
+      },
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+
+    // Fresh snapshot at T2 clears suppression.
+    h.usageData = {
+      readAt: t2,
+      isFetching: false,
+      providers: [{ ...claudeSnapshot, updatedAt: t2 }],
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
   });
 });
