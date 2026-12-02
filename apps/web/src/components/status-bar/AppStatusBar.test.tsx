@@ -1254,4 +1254,192 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
       input: { providers: ["codex"], force: false },
     });
   });
+
+  it("excludes pending Allow provider from 30s interval ticks until explicit force refresh dispatches", async () => {
+    vi.useFakeTimers();
+    const environmentId = setupEnvironment({
+      claude: "ask",
+      codex: "allow",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenNthCalledWith(1, {
+      environmentId,
+      input: { providers: ["codex"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    const claudeTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    await act(async () => {
+      claudeTrigger?.click();
+    });
+    const allowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow",
+    );
+
+    let resolveWrite!: (value: unknown) => void;
+    mountedHarness.updateSettings.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveWrite = resolve;
+        }),
+    );
+
+    await act(async () => {
+      allowButton?.click();
+    });
+
+    // Deliver settingsUpdated while updateSettings is still pending across a 30s tick.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
+    });
+
+    // The 30s tick must refresh only Codex, not the pending Claude grant.
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenNthCalledWith(1, {
+      environmentId,
+      input: { providers: ["codex"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    await act(async () => {
+      resolveWrite({ _tag: "Success", value: {} });
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["claude"], force: true },
+    });
+  });
+
+  it("does not leave skipImmediateAutoRefresh latched when granting a second provider while polling", async () => {
+    vi.useFakeTimers();
+    const environmentId = setupEnvironment({
+      claude: "allow",
+      codex: "ask",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    const codexTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Codex?"),
+    );
+    await act(async () => {
+      codexTrigger?.click();
+    });
+    const allowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow",
+    );
+    mountedHarness.updateSettings.mockImplementation(async () => {
+      mountedHarness.environment = {
+        ...mountedHarness.environment!,
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { usageAccess: { claude: "allow", codex: "allow" } },
+        },
+      };
+      return { _tag: "Success", value: {} };
+    });
+    await act(async () => {
+      allowButton?.click();
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["codex"], force: true },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // Hide both meters so the interval tears down, then show Claude again.
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["resource-usage"],
+    };
+    await mountStatusBar();
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["claude", "resource-usage"],
+    };
+    await mountStatusBar();
+
+    // Startup refresh for Claude must fire immediately instead of being skipped.
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["claude"], force: false },
+    });
+  });
+
+  it("refreshes a newly added allowed provider immediately when an interval is already running", async () => {
+    vi.useFakeTimers();
+    const environmentId = setupEnvironment({
+      claude: "allow",
+      codex: "allow",
+      statusBarItems: ["claude", "resource-usage"],
+    });
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["claude"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // Re-showing an already allowed Codex meter triggers an immediate Codex-only refresh.
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["codex"], force: false },
+    });
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    // Hiding Codex and re-granting it from ask -> allow while Claude polls fires a forced Codex refresh.
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    await mountStatusBar();
+    mountedHarness.refreshProviderUsage.mockClear();
+
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["codex"], force: true },
+    });
+  });
 });
