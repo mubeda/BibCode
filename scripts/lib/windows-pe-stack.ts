@@ -758,6 +758,8 @@ export type X64DecodedInstruction =
         | "call-indirect"
         | "jmp-rel32"
         | "jmp-rel8"
+        | "jcc-rel32"
+        | "jcc-rel8"
         | "jmp-indirect"
         | "ret"
         | "sub-rsp-rax"
@@ -1076,7 +1078,14 @@ export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstr
       return okResult(cursor + 2, { modifiesRsp });
     }
     if (op2 >= 0x80 && op2 <= 0x8f) {
-      return okResult(cursor + 6, { modifiesRsp: false });
+      if (cursor + 6 > code.length) {
+        return fail(op2);
+      }
+      return okResult(cursor + 6, {
+        kind: "jcc-rel32",
+        rel: code.readInt32LE(cursor + 2),
+        modifiesRsp: false,
+      });
     }
     if (op2 === 0x38 || op2 === 0x3a) {
       if (cursor + 3 >= code.length) {
@@ -1360,6 +1369,16 @@ export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstr
     return okResult(cursor + 1, { kind, modifiesRsp });
   }
   if ((op >= 0x70 && op <= 0x7f) || op === 0xa8 || op === 0xcd || (op >= 0xe0 && op <= 0xe7)) {
+    if (cursor + 2 > code.length) {
+      return fail(op);
+    }
+    if ((op >= 0x70 && op <= 0x7f) || (op >= 0xe0 && op <= 0xe3)) {
+      return okResult(cursor + 2, {
+        kind: "jcc-rel8",
+        rel: code.readInt8(cursor + 1),
+        modifiesRsp: false,
+      });
+    }
     const modifiesRsp = op === 0xcd && code[cursor + 1] !== 0x29;
     return okResult(cursor + 2, { modifiesRsp });
   }
@@ -2868,12 +2887,20 @@ function arm64InsnModifiesSp(insn: number): boolean {
   ) {
     return true;
   }
+  // ADDG / SUBG (tagged immediate) with Rd=31 (SP)
+  if ((insn & 0xbfc00000) >>> 0 === 0x91800000 && (insn & 0x1f) === 31) {
+    return true;
+  }
   // LDP / STP pre-index or post-index writeback on Rn=31 (SP)
   if ((insn & 0x3a800000) >>> 0 === 0x28800000 && ((insn >>> 5) & 0x1f) === 31) {
     return true;
   }
   // LDR / STR pre-index or post-index writeback on Rn=31 (SP)
   if ((insn & 0x3b200400) >>> 0 === 0x38000400 && ((insn >>> 5) & 0x1f) === 31) {
+    return true;
+  }
+  // LDRAA / LDRAB pre-index writeback (W=1) on Rn=31 (SP)
+  if ((insn & 0xff200c00) >>> 0 === 0xf8200c00 && ((insn >>> 5) & 0x1f) === 31) {
     return true;
   }
   // Advanced SIMD load/store multiple structures (post-indexed) with Rn=31 (SP)
@@ -2883,6 +2910,44 @@ function arm64InsnModifiesSp(insn: number): boolean {
   // Advanced SIMD load/store single structure (post-indexed) with Rn=31 (SP)
   if ((insn & 0xbf800000) >>> 0 === 0x0d800000 && ((insn >>> 5) & 0x1f) === 31) {
     return true;
+  }
+  return false;
+}
+
+function isArm64DirectBranchInsn(insn: number): boolean {
+  const u = insn >>> 0;
+  return (
+    (u & 0xfc000000) >>> 0 === 0x14000000 ||
+    (u & 0xff000010) >>> 0 === 0x54000000 ||
+    (u & 0x7e000000) >>> 0 === 0x34000000 ||
+    (u & 0x7e000000) >>> 0 === 0x36000000
+  );
+}
+
+function isArm64RetInsn(insn: number): boolean {
+  const u = insn >>> 0;
+  return (u & 0xfffffc1f) >>> 0 === 0xd65f0000 || u === 0xd65f0bff || u === 0xd65f0fff;
+}
+
+function isArm64HintOrNopInsn(insn: number): boolean {
+  return (insn & 0xfffff01f) >>> 0 === 0xd503201f;
+}
+
+function isAllowedArm64FramelessInsn(insn: number): boolean {
+  const u = insn >>> 0;
+  // Reject SVE instructions (op0 == 0b0010, including addvl sp, sp, #-1 = 0x043f57ff)
+  if ((u & 0x1e000000) >>> 0 === 0x04000000) {
+    return false;
+  }
+  if (arm64InsnModifiesSp(u)) {
+    return false;
+  }
+  const op0 = (u >>> 25) & 0xf;
+  if ((op0 & 0xe) === 0x8 || (op0 & 0x7) === 0x5 || (op0 & 0x7) === 0x7 || (op0 & 0x5) === 0x4) {
+    return true;
+  }
+  if ((op0 & 0xe) === 0xa) {
+    return isArm64DirectBranchInsn(u) || isArm64RetInsn(u) || isArm64HintOrNopInsn(u);
   }
   return false;
 }
@@ -2902,7 +2967,7 @@ export function isVerifiedFramelessLeaf(
 
   if (image.arch === "x64") {
     let pos = 0;
-    let sawTerminator = false;
+    let sawRet = false;
     while (pos < code.length) {
       const decoded = decodeX64Instruction(code, pos);
       if (!decoded.ok) {
@@ -2911,98 +2976,134 @@ export function isVerifiedFramelessLeaf(
       if (
         decoded.kind === "call-rel32" ||
         decoded.kind === "call-indirect" ||
+        decoded.kind === "jmp-indirect" ||
         decoded.modifiesRsp
       ) {
         return false;
       }
-      if (decoded.kind === "ret" || decoded.kind === "jmp-indirect") {
-        sawTerminator = true;
-      } else if (decoded.kind === "jmp-rel32" || decoded.kind === "jmp-rel8") {
-        const targetRva = (rva + decoded.nextPos + (decoded.rel ?? 0)) >>> 0;
+      if (decoded.kind === "ret") {
+        sawRet = true;
+      } else if (
+        decoded.kind === "jmp-rel32" ||
+        decoded.kind === "jmp-rel8" ||
+        decoded.kind === "jcc-rel32" ||
+        decoded.kind === "jcc-rel8"
+      ) {
+        const targetSigned = rva + decoded.nextPos + (decoded.rel ?? 0);
+        if (targetSigned < 0) {
+          return false;
+        }
+        const targetRva = targetSigned >>> 0;
         if (targetRva < rva || targetRva >= rva + funcSizeBytes) {
-          sawTerminator = true;
+          return false;
         }
       }
       pos = decoded.nextPos;
     }
-    return sawTerminator;
+    return sawRet;
   }
 
   if (funcSizeBytes % 4 !== 0) {
     return false;
   }
-  let sawTerminator = false;
+  let sawRet = false;
   for (let off = 0; off <= code.length - 4; off += 4) {
     const insn = code.readUInt32LE(off);
-    // Reject UDF traps (0x0000....), BRK, HLT, BL, and BLR*
-    if (
-      (insn & 0xffff0000) >>> 0 === 0 ||
-      (insn & 0xffe0001f) >>> 0 === 0xd4200000 ||
-      (insn & 0xffe0001f) >>> 0 === 0xd4400000 ||
-      (insn & 0xfc000000) >>> 0 === 0x94000000 ||
-      (insn & 0xfffffc1f) >>> 0 === 0xd63f0000 ||
-      (insn & 0xfefff800) >>> 0 === 0xd63f0800
-    ) {
+    if (!isAllowedArm64FramelessInsn(insn)) {
       return false;
     }
-    if (arm64InsnModifiesSp(insn)) {
-      return false;
-    }
-    if (
-      (insn & 0xfffffc1f) >>> 0 === 0xd65f0000 ||
-      insn === 0xd65f0bff ||
-      insn === 0xd65f0fff ||
-      (insn & 0xfffffc1f) >>> 0 === 0xd61f0000 ||
-      (insn & 0xfefff800) >>> 0 === 0xd61f0800
-    ) {
-      sawTerminator = true;
-    } else if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
-      const targetOffset = off + ((insn << 6) >> 6) * 4;
-      if (targetOffset < 0 || targetOffset >= code.length) {
-        sawTerminator = true;
+    if (isArm64RetInsn(insn)) {
+      sawRet = true;
+    } else if (isArm64DirectBranchInsn(insn)) {
+      const cf = decodeArm64ControlFlow(insn, off);
+      if (cf.targetOffset === undefined || cf.targetOffset < 0 || cf.targetOffset >= code.length) {
+        return false;
       }
     }
   }
-  return sawTerminator;
+  return sawRet;
 }
 
-function isX64ConditionalBranchAt(code: Buffer, pos: number): boolean {
-  let cursor = pos;
-  while (cursor < code.length) {
-    const b = code[cursor]!;
-    if (
-      b === 0x66 ||
-      b === 0x67 ||
-      b === 0xf2 ||
-      b === 0xf3 ||
-      b === 0xf0 ||
-      b === 0x26 ||
-      b === 0x2e ||
-      b === 0x36 ||
-      b === 0x3e ||
-      b === 0x64 ||
-      b === 0x65
-    ) {
-      cursor += 1;
-      continue;
+export function resolveVerifiedFramelessTailTargets(
+  image: ParsedPeImage,
+  rva: number,
+  funcSizeBytes: number,
+): readonly number[] | undefined {
+  if (funcSizeBytes <= 0 || !isExecutableCodeRva(image, rva, funcSizeBytes)) {
+    return undefined;
+  }
+  const code = image.sliceRva(rva, funcSizeBytes);
+  if (!code) {
+    return undefined;
+  }
+
+  if (image.arch === "x64") {
+    const targets: number[] = [];
+    const seen = new Set<number>();
+    let pos = 0;
+    while (pos < code.length) {
+      const decoded = decodeX64Instruction(code, pos);
+      if (
+        !decoded.ok ||
+        decoded.kind === "call-rel32" ||
+        decoded.kind === "call-indirect" ||
+        decoded.kind === "jmp-indirect" ||
+        decoded.modifiesRsp
+      ) {
+        return undefined;
+      }
+      if (
+        decoded.kind === "jmp-rel32" ||
+        decoded.kind === "jmp-rel8" ||
+        decoded.kind === "jcc-rel32" ||
+        decoded.kind === "jcc-rel8"
+      ) {
+        const targetSigned = rva + decoded.nextPos + (decoded.rel ?? 0);
+        if (targetSigned < 0) {
+          return undefined;
+        }
+        const targetRva = targetSigned >>> 0;
+        if (targetRva < rva || targetRva >= rva + funcSizeBytes) {
+          if (!seen.has(targetRva)) {
+            seen.add(targetRva);
+            targets.push(targetRva);
+          }
+        }
+      }
+      pos = decoded.nextPos;
     }
-    if (b >= 0x40 && b <= 0x4f) {
-      cursor += 1;
+    return targets.length > 0 ? targets : undefined;
+  }
+
+  if (funcSizeBytes % 4 !== 0) {
+    return undefined;
+  }
+  const targets: number[] = [];
+  const seen = new Set<number>();
+  for (let off = 0; off <= code.length - 4; off += 4) {
+    const insn = code.readUInt32LE(off);
+    if (!isAllowedArm64FramelessInsn(insn)) {
+      return undefined;
     }
-    break;
+    if (isArm64DirectBranchInsn(insn)) {
+      const cf = decodeArm64ControlFlow(insn, off);
+      if (
+        cf.targetOffset !== undefined &&
+        (cf.targetOffset < 0 || cf.targetOffset >= code.length)
+      ) {
+        const targetSigned = rva + cf.targetOffset;
+        if (targetSigned < 0) {
+          return undefined;
+        }
+        const targetRva = targetSigned >>> 0;
+        if (!seen.has(targetRva)) {
+          seen.add(targetRva);
+          targets.push(targetRva);
+        }
+      }
+    }
   }
-  if (cursor >= code.length) {
-    return false;
-  }
-  const op = code[cursor]!;
-  if ((op >= 0x70 && op <= 0x7f) || (op >= 0xe0 && op <= 0xe3)) {
-    return true;
-  }
-  if (op === 0x0f && cursor + 1 < code.length) {
-    const op2 = code[cursor + 1]!;
-    return op2 >= 0x80 && op2 <= 0x8f;
-  }
-  return false;
+  return targets.length > 0 ? targets : undefined;
 }
 
 export function resolveVerifiedFramelessTailThunkTarget(
@@ -3020,9 +3121,9 @@ export function resolveVerifiedFramelessTailThunkTarget(
 
   if (image.arch === "x64") {
     let pos = 0;
-    let externalTarget: number | undefined;
+    let jmpEndPos: number | undefined;
     while (pos < code.length) {
-      if (externalTarget !== undefined) {
+      if (jmpEndPos !== undefined) {
         if (code[pos] === 0xcc) {
           pos += 1;
           continue;
@@ -3034,78 +3135,47 @@ export function resolveVerifiedFramelessTailThunkTarget(
         pos = decodedPad.nextPos;
         continue;
       }
-      if (isX64ConditionalBranchAt(code, pos)) {
-        return undefined;
-      }
       const decoded = decodeX64Instruction(code, pos);
-      if (!decoded.ok) {
-        return undefined;
-      }
       if (
-        decoded.kind === "call-rel32" ||
-        decoded.kind === "call-indirect" ||
-        decoded.kind === "jmp-indirect" ||
-        decoded.kind === "ret" ||
-        decoded.modifiesRsp
+        !decoded.ok ||
+        decoded.kind === "jcc-rel32" ||
+        decoded.kind === "jcc-rel8" ||
+        decoded.kind === "ret"
       ) {
         return undefined;
       }
       if (decoded.kind === "jmp-rel32" || decoded.kind === "jmp-rel8") {
-        const targetSigned = rva + decoded.nextPos + (decoded.rel ?? 0);
-        if (targetSigned < 0) {
-          return undefined;
-        }
-        const targetRva = targetSigned >>> 0;
-        if (targetRva >= rva && targetRva < rva + funcSizeBytes) {
-          return undefined;
-        }
-        externalTarget = targetRva;
+        jmpEndPos = decoded.nextPos;
       }
       pos = decoded.nextPos;
     }
-    return externalTarget;
+    if (jmpEndPos === undefined) {
+      return undefined;
+    }
+    const targets = resolveVerifiedFramelessTailTargets(image, rva, jmpEndPos);
+    if (!targets || targets.length !== 1) {
+      return undefined;
+    }
+    const target = targets[0]!;
+    return target < rva || target >= rva + funcSizeBytes ? target : undefined;
   }
 
-  if (funcSizeBytes % 4 !== 0) {
+  const targets = resolveVerifiedFramelessTailTargets(image, rva, funcSizeBytes);
+  if (!targets || targets.length !== 1) {
     return undefined;
   }
   for (let off = 0; off <= code.length - 4; off += 4) {
     const insn = code.readUInt32LE(off);
-    if (
-      (insn & 0xffff0000) >>> 0 === 0 ||
-      (insn & 0xffe0001f) >>> 0 === 0xd4200000 ||
-      (insn & 0xffe0001f) >>> 0 === 0xd4400000 ||
-      (insn & 0xfc000000) >>> 0 === 0x94000000 ||
-      (insn & 0xfffffc1f) >>> 0 === 0xd63f0000 ||
-      (insn & 0xfefff800) >>> 0 === 0xd63f0800 ||
-      (insn & 0xfffffc1f) >>> 0 === 0xd65f0000 ||
-      insn === 0xd65f0bff ||
-      insn === 0xd65f0fff ||
-      (insn & 0xfffffc1f) >>> 0 === 0xd61f0000 ||
-      (insn & 0xfefff800) >>> 0 === 0xd61f0800 ||
-      (insn & 0xff000010) >>> 0 === 0x54000000 ||
-      (insn & 0x7e000000) >>> 0 === 0x34000000 ||
-      (insn & 0x7e000000) >>> 0 === 0x36000000 ||
-      arm64InsnModifiesSp(insn)
-    ) {
+    if (isArm64RetInsn(insn)) {
       return undefined;
     }
-    if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
-      if (off !== code.length - 4) {
+    if (isArm64DirectBranchInsn(insn)) {
+      if ((insn & 0xfc000000) >>> 0 !== 0x14000000 || off !== code.length - 4) {
         return undefined;
       }
-      const targetOffset = off + ((insn << 6) >> 6) * 4;
-      if (targetOffset >= 0 && targetOffset < code.length) {
-        return undefined;
-      }
-      const targetSigned = rva + targetOffset;
-      if (targetSigned < 0) {
-        return undefined;
-      }
-      return targetSigned >>> 0;
     }
   }
-  return undefined;
+  return targets[0];
 }
 
 export function measurePeFunctionStackBytes(

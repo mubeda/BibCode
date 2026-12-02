@@ -5438,13 +5438,15 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         arch: "x64",
         commandsDir: REAL_COMMANDS_DIR,
       }),
-    ).rejects.toMatchObject({ code: "WORKER_PAIR_STACK_EXCEEDED" });
+    ).rejects.toMatchObject({ code: "WORKER_SINGLE_STACK_EXCEEDED" });
 
     // 2. ARM64 0-byte .pdata conditional tail dispatcher: cbz x0, small; b big (8 bytes)
     const armOver = buildCompliantFixture({
       workDir: NodePath.join(dir, "arm64-zero-pdata-over"),
       arch: "arm64",
       omitDefaultWorkerAnchors: true,
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 262_000]]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
       extraSpecs: [
         { symName: rawPollSym, stackBytes: 0, exactSize: 8 },
         { symName: pollTargetSmall, stackBytes: 1_024 },
