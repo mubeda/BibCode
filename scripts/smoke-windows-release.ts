@@ -1594,6 +1594,7 @@ export interface IsolatedDesktopSession {
   readonly startedAtMs: number;
   readonly target: CdpTargetDescriptor;
   readonly driver: BoundedCdpDriver;
+  readonly childEnv?: NodeJS.ProcessEnv;
   getExitInfo(): {
     readonly exited: boolean;
     readonly code: number | null;
@@ -1748,6 +1749,7 @@ export async function launchIsolatedShippedDesktop(
     startedAtMs,
     target,
     driver,
+    childEnv,
     getExitInfo() {
       return {
         exited: exitedAtMs !== null,
@@ -1796,6 +1798,11 @@ export interface SmokeScenarioResult {
   readonly error?: string;
 }
 
+export type WslRunner = (
+  args: ReadonlyArray<string>,
+  env?: Readonly<Record<string, string | undefined>>,
+) => CommandExecResult;
+
 export interface WindowsReleaseSmokeScenarioCapabilities {
   readonly executable: string;
   readonly executableSha256: string;
@@ -1806,7 +1813,7 @@ export interface WindowsReleaseSmokeScenarioCapabilities {
   readonly stepTimeoutMs?: number;
   readonly powerShell?: PowerShellRunner;
   readonly runWhoamiGroups?: () => CommandExecResult;
-  readonly wslRunner?: (args: ReadonlyArray<string>) => CommandExecResult;
+  readonly wslRunner?: WslRunner;
   readonly fileExists?: (path: string) => boolean;
   readonly reserveRefusedPort?: () => Promise<number>;
   readonly isProcessExited?: () => boolean;
@@ -1833,7 +1840,15 @@ const ELEVATED_INTEGRITY_SIDS: ReadonlyArray<string> = ["S-1-16-12288", "S-1-16-
 
 const BIBCODE_REMOTE_ACCESS_RULE_QUERY_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  "$rules = @(Get-NetFirewallRule -DisplayName 'BiBCode Remote Access' -ErrorAction SilentlyContinue)",
+  "try {",
+  "  $rules = @(Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.DisplayName -eq 'BiBCode Remote Access' })",
+  "} catch [Exception] {",
+  "  if ($_.FullyQualifiedErrorId -like 'ObjectNotFound*' -or $_.Exception.Message -like '*No MSFT_NetFirewallRule objects found*') {",
+  "    '[]'",
+  "    exit 0",
+  "  }",
+  "  throw",
+  "}",
   "$records = @($rules | ForEach-Object {",
   "  $app = $_ | Get-NetFirewallApplicationFilter",
   "  $port = $_ | Get-NetFirewallPortFilter",
@@ -1954,7 +1969,14 @@ function queryBiBCodeRemoteAccessRules(
   }
   const trimmed = result.stdout.trim();
   if (trimmed.length === 0) return [];
-  const parsed: unknown = JSON.parse(trimmed);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (error) {
+    throw new WindowsReleaseSmokeError(
+      `Failed to parse BiBCode Remote Access firewall rule JSON: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
   const entries = Array.isArray(parsed) ? parsed : [parsed];
   return entries.flatMap((entry) => {
     if (!entry || typeof entry !== "object") return [];
@@ -2005,10 +2027,15 @@ function assertRuleMatchesExpectedShareGrant(
       `BiBCode Remote Access rule is not enabled: ${rule.enabled}.`,
     );
   }
-  const profileLower = rule.profile.toLowerCase();
-  if (!profileLower.includes("domain") || !profileLower.includes("private")) {
+  const profiles = new Set(
+    rule.profile
+      .split(",")
+      .map((segment) => segment.trim().toLowerCase())
+      .filter((segment) => segment.length > 0),
+  );
+  if (profiles.size !== 2 || !profiles.has("domain") || !profiles.has("private")) {
     throw new WindowsReleaseSmokeError(
-      `BiBCode Remote Access rule profile mismatch: expected Domain and Private, got ${rule.profile}.`,
+      `BiBCode Remote Access rule profile mismatch: expected strictly Domain and Private, got ${rule.profile}.`,
     );
   }
 }
@@ -2083,11 +2110,46 @@ function isRegularFile(path: string): boolean {
   }
 }
 
+const TOP_LEVEL_WSL_SYSTEM_DIRS: ReadonlySet<string> = new Set([
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/home",
+  "/lib",
+  "/lib64",
+  "/mnt",
+  "/opt",
+  "/proc",
+  "/root",
+  "/run",
+  "/sbin",
+  "/srv",
+  "/sys",
+  "/tmp",
+  "/usr",
+  "/var",
+]);
+
+function normalizeValidatedWslPath(raw: string): string | null {
+  if (raw.length === 0 || !raw.startsWith("/") || /[\r\n\0]/u.test(raw)) {
+    return null;
+  }
+  if (raw.split("/").includes("..")) {
+    return null;
+  }
+  const normalized = NodePath.posix.normalize(raw).replace(/\/+$/u, "");
+  if (normalized.length === 0 || normalized === "/") {
+    return null;
+  }
+  return normalized;
+}
+
 export function verifyLiveWslPrerequisites(options: {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly fileExists?: (path: string) => boolean;
-  readonly wslRunner?: (args: ReadonlyArray<string>) => CommandExecResult;
+  readonly wslRunner?: WslRunner;
 }):
   | {
       readonly ok: true;
@@ -2099,6 +2161,31 @@ export function verifyLiveWslPrerequisites(options: {
   const fileExists = options.fileExists ?? isRegularFile;
   const wslRunner = options.wslRunner ?? runWslDefault;
 
+  const wslEnvEntries = (options.env.WSLENV ?? "")
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const bibcodeWslEnvEntries = wslEnvEntries.filter(
+    (entry) => entry === "BIBCODE_HOME" || entry.startsWith("BIBCODE_HOME/"),
+  );
+  let propagatesBibcodeHome = false;
+  if (options.env.BIBCODE_HOME && bibcodeWslEnvEntries.length > 0) {
+    for (const entry of bibcodeWslEnvEntries) {
+      const slashIndex = entry.indexOf("/");
+      const flags = slashIndex >= 0 ? entry.slice(slashIndex + 1) : "";
+      if (
+        (!flags.includes("p") && !flags.includes("l")) ||
+        (flags.includes("w") && !flags.includes("u"))
+      ) {
+        return {
+          ok: false,
+          reason: `Unavailable evidence: WSLENV entry "${entry}" does not propagate Windows BIBCODE_HOME as a translated Linux path (/p).`,
+        };
+      }
+    }
+    propagatesBibcodeHome = true;
+  }
+
   const candidates = resolveWindowsSideWslBinaryCandidates(options.cwd, options.env);
   const windowsCandidate = candidates.find((candidate) => fileExists(candidate));
   if (!windowsCandidate) {
@@ -2109,7 +2196,7 @@ export function verifyLiveWslPrerequisites(options: {
     };
   }
 
-  const listResult = wslRunner(["-l", "-v"]);
+  const listResult = wslRunner(["-l", "-v"], options.env);
   if (listResult.status !== 0) {
     return {
       ok: false,
@@ -2125,14 +2212,10 @@ export function verifyLiveWslPrerequisites(options: {
     };
   }
 
-  const wslPathResult = wslRunner([
-    "-d",
-    targetDistro.name,
-    "--",
-    "wslpath",
-    "-a",
-    windowsCandidate,
-  ]);
+  const wslPathResult = wslRunner(
+    ["-d", targetDistro.name, "--", "wslpath", "-a", windowsCandidate],
+    options.env,
+  );
   const linuxBinary = wslPathResult.stdout.trim().split(/\r?\n/u)[0]?.trim() ?? "";
   if (wslPathResult.status !== 0 || !linuxBinary.startsWith("/")) {
     return {
@@ -2141,7 +2224,10 @@ export function verifyLiveWslPrerequisites(options: {
     };
   }
 
-  const execCheck = wslRunner(["-d", targetDistro.name, "--", "test", "-x", linuxBinary]);
+  const execCheck = wslRunner(
+    ["-d", targetDistro.name, "--", "test", "-x", linuxBinary],
+    options.env,
+  );
   if (execCheck.status !== 0) {
     return {
       ok: false,
@@ -2149,35 +2235,69 @@ export function verifyLiveWslPrerequisites(options: {
     };
   }
 
-  const envProbe = wslRunner(["-d", targetDistro.name, "--", "env"]);
+  const envProbe = wslRunner(["-d", targetDistro.name, "--", "env"], options.env);
   if (envProbe.status !== 0) {
     return {
       ok: false,
       reason: `Unavailable evidence: wsl.exe -d ${targetDistro.name} -- env failed with status ${String(envProbe.status)}.`,
     };
   }
-  const bibcodeHomeLine = envProbe.stdout
-    .split(/\r?\n/u)
-    .find((line) => line.startsWith("BIBCODE_HOME="));
-  const wslHome = bibcodeHomeLine?.slice("BIBCODE_HOME=".length) ?? "";
+  const envLines = envProbe.stdout.split(/\r?\n/u);
+  const bibcodeHomeLine = envLines.findLast((line) => line.startsWith("BIBCODE_HOME="));
+  const rawWslHome = bibcodeHomeLine?.slice("BIBCODE_HOME=".length) ?? "";
+  const normalizedWslHome = normalizeValidatedWslPath(rawWslHome);
   if (
-    wslHome.length === 0 ||
-    !wslHome.startsWith("/") ||
-    wslHome.includes("\r") ||
-    wslHome.includes("\0") ||
-    wslHome.endsWith("/.bibcode")
+    normalizedWslHome === null ||
+    TOP_LEVEL_WSL_SYSTEM_DIRS.has(normalizedWslHome) ||
+    normalizedWslHome === "/.bibcode" ||
+    normalizedWslHome.endsWith("/.bibcode") ||
+    normalizedWslHome.includes("/.bibcode/")
   ) {
     return {
       ok: false,
-      reason: `Unavailable evidence: WSL distro ${targetDistro.name} BIBCODE_HOME from noninteractive env is missing or not an isolated absolute Linux path (${wslHome || "unset"}).`,
+      reason: `Unavailable evidence: WSL distro ${targetDistro.name} BIBCODE_HOME from noninteractive env is missing or not an isolated absolute Linux path (${rawWslHome || "unset"}).`,
     };
+  }
+
+  const homeLine = envLines.findLast((line) => line.startsWith("HOME="));
+  const rawUserHome = homeLine?.slice("HOME=".length) ?? "";
+  const normalizedUserHome = rawUserHome ? normalizeValidatedWslPath(rawUserHome) : null;
+  if (
+    normalizedUserHome &&
+    (normalizedWslHome === normalizedUserHome ||
+      normalizedWslHome === `${normalizedUserHome}/.bibcode` ||
+      normalizedWslHome.startsWith(`${normalizedUserHome}/.bibcode/`))
+  ) {
+    return {
+      ok: false,
+      reason: `Unavailable evidence: WSL distro ${targetDistro.name} BIBCODE_HOME (${normalizedWslHome}) targets the default user home directory instead of an isolated test-owned root.`,
+    };
+  }
+
+  if (propagatesBibcodeHome && options.env.BIBCODE_HOME) {
+    const translatedHomeRes = wslRunner(
+      ["-d", targetDistro.name, "--", "wslpath", "-a", options.env.BIBCODE_HOME],
+      options.env,
+    );
+    const rawExpectedHome = translatedHomeRes.stdout.trim().split(/\r?\n/u)[0]?.trim() ?? "";
+    const normalizedExpectedHome = normalizeValidatedWslPath(rawExpectedHome);
+    if (
+      translatedHomeRes.status !== 0 ||
+      normalizedExpectedHome === null ||
+      normalizedWslHome !== normalizedExpectedHome
+    ) {
+      return {
+        ok: false,
+        reason: `Unavailable evidence: WSL BIBCODE_HOME (${normalizedWslHome}) does not match the desktop child's isolated BIBCODE_HOME (${normalizedExpectedHome ?? "unresolved"}).`,
+      };
+    }
   }
 
   return {
     ok: true,
     distro: targetDistro.name,
     linuxBinary,
-    wslHome,
+    wslHome: normalizedWslHome,
   };
 }
 
@@ -2185,6 +2305,67 @@ const CLIENT_VALIDATION_SSH_ERRORS: ReadonlySet<string> = new Set([
   "SSH host or alias is required.",
   "SSH port must be between 1 and 65535.",
 ]);
+
+const NON_NATIVE_SSH_ERROR_PATTERNS: ReadonlyArray<RegExp> = [
+  /^failed to connect ssh host\.?$/iu,
+  /desktop bridge unavailable/iu,
+  /only available in the desktop app/iu,
+  /failed to discover ssh hosts/iu,
+  /desktop ssh host discovery is unavailable/iu,
+];
+
+function assertNativeSshBridgeError(errorText: string, refusedPort: number): void {
+  const trimmed = errorText.trim();
+  if (
+    trimmed.length === 0 ||
+    CLIENT_VALIDATION_SSH_ERRORS.has(trimmed) ||
+    NON_NATIVE_SSH_ERROR_PATTERNS.some((pattern) => pattern.test(trimmed))
+  ) {
+    throw new WindowsReleaseSmokeError(
+      `SSH initiation did not prove native desktop_bridge_ensure_ssh_environment execution (error=${errorText}).`,
+    );
+  }
+  const hasNativeFailureDetail =
+    trimmed.includes("127.0.0.1") ||
+    trimmed.includes(String(refusedPort)) ||
+    /(?:refused|10061|timed out|ssh_timeout|did not start bibcode|ssh launch command|failed to run ssh|connect to host)/iu.test(
+      trimmed,
+    );
+  if (!hasNativeFailureDetail) {
+    throw new WindowsReleaseSmokeError(
+      `SSH initiation returned a non-specific error instead of a native loopback SSH bridge failure (error=${errorText}).`,
+    );
+  }
+}
+
+function assertNonLoopbackHttpUrl(rawUrl: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (error) {
+    throw new WindowsReleaseSmokeError(
+      `Generated pairing browserUrl is not a valid URL (${rawUrl}): ${formatErrorMessage(error)}`,
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new WindowsReleaseSmokeError(
+      `Generated pairing browserUrl must use http or https, received ${rawUrl}.`,
+    );
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  if (
+    bareHost.length === 0 ||
+    bareHost === "localhost" ||
+    bareHost === "::1" ||
+    bareHost === "0:0:0:0:0:0:0:1" ||
+    bareHost === "0.0.0.0" ||
+    bareHost.startsWith("127.")
+  ) {
+    throw new WindowsReleaseSmokeError(
+      `Generated pairing browserUrl must be non-loopback for elevated wide share, received ${rawUrl}.`,
+    );
+  }
+}
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -2256,10 +2437,16 @@ export async function runWindowsReleaseSmokeScenarios(
           if (select && refresh && settled && !text.includes("Loading…")) {
             refresh.click();
             await sleep(100);
+            const reachableAt = text.match(/Reachable at [^\r\n]+/u)?.[0] ?? "";
+            const exposureText = text.includes("Limited to this machine.")
+              ? "Limited to this machine."
+              : text.includes("WSL network address is unavailable.")
+                ? "WSL network address is unavailable."
+                : reachableAt || "Reachable from the network.";
             return {
               settled: true,
               addressOptions: Array.from(select.querySelectorAll('option')).map((o) => o.textContent || o.value),
-              exposureText: text.includes("Limited to this machine.") ? "Limited to this machine." : "Network reachable"
+              exposureText
             };
           }
           await sleep(50);
@@ -2308,6 +2495,14 @@ export async function runWindowsReleaseSmokeScenarios(
         detail: "Elevated Generate skipped because Share this host did not settle.",
         error: "Share this host scenario failed before elevated Generate.",
       });
+    } else if (shareSummary.exposureText !== "Limited to this machine.") {
+      scenarios.push({
+        id: "elevated-generate-firewall",
+        evidenceClass: "native",
+        status: "failed",
+        detail: "Elevated Generate requires initial local-only exposure before widening.",
+        error: `Expected initial Share exposure to be "Limited to this machine." before elevated Generate, got "${shareSummary.exposureText}".`,
+      });
     } else {
       let widenedByThisRun = false;
       let scenarioFailure: unknown;
@@ -2316,6 +2511,7 @@ export async function runWindowsReleaseSmokeScenarios(
         const offer = await driver.evaluate<{
           readonly pairingCode: string;
           readonly browserUrl: string;
+          readonly exposureText: string;
         }>(
           `/* smokeStep:generateWideOffer */ (async () => {
             const deadline = Date.now() + ${String(stepTimeoutMs)};
@@ -2333,19 +2529,35 @@ export async function runWindowsReleaseSmokeScenarios(
             genBtn.click();
             while (Date.now() < deadline) {
               const text = document.body.innerText || "";
-              if (text.includes("Pairing code") && text.includes("BiBCode link")) {
+              const widened = text.includes("Reachable at") || text.includes("Reachable from the network.");
+              if (text.includes("Pairing code") && text.includes("BiBCode link") && !text.includes("Generating…") && widened) {
                 const codes = Array.from(document.querySelectorAll('code')).map((c) => c.textContent || "");
-                return { pairingCode: codes[0] || "", browserUrl: codes[2] || "" };
+                const reachableAt = text.match(/Reachable at [^\r\n]+/u)?.[0] ?? "";
+                return {
+                  pairingCode: codes[0] || "",
+                  browserUrl: codes[2] || "",
+                  exposureText: reachableAt || "Reachable from the network."
+                };
               }
               await sleep(50);
             }
-            throw new Error("Timed out waiting for generated pairing offer panel.");
+            throw new Error("Timed out waiting for generated pairing offer panel and network-reachable exposure.");
           })()`,
           stepTimeoutMs + 2_000,
         );
         if (!offer.pairingCode) {
           throw new WindowsReleaseSmokeError(
             "Generated pairing offer rendered empty pairing code.",
+          );
+        }
+        assertNonLoopbackHttpUrl(offer.browserUrl);
+        if (
+          offer.exposureText.includes("Limited to this machine.") ||
+          (!offer.exposureText.includes("Reachable at") &&
+            !offer.exposureText.includes("Reachable from the network."))
+        ) {
+          throw new WindowsReleaseSmokeError(
+            `Expected Share exposure to transition to network-reachable after Generate, got "${offer.exposureText}".`,
           );
         }
 
@@ -2464,7 +2676,21 @@ export async function runWindowsReleaseSmokeScenarios(
             const refresh = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Refresh");
             if (refresh && !refresh.disabled) {
               refresh.click();
-              await sleep(100);
+              const loadingDeadline = Math.min(deadline, Date.now() + 250);
+              while (Date.now() < loadingDeadline && !refresh.disabled && !refresh.querySelector('.animate-spin')) {
+                await sleep(15);
+              }
+              while (Date.now() < deadline && (refresh.disabled || Boolean(refresh.querySelector('.animate-spin')))) {
+                await sleep(25);
+              }
+              if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin'))) {
+                throw new Error("Timed out waiting for SSH host discovery Refresh to settle.");
+              }
+              const discoveryErr = dialog.querySelector('.text-destructive');
+              const discoveryErrText = discoveryErr ? (discoveryErr.textContent || "").trim() : "";
+              if (discoveryErrText.length > 0) {
+                throw new Error("SSH host discovery failed: " + discoveryErrText);
+              }
               return { settled: true, hostCount: 0 };
             }
             await sleep(50);
@@ -2502,25 +2728,46 @@ export async function runWindowsReleaseSmokeScenarios(
           setReactInput(portInput, ${JSON.stringify(String(refusedPort))});
           const submitBtn = Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Add environment" && b.className.includes("w-full"));
           if (!submitBtn) throw new Error("Manual SSH Add environment button not found.");
-          submitBtn.click();
-          while (Date.now() < deadline) {
-            const err = dialog.querySelector('.text-destructive');
-            if (err && (err.textContent || "").trim().length > 0 && !submitBtn.disabled) {
-              const text = err.textContent.trim();
-              document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-              return { errorText: text, dialogClosed: true };
+          const preErrEl = dialog.querySelector('.text-destructive');
+          const preErrText = preErrEl ? (preErrEl.textContent || "").trim() : "";
+          let sawSubmitting = false;
+          let sawErrorMutation = false;
+          const observer = typeof MutationObserver === "function"
+            ? new MutationObserver(() => {
+                if (submitBtn.disabled || (submitBtn.textContent || "").includes("Adding")) {
+                  sawSubmitting = true;
+                }
+                const curErr = dialog.querySelector('.text-destructive');
+                const curText = curErr ? (curErr.textContent || "").trim() : "";
+                if (curText.length > 0 && (sawSubmitting || curText !== preErrText)) {
+                  sawErrorMutation = true;
+                }
+              })
+            : null;
+          observer?.observe(dialog, { subtree: true, childList: true, attributes: true, characterData: true });
+          try {
+            submitBtn.click();
+            while (Date.now() < deadline) {
+              if (submitBtn.disabled || (submitBtn.textContent || "").includes("Adding")) {
+                sawSubmitting = true;
+              }
+              const err = dialog.querySelector('.text-destructive');
+              const text = err ? (err.textContent || "").trim() : "";
+              const settled = !submitBtn.disabled && !(submitBtn.textContent || "").includes("Adding");
+              if (settled && text.length > 0 && (sawSubmitting || sawErrorMutation)) {
+                document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+                return { errorText: text, dialogClosed: true };
+              }
+              await sleep(25);
             }
-            await sleep(50);
+            throw new Error("Timed out waiting for native desktop_bridge_ensure_ssh_environment error.");
+          } finally {
+            observer?.disconnect();
           }
-          throw new Error("Timed out waiting for native desktop_bridge_ensure_ssh_environment error.");
         })()`,
         stepTimeoutMs + 2_000,
       );
-      if (!sshResult.errorText || CLIENT_VALIDATION_SSH_ERRORS.has(sshResult.errorText)) {
-        throw new WindowsReleaseSmokeError(
-          `SSH initiation did not prove native desktop_bridge_ensure_ssh_environment execution (error=${sshResult.errorText}).`,
-        );
-      }
+      assertNativeSshBridgeError(sshResult.errorText, refusedPort);
       scenarios.push({
         id: "native-ssh-initiation",
         evidenceClass: "native",
@@ -2546,6 +2793,7 @@ export async function runWindowsReleaseSmokeScenarios(
         readonly available: boolean;
         readonly selectedValue: string;
         readonly statusText: string;
+        readonly errorText?: string;
       }
     | undefined;
   if (!processOrCdpDead) {
@@ -2555,6 +2803,7 @@ export async function runWindowsReleaseSmokeScenarios(
         readonly available: boolean;
         readonly selectedValue: string;
         readonly statusText: string;
+        readonly errorText?: string;
       }>(
         `/* smokeStep:inspectWslSettings */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
@@ -2563,15 +2812,53 @@ export async function runWindowsReleaseSmokeScenarios(
           if (!navBtn) throw new Error("Local environment settings nav item not found.");
           navBtn.click();
           while (Date.now() < deadline) {
-            const text = document.body.innerText || "";
-            if (text.includes("WSL backend") && !text.includes("Loading WSL backend settings…")) {
-              const trigger = document.querySelector('button[aria-label="WSL backend"]');
-              const unavailable = text.includes("WSL is unavailable.") || text.includes("WSL backend unavailable");
+            const heading = Array.from(document.querySelectorAll('h3')).find((h) => {
+              const t = (h.textContent || "").trim();
+              return t === "WSL backend" || t === "WSL backend unavailable";
+            });
+            const wslRow = heading
+              ? (heading.closest('.border-t') || heading.parentElement?.parentElement?.parentElement?.parentElement || document.body)
+              : null;
+            const rowText = wslRow ? (wslRow.innerText || wslRow.textContent || "") : (document.body.innerText || "");
+            if (rowText.includes("WSL backend") && !rowText.includes("Loading WSL backend settings…")) {
+              const scope = wslRow || document.body;
+              const trigger = scope.querySelector('button[aria-label="WSL backend"]') || document.querySelector('button[aria-label="WSL backend"]');
+              const alertTexts = Array.from(scope.querySelectorAll('.text-destructive, [role="alert"]'))
+                .map((node) => (node.textContent || "").trim())
+                .filter(Boolean);
+              const hasExplicitError =
+                rowText.includes("Couldn't load the WSL backend state.") ||
+                rowText.includes("Desktop bridge unavailable") ||
+                rowText.includes("Desktop integration is unavailable") ||
+                rowText.includes("WSL backend state unavailable") ||
+                rowText.includes("WSL backend couldn't start:") ||
+                (Boolean(trigger) && alertTexts.length > 0) ||
+                (!trigger && alertTexts.some((t) => t !== "WSL backend unavailable")) ||
+                (!trigger && !rowText.includes("WSL is unavailable."));
+              if (hasExplicitError) {
+                return {
+                  settled: true,
+                  available: false,
+                  selectedValue: "error",
+                  statusText: rowText.trim(),
+                  errorText: alertTexts.join("; ") || rowText.trim(),
+                };
+              }
+              if (trigger) {
+                return {
+                  settled: true,
+                  available: true,
+                  selectedValue: (trigger.textContent || "").trim(),
+                  statusText: "WSL backend",
+                  errorText: "",
+                };
+              }
               return {
                 settled: true,
-                available: Boolean(trigger) && !unavailable,
-                selectedValue: trigger ? (trigger.textContent || "").trim() : "unavailable",
-                statusText: unavailable ? "WSL backend unavailable" : "WSL backend"
+                available: false,
+                selectedValue: "unavailable",
+                statusText: "WSL backend unavailable",
+                errorText: "",
               };
             }
             await sleep(50);
@@ -2582,6 +2869,16 @@ export async function runWindowsReleaseSmokeScenarios(
       );
       if (!wslInspect.settled) {
         throw new WindowsReleaseSmokeError("Local environment WSL settings did not settle.");
+      }
+      if (
+        (wslInspect.errorText && wslInspect.errorText.trim().length > 0) ||
+        /couldn't load the wsl backend state|desktop bridge unavailable|wsl backend state unavailable|wsl backend couldn't start/iu.test(
+          wslInspect.statusText,
+        )
+      ) {
+        throw new WindowsReleaseSmokeError(
+          `Local environment WSL state failed to load: ${wslInspect.errorText?.trim() || wslInspect.statusText}`,
+        );
       }
       scenarios.push({
         id: "wsl-settings-inspect",
@@ -2646,11 +2943,28 @@ export async function runWindowsReleaseSmokeScenarios(
               const trigger = document.querySelector('button[aria-label="WSL backend"]');
               if (!trigger) throw new Error("WSL backend selector not found.");
               trigger.click();
+              const targetDistro = ${JSON.stringify(wslPrereq.distro)};
+              let matchedDistro = false;
+              let lastObserved = [];
               while (Date.now() < deadline) {
                 const options = Array.from(document.querySelectorAll('[role="option"]'));
-                const match = options.find((o) => (o.textContent || "").includes(${JSON.stringify(wslPrereq.distro)})) || options.find((o) => (o.textContent || "").trim() !== "Off");
-                if (match) { match.click(); break; }
+                lastObserved = options.map((o) => (o.textContent || "").trim());
+                const match = options.find((o) => {
+                  const text = (o.textContent || "").trim();
+                  return text === targetDistro || text === targetDistro + " (default)";
+                });
+                if (match) {
+                  match.click();
+                  matchedDistro = true;
+                  break;
+                }
+                if (options.length > 0 && lastObserved.includes("Off")) {
+                  throw new Error("WSL distro " + JSON.stringify(targetDistro) + " was not found in UI selector (observed: " + lastObserved.join(", ") + ").");
+                }
                 await sleep(50);
+              }
+              if (!matchedDistro) {
+                throw new Error("WSL distro " + JSON.stringify(targetDistro) + " was not found in UI selector (observed: " + (lastObserved.join(", ") || "none") + ").");
               }
               while (Date.now() < deadline) {
                 const confirm = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Run both backends");
@@ -2658,7 +2972,7 @@ export async function runWindowsReleaseSmokeScenarios(
                 await sleep(50);
               }
               while (Date.now() < deadline) {
-                if (document.querySelector('[aria-label="Run WSL only"]')) return { enabled: true, distro: ${JSON.stringify(wslPrereq.distro)} };
+                if (document.querySelector('[aria-label="Run WSL only"]')) return { enabled: true, distro: targetDistro };
                 await sleep(50);
               }
               throw new Error("Timed out waiting for WSL backend to enable.");
@@ -2809,7 +3123,7 @@ export async function runWindowsReleaseSmoke(
     }) => Promise<ReadonlyArray<WindowsEvent1000CrashRecord>>;
     readonly powerShell?: PowerShellRunner;
     readonly runWhoamiGroups?: () => CommandExecResult;
-    readonly wslRunner?: (args: ReadonlyArray<string>) => CommandExecResult;
+    readonly wslRunner?: WslRunner;
     readonly fileExists?: (path: string) => boolean;
     readonly isPidAlive?: (pid: number) => boolean;
     readonly signalSource?: SmokeSignalSource;
@@ -2926,6 +3240,7 @@ export async function runWindowsReleaseSmoke(
           executableSha256: shaResult.sha256,
           allowElevatedFirewall: args.allowElevatedFirewall,
           allowLiveWsl: args.allowLiveWsl,
+          env: session.childEnv ?? { ...process.env, BIBCODE_HOME: isolated.bibcodeHome },
           isProcessExited: () => session?.getExitInfo().exited ?? false,
           powerShell: foregroundPowerShell,
           runWhoamiGroups: foregroundWhoami,
