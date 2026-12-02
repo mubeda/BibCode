@@ -211,11 +211,10 @@ const DISCARDABLE_STAGED_REASONS: ReadonlySet<string> = new Set([
   "expired",
 ]);
 
-const TRANSIENT_STAGED_REASONS: ReadonlySet<string> = new Set(["store_error", "pending_delivery"]);
-
 type StagedTokenFailureDisposition =
   | "host-identity-mismatch"
   | "discard-staged"
+  | "keep-staged-pending-delivery"
   | "keep-staged-transient"
   | "keep-staged-authoritative-rejection";
 
@@ -234,10 +233,10 @@ function resolveStagedTokenFailureDisposition(
     ) {
       return "discard-staged";
     }
-    if (
-      failure.rejectionReason !== undefined &&
-      TRANSIENT_STAGED_REASONS.has(failure.rejectionReason)
-    ) {
+    if (failure.rejectionReason === "pending_delivery") {
+      return "keep-staged-pending-delivery";
+    }
+    if (failure.rejectionReason === "store_error") {
       return "keep-staged-transient";
     }
     return "keep-staged-authoritative-rejection";

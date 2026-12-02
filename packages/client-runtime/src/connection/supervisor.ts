@@ -394,7 +394,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (
       "session" in progress &&
       progress.session !== undefined &&
-      progress.stage === "configuring"
+      progress.session !== null &&
+      (progress.stage === "configuring" || progress.stage === "synchronizing") &&
+      Option.getOrNull(yield* SubscriptionRef.get(subscriptionSession)) !== progress.session
     ) {
       yield* SubscriptionRef.set(subscriptionSession, Option.some(progress.session));
     }

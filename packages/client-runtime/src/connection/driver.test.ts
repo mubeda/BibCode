@@ -314,7 +314,9 @@ describe("ConnectionDriver storage identity", () => {
       const early = yield* Ref.make<ReadonlyArray<unknown>>([]);
       const connecting = yield* harness.driver
         .connect(entry(connectionTarget), (progress) =>
-          progress.stage === "configuring" && progress.session !== undefined
+          progress.stage === "configuring" &&
+          progress.session !== undefined &&
+          progress.session !== null
             ? Ref.update(early, (current) => [...current, progress.session])
             : Effect.void,
         )
@@ -794,11 +796,15 @@ describe("ConnectionDriver sliding renewal", () => {
             }),
         });
         const stages: string[] = [];
+        const configuringSessions: Array<unknown> = [];
         const exit = yield* Effect.scoped(
           harness.driver
             .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
               Effect.sync(() => {
                 stages.push(progress.stage);
+                if (progress.stage === "configuring") {
+                  configuringSessions.push(progress.session);
+                }
               }),
             )
             .pipe(Effect.flip),
@@ -807,8 +813,10 @@ describe("ConnectionDriver sliding renewal", () => {
           throw new Error(`Expected ConnectionTransientError, got ${exit._tag}`);
         }
         expect(exit.immediateReconnect).toBe(true);
-        // Must never publish configuring/session before renewal finishes and triggers reconnect.
-        expect(stages).toEqual(["preparing", "opening"]);
+        // Must enter configuring immediately (so supervisor starts the 120s settings deadline)
+        // while withholding session (null) until renewal finishes and triggers reconnect.
+        expect(stages).toEqual(["preparing", "opening", "configuring"]);
+        expect(configuringSessions).toEqual([null]);
         expect(yield* Ref.get(harness.renewCalls)).toBe(1);
         expect(yield* Ref.get(harness.confirmCalls)).toEqual(["sess-2"]);
         const saved = harness.credentialsMap.get(bearerTarget.connectionId);
@@ -1004,7 +1012,7 @@ describe("ConnectionDriver sliding renewal", () => {
   );
 
   it.effect(
-    "does not publish configuring or send consumer subscriptions before sliding renewal completes reconnect",
+    "reports configuring with null session and does not send consumer subscriptions before sliding renewal completes reconnect",
     () =>
       Effect.gen(function* () {
         const nowMs = yield* Clock.currentTimeMillis;
@@ -1034,7 +1042,11 @@ describe("ConnectionDriver sliding renewal", () => {
             .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
               Effect.gen(function* () {
                 stages.push(progress.stage);
-                if (progress.stage === "configuring" && progress.session !== undefined) {
+                if (
+                  progress.stage === "configuring" &&
+                  progress.session !== undefined &&
+                  progress.session !== null
+                ) {
                   yield* Stream.runDrain(
                     progress.session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}),
                   ).pipe(Effect.ignore, Effect.forkChild);
@@ -1046,7 +1058,7 @@ describe("ConnectionDriver sliding renewal", () => {
         );
         expect(exit._tag).toBe("ConnectionTransientError");
         expect(subscribeShellCalls).toBe(0);
-        expect(stages).toEqual(["preparing", "opening"]);
+        expect(stages).toEqual(["preparing", "opening", "configuring"]);
         expect(yield* Ref.get(harness.renewCalls)).toBe(1);
         expect(yield* Ref.get(harness.confirmCalls)).toEqual(["sess-2"]);
       }),
@@ -1072,7 +1084,11 @@ describe("ConnectionDriver sliding renewal", () => {
         const connecting = yield* fastHarness.driver
           .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
             Effect.sync(() => {
-              if (progress.stage === "configuring" && progress.session !== undefined) {
+              if (
+                progress.stage === "configuring" &&
+                progress.session !== undefined &&
+                progress.session !== null
+              ) {
                 earlySessions.push(progress.session);
               }
             }),
@@ -1189,8 +1205,12 @@ describe("ConnectionDriver sliding renewal", () => {
         yield* TestClock.adjust(0);
         expect(nullProgress.map((p) => p.stage)).toEqual(["preparing", "opening", "configuring"]);
         const nullConfiguring = nullProgress.find((p) => p.stage === "configuring");
-        expect(nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null).not.toBeNull();
-        expect(nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : undefined).toBeDefined();
+        expect(
+          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null,
+        ).not.toBeNull();
+        expect(
+          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : undefined,
+        ).toBeDefined();
         yield* Deferred.succeed(nullReady, undefined);
         const nullLease = yield* Fiber.join(nullConnecting);
         expect(nullLease.session).toBe(

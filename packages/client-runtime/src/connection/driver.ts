@@ -1,4 +1,5 @@
 import { WS_METHODS } from "@bibcode/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -39,8 +40,11 @@ export type ConnectionDriverProgress =
       /**
        * From `configuring` on: the session consumers may use before it is verified
        * (see `makeVerifiedSessionGate`); the lease returns the same object.
+       * `null` at `configuring` means the attempt entered `configuring` (switching
+       * from the establishment deadline to the settings deadline) while consumer
+       * subscriptions are withheld until sliding renewal finishes.
        */
-      readonly session?: RpcSession.RpcSession;
+      readonly session?: RpcSession.RpcSession | null;
     };
 
 export interface EnvironmentConnectionLease {
@@ -86,6 +90,21 @@ export const make = Effect.gen(function* () {
       : profileStoreOption.value
           .compareAndSwapExpiresAt(connectionId, expectedToken, expiresAt)
           .pipe(Effect.ignore);
+
+  const readBearerCredential = (
+    credentialStore: ConnectionCredentialStore.ConnectionCredentialStore["Service"],
+    connectionId: string,
+  ) =>
+    credentialStore.get(connectionId).pipe(
+      Effect.option,
+      Effect.map((saved) =>
+        Option.isSome(saved) &&
+        Option.isSome(saved.value) &&
+        saved.value.value._tag === "BearerConnectionCredential"
+          ? saved.value.value
+          : null,
+      ),
+    );
 
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
     entry: ConnectionCatalogEntry,
@@ -157,19 +176,10 @@ export const make = Effect.gen(function* () {
             },
           )
           .pipe(Effect.ignore);
-        const promoted = yield* credentialStore.get(connectionId).pipe(Effect.option);
-        if (
-          Option.isSome(promoted) &&
-          Option.isSome(promoted.value) &&
-          promoted.value.value._tag === "BearerConnectionCredential" &&
-          promoted.value.value.token === authenticatedCredential
-        ) {
-          effectiveExpiresAt = promoted.value.value.expiresAt;
-          yield* syncProfileExpiresAt(
-            connectionId,
-            authenticatedCredential,
-            promoted.value.value.expiresAt,
-          );
+        const promoted = yield* readBearerCredential(credentialStore, connectionId);
+        if (promoted !== null && promoted.token === authenticatedCredential) {
+          effectiveExpiresAt = promoted.expiresAt;
+          yield* syncProfileExpiresAt(connectionId, authenticatedCredential, promoted.expiresAt);
         }
       } else if (authenticated?.expiresAt !== undefined) {
         const nextExpiresAt = authenticated.expiresAt;
@@ -199,46 +209,62 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    let shouldDeferConfiguring = false;
+    // Single renewal eligibility decision computed once from one Clock read right
+    // after authentication, before reporting `configuring`.
+    let renewalTarget: {
+      readonly connectionId: string;
+      readonly activeToken: string;
+      readonly expectedStagedToken: string | undefined;
+    } | null = null;
+    let unresolvedStagedTarget: {
+      readonly connectionId: string;
+      readonly activeToken: string;
+    } | null = null;
     if (
       isSavedRemoteBearer &&
       authenticatedCredential !== null &&
       Option.isSome(credentialStoreOption)
     ) {
-      const saved = yield* credentialStoreOption.value
-        .get(prepared.target.connectionId)
-        .pipe(Effect.option);
-      const currentCredential =
-        Option.isSome(saved) &&
-        Option.isSome(saved.value) &&
-        saved.value.value._tag === "BearerConnectionCredential"
-          ? saved.value.value
-          : null;
-      if (
-        currentCredential !== null &&
-        currentCredential.token === authenticatedCredential &&
-        currentCredential.stagedBearerToken === undefined
-      ) {
+      const connectionId = prepared.target.connectionId;
+      const currentCredential = yield* readBearerCredential(
+        credentialStoreOption.value,
+        connectionId,
+      );
+      if (currentCredential !== null && currentCredential.token === authenticatedCredential) {
         const expiresAtIso = authenticated?.expiresAt ?? currentCredential.expiresAt;
         const expiresAtMs = expiresAtIso !== null ? Date.parse(expiresAtIso) : Number.NaN;
         const nowMs = yield* Clock.currentTimeMillis;
-        shouldDeferConfiguring =
-          expiresAtIso === null ||
-          (Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < SLIDING_RENEWAL_WINDOW_MS);
+        if (Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < SLIDING_RENEWAL_WINDOW_MS) {
+          if (currentCredential.stagedBearerToken === undefined || authenticatedViaFallbackSlot) {
+            renewalTarget = {
+              connectionId,
+              activeToken: currentCredential.token,
+              expectedStagedToken: currentCredential.stagedBearerToken,
+            };
+          } else {
+            unresolvedStagedTarget = {
+              connectionId,
+              activeToken: currentCredential.token,
+            };
+          }
+        }
       }
     }
+    const shouldAttemptRenewal = renewalTarget !== null;
 
-    // Consumers get the session now and send their read subscriptions alongside the
-    // config request instead of a round trip after it; the gate holds their data, and
-    // every other call, until the config's identity check below passes. When sliding
-    // renewal may run, defer publishing `configuring` / `gate.session` until after
-    // identity verification and renewal so zero subscriptions leave on a closing socket.
+    // Consumers usually get the session at `configuring` and send read subscriptions
+    // alongside the config request; the gate holds their data until verification passes.
+    // When sliding renewal will run, report `configuring` immediately (so the supervisor
+    // switches to the settings deadline) with `session: null` so zero consumer
+    // subscriptions leave on a socket that renewal may close and reconnect.
     const gate = yield* RpcSession.makeVerifiedSessionGate(established);
     // An attempt that ends unverified, or a lease that closes, fails whatever is held.
     yield* Effect.addFinalizer(() => gate.close);
-    if (!shouldDeferConfiguring) {
-      yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
-    }
+    yield* reportProgress({
+      stage: "configuring",
+      prepared,
+      session: shouldAttemptRenewal ? null : gate.session,
+    });
     let renewalFailed = false;
     yield* Effect.gen(function* () {
       yield* established.ready;
@@ -250,84 +276,124 @@ export const make = Effect.gen(function* () {
       // Two-phase sliding renewal runs right after authentication & identity
       // verification, before releasing consumer subscriptions / mutations.
       if (
-        isSavedRemoteBearer &&
-        authenticatedCredential !== null &&
+        renewalTarget !== null &&
         initialConfig.environment.capabilities.sessionRenewal === true &&
         Option.isSome(credentialStoreOption)
       ) {
-        const connectionId = prepared.target.connectionId;
+        const { connectionId, activeToken, expectedStagedToken } = renewalTarget;
         const credentialStore = credentialStoreOption.value;
-        const saved = yield* credentialStore.get(connectionId).pipe(Effect.option);
-        const currentCredential =
-          Option.isSome(saved) &&
-          Option.isSome(saved.value) &&
-          saved.value.value._tag === "BearerConnectionCredential"
-            ? saved.value.value
-            : null;
+        const currentCredential = yield* readBearerCredential(credentialStore, connectionId);
         if (
           currentCredential !== null &&
-          currentCredential.token === authenticatedCredential &&
-          currentCredential.stagedBearerToken === undefined
+          currentCredential.token === activeToken &&
+          currentCredential.stagedBearerToken === expectedStagedToken
         ) {
-          const expiresAtIso = authenticated?.expiresAt ?? currentCredential.expiresAt;
-          const expiresAtMs = expiresAtIso !== null ? Date.parse(expiresAtIso) : Number.NaN;
-          const nowMs = yield* Clock.currentTimeMillis;
-          if (Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < SLIDING_RENEWAL_WINDOW_MS) {
-            const renewedExit = yield* established.client[WS_METHODS.authRenewSession]({}).pipe(
-              Effect.exit,
-            );
-            if (renewedExit._tag === "Success") {
-              const renewal = renewedExit.value;
-              const renewedExpiresAtIso = DateTime.formatIso(renewal.expiresAt);
-              let renewalCasError = false;
-              const staged = yield* credentialStore
+          const renewedExit = yield* established.client[WS_METHODS.authRenewSession]({}).pipe(
+            Effect.exit,
+          );
+          if (renewedExit._tag === "Success") {
+            const renewal = renewedExit.value;
+            const renewedExpiresAtIso = DateTime.formatIso(renewal.expiresAt);
+            let renewalCasError = false;
+            const staged = yield* credentialStore
+              .compareAndSwapCredential(
+                connectionId,
+                (current) =>
+                  current._tag === "BearerConnectionCredential" &&
+                  current.token === activeToken &&
+                  current.stagedBearerToken === expectedStagedToken,
+                (current) =>
+                  new BearerConnectionCredential({
+                    token: current.token,
+                    expiresAt: current.expiresAt,
+                    stagedBearerToken: renewal.credential,
+                    stagedExpiresAt: renewedExpiresAtIso,
+                  }),
+              )
+              .pipe(
+                Effect.tapError(() => Effect.sync(() => void (renewalCasError = true))),
+                Effect.orElseSucceed(() => false),
+              );
+            if (staged) {
+              const confirmedExit = yield* established.client[WS_METHODS.authConfirmSessionRenewal](
+                { replacementSessionId: renewal.replacementSessionId },
+              ).pipe(Effect.exit);
+              if (
+                confirmedExit._tag === "Failure" &&
+                Cause.hasInterruptsOnly(confirmedExit.cause)
+              ) {
+                return yield* Effect.interrupt;
+              }
+              const confirmSucceededOrAmbiguous =
+                confirmedExit._tag === "Success" ||
+                (confirmedExit._tag === "Failure" &&
+                  confirmedExit.cause.reasons.some(
+                    (reason) => reason._tag === "Fail" && isRpcClientError(reason.error),
+                  ));
+              if (confirmSucceededOrAmbiguous) {
+                return yield* new ConnectionTransientError({
+                  reason: "connection-closed",
+                  detail: "Session renewed; reconnecting with updated credential.",
+                  immediateReconnect: true,
+                });
+              }
+              // Typed non-ambiguous confirmation rejection (e.g. AuthSessionRenewalError):
+              // clear the staged slot via CAS so the next connect can retry renewal cleanly.
+              yield* credentialStore
                 .compareAndSwapCredential(
                   connectionId,
                   (current) =>
                     current._tag === "BearerConnectionCredential" &&
-                    current.token === currentCredential.token &&
-                    current.stagedBearerToken === undefined,
+                    current.token === activeToken &&
+                    current.stagedBearerToken === renewal.credential,
                   (current) =>
                     new BearerConnectionCredential({
                       token: current.token,
                       expiresAt: current.expiresAt,
-                      stagedBearerToken: renewal.credential,
-                      stagedExpiresAt: renewedExpiresAtIso,
                     }),
                 )
-                .pipe(
-                  Effect.tapError(() => Effect.sync(() => void (renewalCasError = true))),
-                  Effect.orElseSucceed(() => false),
-                );
-              if (staged) {
-                const confirmedExit = yield* established.client[
-                  WS_METHODS.authConfirmSessionRenewal
-                ]({ replacementSessionId: renewal.replacementSessionId }).pipe(Effect.exit);
-                const confirmSucceededOrAmbiguous =
-                  confirmedExit._tag === "Success" ||
-                  (confirmedExit._tag === "Failure" &&
-                    confirmedExit.cause.reasons.some(
-                      (reason) => reason._tag === "Fail" && isRpcClientError(reason.error),
-                    ));
-                if (confirmSucceededOrAmbiguous) {
-                  return yield* new ConnectionTransientError({
-                    reason: "connection-closed",
-                    detail: "Session renewed; reconnecting with updated credential.",
-                    immediateReconnect: true,
-                  });
-                }
-                renewalFailed = true;
-              } else if (renewalCasError) {
+                .pipe(Effect.ignore);
+              renewalFailed = true;
+            } else if (renewalCasError) {
+              renewalFailed = true;
+            } else {
+              const latestCred = yield* readBearerCredential(credentialStore, connectionId);
+              if (
+                latestCred !== null &&
+                latestCred.token === activeToken &&
+                latestCred.stagedBearerToken !== undefined
+              ) {
                 renewalFailed = true;
               }
-            } else {
-              renewalFailed = true;
             }
+          } else if (Cause.hasInterruptsOnly(renewedExit.cause)) {
+            return yield* Effect.interrupt;
+          } else {
+            renewalFailed = true;
           }
+        } else if (
+          currentCredential !== null &&
+          currentCredential.token === activeToken &&
+          currentCredential.stagedBearerToken !== undefined
+        ) {
+          renewalFailed = true;
         }
-      }
-      if (shouldDeferConfiguring) {
-        yield* reportProgress({ stage: "configuring", prepared, session: gate.session });
+      } else if (
+        unresolvedStagedTarget !== null &&
+        initialConfig.environment.capabilities.sessionRenewal === true &&
+        Option.isSome(credentialStoreOption)
+      ) {
+        const currentCredential = yield* readBearerCredential(
+          credentialStoreOption.value,
+          unresolvedStagedTarget.connectionId,
+        );
+        if (
+          currentCredential !== null &&
+          currentCredential.token === unresolvedStagedTarget.activeToken &&
+          currentCredential.stagedBearerToken !== undefined
+        ) {
+          renewalFailed = true;
+        }
       }
     }).pipe(Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : gate.close)));
     yield* reportProgress({ stage: "synchronizing", prepared, session: gate.session });
