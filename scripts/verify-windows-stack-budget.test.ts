@@ -1,0 +1,889 @@
+// @effect-diagnostics nodeBuiltinImport:off - These tests create temporary PE binaries and Breakpad symbol stores.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
+
+import { afterEach, describe, expect, it } from "vite-plus/test";
+
+import {
+  SYNTHETIC_PE_TEXT_RVA,
+  SYNTHETIC_PE_XDATA_RVA,
+  syntheticPeArm64,
+  syntheticPeX64,
+} from "./lib/binary-fixtures.ts";
+import { parsePeImage } from "./lib/windows-pe-stack.ts";
+import {
+  WindowsStackBudgetError,
+  extractDesktopCommandInventory,
+  indexSymFunctionsStream,
+  normalizeWindowsArchToken,
+  parseVerifyWindowsStackArgs,
+  resolveMatchingSymPath,
+  verifyWindowsStackBudget,
+} from "./verify-windows-stack-budget.ts";
+
+const REPO_ROOT = NodePath.resolve(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
+const REAL_COMMANDS_DIR = NodePath.join(REPO_ROOT, "apps", "desktop", "src-tauri", "src");
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    NodeFS.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface SyntheticFnSpec {
+  readonly symName: string;
+  readonly stackBytes: number;
+  readonly inlines?: readonly { readonly name: string; readonly offsetInFn?: number }[];
+  readonly useChkstk?: boolean;
+  readonly corruptArm64AllocZ?: boolean;
+  /** Optional explicit shared RVA slot key so two symbols fold onto one physical .pdata RVA. */
+  readonly foldGroup?: string | undefined;
+}
+
+interface BuiltStackFixture {
+  readonly arch: "x64" | "arm64";
+  readonly binaryPath: string;
+  readonly symbolsStore: string;
+  readonly symPath: string;
+  readonly debugId: string;
+  readonly guidHex: string;
+  readonly age: number;
+}
+
+function packX64UnwindAlloc(stackBytes: number, prologLen: number): Buffer {
+  const slots: number[] = [];
+  if (stackBytes > 0) {
+    if (stackBytes <= 128 && stackBytes % 8 === 0) {
+      slots.push((prologLen & 0xff) | ((0x02 | (((stackBytes / 8 - 1) & 0x0f) << 4)) << 8));
+    } else if (stackBytes % 8 === 0 && stackBytes / 8 <= 0xffff) {
+      slots.push((prologLen & 0xff) | (0x01 << 8));
+      slots.push(stackBytes / 8);
+    } else {
+      slots.push((prologLen & 0xff) | (0x11 << 8));
+      slots.push(stackBytes & 0xffff);
+      slots.push((stackBytes >>> 16) & 0xffff);
+    }
+  }
+  const padded = (slots.length + 1) & ~1;
+  const buf = Buffer.alloc(4 + padded * 2);
+  buf.writeUInt8(1, 0); // v1, flags=0
+  buf.writeUInt8(prologLen & 0xff, 1);
+  buf.writeUInt8(slots.length, 2);
+  slots.forEach((slot, i) => {
+    buf.writeUInt16LE(slot & 0xffff, 4 + i * 2);
+  });
+  return buf;
+}
+
+function packArm64XdataAlloc(options: {
+  readonly funcLenBytes: number;
+  readonly stackBytes: number;
+  readonly useChkstk: boolean;
+  readonly corruptAllocZ: boolean;
+}): Buffer {
+  const opcodes: number[] = [];
+  if (options.corruptAllocZ) {
+    opcodes.push(0xdf, 0x01);
+  } else if (options.stackBytes > 0) {
+    const units16 = Math.ceil(options.stackBytes / 16);
+    if (units16 <= 31) {
+      opcodes.push(units16);
+    } else if (units16 <= 2047) {
+      opcodes.push(0xc0 | ((units16 >>> 8) & 0x07), units16 & 0xff);
+    } else {
+      opcodes.push(0xe0, (units16 >>> 16) & 0xff, (units16 >>> 8) & 0xff, units16 & 0xff);
+    }
+  }
+  if (options.useChkstk) {
+    // movz + bl (optionally movk if > 65535 units)
+    const units16 = Math.ceil(options.stackBytes / 16);
+    opcodes.push(0xe3, 0xe3); // movz + bl
+    if (units16 > 0xffff) {
+      opcodes.push(0xe3); // movk
+    }
+  }
+  opcodes.push(0xe4);
+  const codeWords = Math.ceil(opcodes.length / 4);
+  const buf = Buffer.alloc((1 + codeWords) * 4);
+  const word0 = ((options.funcLenBytes / 4) & 0x3ffff) | (1 << 21) | ((codeWords & 0x1f) << 27);
+  buf.writeUInt32LE(word0 >>> 0, 0);
+  Buffer.from(opcodes).copy(buf, 4);
+  return buf;
+}
+
+function buildCompliantFixture(options: {
+  readonly workDir: string;
+  readonly arch: "x64" | "arm64";
+  readonly guidHex?: string;
+  readonly age?: number;
+  readonly pdbName?: string;
+  readonly pdbPath?: string;
+  readonly sizeOfStackReserve?: bigint;
+  readonly dispatcherOrdinal?: number;
+  readonly secondDispatcher?: boolean;
+  readonly omitDispatcher?: boolean;
+  readonly omitWorkerCommands?: ReadonlySet<string>;
+  readonly omitUiCommands?: ReadonlySet<string>;
+  readonly omitAnchors?: ReadonlySet<string>;
+  readonly foldPairs?: ReadonlyMap<string, string>;
+  readonly stackOverrides?: ReadonlyMap<string, number>;
+  readonly chkstkFns?: ReadonlySet<string>;
+  readonly corruptAllocZFn?: string;
+  readonly includeStackCfi?: boolean;
+}): BuiltStackFixture {
+  NodeFS.mkdirSync(options.workDir, { recursive: true });
+  const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+  const guidHex = (options.guidHex ?? "112233445566778899AABBCCDDEEFF00").toUpperCase();
+  const age = options.age ?? 0x1a;
+  const pdbName = options.pdbName ?? "bibcode_desktop.pdb";
+  const pdbPath = options.pdbPath ?? `D:\\build\\target\\release\\${pdbName}`;
+  const debugId = `${guidHex}${age.toString(16)}`;
+  const dispatcherOrd = options.dispatcherOrdinal ?? 3;
+
+  const specs: SyntheticFnSpec[] = [];
+  const stackOf = (name: string, fallback = 4_096): number =>
+    options.stackOverrides?.get(name) ?? fallback;
+
+  if (!options.omitAnchors?.has("setup_desktop_app")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::setup_desktop_app",
+      stackBytes: stackOf("setup_desktop_app", 8_192),
+      inlines: [
+        { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+        { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+      ],
+    });
+  }
+  // Outer .setup closure (optional distinct frame when stackOverrides has outer_setup)
+  if (options.stackOverrides?.has("outer_setup")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::run::closure$1",
+      stackBytes: options.stackOverrides.get("outer_setup")!,
+      inlines: [{ name: "bibcode_desktop_lib::setup_desktop_app", offsetInFn: 4 }],
+    });
+  }
+  if (!options.omitAnchors?.has("startup_backend_task")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::startup_backend_task::async_fn$0",
+      stackBytes: stackOf("startup_backend_task_worker", 16_384),
+    });
+  }
+  if (!options.omitAnchors?.has("startup_update_checks_task")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::startup_update_checks_task::async_fn$0",
+      stackBytes: stackOf("startup_update_checks_task_worker", 12_288),
+    });
+  }
+  if (options.stackOverrides?.has("startup_backend_spawn")) {
+    specs.push({
+      symName: "tauri::async_runtime::spawn<bibcode_desktop_lib::startup_backend_task>",
+      stackBytes: options.stackOverrides.get("startup_backend_spawn")!,
+    });
+  }
+  if (options.stackOverrides?.has("startup_update_spawn")) {
+    specs.push({
+      symName: "tauri::async_runtime::spawn<bibcode_desktop_lib::startup_update_checks_task>",
+      stackBytes: options.stackOverrides.get("startup_update_spawn")!,
+    });
+  }
+
+  // Exit anchors
+  if (!options.omitAnchors?.has("handle_desktop_run_event")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::handle_desktop_run_event",
+      stackBytes: stackOf("handle_desktop_run_event", 4_096),
+    });
+  }
+  if (options.stackOverrides?.has("outer_run")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::run::closure$2",
+      stackBytes: options.stackOverrides.get("outer_run")!,
+      inlines: [{ name: "bibcode_desktop_lib::handle_desktop_run_event", offsetInFn: 4 }],
+    });
+  }
+  if (!options.omitAnchors?.has("block_on")) {
+    specs.push({
+      symName:
+        "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+      stackBytes: stackOf("block_on", 2_048),
+    });
+  }
+  if (!options.omitAnchors?.has("prepare_desktop_runtime_for_exit")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+      stackBytes: stackOf("prepare_desktop_runtime_for_exit", 2_048),
+    });
+  }
+
+  // Dispatcher closure(s) in bibcode_desktop_lib::run
+  const dispatcherInlines: { readonly name: string; readonly offsetInFn?: number }[] = [
+    { name: "tauri::ipc::CommandArg::from_command", offsetInFn: 4 },
+  ];
+  for (const syncCmd of inventory.sync) {
+    if (options.omitUiCommands?.has(syncCmd)) {
+      continue;
+    }
+    if (options.stackOverrides?.has(`ui:${syncCmd}`) || options.foldPairs?.has(syncCmd)) {
+      specs.push({
+        symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${syncCmd}`,
+        stackBytes: stackOf(`ui:${syncCmd}`, 2_048),
+        inlines: [{ name: `bibcode_desktop_lib::bridge::${syncCmd}`, offsetInFn: 4 }],
+        foldGroup: options.foldPairs?.get(syncCmd),
+      });
+    } else {
+      dispatcherInlines.push({ name: `bibcode_desktop_lib::bridge::${syncCmd}`, offsetInFn: 8 });
+    }
+  }
+  for (const asyncCmd of inventory.async) {
+    if (!options.omitUiCommands?.has(asyncCmd)) {
+      specs.push({
+        symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${asyncCmd}`,
+        stackBytes: stackOf(`ui:${asyncCmd}`, 2_048),
+        inlines: [{ name: `bibcode_desktop_lib::bridge::${asyncCmd}`, offsetInFn: 4 }],
+        foldGroup: options.foldPairs?.get(asyncCmd),
+      });
+    }
+    if (!options.omitWorkerCommands?.has(asyncCmd)) {
+      const workerSym = `bibcode_desktop_lib::bridge::${asyncCmd}::async_fn$0`;
+      specs.push({
+        symName: workerSym,
+        stackBytes: stackOf(`worker:${asyncCmd}`, 16_384),
+        useChkstk: options.chkstkFns?.has(asyncCmd) ?? false,
+        corruptArm64AllocZ: options.corruptAllocZFn === asyncCmd,
+      });
+    }
+  }
+
+  if (!options.omitDispatcher) {
+    specs.push({
+      symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}`,
+      stackBytes: stackOf("dispatcher", 8_192),
+      inlines: dispatcherInlines,
+    });
+  }
+  if (options.secondDispatcher) {
+    specs.push({
+      symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd + 1}`,
+      stackBytes: 8_192,
+      inlines: [{ name: "tauri::ipc::CommandArg::from_command", offsetInFn: 4 }],
+    });
+  }
+
+  // Worker vtable + boxed closure + server async anchors
+  specs.push({
+    symName:
+      "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+    stackBytes: stackOf("raw_poll", 16_384),
+  });
+  specs.push({
+    symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+    stackBytes: stackOf("raw_shutdown", 8_192),
+  });
+  specs.push({
+    symName:
+      "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+    stackBytes: stackOf("drop_cell", 8_192),
+  });
+  if (!options.omitWorkerCommands?.has("desktop_bridge_apply_server_exposure")) {
+    specs.push({
+      symName: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_block$0",
+      stackBytes: stackOf("worker_async_block", 16_384),
+      useChkstk: options.chkstkFns?.has("worker_async_block") ?? false,
+    });
+  }
+  specs.push({
+    symName: "bibcode_server::runtime::start_embedded::async_fn$0",
+    stackBytes: stackOf("server_async", 16_384),
+  });
+
+  // Assign physical RVAs cleanly (grouping foldGroup onto one RVA).
+  const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+  let nextTextRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
+  const groupToRva = new Map<string, number>();
+  const rvaToSpec = new Map<number, SyntheticFnSpec>();
+  const placed: { readonly spec: SyntheticFnSpec; readonly rva: number; readonly size: number }[] =
+    [];
+
+  for (const spec of specs) {
+    if (spec.foldGroup && groupToRva.has(spec.foldGroup)) {
+      const existingRva = groupToRva.get(spec.foldGroup)!;
+      placed.push({ spec, rva: existingRva, size: 32 });
+      continue;
+    }
+    const rva = nextTextRva;
+    nextTextRva += 32;
+    if (spec.foldGroup) {
+      groupToRva.set(spec.foldGroup, rva);
+    }
+    rvaToSpec.set(rva, spec);
+    placed.push({ spec, rva, size: 32 });
+  }
+
+  const textSize = Math.max(nextTextRva - SYNTHETIC_PE_TEXT_RVA + 32, 0x100);
+  const text = Buffer.alloc(textSize, options.arch === "x64" ? 0xc3 : 0);
+  if (options.arch === "arm64") {
+    text.writeUInt32LE(0xd65f03c0, 0); // ret for __chkstk
+  }
+
+  const pdataList: Buffer[] = [];
+  const xdataList: Buffer[] = [];
+  let xdataCursor = 0;
+
+  for (const [rva, spec] of rvaToSpec) {
+    const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
+    const xdataRva = SYNTHETIC_PE_XDATA_RVA + xdataCursor;
+    if (options.arch === "x64") {
+      let prologLen = 0;
+      if (spec.useChkstk) {
+        const callRva = rva + 5;
+        text.writeUInt8(0xb8, textOff);
+        text.writeUInt32LE(spec.stackBytes >>> 0, textOff + 1);
+        text.writeUInt8(0xe8, textOff + 5);
+        text.writeInt32LE((chkstkRva - (callRva + 5)) | 0, textOff + 6);
+        text.writeUInt8(0x48, textOff + 10);
+        text.writeUInt8(0x29, textOff + 11);
+        text.writeUInt8(0xc4, textOff + 12);
+        prologLen = 13;
+      } else {
+        prologLen = 4;
+      }
+      const xdata = packX64UnwindAlloc(spec.stackBytes, prologLen);
+      const pdata = Buffer.alloc(12);
+      pdata.writeUInt32LE(rva >>> 0, 0);
+      pdata.writeUInt32LE((rva + 32) >>> 0, 4);
+      pdata.writeUInt32LE(xdataRva >>> 0, 8);
+      pdataList.push(pdata);
+      xdataList.push(xdata);
+      xdataCursor += xdata.length;
+    } else {
+      if (spec.useChkstk) {
+        const units = Math.ceil(spec.stackBytes / 16);
+        let insnOff = 0;
+        if (units <= 0xffff) {
+          text.writeUInt32LE((0xd280000f | (units << 5)) >>> 0, textOff + insnOff);
+          insnOff += 4;
+        } else {
+          text.writeUInt32LE((0xd280000f | ((units & 0xffff) << 5)) >>> 0, textOff + insnOff);
+          insnOff += 4;
+          text.writeUInt32LE(
+            (0xf2a0000f | (((units >>> 16) & 0xffff) << 5)) >>> 0,
+            textOff + insnOff,
+          );
+          insnOff += 4;
+        }
+        const blRva = rva + insnOff;
+        const delta = ((chkstkRva - blRva) / 4) | 0;
+        text.writeUInt32LE((0x94000000 | (delta & 0x03ffffff)) >>> 0, textOff + insnOff);
+        insnOff += 4;
+        text.writeUInt32LE(0xcb2f73ff, textOff + insnOff);
+      }
+      const xdata = packArm64XdataAlloc({
+        funcLenBytes: 32,
+        stackBytes: spec.stackBytes,
+        useChkstk: spec.useChkstk ?? false,
+        corruptAllocZ: spec.corruptArm64AllocZ ?? false,
+      });
+      const pdata = Buffer.alloc(8);
+      pdata.writeUInt32LE(rva >>> 0, 0);
+      pdata.writeUInt32LE(xdataRva >>> 0, 4);
+      pdataList.push(pdata);
+      xdataList.push(xdata);
+      xdataCursor += xdata.length;
+    }
+  }
+
+  const peBuilder = options.arch === "x64" ? syntheticPeX64 : syntheticPeArm64;
+  const pe = peBuilder({
+    sizeOfStackReserve: options.sizeOfStackReserve ?? 8_388_608n,
+    codeView: { pdbPath, guidHex, age },
+    text,
+    pdata: Buffer.concat(pdataList),
+    xdata: Buffer.concat(xdataList),
+  });
+
+  const binaryPath = NodePath.join(options.workDir, `bibcode-desktop-${options.arch}.exe`);
+  NodeFS.writeFileSync(binaryPath, pe);
+
+  const symbolsStore = NodePath.join(options.workDir, "symbols");
+  const pdbStem = pdbName.replace(/\.pdb$/i, "");
+  const symDir = NodePath.join(symbolsStore, pdbName, debugId);
+  NodeFS.mkdirSync(symDir, { recursive: true });
+  const symPath = NodePath.join(symDir, `${pdbStem}.sym`);
+
+  const inlineIds = new Map<string, number>();
+  let nextInlineId = 0;
+  for (const item of placed) {
+    for (const inl of item.spec.inlines ?? []) {
+      if (!inlineIds.has(inl.name)) {
+        inlineIds.set(inl.name, nextInlineId);
+        nextInlineId += 1;
+      }
+    }
+  }
+
+  const lines: string[] = [
+    `MODULE windows ${options.arch === "x64" ? "x86_64" : "arm64"} ${debugId} ${pdbName}`,
+    `FILE 0 src/lib.rs`,
+  ];
+  for (const [name, id] of inlineIds) {
+    lines.push(`INLINE_ORIGIN ${id} ${name}`);
+  }
+  lines.push(`PUBLIC ${chkstkRva.toString(16)} 0 __chkstk`);
+  for (const item of placed) {
+    lines.push(`FUNC ${item.rva.toString(16)} ${item.size.toString(16)} 0 ${item.spec.symName}`);
+    for (const inl of item.spec.inlines ?? []) {
+      const originId = inlineIds.get(inl.name)!;
+      const inlRva = item.rva + (inl.offsetInFn ?? 4);
+      lines.push(`INLINE 0 1 0 ${originId} ${inlRva.toString(16)} 4`);
+    }
+    lines.push(`${item.rva.toString(16)} 4 10 0`);
+  }
+  if (options.includeStackCfi) {
+    for (const item of placed) {
+      lines.push(`STACK CFI INIT ${item.rva.toString(16)} 20 .cfa: .sp 112 +`);
+    }
+  }
+  NodeFS.writeFileSync(symPath, `${lines.join("\n")}\n`, "utf8");
+
+  return {
+    arch: options.arch,
+    binaryPath,
+    symbolsStore,
+    symPath,
+    debugId,
+    guidHex,
+    age,
+  };
+}
+
+describe("verify-windows-stack-budget CLI & inventory helpers", () => {
+  it("parses CLI arguments and normalizes x64/arm64 arch tokens", () => {
+    expect(normalizeWindowsArchToken("x86_64")).toBe("x64");
+    expect(normalizeWindowsArchToken("X64")).toBe("x64");
+    expect(normalizeWindowsArchToken("aarch64")).toBe("arm64");
+    expect(normalizeWindowsArchToken("ARM64")).toBe("arm64");
+    expect(() => normalizeWindowsArchToken("x86")).toThrow(WindowsStackBudgetError);
+
+    const parsed = parseVerifyWindowsStackArgs([
+      "--binary",
+      "out/bibcode-desktop.exe",
+      "--symbols-store",
+      "out/symbols",
+      "--arch",
+      "x86_64",
+      "--commands-dir",
+      REAL_COMMANDS_DIR,
+    ]);
+    expect(parsed).toEqual({
+      binary: "out/bibcode-desktop.exe",
+      symbolsStore: "out/symbols",
+      sym: undefined,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(() => parseVerifyWindowsStackArgs(["--binary", "a.exe"])).toThrow(
+      WindowsStackBudgetError,
+    );
+  });
+
+  it("extracts exact 32 sync and 40 async production commands from apps/desktop/src-tauri/src", () => {
+    const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    expect(inventory.sync.size).toBe(32);
+    expect(inventory.async.size).toBe(40);
+    expect(inventory.sync.has("desktop_bridge_get_bridge_metadata")).toBe(true);
+    expect(inventory.async.has("desktop_bridge_apply_server_exposure")).toBe(true);
+    expect(inventory.async.has("desktop_preview_create_tab")).toBe(true);
+    expect(inventory.sync.has("desktop_preview_tunnel_mode")).toBe(true);
+    expect(inventory.sync.has("desktop_e2e_prepare_for_exit")).toBe(false);
+    expect(inventory.async.has("desktop_e2e_prepare_for_exit")).toBe(false);
+  });
+
+  it("streams .sym records across small chunks with PUBLIC, FUNC, INLINE_ORIGIN, and INLINE split mid-line", async () => {
+    const dir = makeTempDir("sym-stream-");
+    const symPath = NodePath.join(dir, "split.sym");
+    const content = [
+      "MODULE windows x86_64 112233445566778899AABBCCDDEEFF001a bibcode_desktop.pdb",
+      "FILE 0 src/lib.rs",
+      "INLINE_ORIGIN 0 bibcode_desktop_lib::bridge::desktop_bridge_get_bridge_metadata",
+      "INLINE_ORIGIN 1 bibcode_desktop_lib::setup_desktop_app",
+      "PUBLIC 1000 0 __chkstk",
+      "FUNC 1020 20 0 bibcode_desktop_lib::run::closure$3",
+      "INLINE 0 42 0 0 1024 8 1030 4",
+      "1020 4 1 0",
+      "STACK WIN 4 1020 20 0 0 0 0 0 0 0 0",
+      "FUNC m 1050 10 0 bibcode_desktop_lib::setup_desktop_app",
+      "INLINE 0 10 0 1 1054 4",
+      "",
+    ].join("\r\n");
+    NodeFS.writeFileSync(symPath, content, "utf8");
+
+    const indexed = await indexSymFunctionsStream(symPath, { highWaterMark: 17 });
+    expect(indexed.module.arch).toBe("x64");
+    expect(indexed.module.debugId).toBe("112233445566778899AABBCCDDEEFF001a");
+    expect(indexed.chkstkRvas.has(0x1000)).toBe(true);
+    expect(indexed.inlineOrigins.get(0)).toBe(
+      "bibcode_desktop_lib::bridge::desktop_bridge_get_bridge_metadata",
+    );
+    expect(indexed.funcs.some((f) => f.name === "bibcode_desktop_lib::setup_desktop_app")).toBe(
+      true,
+    );
+    expect(indexed.inlines.filter((inl) => inl.parentFuncRva === 0x1020).length).toBe(2);
+  });
+});
+
+describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
+  it("resolves exact side-by-side CodeView .sym including lowercase hex age 1a and passes compliant x64 and arm64 builds", async () => {
+    const dir = makeTempDir("compliant-");
+    const sideDir = NodePath.join(dir, "x64-run");
+    NodeFS.mkdirSync(sideDir);
+    // Sibling build in same store (age 1) alongside target build (age 0x1a = "1a").
+    buildCompliantFixture({
+      workDir: sideDir,
+      arch: "x64",
+      guidHex: "AAAABBBBCCCCDDDDEEEEFFFF00001111",
+      age: 1,
+    });
+    const x64Target = buildCompliantFixture({
+      workDir: sideDir,
+      arch: "x64",
+      guidHex: "AAAABBBBCCCCDDDDEEEEFFFF00001111",
+      age: 0x1a,
+      stackOverrides: new Map([
+        ["dispatcher", 32_768],
+        ["worker:desktop_bridge_apply_server_exposure", 200_000],
+      ]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+
+    const x64Report = await verifyWindowsStackBudget({
+      binary: x64Target.binaryPath,
+      symbolsStore: x64Target.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(x64Report.arch).toBe("x64");
+    expect(x64Report.sizeOfStackReserve).toBe(8_388_608n);
+    expect(x64Report.matchedSymPath).toBe(x64Target.symPath);
+    expect(x64Report.uiIpc.totalBytes).toBeLessThanOrEqual(262_144);
+    expect(x64Report.workerSingle.worstBytes).toBe(200_000);
+    expect(x64Report.workerPair.worstBytes).toBe(216_384);
+
+    expect(
+      resolveMatchingSymPath(
+        parsePeImage(NodeFS.readFileSync(x64Target.binaryPath)),
+        x64Target.symbolsStore,
+      ),
+    ).toBe(x64Target.symPath);
+    expect(() =>
+      resolveMatchingSymPath(
+        parsePeImage(NodeFS.readFileSync(x64Target.binaryPath)),
+        NodePath.join(dir, "empty-store"),
+      ),
+    ).toThrow(WindowsStackBudgetError);
+
+    const armDir = NodePath.join(dir, "arm64-run");
+    NodeFS.mkdirSync(armDir);
+    const armTarget = buildCompliantFixture({
+      workDir: armDir,
+      arch: "arm64",
+      stackOverrides: new Map([
+        ["dispatcher", 24_576],
+        ["worker:desktop_bridge_apply_server_exposure", 196_608],
+      ]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    const armReport = await verifyWindowsStackBudget({
+      binary: armTarget.binaryPath,
+      symbolsStore: armTarget.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(armReport.arch).toBe("arm64");
+    expect(armReport.workerSingle.worstBytes).toBe(196_608);
+  });
+
+  it("rejects swapped .sym, --arch mismatch, or missing RSDS / matching .sym", async () => {
+    const dir = makeTempDir("identity-fail-");
+    const other = buildCompliantFixture({
+      workDir: NodePath.join(dir, "other"),
+      arch: "x64",
+      guidHex: "00000000000000000000000000000001",
+      age: 1,
+    });
+    NodeFS.mkdirSync(NodePath.join(dir, "target"), { recursive: true });
+    const target = buildCompliantFixture({
+      workDir: NodePath.join(dir, "target"),
+      arch: "x64",
+      guidHex: "00000000000000000000000000000002",
+      age: 2,
+    });
+    // Wait: let's also ensure `other` dir exists cleanly above; re-test swapped --sym and arch mismatch.
+    await expect(
+      verifyWindowsStackBudget({
+        binary: target.binaryPath,
+        sym: other.symPath,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: target.binaryPath,
+        symbolsStore: target.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+
+    const noRsdsPath = NodePath.join(dir, "no-rsds.exe");
+    NodeFS.writeFileSync(noRsdsPath, syntheticPeX64({ text: Buffer.from([0xc3]) }));
+    await expect(
+      verifyWindowsStackBudget({
+        binary: noRsdsPath,
+        symbolsStore: target.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+  });
+
+  it("handles folded/ICF aliases once and fails closed when even one async command worker is missing", async () => {
+    const dir = makeTempDir("commands-cov-");
+    const foldedDir = NodePath.join(dir, "folded");
+    NodeFS.mkdirSync(foldedDir);
+    const folded = buildCompliantFixture({
+      workDir: foldedDir,
+      arch: "x64",
+      foldPairs: new Map([
+        ["desktop_preview_go_back", "pair-1"],
+        ["desktop_preview_go_forward", "pair-1"],
+      ]),
+      stackOverrides: new Map([
+        ["dispatcher", 20_000],
+        ["ui:desktop_preview_go_back", 40_000],
+        ["ui:desktop_preview_go_forward", 40_000],
+      ]),
+    });
+    const foldedReport = await verifyWindowsStackBudget({
+      binary: folded.binaryPath,
+      symbolsStore: folded.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(foldedReport.uiIpc.totalBytes).toBe(60_000);
+
+    const missingWorkerDir = NodePath.join(dir, "missing-worker");
+    NodeFS.mkdirSync(missingWorkerDir);
+    const missingWorker = buildCompliantFixture({
+      workDir: missingWorkerDir,
+      arch: "x64",
+      omitWorkerCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingWorker.binaryPath,
+        symbolsStore: missingWorker.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/desktop_bridge_apply_server_exposure/);
+
+    const missingSync = buildCompliantFixture({
+      workDir: NodePath.join(dir, "missing-sync"),
+      arch: "x64",
+      omitUiCommands: new Set(["desktop_bridge_get_bridge_metadata"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingSync.binaryPath,
+        symbolsStore: missingSync.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/desktop_bridge_get_bridge_metadata/);
+  });
+
+  it("selects dispatcher structurally across shifted closure ordinals and fails on 0 or >1 dispatchers", async () => {
+    const dir = makeTempDir("dispatcher-");
+    const shifted = buildCompliantFixture({
+      workDir: NodePath.join(dir, "shifted"),
+      arch: "x64",
+      dispatcherOrdinal: 9,
+      stackOverrides: new Map([
+        ["outer_setup", 4_096],
+        ["outer_run", 4_096],
+      ]),
+    });
+    const report = await verifyWindowsStackBudget({
+      binary: shifted.binaryPath,
+      symbolsStore: shifted.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiIpc.dispatcherSymbol).toBe("bibcode_desktop_lib::run::closure$9");
+
+    const none = buildCompliantFixture({
+      workDir: NodePath.join(dir, "none"),
+      arch: "x64",
+      omitDispatcher: true,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: none.binaryPath,
+        symbolsStore: none.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+
+    const two = buildCompliantFixture({
+      workDir: NodePath.join(dir, "two"),
+      arch: "x64",
+      secondDispatcher: true,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: two.binaryPath,
+        symbolsStore: two.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+  });
+
+  it("enforces R1/R4/R5/R9 frame ceilings, 3-frame exit sum, 8 MiB reserve, worker single/pair ceilings, and rejects undecodable ARM64 without STACK CFI fallback", async () => {
+    const dir = makeTempDir("budgets-");
+
+    // R5 anti-masking: SizeOfStackReserve = 8 MiB still rejects 300_000 UI IPC frame!
+    const r5 = buildCompliantFixture({
+      workDir: NodePath.join(dir, "r5"),
+      arch: "x64",
+      sizeOfStackReserve: 8_388_608n,
+      stackOverrides: new Map([["dispatcher", 300_000]]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: r5.binaryPath,
+        symbolsStore: r5.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/300000|300,000|262144/);
+
+    // Wrong SizeOfStackReserve (default 1 MiB) fails
+    const badReserve = buildCompliantFixture({
+      workDir: NodePath.join(dir, "reserve-1m"),
+      arch: "x64",
+      sizeOfStackReserve: 1_048_576n,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badReserve.binaryPath,
+        symbolsStore: badReserve.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/reserve|8388608/);
+
+    // Startup > 262_144 fails
+    const badStartup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "startup"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["outer_setup", 100_000],
+        ["setup_desktop_app", 100_000],
+        ["startup_backend_spawn", 70_000],
+      ]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badStartup.binaryPath,
+        symbolsStore: badStartup.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/startup/i);
+
+    // 3-frame exit sum: 100_000 + 100_000 + 70_000 = 270_000 fails
+    const badExit = buildCompliantFixture({
+      workDir: NodePath.join(dir, "exit-3frame"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["handle_desktop_run_event", 100_000],
+        ["block_on", 100_000],
+        ["prepare_desktop_runtime_for_exit", 70_000],
+      ]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badExit.binaryPath,
+        symbolsStore: badExit.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/exit/i);
+
+    // Worker single frame (async_block$0) > 262_144 fails
+    const badWorkerSingle = buildCompliantFixture({
+      workDir: NodePath.join(dir, "worker-single"),
+      arch: "x64",
+      stackOverrides: new Map([["worker_async_block", 270_000]]),
+      chkstkFns: new Set(["worker_async_block"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badWorkerSingle.binaryPath,
+        symbolsStore: badWorkerSingle.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/worker/i);
+
+    // Worker explicit raw::poll + poll body pair > 524_288 fails
+    const badWorkerPair = buildCompliantFixture({
+      workDir: NodePath.join(dir, "worker-pair"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["raw_poll", 262_000],
+        ["worker:desktop_bridge_apply_server_exposure", 263_000],
+      ]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badWorkerPair.binaryPath,
+        symbolsStore: badWorkerPair.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/524/);
+
+    // ARM64 alloc_z fails closed even when STACK CFI is present in .sym
+    const armAllocZ = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-alloc-z"),
+      arch: "arm64",
+      corruptAllocZFn: "desktop_bridge_apply_server_exposure",
+      includeStackCfi: true,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: armAllocZ.binaryPath,
+        symbolsStore: armAllocZ.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(WindowsStackBudgetError);
+  });
+});
