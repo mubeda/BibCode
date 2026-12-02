@@ -428,15 +428,7 @@ function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
   const allInner = unwrapCfgCombinator(expr, "all");
   if (allInner !== undefined) {
     const args = splitTopLevelCfgArgs(allInner);
-    if (args.length === 0) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Empty #[cfg(all())] predicate in tauri::generate_handler!`,
-      });
-    }
-    // Evaluate every operand so unknown flags inside all(...) fail closed.
+    // Empty all() evaluates to true per Rust conditional compilation rules.
     const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
     return results.every(Boolean);
   }
@@ -444,14 +436,7 @@ function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
   const anyInner = unwrapCfgCombinator(expr, "any");
   if (anyInner !== undefined) {
     const args = splitTopLevelCfgArgs(anyInner);
-    if (args.length === 0) {
-      throw new WindowsStackBudgetError({
-        code: "COMMAND_INVENTORY_PARSE_ERROR",
-        arch: "all",
-        category: "inventory",
-        message: `Empty #[cfg(any())] predicate in tauri::generate_handler!`,
-      });
-    }
+    // Empty any() evaluates to false per Rust conditional compilation rules.
     const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
     return results.some(Boolean);
   }
@@ -1015,16 +1000,6 @@ function extractSymbolSegments(name: string): readonly string[] {
   return name.split(/::|[<>(),{}\s$]+/).filter(Boolean);
 }
 
-function symbolContainsCommandToken(name: string, cmd: string): boolean {
-  const segments = extractSymbolSegments(name);
-  for (const seg of segments) {
-    if (seg === cmd || seg === `__cmd__${cmd}`) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function findMatchingCommandNames(name: string, allCommands: ReadonlySet<string>): string[] {
   const matches: string[] = [];
   for (const seg of extractSymbolSegments(name)) {
@@ -1034,6 +1009,60 @@ function findMatchingCommandNames(name: string, allCommands: ReadonlySet<string>
     }
   }
   return matches;
+}
+
+function findExecutingCommandNames(symbolName: string, allCommands: ReadonlySet<string>): string[] {
+  const matches = new Set<string>(
+    findMatchingCommandNames(stripGenericArgs(symbolName), allCommands),
+  );
+  if (isWorkerPollSymbolName(symbolName)) {
+    const ufcsSelf = extractUfcsSelf(symbolName);
+    if (ufcsSelf) {
+      for (const cmd of findMatchingCommandNames(stripGenericArgs(ufcsSelf), allCommands)) {
+        matches.add(cmd);
+      }
+    }
+  }
+  return [...matches];
+}
+
+function extractFirstGenericArg(symbolName: string): string | undefined {
+  const open = symbolName.indexOf("<");
+  if (open < 0) {
+    return undefined;
+  }
+  let depth = 1;
+  for (let i = open + 1; i < symbolName.length; i += 1) {
+    const ch = symbolName[i]!;
+    if ((ch === "-" || ch === "=") && symbolName[i + 1] === ">") {
+      i += 1;
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">") {
+      depth -= 1;
+      if (depth === 0) {
+        return symbolName.slice(open + 1, i).trim();
+      }
+    } else if (ch === "," && depth === 1) {
+      return symbolName.slice(open + 1, i).trim();
+    }
+  }
+  return undefined;
+}
+
+function isGenericErasedFuturePoll(symbolName: string): boolean {
+  return !symbolName.includes("<") || /\bdyn\b[\s\S]*\bFuture\b/.test(symbolName);
+}
+
+function isTokioRuntimeTaskSymbol(symbolName: string): boolean {
+  const execPath = stripGenericArgs(symbolName);
+  return (
+    execPath.startsWith("tokio::runtime::task::raw::poll") ||
+    execPath.startsWith("tokio::runtime::task::raw::shutdown") ||
+    (execPath.includes("drop_in_place") && symbolName.includes("tokio::runtime::task::core::Cell<"))
+  );
 }
 
 function distinctMeasurements(
@@ -1132,21 +1161,60 @@ function executingPathContainsAnchor(symbolName: string, anchor: string): boolea
   }
   if (isWorkerPollSymbolName(symbolName)) {
     const ufcsSelf = extractUfcsSelf(symbolName);
-    if (ufcsSelf && containsAnchorName(ufcsSelf, anchor)) {
+    if (ufcsSelf && containsAnchorName(stripGenericArgs(ufcsSelf), anchor)) {
       return true;
     }
   }
   return false;
 }
 
-export function functionDirectlyCallsAnyRva(
+export interface FunctionCallTargetsSummary {
+  readonly hasDirectCall: boolean;
+  readonly hasTailCall: boolean;
+}
+
+function decodeX64ModRmLength(code: Buffer, modrmPos: number): number | undefined {
+  if (modrmPos >= code.length) {
+    return undefined;
+  }
+  const modrm = code[modrmPos]!;
+  const mod = (modrm >>> 6) & 3;
+  const rm = modrm & 7;
+  if (mod === 3) {
+    return 1;
+  }
+  let len = 1;
+  let hasSibDisp32 = false;
+  if (rm === 4) {
+    if (modrmPos + 1 >= code.length) {
+      return undefined;
+    }
+    const sib = code[modrmPos + 1]!;
+    len += 1;
+    if (mod === 0 && (sib & 7) === 5) {
+      hasSibDisp32 = true;
+    }
+  }
+  if (mod === 0) {
+    if (rm === 5 || hasSibDisp32) {
+      len += 4;
+    }
+  } else if (mod === 1) {
+    len += 1;
+  } else {
+    len += 4;
+  }
+  return modrmPos + len <= code.length ? len : undefined;
+}
+
+export function inspectFunctionCallsToRvas(
   image: ParsedPeImage,
   funcBeginRva: number,
   funcEndRva: number,
   targetRvas: ReadonlySet<number>,
-): boolean {
+): FunctionCallTargetsSummary {
   if (targetRvas.size === 0 || funcEndRva <= funcBeginRva) {
-    return false;
+    return { hasDirectCall: false, hasTailCall: false };
   }
   const code = image.sliceRva(funcBeginRva, funcEndRva - funcBeginRva);
   if (!code) {
@@ -1158,33 +1226,251 @@ export function functionDirectlyCallsAnyRva(
     });
   }
   if (image.arch === "arm64") {
+    let hasDirectCall = false;
+    let hasTailCall = false;
     for (let off = 0; off <= code.length - 4; off += 4) {
       const insn = code.readUInt32LE(off);
-      if ((insn & 0xfc000000) >>> 0 !== 0x94000000) {
+      const top6 = (insn & 0xfc000000) >>> 0;
+      if (top6 !== 0x94000000 && top6 !== 0x14000000) {
         continue;
       }
-      const callRva = funcBeginRva + off;
+      const insnRva = funcBeginRva + off;
       const imm26 = (insn << 6) >> 6;
-      const targetRva = (callRva + imm26 * 4) >>> 0;
-      if (targetRvas.has(targetRva)) {
-        return true;
+      const targetRva = (insnRva + imm26 * 4) >>> 0;
+      if (!targetRvas.has(targetRva)) {
+        continue;
+      }
+      if (top6 === 0x94000000) {
+        hasDirectCall = true;
+      } else {
+        hasTailCall = true;
       }
     }
-    return false;
+    return { hasDirectCall, hasTailCall };
   }
 
-  for (let i = 0; i <= code.length - 5; i += 1) {
-    if (code[i] !== 0xe8) {
-      continue;
+  let hasDirectCall = false;
+  let hasTailCall = false;
+  let pos = 0;
+  while (pos < code.length) {
+    let has66 = false;
+    let rex: number | undefined;
+    while (pos < code.length) {
+      const b = code[pos]!;
+      if (b === 0x66) {
+        has66 = true;
+        rex = undefined;
+        pos += 1;
+        continue;
+      }
+      if (
+        b === 0x67 ||
+        b === 0xf0 ||
+        b === 0xf2 ||
+        b === 0xf3 ||
+        b === 0x26 ||
+        b === 0x2e ||
+        b === 0x36 ||
+        b === 0x3e ||
+        b === 0x64 ||
+        b === 0x65
+      ) {
+        rex = undefined;
+        pos += 1;
+        continue;
+      }
+      if (b >= 0x40 && b <= 0x4f) {
+        rex = b;
+        pos += 1;
+        break;
+      }
+      break;
     }
-    const callRva = funcBeginRva + i;
-    const rel32 = code.readInt32LE(i + 1);
-    const targetRva = (callRva + 5 + rel32) >>> 0;
-    if (targetRvas.has(targetRva)) {
-      return true;
+    if (pos >= code.length) {
+      break;
     }
+    const op = code[pos]!;
+    const rexW = rex !== undefined && (rex & 0x08) !== 0;
+    const immZ = has66 && !rexW ? 2 : 4;
+    let nextPos: number | undefined;
+
+    if (op <= 0x3f) {
+      const low3 = op & 0x07;
+      if (low3 <= 3) {
+        const modLen = decodeX64ModRmLength(code, pos + 1);
+        if (modLen !== undefined) {
+          nextPos = pos + 1 + modLen;
+        }
+      } else if (low3 === 4) {
+        nextPos = pos + 2;
+      } else if (low3 === 5) {
+        nextPos = pos + 1 + immZ;
+      }
+    } else if (op >= 0x50 && op <= 0x5f) {
+      nextPos = pos + 1;
+    } else if (op === 0x63) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen;
+      }
+    } else if (op === 0x68) {
+      nextPos = pos + 1 + immZ;
+    } else if (op === 0x69) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen + immZ;
+      }
+    } else if (
+      op === 0x6a ||
+      (op >= 0x70 && op <= 0x7f) ||
+      op === 0xa8 ||
+      op === 0xcd ||
+      (op >= 0xe0 && op <= 0xe3)
+    ) {
+      nextPos = pos + 2;
+    } else if (op === 0x6b) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen + 1;
+      }
+    } else if (op === 0x80 || op === 0x83 || op === 0xc0 || op === 0xc1 || op === 0xc6) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen + 1;
+      }
+    } else if (op === 0x81 || op === 0xc7) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen + immZ;
+      }
+    } else if (
+      (op >= 0x84 && op <= 0x8f) ||
+      op === 0xd0 ||
+      op === 0xd1 ||
+      op === 0xd2 ||
+      op === 0xd3 ||
+      op === 0xfe ||
+      op === 0xff
+    ) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        nextPos = pos + 1 + modLen;
+      }
+    } else if (
+      (op >= 0x90 && op <= 0x99) ||
+      (op >= 0x9c && op <= 0x9f) ||
+      op === 0xc3 ||
+      op === 0xc9 ||
+      op === 0xcc ||
+      op === 0xf4 ||
+      op === 0xf5 ||
+      (op >= 0xf8 && op <= 0xfd)
+    ) {
+      nextPos = pos + 1;
+    } else if (op === 0xa9) {
+      nextPos = pos + 1 + immZ;
+    } else if (op >= 0xb0 && op <= 0xb7) {
+      nextPos = pos + 2;
+    } else if (op >= 0xb8 && op <= 0xbf) {
+      const movImm = rexW ? 8 : has66 ? 2 : 4;
+      nextPos = pos + 1 + movImm;
+    } else if (op === 0xc2) {
+      nextPos = pos + 3;
+    } else if (op === 0xe8 || op === 0xe9) {
+      if (pos + 5 <= code.length) {
+        const rel32 = code.readInt32LE(pos + 1);
+        const targetRva = (funcBeginRva + pos + 5 + rel32) >>> 0;
+        if (targetRvas.has(targetRva)) {
+          if (op === 0xe8) {
+            hasDirectCall = true;
+          } else {
+            hasTailCall = true;
+          }
+        }
+        nextPos = pos + 5;
+      }
+    } else if (op === 0xeb) {
+      if (pos + 2 <= code.length) {
+        const rel8 = code.readInt8(pos + 1);
+        const targetRva = (funcBeginRva + pos + 2 + rel8) >>> 0;
+        if (targetRvas.has(targetRva)) {
+          hasTailCall = true;
+        }
+        nextPos = pos + 2;
+      }
+    } else if (op === 0xf6 || op === 0xf7) {
+      const modLen = decodeX64ModRmLength(code, pos + 1);
+      if (modLen !== undefined) {
+        const reg = (code[pos + 1]! >>> 3) & 7;
+        const imm = reg === 0 || reg === 1 ? (op === 0xf6 ? 1 : immZ) : 0;
+        nextPos = pos + 1 + modLen + imm;
+      }
+    } else if (op === 0x0f && pos + 1 < code.length) {
+      const op2 = code[pos + 1]!;
+      if (op2 >= 0x80 && op2 <= 0x8f) {
+        nextPos = pos + 6;
+      } else if (
+        op2 === 0x05 ||
+        op2 === 0x07 ||
+        op2 === 0x0b ||
+        op2 === 0x31 ||
+        op2 === 0xa2 ||
+        (op2 >= 0xc8 && op2 <= 0xcf)
+      ) {
+        nextPos = pos + 2;
+      } else if (op2 === 0x38 || op2 === 0x3a) {
+        const modLen = decodeX64ModRmLength(code, pos + 3);
+        if (modLen !== undefined) {
+          nextPos = pos + 3 + modLen + (op2 === 0x3a ? 1 : 0);
+        }
+      } else if (
+        op2 === 0xa4 ||
+        op2 === 0xac ||
+        op2 === 0xba ||
+        (op2 >= 0x70 && op2 <= 0x73) ||
+        (op2 >= 0xc2 && op2 <= 0xc6)
+      ) {
+        const modLen = decodeX64ModRmLength(code, pos + 2);
+        if (modLen !== undefined) {
+          nextPos = pos + 2 + modLen + 1;
+        }
+      } else if (
+        (op2 >= 0x10 && op2 <= 0x1f) ||
+        (op2 >= 0x28 && op2 <= 0x2f) ||
+        (op2 >= 0x40 && op2 <= 0x6f) ||
+        (op2 >= 0x74 && op2 <= 0x7f) ||
+        (op2 >= 0x90 && op2 <= 0x9f) ||
+        op2 === 0xa3 ||
+        op2 === 0xa5 ||
+        op2 === 0xab ||
+        op2 === 0xad ||
+        op2 === 0xaf ||
+        (op2 >= 0xb0 && op2 <= 0xb7) ||
+        (op2 >= 0xbc && op2 <= 0xbf)
+      ) {
+        const modLen = decodeX64ModRmLength(code, pos + 2);
+        if (modLen !== undefined) {
+          nextPos = pos + 2 + modLen;
+        }
+      }
+    }
+
+    if (nextPos === undefined || nextPos > code.length) {
+      break;
+    }
+    pos = nextPos;
   }
-  return false;
+
+  return { hasDirectCall, hasTailCall };
+}
+
+export function functionDirectlyCallsAnyRva(
+  image: ParsedPeImage,
+  funcBeginRva: number,
+  funcEndRva: number,
+  targetRvas: ReadonlySet<number>,
+): boolean {
+  return inspectFunctionCallsToRvas(image, funcBeginRva, funcEndRva, targetRvas).hasDirectCall;
 }
 
 export async function verifyWindowsStackBudget(
@@ -1374,10 +1660,12 @@ export async function verifyWindowsStackBudget(
   });
   const dispatcherPrefix = `${stripTrailingParens(dispatcherFn.name)}::`;
 
-  // Index UI wrappers, UI resolvers, UI spawns, and worker symbols per command and anchor.
+  // Index UI wrappers, UI resolvers, UI boxing wrappers, UI spawns, and worker symbols per command and anchor.
   const uiCmdFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const uiGenericResolverFrames: PeFunctionStackMeasurement[] = [];
   const uiCmdResolverFrames = new Map<string, PeFunctionStackMeasurement[]>();
+  const uiGenericBoxingFrames: PeFunctionStackMeasurement[] = [];
+  const uiCmdBoxingFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const uiGenericSpawnFrames: PeFunctionStackMeasurement[] = [];
   const uiCmdSpawnFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const unmappedDispatcherChildFrames: {
@@ -1420,7 +1708,7 @@ export async function verifyWindowsStackBudget(
   for (const fn of sym.funcs) {
     seenFuncKeys.add(`${fn.rva}:${fn.name}`);
   }
-  const isCoveredByFuncRecord = (rva: number): boolean => {
+  const findCoveringFuncRva = (rva: number): number | undefined => {
     let lo = 0;
     let hi = sortedFuncs.length - 1;
     let candidateIndex = -1;
@@ -1437,8 +1725,14 @@ export async function verifyWindowsStackBudget(
     if (candidateIndex >= 0) {
       const fn = sortedFuncs[candidateIndex]!;
       if (rva === fn.rva || rva < fn.rva + fn.size) {
-        return true;
+        return fn.rva;
       }
+    }
+    return undefined;
+  };
+  const isCoveredByFuncRecord = (rva: number): boolean => {
+    if (findCoveringFuncRva(rva) !== undefined) {
+      return true;
     }
     for (const m of measuredByBegin.values()) {
       if (rva >= m.beginAddress && rva < m.endAddress) {
@@ -1452,19 +1746,44 @@ export async function verifyWindowsStackBudget(
     (pub) => !seenFuncKeys.has(`${pub.rva}:${pub.name}`) && isCoveredByFuncRecord(pub.rva),
   );
   const publicCmdsByRva = new Map<number, string[]>();
+  const commandsByPhysicalRva = new Map<number, Set<string>>();
+  const addPhysicalCommand = (physRva: number, cmd: string): void => {
+    let set = commandsByPhysicalRva.get(physRva);
+    if (!set) {
+      set = new Set();
+      commandsByPhysicalRva.set(physRva, set);
+    }
+    set.add(cmd);
+  };
+  for (const fn of sym.funcs) {
+    for (const cmd of findExecutingCommandNames(fn.name, allCommands)) {
+      addPhysicalCommand(fn.rva, cmd);
+    }
+  }
   for (const pub of coveredPublicAliases) {
-    const cmds = findMatchingCommandNames(pub.name, allCommands);
+    const cmds = findExecutingCommandNames(pub.name, allCommands);
     if (cmds.length > 0) {
       let list = publicCmdsByRva.get(pub.rva);
       if (!list) {
         list = [];
         publicCmdsByRva.set(pub.rva, list);
       }
+      const parentRva = findCoveringFuncRva(pub.rva) ?? pub.rva;
       for (const cmd of cmds) {
         if (!list.includes(cmd)) {
           list.push(cmd);
         }
+        addPhysicalCommand(parentRva, cmd);
+        addPhysicalCommand(pub.rva, cmd);
       }
+    }
+  }
+  for (const inl of sym.inlines) {
+    if (!inl.name) {
+      continue;
+    }
+    for (const cmd of findExecutingCommandNames(inl.name, allCommands)) {
+      addPhysicalCommand(inl.parentFuncRva, cmd);
     }
   }
 
@@ -1479,9 +1798,10 @@ export async function verifyWindowsStackBudget(
     const execPath = stripGenericArgs(name);
     const isWorker = isWorkerPollSymbolName(name);
     const matchedCmds = findMatchingCommandNames(name, allCommands);
+    const execCmds = findExecutingCommandNames(name, allCommands);
 
     if (execPath.startsWith("tokio::runtime::task::raw::poll")) {
-      if (isDesktopOrServerSymbol(name) || name.includes("Box<") || !name.includes("<")) {
+      if (isDesktopOrServerSymbol(name) || isGenericErasedFuturePoll(name)) {
         const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
         workerAllSingleTargets.push({ symbol: name, measurement: m });
@@ -1506,10 +1826,16 @@ export async function verifyWindowsStackBudget(
     }
 
     if (isWorker) {
-      if (isDesktopOrServerSymbol(name) || matchedCmds.length > 0) {
-        const m = measureAt(rva, name, "worker-single");
+      if (isDesktopOrServerSymbol(name) || execCmds.length > 0) {
+        const isRequiredWorker =
+          execCmds.some((cmd) => inventory.async.has(cmd)) ||
+          executingPathContainsAnchor(name, "startup_backend_task") ||
+          executingPathContainsAnchor(name, "startup_update_checks_task");
+        const m = measureAt(rva, name, "worker-single", {
+          allowFramelessLeaf: !isRequiredWorker,
+        });
         workerAllSingleTargets.push({ symbol: name, measurement: m });
-        for (const cmd of matchedCmds) {
+        for (const cmd of execCmds) {
           let list = workerCmdBodies.get(cmd);
           if (!list) {
             list = [];
@@ -1521,20 +1847,33 @@ export async function verifyWindowsStackBudget(
       return;
     }
 
-    // Non-worker UI-side symbols split by call-chain role: resolver vs spawn
+    // Non-worker UI-side symbols split by call-chain role: resolver, boxing, spawn
     const isResolverRole = execPath.includes("InvokeResolver");
-    const isSpawnRole =
-      execPath.includes("tauri::async_runtime::spawn") || execPath.includes("box_desktop_command");
+    const isBoxingRole = execPath.includes("box_desktop_command");
+    const isSpawnRole = execPath.includes("tauri::async_runtime::spawn");
     if (
-      (isResolverRole || isSpawnRole) &&
+      (isResolverRole || isBoxingRole || isSpawnRole) &&
       !name.includes("startup_backend_task") &&
       !name.includes("startup_update_checks_task")
     ) {
       const m = measureAt(rva, name, "ui-ipc");
-      const cmdMap = isResolverRole ? uiCmdResolverFrames : uiCmdSpawnFrames;
-      const genericList = isResolverRole ? uiGenericResolverFrames : uiGenericSpawnFrames;
-      if (matchedCmds.length > 0) {
-        for (const cmd of matchedCmds) {
+      const cmdMap = isResolverRole
+        ? uiCmdResolverFrames
+        : isBoxingRole
+          ? uiCmdBoxingFrames
+          : uiCmdSpawnFrames;
+      const genericList = isResolverRole
+        ? uiGenericResolverFrames
+        : isBoxingRole
+          ? uiGenericBoxingFrames
+          : uiGenericSpawnFrames;
+      const wrapperParentCmds =
+        isInline && parentFuncRva !== undefined && parentFuncRva !== dispatcherFn.rva
+          ? [...(commandsByPhysicalRva.get(parentFuncRva) ?? [])]
+          : [];
+      const associatedCmds = new Set<string>([...matchedCmds, ...wrapperParentCmds]);
+      if (associatedCmds.size > 0) {
+        for (const cmd of associatedCmds) {
           appendToCommandMap(cmdMap, cmd, m);
         }
       } else if (isInline && parentFuncName !== undefined) {
@@ -1571,10 +1910,12 @@ export async function verifyWindowsStackBudget(
         }
       } else if (!isPublicAlias) {
         const childInlines = inlinesByParentRva.get(rva) ?? [];
-        const mapsViaInline = childInlines.some(
-          (inl) =>
-            inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
-        );
+        const mapsViaInline =
+          (commandsByPhysicalRva.get(rva)?.size ?? 0) > 0 ||
+          childInlines.some(
+            (inl) =>
+              inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
+          );
         if (!mapsViaInline) {
           unmappedDispatcherChildFrames.push({ symbol: name, measurement: m });
         }
@@ -1618,16 +1959,12 @@ export async function verifyWindowsStackBudget(
         message: `Sync desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const worstWrapper = pickWorstMeasurement(
-      frames,
-      new Set([dispatcherMeasurement.beginAddress]),
-    );
-    const cmdFrames = [dispatcherMeasurement, ...(worstWrapper ? [worstWrapper] : [])];
+    const cmdFrames = distinctMeasurements([dispatcherMeasurement, ...frames]);
     const bytes = sumDistinctMeasurements(cmdFrames);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
-      worstUiFrames = distinctMeasurements(cmdFrames);
+      worstUiFrames = cmdFrames;
     }
   }
 
@@ -1642,26 +1979,29 @@ export async function verifyWindowsStackBudget(
         message: `Async desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const worstWrapper = pickWorstMeasurement(
-      frames,
-      new Set([dispatcherMeasurement.beginAddress]),
-    );
-    const excludeAfterWrapper = new Set<number>([
+    const excludeAfterCmdFrames = new Set<number>([
       dispatcherMeasurement.beginAddress,
-      ...(worstWrapper ? [worstWrapper.beginAddress] : []),
+      ...frames.map((f) => f.beginAddress),
     ]);
 
     const cmdResolvers = uiCmdResolverFrames.get(cmd);
-    const resolverCandidates =
-      cmdResolvers && cmdResolvers.length > 0 ? cmdResolvers : uiGenericResolverFrames;
-    const worstResolver = pickWorstMeasurement(resolverCandidates, excludeAfterWrapper);
+    const resolverCandidates = [...(cmdResolvers ?? []), ...uiGenericResolverFrames];
+    const worstResolver = pickWorstMeasurement(resolverCandidates, excludeAfterCmdFrames);
     const excludeAfterResolver = new Set<number>([
-      ...excludeAfterWrapper,
+      ...excludeAfterCmdFrames,
       ...(worstResolver ? [worstResolver.beginAddress] : []),
     ]);
 
+    const cmdBoxing = uiCmdBoxingFrames.get(cmd);
+    const boxingCandidates = [...(cmdBoxing ?? []), ...uiGenericBoxingFrames];
+    const worstBoxing = pickWorstMeasurement(boxingCandidates, excludeAfterResolver);
+    const excludeAfterBoxing = new Set<number>([
+      ...excludeAfterResolver,
+      ...(worstBoxing ? [worstBoxing.beginAddress] : []),
+    ]);
+
     const cmdSpawns = uiCmdSpawnFrames.get(cmd);
-    const spawnCandidates = cmdSpawns && cmdSpawns.length > 0 ? cmdSpawns : uiGenericSpawnFrames;
+    const spawnCandidates = [...(cmdSpawns ?? []), ...uiGenericSpawnFrames];
     if (spawnCandidates.length === 0) {
       throw new WindowsStackBudgetError({
         code: "MISSING_ASYNC_COMMAND_SPAWN",
@@ -1671,24 +2011,26 @@ export async function verifyWindowsStackBudget(
         message: `Async desktop command ${cmd} has no UI spawn or submission evidence (${image.arch})`,
       });
     }
-    const worstSpawn = pickWorstMeasurement(spawnCandidates, excludeAfterResolver);
+    const worstSpawn = pickWorstMeasurement(spawnCandidates, excludeAfterBoxing);
 
-    const cmdFrames = [
+    const cmdFrames = distinctMeasurements([
       dispatcherMeasurement,
-      ...(worstWrapper ? [worstWrapper] : []),
+      ...frames,
       ...(worstResolver ? [worstResolver] : []),
+      ...(worstBoxing ? [worstBoxing] : []),
       ...(worstSpawn ? [worstSpawn] : []),
-    ];
+    ]);
     const bytes = sumDistinctMeasurements(cmdFrames);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
-      worstUiFrames = distinctMeasurements(cmdFrames);
+      worstUiFrames = cmdFrames;
     }
   }
 
   if (unmappedDispatcherChildFrames.length > 0) {
     const allResolvers = [...uiGenericResolverFrames, ...[...uiCmdResolverFrames.values()].flat()];
+    const allBoxing = [...uiGenericBoxingFrames, ...[...uiCmdBoxingFrames.values()].flat()];
     const allSpawns = [...uiGenericSpawnFrames, ...[...uiCmdSpawnFrames.values()].flat()];
     for (const unmapped of unmappedDispatcherChildFrames) {
       const baseExcludes = new Set<number>([
@@ -1696,22 +2038,28 @@ export async function verifyWindowsStackBudget(
         unmapped.measurement.beginAddress,
       ]);
       const worstResolver = pickWorstMeasurement(allResolvers, baseExcludes);
-      const spawnExcludes = new Set<number>([
+      const boxingExcludes = new Set<number>([
         ...baseExcludes,
         ...(worstResolver ? [worstResolver.beginAddress] : []),
       ]);
+      const worstBoxing = pickWorstMeasurement(allBoxing, boxingExcludes);
+      const spawnExcludes = new Set<number>([
+        ...boxingExcludes,
+        ...(worstBoxing ? [worstBoxing.beginAddress] : []),
+      ]);
       const worstSpawn = pickWorstMeasurement(allSpawns, spawnExcludes);
-      const unmappedFrames = [
+      const unmappedFrames = distinctMeasurements([
         dispatcherMeasurement,
         unmapped.measurement,
         ...(worstResolver ? [worstResolver] : []),
+        ...(worstBoxing ? [worstBoxing] : []),
         ...(worstSpawn ? [worstSpawn] : []),
-      ];
+      ]);
       const bytes = sumDistinctMeasurements(unmappedFrames);
       if (bytes > worstUiBytes) {
         worstUiBytes = bytes;
         worstUiCommand = unmapped.symbol;
-        worstUiFrames = distinctMeasurements(unmappedFrames);
+        worstUiFrames = unmappedFrames;
       }
     }
   }
@@ -1781,6 +2129,7 @@ export async function verifyWindowsStackBudget(
   for (const fn of sym.funcs) {
     if (
       !isWorkerPollSymbolName(fn.name) &&
+      !isTokioRuntimeTaskSymbol(fn.name) &&
       (containsAnchorName(fn.name, "startup_backend_task") ||
         containsAnchorName(fn.name, "startup_update_checks_task"))
     ) {
@@ -1789,6 +2138,7 @@ export async function verifyWindowsStackBudget(
       setupTargetRvas.add(m.beginAddress);
     }
   }
+  const tailSetupClosures: PeFunctionStackMeasurement[] = [];
   for (const closure of topRunClosures) {
     if (closure.rva === dispatcherFn.rva) {
       continue;
@@ -1797,19 +2147,23 @@ export async function verifyWindowsStackBudget(
     const matchesByInline = closureInlines.some(
       (i) =>
         i.name &&
-        (containsAnchorName(i.name, "setup_desktop_app") ||
-          containsAnchorName(i.name, "startup_backend_task") ||
-          containsAnchorName(i.name, "startup_update_checks_task")),
+        !isWorkerPollSymbolName(i.name) &&
+        !isTokioRuntimeTaskSymbol(i.name) &&
+        (executingPathContainsAnchor(i.name, "setup_desktop_app") ||
+          executingPathContainsAnchor(i.name, "startup_backend_task") ||
+          executingPathContainsAnchor(i.name, "startup_update_checks_task")),
     );
     const closureMeasured = measureAt(closure.rva, closure.name, "ui-startup");
-    const matchesByCall = functionDirectlyCallsAnyRva(
+    const callSummary = inspectFunctionCallsToRvas(
       image,
       closureMeasured.beginAddress,
       closureMeasured.endAddress,
       setupTargetRvas,
     );
-    if (matchesByInline || matchesByCall) {
+    if (matchesByInline || callSummary.hasDirectCall) {
       setupAppFrames.push(closureMeasured);
+    } else if (callSummary.hasTailCall) {
+      tailSetupClosures.push(closureMeasured);
     }
   }
 
@@ -1818,28 +2172,34 @@ export async function verifyWindowsStackBudget(
   ): { readonly totalBytes: number; readonly frames: PeFunctionStackMeasurement[] } => {
     const uiSpawn: PeFunctionStackMeasurement[] = [];
     const workerBodies: PeFunctionStackMeasurement[] = [];
+    const classifyRecord = (rva: number, name: string): void => {
+      if (!containsAnchorName(name, anchorName) || isTokioRuntimeTaskSymbol(name)) {
+        return;
+      }
+      if (isWorkerPollSymbolName(name)) {
+        if (executingPathContainsAnchor(name, anchorName)) {
+          const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
+          workerBodies.push(m);
+          workerAllSingleTargets.push({ symbol: name, measurement: m });
+        }
+        return;
+      }
+      const execPath = stripGenericArgs(name);
+      const isStartupUiExec =
+        containsAnchorName(execPath, anchorName) ||
+        containsAnchorName(execPath, "setup_desktop_app") ||
+        execPath.includes("tauri::async_runtime::spawn") ||
+        execPath.includes("box_desktop_command");
+      if (isStartupUiExec) {
+        uiSpawn.push(measureAt(rva, name, "ui-startup"));
+      }
+    };
     for (const fn of sym.funcs) {
-      if (!containsAnchorName(fn.name, anchorName)) {
-        continue;
-      }
-      if (isWorkerPollSymbolName(fn.name)) {
-        const m = measureAt(fn.rva, fn.name, "worker-single");
-        workerBodies.push(m);
-        workerAllSingleTargets.push({ symbol: fn.name, measurement: m });
-      } else {
-        uiSpawn.push(measureAt(fn.rva, fn.name, "ui-startup"));
-      }
+      classifyRecord(fn.rva, fn.name);
     }
     for (const inl of sym.inlines) {
-      if (!inl.name || !containsAnchorName(inl.name, anchorName)) {
-        continue;
-      }
-      if (isWorkerPollSymbolName(inl.name)) {
-        const m = measureAt(inl.rva, inl.name, "worker-single");
-        workerBodies.push(m);
-        workerAllSingleTargets.push({ symbol: inl.name, measurement: m });
-      } else {
-        uiSpawn.push(measureAt(inl.rva, inl.name, "ui-startup"));
+      if (inl.name) {
+        classifyRecord(inl.rva, inl.name);
       }
     }
     if (workerBodies.length === 0) {
@@ -1871,9 +2231,16 @@ export async function verifyWindowsStackBudget(
   const startupUpdate = measureStartupTask("startup_update_checks_task");
   const worstStartup =
     startupBackend.totalBytes >= startupUpdate.totalBytes ? startupBackend : startupUpdate;
-  const startupTotalBytes = worstStartup.totalBytes;
+  let startupTotalBytes = worstStartup.totalBytes;
+  let worstStartupFrames = worstStartup.frames;
+  for (const tailClosure of tailSetupClosures) {
+    if (tailClosure.totalBytes > startupTotalBytes) {
+      startupTotalBytes = tailClosure.totalBytes;
+      worstStartupFrames = [tailClosure];
+    }
+  }
   if (startupTotalBytes > UI_STACK_BUDGET_BYTES) {
-    const symbolList = worstStartup.frames.map((f) => f.symbolName).join(" + ");
+    const symbolList = worstStartupFrames.map((f) => f.symbolName).join(" + ");
     throw new WindowsStackBudgetError({
       code: "UI_STARTUP_STACK_EXCEEDED",
       arch: image.arch,
@@ -1881,7 +2248,7 @@ export async function verifyWindowsStackBudget(
       symbolName: symbolList || "bibcode_desktop_lib::setup_desktop_app",
       measuredBytes: startupTotalBytes,
       budgetBytes: UI_STACK_BUDGET_BYTES,
-      message: `${image.arch} ui-startup stack budget exceeded (${formatContributingSymbols(worstStartup.frames)}): ${startupTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
+      message: `${image.arch} ui-startup stack budget exceeded (${formatContributingSymbols(worstStartupFrames)}): ${startupTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
   }
 
@@ -1975,6 +2342,7 @@ export async function verifyWindowsStackBudget(
     }
   }
   const outerRunFrames: PeFunctionStackMeasurement[] = [];
+  const tailOuterRunFrames: PeFunctionStackMeasurement[] = [];
   for (const closure of topRunClosures) {
     if (closure.rva === dispatcherFn.rva) {
       continue;
@@ -1983,22 +2351,25 @@ export async function verifyWindowsStackBudget(
     const matchesByInline = closureInlines.some(
       (i) =>
         i.name &&
+        !isTokioRuntimeTaskSymbol(i.name) &&
         (executingPathContainsAnchor(i.name, "handle_desktop_run_event") ||
           executingPathContainsAnchor(i.name, "prepare_desktop_runtime_for_exit")),
     );
     const closureMeasured = measureAt(closure.rva, closure.name, "ui-exit");
-    const matchesByCall = functionDirectlyCallsAnyRva(
+    const callSummary = inspectFunctionCallsToRvas(
       image,
       closureMeasured.beginAddress,
       closureMeasured.endAddress,
       exitCallTargetRvas,
     );
-    if (matchesByInline || matchesByCall) {
+    if (matchesByInline || callSummary.hasDirectCall) {
       outerRunFrames.push(closureMeasured);
+    } else if (callSummary.hasTailCall) {
+      tailOuterRunFrames.push(closureMeasured);
     }
   }
 
-  const exitCallers = [...runEventFrames, ...outerRunFrames];
+  const exitCallers = [...runEventFrames, ...outerRunFrames, ...tailOuterRunFrames];
   const exitCallerBeginAddresses = new Set(exitCallers.map((f) => f.beginAddress));
   const exitBlockOnFrames: PeFunctionStackMeasurement[] = [];
   for (const rec of allBlockOnRecords) {
@@ -2007,14 +2378,15 @@ export async function verifyWindowsStackBudget(
       rec.isInline && exitCallerBeginAddresses.has(rec.measurement.beginAddress);
     const directlyCalledByExitCaller =
       !rec.isInline &&
-      exitCallers.some((caller) =>
-        functionDirectlyCallsAnyRva(
+      exitCallers.some((caller) => {
+        const callSummary = inspectFunctionCallsToRvas(
           image,
           caller.beginAddress,
           caller.endAddress,
           new Set([rec.rva, rec.measurement.beginAddress]),
-        ),
-      );
+        );
+        return callSummary.hasDirectCall || callSummary.hasTailCall;
+      });
     if (refsPrepare || inlinedInExitCaller || directlyCalledByExitCaller) {
       exitBlockOnFrames.push(rec.measurement);
     }
@@ -2036,15 +2408,22 @@ export async function verifyWindowsStackBudget(
   ]);
   const worstBlockOnFrame = pickWorstMeasurement(exitBlockOnFrames, exitNonBlockOnBegins);
 
-  const exitFrames = distinctMeasurements([
+  const exitCalleeFrames = distinctMeasurements([
     ...runEventFrames,
     ...outerRunFrames,
     ...(worstBlockOnFrame ? [worstBlockOnFrame] : []),
     ...prepareExitFrames,
   ]);
-  const exitTotalBytes = sumDistinctMeasurements(exitFrames);
+  let exitTotalBytes = sumDistinctMeasurements(exitCalleeFrames);
+  let worstExitFrames = exitCalleeFrames;
+  for (const tailClosure of tailOuterRunFrames) {
+    if (tailClosure.totalBytes > exitTotalBytes) {
+      exitTotalBytes = tailClosure.totalBytes;
+      worstExitFrames = [tailClosure];
+    }
+  }
   if (exitTotalBytes > UI_STACK_BUDGET_BYTES) {
-    const symbolList = exitFrames.map((f) => f.symbolName).join(" + ");
+    const symbolList = worstExitFrames.map((f) => f.symbolName).join(" + ");
     throw new WindowsStackBudgetError({
       code: "UI_EXIT_STACK_EXCEEDED",
       arch: image.arch,
@@ -2052,7 +2431,7 @@ export async function verifyWindowsStackBudget(
       symbolName: symbolList || "bibcode_desktop_lib::handle_desktop_run_event",
       measuredBytes: exitTotalBytes,
       budgetBytes: UI_STACK_BUDGET_BYTES,
-      message: `${image.arch} ui-exit stack budget exceeded (${formatContributingSymbols(exitFrames)}): ${exitTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
+      message: `${image.arch} ui-exit stack budget exceeded (${formatContributingSymbols(worstExitFrames)}): ${exitTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
   }
 
@@ -2101,41 +2480,48 @@ export async function verifyWindowsStackBudget(
   let pairedStartupUpdate = false;
 
   for (const pollEntry of workerPollFrames) {
-    const pollCmds = findMatchingCommandNames(pollEntry.symbol, allCommands);
-    const pollHasStartupBackend = containsAnchorName(pollEntry.symbol, "startup_backend_task");
-    const pollHasStartupUpdate = containsAnchorName(pollEntry.symbol, "startup_update_checks_task");
+    const pollFutureArg = extractFirstGenericArg(pollEntry.symbol);
+    const pollCmds = pollFutureArg ? findExecutingCommandNames(pollFutureArg, allCommands) : [];
+    const pollHasStartupBackend =
+      pollFutureArg !== undefined &&
+      executingPathContainsAnchor(pollFutureArg, "startup_backend_task");
+    const pollHasStartupUpdate =
+      pollFutureArg !== undefined &&
+      executingPathContainsAnchor(pollFutureArg, "startup_update_checks_task");
     const isSpecificPoll = pollCmds.length > 0 || pollHasStartupBackend || pollHasStartupUpdate;
-    const isGenericPoll =
-      !isSpecificPoll &&
-      (!pollEntry.symbol.includes("<") ||
-        pollEntry.symbol.includes("Box<") ||
-        pollEntry.symbol.includes("dyn "));
+    const isGenericPoll = !isSpecificPoll && isGenericErasedFuturePoll(pollEntry.symbol);
 
     if (!isSpecificPoll && !isGenericPoll) {
       continue;
     }
 
     for (const bodyEntry of bodyTargets) {
+      const bodyExecCmds = findExecutingCommandNames(bodyEntry.symbol, allCommands);
+      const bodyHasStartupBackend = executingPathContainsAnchor(
+        bodyEntry.symbol,
+        "startup_backend_task",
+      );
+      const bodyHasStartupUpdate = executingPathContainsAnchor(
+        bodyEntry.symbol,
+        "startup_update_checks_task",
+      );
       if (isSpecificPoll) {
-        const sharesCmd = pollCmds.some((cmd) => symbolContainsCommandToken(bodyEntry.symbol, cmd));
-        const sharesStartupBackend =
-          pollHasStartupBackend && containsAnchorName(bodyEntry.symbol, "startup_backend_task");
-        const sharesStartupUpdate =
-          pollHasStartupUpdate &&
-          containsAnchorName(bodyEntry.symbol, "startup_update_checks_task");
+        const sharesCmd = pollCmds.some((cmd) => bodyExecCmds.includes(cmd));
+        const sharesStartupBackend = pollHasStartupBackend && bodyHasStartupBackend;
+        const sharesStartupUpdate = pollHasStartupUpdate && bodyHasStartupUpdate;
         if (!sharesCmd && !sharesStartupBackend && !sharesStartupUpdate) {
           continue;
         }
       }
-      for (const cmd of inventory.async) {
-        if (symbolContainsCommandToken(bodyEntry.symbol, cmd)) {
+      for (const cmd of bodyExecCmds) {
+        if (inventory.async.has(cmd)) {
           pairedCommands.add(cmd);
         }
       }
-      if (containsAnchorName(bodyEntry.symbol, "startup_backend_task")) {
+      if (bodyHasStartupBackend) {
         pairedStartupBackend = true;
       }
-      if (containsAnchorName(bodyEntry.symbol, "startup_update_checks_task")) {
+      if (bodyHasStartupUpdate) {
         pairedStartupUpdate = true;
       }
       const pairBytes =

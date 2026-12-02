@@ -19,6 +19,7 @@ import {
   extractDesktopCommandInventory,
   functionDirectlyCallsAnyRva,
   indexSymFunctionsStream,
+  inspectFunctionCallsToRvas,
   normalizeWindowsArchToken,
   parseVerifyWindowsStackArgs,
   resolveMatchingSymPath,
@@ -2183,16 +2184,25 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     const falsePositiveCode = Buffer.from([
       0x48, 0xb8, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3,
     ]);
-    // Same movabs followed by real call rel32 targeting 0x2000 (at +10, next ip = 0x100f -> rel32 = 0x0ff1)
+    // Same movabs followed at 0x104a by real call rel32 targeting 0x2000 (next ip = 0x104f -> rel32 = 0x0fb1)
     const realCallCode = Buffer.from([
-      0x48, 0xb8, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe8, 0xf1, 0x0f, 0x00, 0x00, 0xc3,
+      0x48, 0xb8, 0xe8, 0xf9, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe8, 0xb1, 0x0f, 0x00, 0x00,
+      0xc3,
+    ]);
+    const falsePositiveTailCode = Buffer.from([
+      0x48, 0xb8, 0xe9, 0x79, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc3,
     ]);
     const text = Buffer.alloc(0x100, 0xc3);
     falsePositiveCode.copy(text, 0);
     realCallCode.copy(text, 0x40);
+    falsePositiveTailCode.copy(text, 0x80);
 
     const image = parsePeImage(syntheticPeX64({ text }));
     expect(functionDirectlyCallsAnyRva(image, 0x1000, 0x100b, new Set([0x2000]))).toBe(false);
     expect(functionDirectlyCallsAnyRva(image, 0x1040, 0x1050, new Set([0x2000]))).toBe(true);
+    expect(inspectFunctionCallsToRvas(image, 0x1080, 0x108b, new Set([0x2000]))).toEqual({
+      hasDirectCall: false,
+      hasTailCall: false,
+    });
   });
 });
