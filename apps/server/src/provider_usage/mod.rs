@@ -476,7 +476,7 @@ impl ProviderUsageService {
                 ));
             }
         }
-        let _redemption = self.codex_reset_lock.lock().await;
+        let redemption_guard = Arc::clone(&self.codex_reset_lock).lock_owned().await;
         let (reset_id, mut worker, abort_handle) = {
             let mut state = self.state.lock().await;
             if state.usage_access.codex != crate::server_settings::ProviderUsageAccess::Allow {
@@ -488,7 +488,12 @@ impl ProviderUsageService {
             let reset_id = state.next_codex_reset_id;
             let consume_codex_reset = self.consume_codex_reset.clone();
             let owned_request_id = request_id.to_owned();
-            let worker = tokio::spawn(async move { consume_codex_reset(owned_request_id).await });
+            let worker = tokio::spawn(async move {
+                let _redemption_guard = redemption_guard;
+                let result = consume_codex_reset(owned_request_id).await;
+                drop(_redemption_guard);
+                result
+            });
             let abort_handle = worker.abort_handle();
             state
                 .codex_reset_abort_handles
@@ -501,12 +506,12 @@ impl ProviderUsageService {
             abort_handle: Some(abort_handle),
         };
         let worker_result = (&mut worker).await;
-        guard.disarm();
         self.state
             .lock()
             .await
             .codex_reset_abort_handles
             .remove(&reset_id);
+        guard.disarm();
         let outcome = match worker_result {
             Ok(result) => result?,
             Err(join_err) if join_err.is_cancelled() => {
