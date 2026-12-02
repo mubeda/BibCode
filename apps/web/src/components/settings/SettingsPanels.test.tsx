@@ -29,6 +29,7 @@ import * as settingsPanelsLogic from "./SettingsPanels.logic";
 
 import {
   __resetProviderUsageFallbackConsentForTests,
+  fallbackUsageAccessStorageKey,
   setFallbackUsageAccess,
 } from "../../state/providerUsageFallbackConsent";
 
@@ -151,10 +152,38 @@ vi.mock("../../state/server", () => ({
   primaryServerObservabilityAtom: h.atoms.observability,
   primaryServerProvidersAtom: h.atoms.providers,
   serverEnvironment: {
+    configValueAtom: (environmentId: EnvironmentId) => ({
+      kind: "serverEnvironment.configValueAtom",
+      environmentId,
+    }),
     providerUsage: () => h.atoms.providerUsage,
     refreshProviders: h.atoms.refreshProviders,
     refreshProviderUsage: h.atoms.refreshProviderUsage,
     updateProvider: h.atoms.updateProvider,
+  },
+}));
+
+vi.mock("../../rpc/atomRegistry", () => ({
+  appAtomRegistry: {
+    get: (atom: unknown) => {
+      if (
+        atom !== null &&
+        typeof atom === "object" &&
+        (atom as { kind?: unknown }).kind === "serverEnvironment.configValueAtom"
+      ) {
+        const environmentId = (atom as { environmentId: EnvironmentId }).environmentId;
+        const primary = h.primaryEnvironment as {
+          environmentId?: EnvironmentId;
+          serverConfig?: unknown;
+        } | null;
+        if (primary?.environmentId === environmentId) {
+          return primary.serverConfig ?? null;
+        }
+        return h.serverConfigs.get(environmentId) ?? null;
+      }
+      return null;
+    },
+    refresh: () => h.providerUsageQueryRefresh(),
   },
 }));
 
@@ -2280,6 +2309,136 @@ describe("ProviderSettingsPanel", () => {
         environmentId: ENVIRONMENT_ID,
         input: { providers: ["claude"], force: true },
       });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      if (previousActEnvironment === undefined) {
+        Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+      } else {
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+          previousActEnvironment;
+      }
+    }
+  });
+
+  it("aborts Claude usage refresh when consent is revoked while enabling Claude save is pending", async () => {
+    const settings = baseProviderSettings();
+    const disabledClaude: ProviderInstanceConfig = {
+      driver: CLAUDE_DRIVER,
+      enabled: false,
+      config: { enabled: false },
+    };
+    const enabledClaude: ProviderInstanceConfig = {
+      driver: CLAUDE_DRIVER,
+      enabled: true,
+      config: { enabled: true },
+    };
+
+    const previousActEnvironment = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      // 1. Older server using fallback consent revoked via storage event mid-flight.
+      const storageKey = fallbackUsageAccessStorageKey(ENVIRONMENT_ID);
+      const allowPayload = JSON.stringify({ claude: "allow", codex: "ask" });
+      localStorage.setItem(storageKey, allowPayload);
+      setFallbackUsageAccess(ENVIRONMENT_ID, "claude", "allow");
+
+      h.primaryEnvironment = {
+        environmentId: ENVIRONMENT_ID,
+        label: "Legacy",
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          environment: { capabilities: { usageAccess: false } },
+          settings: { ...settings, usageAccess: { claude: "allow", codex: "allow" } },
+        },
+      };
+      h.settings = {
+        ...settings,
+        usageAccess: { claude: "allow", codex: "allow" },
+        providerInstances: {
+          ...settings.providerInstances,
+          [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+        },
+      };
+      const legacyMutation = deferred<unknown>();
+      h.updateSettings.mockReset().mockReturnValue(legacyMutation.promise);
+      h.refreshProviderUsageCommand.mockClear();
+      h.instanceCards.length = 0;
+
+      await act(async () => root.render(<ProviderSettingsPanel />));
+      const legacyCard = h.instanceCards.findLast(
+        (card) => String(card.instanceId) === "claudeAgent",
+      )!;
+      await act(async () => {
+        (legacyCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+      });
+
+      const denyPayload = JSON.stringify({ claude: "deny", codex: "ask" });
+      localStorage.setItem(storageKey, denyPayload);
+      await act(async () => {
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: storageKey,
+            newValue: denyPayload,
+            storageArea: localStorage,
+          }),
+        );
+      });
+
+      legacyMutation.resolve(AsyncResult.success(h.settings as UnifiedSettings));
+      await flush();
+      expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(0);
+
+      // 2. Capable server whose serverConfig updates to deny before save resolves.
+      h.primaryEnvironment = {
+        environmentId: ENVIRONMENT_ID,
+        label: "Local",
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { ...settings, usageAccess: { claude: "allow", codex: "ask" } },
+        },
+      };
+      h.settings = {
+        ...settings,
+        usageAccess: { claude: "allow", codex: "ask" },
+        providerInstances: {
+          ...settings.providerInstances,
+          [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+        },
+      };
+      const capableMutation = deferred<unknown>();
+      h.updateSettings.mockReset().mockReturnValue(capableMutation.promise);
+      h.refreshProviderUsageCommand.mockClear();
+      h.instanceCards.length = 0;
+
+      await act(async () => root.render(<ProviderSettingsPanel />));
+      const capableCard = h.instanceCards.findLast(
+        (card) => String(card.instanceId) === "claudeAgent",
+      )!;
+      await act(async () => {
+        (capableCard.onUpdate as (next: ProviderInstanceConfig) => void)(enabledClaude);
+      });
+
+      // Another client revokes Claude in serverConfig while mutation is still in flight.
+      h.primaryEnvironment = {
+        environmentId: ENVIRONMENT_ID,
+        label: "Local",
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { ...settings, usageAccess: { claude: "deny", codex: "ask" } },
+        },
+      };
+
+      capableMutation.resolve(AsyncResult.success(h.settings as UnifiedSettings));
+      await flush();
+      expect(h.refreshProviderUsageCommand).toHaveBeenCalledTimes(0);
     } finally {
       await act(async () => root.unmount());
       container.remove();
