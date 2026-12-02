@@ -94,7 +94,7 @@ export class EnvironmentRegistry extends Context.Service<
       replacement: Persistence.ConnectionReplacement,
       options?: { readonly desired?: boolean },
     ) => Effect.Effect<
-      Persistence.ConnectionReplacementResult,
+      Persistence.ConnectionReplacementResult & { readonly previousDesired?: boolean },
       Persistence.ConnectionPersistenceError
     >;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
@@ -843,9 +843,10 @@ export const make = Effect.gen(function* () {
       return yield* withLeaseLock(
         environmentId,
         Effect.gen(function* () {
+          const previousDesired = (yield* Ref.get(desiredStates)).get(environmentId) ?? false;
           if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
             const currentEntry = (yield* SubscriptionRef.get(entries)).get(environmentId) ?? null;
-            return { replaced: false, current: currentEntry, previous: null };
+            return { replaced: false, current: currentEntry, previous: null, previousDesired };
           }
           const result = yield* registrations.replaceConnection(replacement);
           if (result.current === null) {
@@ -858,7 +859,7 @@ export const make = Effect.gen(function* () {
             if (runtimeEntry !== undefined) {
               yield* cleanupRemovedEntryLocked(runtimeEntry, runtimeEntry.profile);
             }
-            return result;
+            return { ...result, previousDesired };
           }
           const currentEntry = result.current;
           yield* Ref.update(persistedTargetsByEnvironment, (current) => {
@@ -867,10 +868,10 @@ export const make = Effect.gen(function* () {
             return next;
           });
           if (result.replaced) {
-            if (options?.desired === true) {
+            if (options?.desired !== undefined) {
               yield* Ref.update(desiredStates, (current) => {
                 const next = new Map(current);
-                next.set(environmentId, true);
+                next.set(environmentId, options.desired!);
                 return next;
               });
             }
@@ -878,7 +879,7 @@ export const make = Effect.gen(function* () {
           } else {
             yield* installEntryLocked(currentEntry, { retainEquivalentRuntime: true });
           }
-          return result;
+          return { ...result, previousDesired };
         }),
       );
     },
@@ -976,6 +977,7 @@ export const make = Effect.gen(function* () {
         // a silent no-op for an environment the user had disconnected, and so
         // later catalog drift cannot resurrect a stale desired=false.
         yield* getEntry(environmentId);
+        const wasDesired = (yield* Ref.get(desiredStates)).get(environmentId) ?? false;
         yield* Ref.update(desiredStates, (current) => {
           const next = new Map(current);
           next.set(environmentId, true);
@@ -983,9 +985,12 @@ export const make = Effect.gen(function* () {
         });
         const acquired = yield* acquireSupervisorLocked(environmentId);
         if (!acquired.created) {
-          yield* acquired.supervisor.connect;
+          if (!wasDesired) {
+            yield* acquired.supervisor.connect;
+          } else {
+            yield* acquired.supervisor.retryNow;
+          }
         }
-        yield* acquired.supervisor.retryNow;
       }),
     ).pipe(
       Effect.catchTag("EnvironmentNotRegisteredError", () => Effect.void),

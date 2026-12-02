@@ -2632,4 +2632,55 @@ describe("EnvironmentRegistry.replaceBearerConnection", () => {
       }).pipe(Effect.provide(harness.layer));
     }),
   );
+
+  it.effect(
+    "keeps supervisor stopped on replaceBearerConnection(..., { desired: false }) and wakes cleanly on retryNow",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [BEARER_TARGET],
+          [BEARER_PROFILE],
+          [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(
+            registry,
+            BEARER_TARGET.environmentId,
+            (s) => s.phase === "connected",
+          );
+          const beforeSessions = (yield* Ref.get(harness.sessions)).length;
+
+          const result = yield* registry.replaceBearerConnection(
+            {
+              environmentId: BEARER_TARGET.environmentId,
+              expectedConnectionId: BEARER_TARGET.connectionId,
+              httpBaseUrl: "https://repaired.example.test",
+              wsBaseUrl: "wss://repaired.example.test",
+              hostKey: "pk-repaired",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+              credential: new BearerConnectionCredential({ token: "new-token" }),
+            },
+            { desired: false },
+          );
+          expect(result.replaced).toBe(true);
+          expect(result.previousDesired).toBe(true);
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+          const stoppedState = yield* registry.state(BEARER_TARGET.environmentId);
+          expect(stoppedState.desired).toBe(false);
+          expect(stoppedState.phase).toBe("available");
+          expect((yield* Ref.get(harness.sessions)).length).toBe(beforeSessions);
+
+          yield* registry.retryNow(BEARER_TARGET.environmentId);
+          const connected = yield* awaitConnectionState(
+            registry,
+            BEARER_TARGET.environmentId,
+            (s) => s.phase === "connected",
+          );
+          expect(connected.desired).toBe(true);
+          expect((yield* Ref.get(harness.sessions)).length).toBe(beforeSessions + 1);
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }),
+  );
 });

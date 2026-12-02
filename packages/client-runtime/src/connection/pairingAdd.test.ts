@@ -263,6 +263,13 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
             ) {
               return { replaced: false, current: existing, previous: null };
             }
+            if (replacement.expectedAcceptedIdentity !== undefined) {
+              const currentAccepted =
+                accepted.get(replacement.expectedAcceptedIdentity.targetKey) ?? null;
+              if (currentAccepted !== replacement.expectedAcceptedIdentity.storageInstanceId) {
+                return { replaced: false, current: existing, previous: null };
+              }
+            }
             const currentCredential = savedCredentials.get(existing.target.connectionId) ?? null;
             if (
               replacement.expectedCredentialToken !== undefined &&
@@ -1918,11 +1925,11 @@ describe("rePairSavedBearerServer", () => {
       readonly beforeIdentityTransition?: (
         targetKey: string,
         catalogRef: Ref.Ref<ConnectionCatalogDocument>,
+        registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
       ) => Effect.Effect<void>;
-      readonly onDriverConnect?: (
-        entry: ConnectionCatalogEntry,
-      ) => void;
+      readonly onDriverConnect?: (entry: ConnectionCatalogEntry) => void;
     }) {
+      let activeRegistry: EnvironmentRegistry.EnvironmentRegistry["Service"] | undefined;
       const targetStore = Persistence.ConnectionTargetStore.of({
         list: Ref.get(options.catalogRef).pipe(Effect.map((doc) => doc.targets)),
       });
@@ -2003,7 +2010,13 @@ describe("rePairSavedBearerServer", () => {
           }),
         transition: (targetKey, decide) =>
           Effect.gen(function* () {
-            yield* options.beforeIdentityTransition?.(targetKey, options.catalogRef) ?? Effect.void;
+            if (options.beforeIdentityTransition !== undefined && activeRegistry !== undefined) {
+              yield* options.beforeIdentityTransition(
+                targetKey,
+                options.catalogRef,
+                activeRegistry,
+              );
+            }
             return yield* Ref.modify(options.catalogRef, (doc) => {
               const current =
                 doc.acceptedStorageIdentities.find((c) => c.targetKey === targetKey)
@@ -2086,7 +2099,9 @@ describe("rePairSavedBearerServer", () => {
           }),
         compareAndSwapCredential: (connectionId, predicate, next) =>
           Ref.modify(options.catalogRef, (doc) => {
-            const current = doc.credentials.find((c) => c.connectionId === connectionId)?.credential;
+            const current = doc.credentials.find(
+              (c) => c.connectionId === connectionId,
+            )?.credential;
             if (current === undefined || !predicate(current)) return [false, doc] as const;
             const resolvedNext = typeof next === "function" ? next(current) : next;
             const updated = replaceSavedConnectionCredential(doc, connectionId, resolvedNext);
@@ -2201,6 +2216,7 @@ describe("rePairSavedBearerServer", () => {
           nextIntUnsafe: () => 0,
         }),
       );
+      activeRegistry = registry;
       const httpLayer = remoteHttpClientLayer((input) =>
         Promise.resolve(Response.json(options.descriptorByUrl(String(input)))),
       );
@@ -2286,11 +2302,11 @@ describe("rePairSavedBearerServer", () => {
                 newHostConnects.push(entry.profile.value.hostKey);
               }
             },
-            beforeIdentityTransition: () =>
+            beforeIdentityTransition: (_targetKey, _ref, reg) =>
               Effect.gen(function* () {
                 // Yield to let any prematurely-started supervisor execute verifyPreparedStorageIdentity!
                 for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
-                desiredDuringTransition = (yield* runtime.registry.state(savedEnvId)).desired;
+                desiredDuringTransition = (yield* reg.state(savedEnvId).pipe(Effect.orDie)).desired;
                 connectsDuringTransition = newHostConnects.length;
               }),
           });
@@ -2405,10 +2421,10 @@ describe("rePairSavedBearerServer", () => {
                 aConnects.push(entry.profile.value.hostKey);
               }
             },
-            beforeIdentityTransition: () =>
+            beforeIdentityTransition: (_targetKey, _ref, reg) =>
               Effect.gen(function* () {
                 for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
-                aDesiredBeforeIdentity = (yield* tabA.registry.state(savedEnvId)).desired;
+                aDesiredBeforeIdentity = (yield* reg.state(savedEnvId).pipe(Effect.orDie)).desired;
                 aConnectsBeforeIdentity = aConnects.length;
                 yield* Deferred.succeed(aBeforeIdentity, undefined);
                 yield* Deferred.await(releaseAIdentity);
@@ -2469,7 +2485,9 @@ describe("rePairSavedBearerServer", () => {
           ]);
           const prof = doc.profiles.find((p) => p.connectionId === savedTarget.connectionId);
           expect(prof?._tag === "BearerConnectionProfile" ? prof.hostKey : null).toBe(hostKeyA);
-          expect(doc.credentials.find((c) => c.connectionId === savedTarget.connectionId)?.credential).toEqual(
+          expect(
+            doc.credentials.find((c) => c.connectionId === savedTarget.connectionId)?.credential,
+          ).toEqual(
             new BearerConnectionCredential({
               token: "cred-a",
               expiresAt: "2026-12-30T00:00:00.000Z",

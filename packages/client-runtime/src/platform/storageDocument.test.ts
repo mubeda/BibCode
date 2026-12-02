@@ -553,5 +553,29 @@ describe("ConnectionCatalogDocument", () => {
       "2027-02-01T00:00:00.000Z",
     );
     expect(idempotent.swapped).toBe(false);
+
+    const acceptedMismatch = replaceConnectionInCatalog(
+      {
+        ...initial,
+        acceptedStorageIdentities: [
+          { targetKey: `bearer:${BEARER_TARGET.connectionId}`, storageInstanceId: "store-winner" },
+        ],
+      },
+      {
+        environmentId: ENVIRONMENT_ID,
+        expectedConnectionId: BEARER_TARGET.connectionId,
+        expectedHostKey: "pk-live",
+        expectedAcceptedIdentity: {
+          targetKey: `bearer:${BEARER_TARGET.connectionId}`,
+          storageInstanceId: null,
+        },
+        httpBaseUrl: "https://loser.example.test",
+        wsBaseUrl: "wss://loser.example.test",
+        hostKey: "pk-loser",
+        expiresAt: null,
+        credential: new BearerConnectionCredential({ token: "loser-cred" }),
+      },
+    );
+    expect(acceptedMismatch.replaced).toBe(false);
   });
 });

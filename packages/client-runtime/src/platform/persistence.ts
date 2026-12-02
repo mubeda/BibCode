@@ -61,6 +61,10 @@ export interface ConnectionReplacement {
   readonly environmentId: EnvironmentId;
   readonly expectedConnectionId: string;
   readonly expectedHostKey?: string | null;
+  readonly expectedAcceptedIdentity?: {
+    readonly targetKey: string;
+    readonly storageInstanceId: string | null;
+  };
   readonly serverEnvironmentId?: EnvironmentId | null;
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;

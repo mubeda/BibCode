@@ -298,6 +298,16 @@ export function replaceConnectionInCatalog(
   ) {
     return { document, replaced: false, current, previous: null };
   }
+  if (replacement.expectedAcceptedIdentity !== undefined) {
+    const expectedIdentity = replacement.expectedAcceptedIdentity;
+    const currentAccepted =
+      document.acceptedStorageIdentities.find(
+        (candidate) => candidate.targetKey === expectedIdentity.targetKey,
+      )?.storageInstanceId ?? null;
+    if (currentAccepted !== expectedIdentity.storageInstanceId) {
+      return { document, replaced: false, current, previous: null };
+    }
+  }
   const currentCredential =
     document.credentials.find((candidate) => candidate.connectionId === currentTarget.connectionId)
       ?.credential ?? null;

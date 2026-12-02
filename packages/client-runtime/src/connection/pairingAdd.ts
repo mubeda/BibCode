@@ -707,6 +707,7 @@ export const rePairSavedBearerServer = Effect.fn(
         storageInstanceId: verified.storageInstanceId,
       };
       let previousSnapshot: Persistence.ConnectionReplacementResult["previous"] = null;
+      let previousDesired: boolean | undefined = undefined;
       let replacedWritten = false;
       let identityWritten = false;
       let previousStorageInstanceId: string | null = previousAccepted;
@@ -734,18 +735,21 @@ export const rePairSavedBearerServer = Effect.fn(
           if (replacedWritten && previousSnapshot !== null) {
             const snapshot = previousSnapshot;
             const failure = yield* registry
-              .replaceBearerConnection({
-                environmentId: targetEnvironmentId,
-                expectedConnectionId: snapshot.target.connectionId,
-                serverEnvironmentId: snapshot.target.serverEnvironmentId,
-                httpBaseUrl: snapshot.profile.httpBaseUrl,
-                wsBaseUrl: snapshot.profile.wsBaseUrl,
-                hostKey: snapshot.profile.hostKey,
-                expiresAt: snapshot.profile.expiresAt,
-                credential: snapshot.credential,
-                expectedHostKey: payload.hostKey,
-                expectedCredentialToken: verified.credential,
-              })
+              .replaceBearerConnection(
+                {
+                  environmentId: targetEnvironmentId,
+                  expectedConnectionId: snapshot.target.connectionId,
+                  serverEnvironmentId: snapshot.target.serverEnvironmentId,
+                  httpBaseUrl: snapshot.profile.httpBaseUrl,
+                  wsBaseUrl: snapshot.profile.wsBaseUrl,
+                  hostKey: snapshot.profile.hostKey,
+                  expiresAt: snapshot.profile.expiresAt,
+                  credential: snapshot.credential,
+                  expectedHostKey: payload.hostKey,
+                  expectedCredentialToken: verified.credential,
+                },
+                previousDesired !== undefined ? { desired: previousDesired } : undefined,
+              )
               .pipe(
                 Effect.match({
                   onFailure: (cause) => `saved server restore failed: ${cause.message}`,
@@ -767,6 +771,10 @@ export const rePairSavedBearerServer = Effect.fn(
                   environmentId: targetEnvironmentId,
                   expectedConnectionId: existingTarget.connectionId,
                   expectedHostKey: previousHostKey,
+                  expectedAcceptedIdentity: {
+                    targetKey,
+                    storageInstanceId: previousAccepted,
+                  },
                   serverEnvironmentId: descriptor.environmentId,
                   httpBaseUrl,
                   wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
@@ -777,7 +785,7 @@ export const rePairSavedBearerServer = Effect.fn(
                     expiresAt: verified.expiresAt,
                   }),
                 },
-                { desired: true },
+                { desired: false },
               )
               .pipe(Effect.mapError(() => postBootstrapPersistenceError("the server connection")));
             if (!result.replaced || result.previous === null) {
@@ -788,6 +796,7 @@ export const rePairSavedBearerServer = Effect.fn(
               });
             }
             previousSnapshot = result.previous;
+            previousDesired = result.previousDesired;
             replacedWritten = true;
           }),
         );
