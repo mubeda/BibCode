@@ -1402,7 +1402,11 @@ export interface BoundedCdpDriver {
   readonly page: CdpPage;
   readonly remainingOverallMs?: () => number;
   send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>;
-  evaluate<T = unknown>(expression: string, stepTimeoutMs?: number): Promise<T>;
+  evaluate<T = unknown>(
+    expression: string,
+    stepTimeoutMs?: number,
+    options?: { readonly signal?: AbortSignal; readonly keepOpenOnTimeout?: boolean },
+  ): Promise<T>;
   waitFor(expression: string, timeoutMs?: number, intervalMs?: number): Promise<number>;
   click(elementExpression: string, stepTimeoutMs?: number): Promise<void>;
   typeCharacter(character: string, stepTimeoutMs?: number): Promise<void>;
@@ -1415,14 +1419,21 @@ async function runWithBoundedDeadline<T>(
   timeoutMs: number,
   onTimeout: () => void,
   operation: () => Promise<T>,
+  options?: { readonly signal?: AbortSignal; readonly keepOpenOnTimeout?: boolean },
 ): Promise<T> {
+  if (options?.signal?.aborted) {
+    const reason = options.signal.reason;
+    throw reason instanceof Error ? reason : new WindowsReleaseSmokeError(`CDP ${label} aborted.`);
+  }
   if (timeoutMs <= 0) {
     onTimeout();
     throw new CdpPreDispatchError(`CDP ${label} timed out because the deadline expired.`);
   }
   let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   const opPromise = operation();
-  // Prevent unhandled rejection if timeout settles first and the aborted socket rejects later.
+  // Prevent unhandled rejection if timeout or abort settles first and the abandoned operation rejects later
+  // (for example, when closeAll() later closes the CDP socket at shutdown).
   opPromise.catch(() => undefined);
   try {
     return await Promise.race([
@@ -1437,11 +1448,29 @@ async function runWithBoundedDeadline<T>(
             );
           }
         }, timeoutMs);
+        if (options?.signal) {
+          onAbort = () => {
+            const reason = options.signal?.reason;
+            reject(
+              reason instanceof Error
+                ? reason
+                : new WindowsReleaseSmokeError(`CDP ${label} aborted.`),
+            );
+          };
+          if (options.signal.aborted) {
+            onAbort();
+          } else {
+            options.signal.addEventListener("abort", onAbort, { once: true });
+          }
+        }
       }),
     ]);
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
+    }
+    if (options?.signal && onAbort) {
+      options.signal.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -1529,10 +1558,17 @@ export async function connectBoundedCdpPage(
     label: string,
     requestedTimeoutMs: number | undefined,
     fn: () => Promise<T>,
+    options?: { readonly signal?: AbortSignal; readonly keepOpenOnTimeout?: boolean },
   ): Promise<T> => {
     const remaining = overallDeadline - Date.now();
-    if (remaining <= 0 || (requestedTimeoutMs !== undefined && requestedTimeoutMs <= 0)) {
+    if (remaining <= 0) {
       closeAll();
+      throw new CdpPreDispatchError(`CDP ${label} timed out because the deadline expired.`);
+    }
+    if (requestedTimeoutMs !== undefined && requestedTimeoutMs <= 0) {
+      if (!options?.keepOpenOnTimeout) {
+        closeAll();
+      }
       throw new CdpPreDispatchError(`CDP ${label} timed out because the deadline expired.`);
     }
     const openState = (BaseWebSocket as { readonly OPEN?: number }).OPEN ?? 1;
@@ -1543,7 +1579,8 @@ export async function connectBoundedCdpPage(
       );
     }
     const limit = Math.min(requestedTimeoutMs ?? stepTimeoutMs, remaining);
-    return await runWithBoundedDeadline(label, limit, closeAll, fn);
+    const onTimeout = options?.keepOpenOnTimeout && remaining > limit ? () => undefined : closeAll;
+    return await runWithBoundedDeadline(label, limit, onTimeout, fn, options);
   };
 
   return {
@@ -1552,9 +1589,16 @@ export async function connectBoundedCdpPage(
     send<T = unknown>(method: string, params: Record<string, unknown> = {}) {
       return bound(`send(${method})`, stepTimeoutMs, () => page.send<T>(method, params));
     },
-    evaluate<T = unknown>(expression: string, overrideTimeoutMs?: number) {
-      return bound("evaluate", overrideTimeoutMs ?? stepTimeoutMs, () =>
-        page.evaluate<T>(expression),
+    evaluate<T = unknown>(
+      expression: string,
+      overrideTimeoutMs?: number,
+      options?: { readonly signal?: AbortSignal; readonly keepOpenOnTimeout?: boolean },
+    ) {
+      return bound(
+        "evaluate",
+        overrideTimeoutMs ?? stepTimeoutMs,
+        () => page.evaluate<T>(expression),
+        options,
       );
     },
     waitFor(expression: string, timeoutMs = stepTimeoutMs, intervalMs = 25) {
@@ -1754,6 +1798,48 @@ function extractExceptionCodeFromMessage(message: string): string {
   return match?.[1]?.trim().toLowerCase() ?? "";
 }
 
+function parseStrictUtcIsoTimestampMs(raw: string): number | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?Z$/u.exec(raw);
+  if (!match) {
+    return undefined;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return undefined;
+  }
+  const frac = match[7] ?? "";
+  const msPart = Number(frac.padEnd(3, "0").slice(0, 3));
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, msPart);
+  if (!Number.isFinite(ms)) {
+    return undefined;
+  }
+  const roundTrip = new Date(ms);
+  if (
+    roundTrip.getUTCFullYear() !== year ||
+    roundTrip.getUTCMonth() !== month - 1 ||
+    roundTrip.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return ms;
+}
+
 function parseEvent1000Records(
   stdout: string,
   executable: string,
@@ -1796,8 +1882,8 @@ function parseEvent1000Records(
       );
     }
     const timeCreatedIso = record.timeCreatedIso;
-    const timeCreatedMs = Date.parse(timeCreatedIso);
-    if (!Number.isFinite(timeCreatedMs)) {
+    const timeCreatedMs = parseStrictUtcIsoTimestampMs(timeCreatedIso);
+    if (timeCreatedMs === undefined) {
       throw new WindowsReleaseSmokeError(
         `Windows Event 1000 query returned invalid timeCreatedIso (${JSON.stringify(timeCreatedIso)}) at index ${String(index)}.`,
       );
@@ -3056,7 +3142,10 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
   readonly distro: string;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
-  readonly resolveBootstrap?: () => Promise<WslPrimaryBootstrapPollResult>;
+  readonly resolveBootstrap?: (
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ) => Promise<WslPrimaryBootstrapPollResult>;
 }): Promise<void> {
   if (
     !Number.isSafeInteger(args.backendPort) ||
@@ -3114,7 +3203,10 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
       const onBootstrapParentAbort = () => bootstrapController.abort(args.signal?.reason);
       args.signal?.addEventListener("abort", onBootstrapParentAbort, { once: true });
       try {
-        const bootstrapPromise = args.resolveBootstrap();
+        const bootstrapPromise = args.resolveBootstrap(
+          remainingBootstrapMs,
+          bootstrapController.signal,
+        );
         bootstrapPromise.catch(() => undefined);
         const resolved = await raceWithAbort(bootstrapPromise, bootstrapController.signal);
         if (!resolved.ready) {
@@ -3138,7 +3230,13 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
       }
     }
     if (currentBaseUrl !== undefined && !bootstrapTimedOut) {
-      const remainingMs = Math.max(1, deadline - Date.now());
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const targetLabel = lastUrl ?? `port ${String(args.backendPort)}`;
+        throw new WindowsReleaseSmokeError(
+          `WSL primary backend for distro ${args.distro} did not become ready at ${targetLabel} within ${String(timeoutMs)} ms: ${lastErrorMessage}`,
+        );
+      }
       const attemptController = new AbortController();
       const attemptTimer = setTimeout(
         () => attemptController.abort(new Error("timeout")),
@@ -3173,20 +3271,25 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
             ? (platformValue as { readonly os?: unknown }).os
             : undefined;
           if (platformOs === "linux") {
-            return;
+            if (Date.now() <= deadline) {
+              return;
+            }
+            lastConcreteErrorMessage = `WSL primary readiness deadline expired before accepting ${url}`;
+            lastErrorMessage = lastConcreteErrorMessage;
+          } else {
+            const observedOs =
+              payload === null
+                ? "null"
+                : Array.isArray(payload)
+                  ? "array"
+                  : !isPlainObject
+                    ? typeof payload
+                    : isPlatformObject && typeof platformOs === "string"
+                      ? platformOs
+                      : "missing";
+            lastConcreteErrorMessage = `expected Linux WSL environment descriptor (platform.os === "linux") from ${url}, got platform.os=${observedOs}`;
+            lastErrorMessage = lastConcreteErrorMessage;
           }
-          const observedOs =
-            payload === null
-              ? "null"
-              : Array.isArray(payload)
-                ? "array"
-                : !isPlainObject
-                  ? typeof payload
-                  : isPlatformObject && typeof platformOs === "string"
-                    ? platformOs
-                    : "missing";
-          lastConcreteErrorMessage = `expected Linux WSL environment descriptor (platform.os === "linux") from ${url}, got platform.os=${observedOs}`;
-          lastErrorMessage = lastConcreteErrorMessage;
         } else {
           lastConcreteErrorMessage = `HTTP ${String(response.status)} from ${url}`;
           lastErrorMessage = lastConcreteErrorMessage;
@@ -3260,10 +3363,26 @@ export async function runWindowsReleaseSmokeScenarios(
         : new WindowsReleaseSmokeError("Windows release smoke aborted.");
     }
   };
-  const evalCdp = <T = unknown>(expression: string, overrideTimeoutMs?: number): Promise<T> =>
-    capabilities.signal
-      ? raceWithAbort(driver.evaluate<T>(expression, overrideTimeoutMs), capabilities.signal)
-      : driver.evaluate<T>(expression, overrideTimeoutMs);
+  const evalCdp = <T = unknown>(
+    expression: string,
+    overrideTimeoutMs?: number,
+    options?: { readonly signal?: AbortSignal; readonly keepOpenOnTimeout?: boolean },
+  ): Promise<T> => {
+    if (capabilities.signal?.aborted) {
+      const reason = capabilities.signal.reason;
+      return Promise.reject(
+        reason instanceof Error
+          ? reason
+          : new WindowsReleaseSmokeError("Windows release smoke aborted."),
+      );
+    }
+    return capabilities.signal
+      ? raceWithAbort(
+          driver.evaluate<T>(expression, overrideTimeoutMs, options),
+          capabilities.signal,
+        )
+      : driver.evaluate<T>(expression, overrideTimeoutMs, options);
+  };
 
   throwIfAborted();
   if (capabilities.allowElevatedFirewall) {
@@ -4278,42 +4397,49 @@ export async function runWindowsReleaseSmokeScenarios(
                   throw new WindowsReleaseSmokeError(confirmResult.reason);
                 }
 
-                const pollWslPrimaryBootstrapOnce =
-                  async (): Promise<WslPrimaryBootstrapPollResult> => {
-                    if (capabilities.resolveWslPrimaryBaseUrl) {
-                      const hookPromise = capabilities.resolveWslPrimaryBaseUrl({
-                        backendPort: isolatedBackendPort,
-                        distro: wslPrereq.distro,
-                        ...(capabilities.signal ? { signal: capabilities.signal } : {}),
-                      });
-                      const hookResult = await (capabilities.signal
-                        ? raceWithAbort(hookPromise, capabilities.signal)
-                        : hookPromise);
-                      if (
-                        hookResult === null ||
-                        hookResult === undefined ||
-                        hookResult.trim().length === 0
-                      ) {
-                        return {
-                          ready: false,
-                          reason:
-                            "WSL primary bootstrap hook did not expose a non-empty httpBaseUrl yet.",
-                        };
-                      }
+                const pollWslPrimaryBootstrapOnce = async (
+                  bootstrapTimeoutMs?: number,
+                  bootstrapSignal?: AbortSignal,
+                ): Promise<WslPrimaryBootstrapPollResult> => {
+                  const boundedBootstrapMs = Math.min(
+                    stepTimeoutMs,
+                    Math.max(1, bootstrapTimeoutMs ?? stepTimeoutMs),
+                  );
+                  if (capabilities.resolveWslPrimaryBaseUrl) {
+                    const hookPromise = capabilities.resolveWslPrimaryBaseUrl({
+                      backendPort: isolatedBackendPort,
+                      distro: wslPrereq.distro,
+                      ...(capabilities.signal ? { signal: capabilities.signal } : {}),
+                    });
+                    const hookResult = await (capabilities.signal
+                      ? raceWithAbort(hookPromise, capabilities.signal)
+                      : hookPromise);
+                    if (
+                      hookResult === null ||
+                      hookResult === undefined ||
+                      hookResult.trim().length === 0
+                    ) {
                       return {
-                        ready: true,
-                        baseUrl: resolveValidatedWslPrimaryBaseUrl(hookResult, isolatedBackendPort),
+                        ready: false,
+                        reason:
+                          "WSL primary bootstrap hook did not expose a non-empty httpBaseUrl yet.",
                       };
                     }
-                    const bootstrapResult = await evalCdp<{
-                      readonly hasTauri?: boolean;
-                      readonly foundPrimary?: boolean;
-                      readonly bootstrapCount?: number;
-                      readonly httpBaseUrl?: string | null;
-                      readonly hasRunningDistro?: boolean;
-                      readonly runningDistro?: string | null;
-                    } | null>(
-                      `/* smokePrecheck:resolveWslPrimaryBaseUrl */ (async () => {
+                    return {
+                      ready: true,
+                      baseUrl: resolveValidatedWslPrimaryBaseUrl(hookResult, isolatedBackendPort),
+                    };
+                  }
+                  const bootstrapResult = await evalCdp<{
+                    readonly hasTauri?: boolean;
+                    readonly timedOut?: boolean;
+                    readonly foundPrimary?: boolean;
+                    readonly bootstrapCount?: number;
+                    readonly httpBaseUrl?: string | null;
+                    readonly hasRunningDistro?: boolean;
+                    readonly runningDistro?: string | null;
+                  } | null>(
+                    `/* smokePrecheck:resolveWslPrimaryBaseUrl */ (async () => {
                         const hostWindow =
                           typeof window !== "undefined"
                             ? window
@@ -4329,7 +4455,48 @@ export async function runWindowsReleaseSmokeScenarios(
                               ? (cmd, args) => globalCore.invoke(cmd, args)
                               : null;
                         if (!invokeFn) return null;
-                        const bootstraps = await invokeFn("desktop_bridge_get_local_environment_bootstraps", {});
+                        const setTimerFn =
+                          typeof setTimeout === "function"
+                            ? setTimeout
+                            : hostWindow && typeof hostWindow.setTimeout === "function"
+                              ? hostWindow.setTimeout.bind(hostWindow)
+                              : null;
+                        const clearTimerFn =
+                          typeof clearTimeout === "function"
+                            ? clearTimeout
+                            : hostWindow && typeof hostWindow.clearTimeout === "function"
+                              ? hostWindow.clearTimeout.bind(hostWindow)
+                              : null;
+                        let timerId = null;
+                        const invokePromise = Promise.resolve().then(() =>
+                          invokeFn("desktop_bridge_get_local_environment_bootstraps", {}),
+                        );
+                        invokePromise.catch(() => undefined);
+                        const timeoutPromise = setTimerFn
+                          ? new Promise((resolve) => {
+                              timerId = setTimerFn(
+                                () => resolve({ timedOut: true }),
+                                ${String(boundedBootstrapMs)},
+                              );
+                            })
+                          : null;
+                        let bootstraps;
+                        try {
+                          const outcome = timeoutPromise
+                            ? await Promise.race([
+                                invokePromise.then((value) => ({ timedOut: false, value })),
+                                timeoutPromise,
+                              ])
+                            : { timedOut: false, value: await invokePromise };
+                          if (outcome && outcome.timedOut) {
+                            return { hasTauri: true, timedOut: true };
+                          }
+                          bootstraps = outcome.value;
+                        } finally {
+                          if (timerId !== null && clearTimerFn) {
+                            clearTimerFn(timerId);
+                          }
+                        }
                         if (!Array.isArray(bootstraps)) {
                           return { hasTauri: true, foundPrimary: false, bootstrapCount: 0 };
                         }
@@ -4345,49 +4512,63 @@ export async function runWindowsReleaseSmokeScenarios(
                           runningDistro: typeof primary.runningDistro === "string" ? primary.runningDistro : null
                         };
                       })()`,
-                      stepTimeoutMs + 2_000,
-                    );
-                    if (
-                      bootstrapResult === null ||
-                      typeof bootstrapResult !== "object" ||
-                      bootstrapResult.hasTauri !== true
-                    ) {
-                      return {
-                        ready: true,
-                        baseUrl: resolveValidatedWslPrimaryBaseUrl(undefined, isolatedBackendPort),
-                      };
-                    }
-                    if (bootstrapResult.foundPrimary !== true) {
-                      return {
-                        ready: false,
-                        reason: `Desktop local environment bootstraps did not include primary yet (count=${String(bootstrapResult.bootstrapCount ?? 0)}).`,
-                      };
-                    }
-                    if (
-                      typeof bootstrapResult.httpBaseUrl !== "string" ||
-                      bootstrapResult.httpBaseUrl.trim().length === 0
-                    ) {
-                      return {
-                        ready: false,
-                        reason:
-                          "Desktop primary bootstrap did not expose a non-empty httpBaseUrl yet.",
-                      };
-                    }
-                    const validatedBaseUrl = resolveValidatedWslPrimaryBaseUrl(
-                      bootstrapResult.httpBaseUrl,
-                      isolatedBackendPort,
-                    );
-                    if (
-                      bootstrapResult.hasRunningDistro &&
-                      bootstrapResult.runningDistro !== wslPrereq.distro
-                    ) {
-                      return {
-                        ready: false,
-                        reason: `Desktop primary bootstrap reported runningDistro=${bootstrapResult.runningDistro === null ? "null" : JSON.stringify(bootstrapResult.runningDistro)}, expected ${JSON.stringify(wslPrereq.distro)}.`,
-                      };
-                    }
-                    return { ready: true, baseUrl: validatedBaseUrl };
-                  };
+                    boundedBootstrapMs,
+                    {
+                      ...(bootstrapSignal ? { signal: bootstrapSignal } : {}),
+                      keepOpenOnTimeout: true,
+                    },
+                  );
+                  if (
+                    bootstrapResult !== null &&
+                    typeof bootstrapResult === "object" &&
+                    bootstrapResult.timedOut === true
+                  ) {
+                    return {
+                      ready: false,
+                      reason: "Desktop local environment bootstrap lookup timed out.",
+                    };
+                  }
+                  if (
+                    bootstrapResult === null ||
+                    typeof bootstrapResult !== "object" ||
+                    bootstrapResult.hasTauri !== true
+                  ) {
+                    return {
+                      ready: true,
+                      baseUrl: resolveValidatedWslPrimaryBaseUrl(undefined, isolatedBackendPort),
+                    };
+                  }
+                  if (bootstrapResult.foundPrimary !== true) {
+                    return {
+                      ready: false,
+                      reason: `Desktop local environment bootstraps did not include primary yet (count=${String(bootstrapResult.bootstrapCount ?? 0)}).`,
+                    };
+                  }
+                  if (
+                    typeof bootstrapResult.httpBaseUrl !== "string" ||
+                    bootstrapResult.httpBaseUrl.trim().length === 0
+                  ) {
+                    return {
+                      ready: false,
+                      reason:
+                        "Desktop primary bootstrap did not expose a non-empty httpBaseUrl yet.",
+                    };
+                  }
+                  const validatedBaseUrl = resolveValidatedWslPrimaryBaseUrl(
+                    bootstrapResult.httpBaseUrl,
+                    isolatedBackendPort,
+                  );
+                  if (
+                    bootstrapResult.hasRunningDistro &&
+                    bootstrapResult.runningDistro !== wslPrereq.distro
+                  ) {
+                    return {
+                      ready: false,
+                      reason: `Desktop primary bootstrap reported runningDistro=${bootstrapResult.runningDistro === null ? "null" : JSON.stringify(bootstrapResult.runningDistro)}, expected ${JSON.stringify(wslPrereq.distro)}.`,
+                    };
+                  }
+                  return { ready: true, baseUrl: validatedBaseUrl };
+                };
 
                 if (capabilities.verifyWslPrimaryBackendReady) {
                   const bootstrapDeadline = Date.now() + stepTimeoutMs;
@@ -4396,7 +4577,11 @@ export async function runWindowsReleaseSmokeScenarios(
                     "Desktop primary bootstrap did not become ready before timeout.";
                   for (;;) {
                     throwIfAborted();
-                    const pollResult = await pollWslPrimaryBootstrapOnce();
+                    const remainingBootstrapMs = bootstrapDeadline - Date.now();
+                    if (remainingBootstrapMs <= 0) {
+                      throw new WindowsReleaseSmokeError(lastBootstrapReason);
+                    }
+                    const pollResult = await pollWslPrimaryBootstrapOnce(remainingBootstrapMs);
                     if (pollResult.ready) {
                       resolvedPrimaryBaseUrl = pollResult.baseUrl;
                       break;
