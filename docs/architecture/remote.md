@@ -303,7 +303,10 @@ active database row whose in-memory state and latch still appear pending.
 The one-time token remains consumed, so the user generates a new offer, but the
 pending credential cannot reconnect as steady-state authority. The server
 returns `e2ee_authenticated` with the minted string credential,
-`environmentId`, optional `storageInstanceId`, the credential's `scopes` (from
+`environmentId`, optional `storageInstanceId`, optional `expiresAt` (the
+session's 30-day expiry timestamp, also carried by bearer acknowledgement
+frames and persisted as nullable `expiresAt` in the client catalog), the
+credential's `scopes` (from
 #202; older servers omit them, and a client whose schema predates the field
 drops it, since `Schema.Struct` decoding ignores excess keys, which
 `remotePairing.test.ts` pins), and
@@ -314,7 +317,22 @@ credential authenticates anywhere; when it is absent the credential is already
 active — which is also how a new client interoperates with servers that
 predate the confirmation flow. A returning device sends
 `{"type":"e2ee_auth","bearer":"<stored credential>"}` and receives an
-`e2ee_authenticated` acknowledgement. Either form may carry
+`e2ee_authenticated` acknowledgement (carrying `expiresAt` to populate or
+refresh persisted expiry). When a confirmed E2EE paired session has fewer than
+15 days remaining before its 30-day `expiresAt` and the server advertises
+`sessionRenewal`, the client initiates crash-safe, two-phase sliding renewal
+immediately after authentication (before subscriptions or terminal input
+leases): `auth.renewSession` mints a pending replacement session bound to
+`renews_session_id` (excluded from **Paired clients** while pending), the
+client stages the replacement alongside its active token in dual-slot storage,
+and `auth.confirmSessionRenewal` runs one atomic SQLite transaction verifying
+`renews_session_id` matches the caller, promoting the replacement to active,
+revoking the superseded session, and closing the live socket so the client
+promotes its staged slot and reconnects immediately. On reconnect with a staged
+token, the client discards the staged token only on a signature-verified
+`revoked`, `unknown_session`, or `expired` rejection and falls back to the
+active token without entering a blocking auth-error state on `pending_delivery`
+or transient errors. Either form may carry
 `"features":["interleave-v1"]`; the server then confirms the same list in
 `e2ee_authenticated` and may send stand-alone `0x02` control records between
 the records of a large message. Without the confirmation, control messages
@@ -348,7 +366,24 @@ preview traffic are never compressed by it. The desktop app loads its bundled
 copy of the web build and does not use this path.
 Invalid credentials receive
 `e2ee_error/unauthorized`; malformed protocol receives `e2ee_error/protocol`;
-both paths close the socket.
+both paths close the socket. When a bearer token passes HMAC verification and
+carries `kind == "session"`, `e2ee_error/unauthorized` includes a correlation
+`traceId`, a non-secret rejection `reason` (`expired`, `revoked`,
+`unknown_session`, `pending_delivery`, `claim_mismatch`, or `store_error`), and
+`expiredAt` when `reason == "expired"`; tokens failing HMAC verification or
+carrying `kind != "session"` receive only `code: "unauthorized"` and `traceId`
+so session existence is never leaked. The server logs the non-secret rejection
+class and `traceId` and records a redacted profiler event when enabled. On the
+client, `store_error` maps to a retryable transient storage error rather than a
+hard auth block, while authentication-blocked saved bearer cards show the
+mapped reason, `traceId` copy action, and an in-place **Pair again** recovery
+flow (also in each saved bearer server's overflow menu, excluded from SSH and
+Relay targets) that matches accepted `storageInstanceId`, preserves the local
+alias, updates credential, `expiresAt`, and endpoint URLs in place, and requires
+explicit confirmation before replacing a changed `hostKey` or binding a legacy
+null identity/key. Saved bearer cards whose locally persisted `expiresAt` is
+within 7 days (or past) also show a pre-expiry warning while offline, and
+**Paired clients** shows each active session's `expiresAt`.
 
 Sessions minted by this route have the signed token claim `transport: "e2ee"`.
 Plain WebSocket and authenticated plain-HTTP surfaces reject that credential;
@@ -662,11 +697,19 @@ remain part of the same tab. The **Share this host** tab owns exposure and
 pairing-code generation for the primary environment.
 
 Settings pages read and write the primary server's settings. Each remote server
-keeps its own persisted settings, and nothing in Settings edits those copies.
-**Default Agent** is therefore a primary-server setting for projects on every
-server. Create Worktree and Add Project read it through `usePrimaryDefaultAgent`
-and apply it to the project's own server. That server's provider list and
-provider settings decide which agents can start there.
+keeps its own persisted settings, and nothing in Settings edits those copies,
+with one explicit per-environment exception: **Status bar → Usage access**
+exposes an environment selector (defaulting to the active environment) with
+per-provider `Ask`, `Allow`, and `Deny` controls through
+`useEnvironmentSettings` and `useUpdateEnvironmentSettings` (accepting
+`orchestration:operate` on paired devices to edit that host's `usageAccess`, or
+persisting locally in `providerUsageFallbackConsent` for older servers lacking
+the `usageAccess` capability), while **Status bar** visibility and display
+toggles remain client-global and independent. **Default Agent** is therefore a
+primary-server setting for projects on every server. Create Worktree and Add
+Project read it through `usePrimaryDefaultAgent` and apply it to the project's
+own server. That server's provider list and provider settings decide which
+agents can start there.
 
 Create Worktree:
 
@@ -732,8 +775,14 @@ The well-known descriptor, `server.getConfig`, and the Connect/relay descriptor
 all embed `remoteUpdateSupport`. Clients render update controls only when the
 additive, default-false `remoteUpdateControl` capability is true. All three
 descriptor producers also publish `bootId` and the default-false
-`remoteUpdateProgress` capability, which advertises the snapshot's progress
-fields, `bootId`, and `updater.activeWork`. The Remote
+`remoteUpdateProgress` capability (which advertises the snapshot's progress
+fields, `bootId`, and `updater.activeWork`), the default-false `sessionRenewal`
+capability (which advertises `auth.renewSession` and
+`auth.confirmSessionRenewal` two-phase sliding renewal), and the default-false
+`usageAccess` capability (which advertises server-enforced per-provider
+`usageAccess` settings, in-flight worker abort and cache clearing on
+revocation, and additive `usageAccess` fields on `server.getProviderUsage`
+snapshots). The Remote
 Servers settings page checks all capable saved environments through
 `packages/client-runtime/src/state/remoteUpdates.ts`, with at most two requests
 in flight. Each environment check has one 30-second Effect deadline around the

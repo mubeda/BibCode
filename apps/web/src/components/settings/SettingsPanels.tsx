@@ -79,6 +79,10 @@ import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { canPreviewAnyUrlInRuntime } from "../../previewStateStore";
 import { primaryServerProvidersAtom, serverEnvironment } from "../../state/server";
 import { usePrimaryEnvironment } from "../../state/environments";
+import {
+  resolveEffectiveUsageAccess,
+  useFallbackUsageAccess,
+} from "../../state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "../../state/query";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
@@ -1710,9 +1714,17 @@ function EnvironmentScopedProviderSettingsPanel({
     })();
   }, [primaryEnvironment, refreshServerProviders]);
 
+  const fallbackConsent = useFallbackUsageAccess(primaryEnvironment?.environmentId ?? null);
+  const claudeUsageAccess = resolveEffectiveUsageAccess(
+    primaryEnvironment?.environmentId ?? null,
+    "claude",
+    primaryEnvironment?.serverConfig?.environment.capabilities,
+    settings,
+    fallbackConsent,
+  );
   const refreshProviderUsageQuery = providerUsage.refresh;
   const refreshClaudeUsage = useCallback(async () => {
-    if (!primaryEnvironment) return;
+    if (!primaryEnvironment || claudeUsageAccess !== "allow") return;
     try {
       await refreshProviderUsage({
         environmentId: primaryEnvironment.environmentId,
@@ -1723,7 +1735,7 @@ function EnvironmentScopedProviderSettingsPanel({
       // the query so the status bar observes any snapshot the server committed.
     }
     refreshProviderUsageQuery();
-  }, [primaryEnvironment, refreshProviderUsage, refreshProviderUsageQuery]);
+  }, [claudeUsageAccess, primaryEnvironment, refreshProviderUsage, refreshProviderUsageQuery]);
 
   const runProviderUpdate = useCallback(
     async (candidate: ProviderUpdateCandidate) => {

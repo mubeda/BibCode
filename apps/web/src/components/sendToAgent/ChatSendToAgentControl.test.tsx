@@ -1,14 +1,30 @@
 // @vitest-environment happy-dom
 
 import { EnvironmentId, ProjectId, ThreadId } from "@bibcode/contracts";
+import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import {
+  __resetProviderUsageFallbackConsentForTests,
+  setFallbackUsageAccess,
+} from "../../state/providerUsageFallbackConsent";
 
 const h = vi.hoisted(() => ({
   shell: null as Record<string, unknown> | null,
   messages: [] as unknown[],
   buttonProps: [] as Array<Record<string, unknown>>,
+  liveHints: null as ((row: unknown) => unknown) | null,
+  usageData: null as unknown,
+  environment: null as {
+    serverConfig: {
+      environment: { capabilities: { usageAccess: boolean } };
+      settings: {
+        usageAccess: { claude: "ask" | "allow" | "deny"; codex: "ask" | "allow" | "deny" };
+      };
+    } | null;
+  } | null,
   send: vi.fn(),
   messageReads: 0,
   rowReads: 0,
@@ -23,6 +39,15 @@ vi.mock("~/state/entities", () => ({
   },
   useProjects: () => [{ id: "project-a", workspaceRoot: "/repo/a" }],
 }));
+vi.mock("~/state/environments", () => ({
+  useEnvironment: () => h.environment,
+}));
+vi.mock("~/state/query", () => ({
+  useEnvironmentQuery: () => ({ data: h.usageData }),
+}));
+vi.mock("~/state/server", () => ({
+  serverEnvironment: { providerUsage: () => null },
+}));
 vi.mock("~/state/sendRequests", () => ({ useSendRequest: () => h.send }));
 vi.mock("../agents/useAgentRows", () => ({
   useAgentRows: () => {
@@ -35,10 +60,20 @@ vi.mock("./SendToAgentButton", () => ({
     h.buttonProps.push(props);
     const renderLive = props["renderLive"] as
       | undefined
-      | ((render: (live: { source: { messages: unknown[] } }) => ReactNode) => ReactNode);
+      | ((
+          render: (live: {
+            source: { messages: unknown[] };
+            hintFor: (row: unknown) => unknown;
+          }) => ReactNode,
+        ) => ReactNode);
     return (
       <span data-send-to-agent>
-        {h.menuOpen ? renderLive?.((live) => <b data-live>{live.source.messages.length}</b>) : null}
+        {h.menuOpen
+          ? renderLive?.((live) => {
+              h.liveHints = live.hintFor;
+              return <b data-live>{live.source.messages.length}</b>;
+            })
+          : null}
       </span>
     );
   },
@@ -73,7 +108,14 @@ function render(serverSupported = true) {
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  if (typeof localStorage !== "undefined" && typeof localStorage.clear === "function") {
+    localStorage.clear();
+  }
+  __resetProviderUsageFallbackConsentForTests();
   h.buttonProps.length = 0;
+  h.liveHints = null;
+  h.usageData = null;
+  h.environment = null;
   h.messageReads = 0;
   h.rowReads = 0;
   h.menuOpen = false;
@@ -143,5 +185,72 @@ describe("ChatSendToAgentControl", () => {
     expect(h.messageReads).toBeGreaterThan(0);
     expect(h.rowReads).toBeGreaterThan(0);
     expect(container.querySelector("[data-live]")?.textContent).toBe("1");
+  });
+
+  it("drops cached 100% Claude usage hint immediately while menu is open when consent leaves allow", () => {
+    const now = DateTime.makeUnsafe(new Date());
+    h.usageData = {
+      readAt: now,
+      isFetching: false,
+      providers: [
+        {
+          provider: "claude",
+          status: "ok",
+          session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+          weekly: null,
+          fableWeekly: null,
+          windowGroups: [],
+          planType: null,
+          rateLimitResetCredits: null,
+          updatedAt: now,
+          error: null,
+          metadata: {},
+        },
+      ],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    const claudeRow = {
+      key: "claude-1",
+      terminalId: null,
+      providerDriverKind: "claudeAgent",
+      shell: { session: { status: "ready", lastErrorClass: null } },
+    };
+
+    h.menuOpen = true;
+    render();
+    expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
+
+    // Capable server consent switched away from allow while menu stays open and cached snapshot stays 100%.
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "ask" } },
+      },
+    };
+    render();
+    expect(h.liveHints?.(claudeRow)).toBeNull();
+
+    // Older server fallback consent: allow -> ask immediately clears hint too.
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: false } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "allow");
+    });
+    render();
+    expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
+
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "ask");
+    });
+    expect(h.liveHints?.(claudeRow)).toBeNull();
   });
 });

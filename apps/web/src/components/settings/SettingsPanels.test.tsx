@@ -27,6 +27,11 @@ import {
 import { AntigravityIcon } from "../Icons";
 import * as settingsPanelsLogic from "./SettingsPanels.logic";
 
+import {
+  __resetProviderUsageFallbackConsentForTests,
+  setFallbackUsageAccess,
+} from "../../state/providerUsageFallbackConsent";
+
 type AnyProps = Record<string, unknown>;
 
 interface CapturedControl {
@@ -130,6 +135,8 @@ vi.mock("../../themes/customThemes", () => ({
 vi.mock("../../hooks/useSettings", () => ({
   usePrimarySettings: () => h.settings,
   useUpdatePrimarySettings: () => h.updateSettings,
+  useEnvironmentSettings: () => h.settings,
+  useUpdateEnvironmentSettings: () => h.updateSettings,
 }));
 
 vi.mock("@effect/atom-react", () => ({
@@ -177,6 +184,10 @@ vi.mock("../../state/desktopUpdate", () => ({
 }));
 
 vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({
+    environments: h.primaryEnvironment ? [h.primaryEnvironment] : [],
+    isReady: true,
+  }),
   usePrimaryEnvironment: () => h.primaryEnvironment,
 }));
 
@@ -187,6 +198,8 @@ vi.mock("./ProviderUpdateAllSection", () => ({
 vi.mock("../../state/entities", () => ({
   useProjects: () => h.projects,
   useServerConfigs: () => h.serverConfigs,
+  useActiveEnvironmentId: () =>
+    (h.primaryEnvironment as { environmentId?: EnvironmentId } | null)?.environmentId ?? null,
 }));
 
 vi.mock("../../hooks/useThreadActions", () => ({
@@ -640,6 +653,10 @@ function changedSettings(): UnifiedSettings {
 beforeEach(() => {
   vi.unstubAllGlobals();
   clearRegistries();
+  __resetProviderUsageFallbackConsentForTests();
+  if (typeof localStorage !== "undefined" && typeof localStorage.clear === "function") {
+    localStorage.clear();
+  }
   h.theme = "system";
   h.setTheme.mockReset();
   h.slots = { light: "light", dark: "dark" };
@@ -2113,8 +2130,18 @@ describe("ProviderSettingsPanel", () => {
       enabled: false,
       config: { enabled: false },
     };
+    h.primaryEnvironment = {
+      environmentId: ENVIRONMENT_ID,
+      label: "Local",
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { ...settings, usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
     h.settings = {
       ...settings,
+      usageAccess: { claude: "allow", codex: "ask" },
       providerInstances: {
         ...settings.providerInstances,
         [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
@@ -2149,6 +2176,120 @@ describe("ProviderSettingsPanel", () => {
     await flush();
 
     expect(h.providerUsageQueryRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips forced Claude usage refresh when enabling Claude while usageAccess is ask or deny on capable or older servers", async () => {
+    const settings = baseProviderSettings();
+    const disabledClaude: ProviderInstanceConfig = {
+      driver: CLAUDE_DRIVER,
+      enabled: false,
+      config: { enabled: false },
+    };
+
+    for (const usageAccess of ["ask", "deny"] as const) {
+      h.primaryEnvironment = {
+        environmentId: ENVIRONMENT_ID,
+        label: "Local",
+        connection: { phase: "connected", error: null, traceId: null },
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { ...settings, usageAccess: { claude: usageAccess, codex: "ask" } },
+        },
+      };
+      h.settings = {
+        ...settings,
+        usageAccess: { claude: usageAccess, codex: "ask" },
+        providerInstances: {
+          ...settings.providerInstances,
+          [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+        },
+      };
+      h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+      h.refreshProviderUsageCommand.mockClear();
+
+      h.instanceCards.length = 0;
+      render(<ProviderSettingsPanel />);
+      const claudeCard = h.instanceCards.findLast(
+        (card) => String(card.instanceId) === "claudeAgent",
+      )!;
+      (claudeCard.onUpdate as (next: ProviderInstanceConfig) => void)({
+        ...disabledClaude,
+        enabled: true,
+        config: { enabled: true },
+      });
+      await flush();
+      expect(h.refreshProviderUsageCommand).not.toHaveBeenCalled();
+    }
+
+    // Older server lacking usageAccess capability uses local fallback consent.
+    h.primaryEnvironment = {
+      environmentId: ENVIRONMENT_ID,
+      label: "Legacy",
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: false } },
+        settings: { ...settings, usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    h.settings = {
+      ...settings,
+      usageAccess: { claude: "allow", codex: "allow" },
+      providerInstances: {
+        ...settings.providerInstances,
+        [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
+      },
+    };
+    h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
+    h.refreshProviderUsageCommand.mockClear();
+
+    h.instanceCards.length = 0;
+    render(<ProviderSettingsPanel />);
+    const legacyCardAsk = h.instanceCards.findLast(
+      (card) => String(card.instanceId) === "claudeAgent",
+    )!;
+    (legacyCardAsk.onUpdate as (next: ProviderInstanceConfig) => void)({
+      ...disabledClaude,
+      enabled: true,
+      config: { enabled: true },
+    });
+    await flush();
+    expect(h.refreshProviderUsageCommand).not.toHaveBeenCalled();
+
+    setFallbackUsageAccess(ENVIRONMENT_ID, "claude", "allow");
+    h.instanceCards.length = 0;
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const previousActEnvironment = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean })
+      .IS_REACT_ACT_ENVIRONMENT;
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      await act(async () => root.render(<ProviderSettingsPanel />));
+      const legacyCardAllow = h.instanceCards.findLast(
+        (card) => String(card.instanceId) === "claudeAgent",
+      )!;
+      await act(async () => {
+        (legacyCardAllow.onUpdate as (next: ProviderInstanceConfig) => void)({
+          ...disabledClaude,
+          enabled: true,
+          config: { enabled: true },
+        });
+        await flush();
+      });
+      expect(h.refreshProviderUsageCommand).toHaveBeenCalledWith({
+        environmentId: ENVIRONMENT_ID,
+        input: { providers: ["claude"], force: true },
+      });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      if (previousActEnvironment === undefined) {
+        Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+      } else {
+        (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+          previousActEnvironment;
+      }
+    }
   });
 
   it("does not refresh Claude usage for failed or unrelated provider transitions", async () => {

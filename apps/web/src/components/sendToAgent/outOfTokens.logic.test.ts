@@ -269,4 +269,37 @@ describe("outOfTokens.logic", () => {
       "This agent's context window is full, so it may not answer.",
     );
   });
+
+  it("suppresses usage-limit hints unless effectiveUsageAccess for that provider is allow, while keeping context-full hints", () => {
+    const claudeUsage = usage("claude", { session: window(100, "2026-11-10T15:30:00.000Z") });
+    expect(
+      resolveOutOfTokensHint({
+        row: claude,
+        usage: claudeUsage,
+        effectiveUsageAccess: { claude: "allow", codex: "ask" },
+        ...OPTIONS,
+      })?.text,
+    ).toBe("Out of usage until 3:30 PM");
+
+    for (const access of ["ask", "deny"] as const) {
+      expect(
+        resolveOutOfTokensHint({
+          row: claude,
+          usage: claudeUsage,
+          effectiveUsageAccess: { claude: access, codex: "allow" },
+          ...OPTIONS,
+        }),
+      ).toBeNull();
+    }
+
+    // Context window exhaustion is a turn error, not provider usage polling.
+    expect(
+      resolveOutOfTokensHint({
+        row: row("claudeAgent", { status: "error", lastErrorClass: "context_limit" }),
+        usage: claudeUsage,
+        effectiveUsageAccess: { claude: "deny", codex: "deny" },
+        ...OPTIONS,
+      }),
+    ).toEqual({ kind: "context-full", text: "Context window full" });
+  });
 });
