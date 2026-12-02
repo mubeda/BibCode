@@ -133,6 +133,13 @@ describe("Git Manager wire schemas", () => {
     expect(decodeGitManagerRefEntry({ ...base, upstreamRemote: "origin" }).upstreamRemote).toBe(
       "origin",
     );
+    expect(decodeGitManagerRefEntry(base).upstreamRemoteBranch).toBeUndefined();
+    expect(
+      decodeGitManagerRefEntry({ ...base, upstreamRemoteBranch: null }).upstreamRemoteBranch,
+    ).toBeNull();
+    expect(
+      decodeGitManagerRefEntry({ ...base, upstreamRemoteBranch: "published" }).upstreamRemoteBranch,
+    ).toBe("published");
   });
 
   it("decodes the complete repository refs snapshot", () => {
@@ -265,6 +272,14 @@ describe("Git Manager wire schemas", () => {
       { ...base, _tag: "merge", source: "topic", noVerify: false },
       { ...base, _tag: "merge-into", source: "refs/heads/topic", target: "main" },
       { ...base, _tag: "rebase", base: "main", target: "topic" },
+      {
+        ...base,
+        _tag: "rebase",
+        base: "main",
+        target: "topic",
+        expectedBranch: "topic",
+        expectedHeadSha: "a".repeat(40),
+      },
       { ...base, _tag: "resolve-conflict", path: "src/file.ts", side: "ours" },
       { ...base, _tag: "tag-create", name: "v1.0.0", sha: "abcdef123456" },
     ];
@@ -276,9 +291,23 @@ describe("Git Manager wire schemas", () => {
       "merge",
       "merge-into",
       "rebase",
+      "rebase",
       "resolve-conflict",
       "tag-create",
     ]);
+    const rebaseWithExpected = decode({
+      ...base,
+      _tag: "rebase",
+      base: "main",
+      target: "topic",
+      expectedBranch: "topic",
+      expectedHeadSha: "a".repeat(40),
+    });
+    expect(rebaseWithExpected._tag).toBe("rebase");
+    if (rebaseWithExpected._tag === "rebase") {
+      expect(rebaseWithExpected.expectedBranch).toBe("topic");
+      expect(rebaseWithExpected.expectedHeadSha).toBe("a".repeat(40));
+    }
   });
 
   it("decodes a stash push that also saves untracked files, and one from an older client", () => {

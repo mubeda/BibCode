@@ -45,6 +45,7 @@ export const GitManagerRefEntry = Schema.Struct({
   tipSha: TrimmedNonEmptyStringSchema,
   upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
   upstreamRemote: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  upstreamRemoteBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   ahead: NonNegativeInt,
   behind: NonNegativeInt,
   current: Schema.Boolean,
@@ -324,6 +325,8 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     base: TrimmedNonEmptyStringSchema,
     target: TrimmedNonEmptyStringSchema,
+    expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    expectedHeadSha: Schema.optional(TrimmedNonEmptyStringSchema),
   }),
   Schema.TaggedStruct("cherry-pick", {
     ...GitManagerOperationBase.fields,
