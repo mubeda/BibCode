@@ -1790,13 +1790,19 @@ function parseEvent1000Records(
       );
     }
     const record = entry as Record<string, unknown>;
-    const timeCreatedIso = typeof record.timeCreatedIso === "string" ? record.timeCreatedIso : "";
+    if (typeof record.timeCreatedIso !== "string") {
+      throw new WindowsReleaseSmokeError(
+        `Windows Event 1000 query returned missing or non-string timeCreatedIso at index ${String(index)}.`,
+      );
+    }
+    const timeCreatedIso = record.timeCreatedIso;
     const timeCreatedMs = Date.parse(timeCreatedIso);
-    if (
-      !Number.isFinite(timeCreatedMs) ||
-      timeCreatedMs < startedAtMs ||
-      timeCreatedMs > windowEndMs
-    ) {
+    if (!Number.isFinite(timeCreatedMs)) {
+      throw new WindowsReleaseSmokeError(
+        `Windows Event 1000 query returned invalid timeCreatedIso (${JSON.stringify(timeCreatedIso)}) at index ${String(index)}.`,
+      );
+    }
+    if (timeCreatedMs < startedAtMs || timeCreatedMs > windowEndMs) {
       continue;
     }
     const message = typeof record.message === "string" ? record.message : "";
@@ -2999,7 +3005,10 @@ function formatErrorMessage(error: unknown): string {
 function isProcessOrCdpDead(error: unknown, isProcessExited?: () => boolean): boolean {
   if (isProcessExited?.()) return true;
   const message = formatErrorMessage(error);
-  return /CDP connection closed|CDP connection failed|CDP .+ timed out|Target closed|Session closed|WebSocket is not open/iu.test(
+  if (error instanceof CdpPreDispatchError && /closed/iu.test(message)) {
+    return true;
+  }
+  return /CDP connection (?:is )?closed|CDP connection failed|CDP .+ timed out|Target closed|Session closed|WebSocket is not open/iu.test(
     message,
   );
 }
@@ -3067,6 +3076,19 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
   let lastErrorMessage = "no response";
   let lastConcreteErrorMessage: string | undefined;
   let lastUrl: string | undefined;
+  const rethrowFatalVerifyError = (error: unknown): void => {
+    if (error instanceof SmokeInterruptedError || args.signal?.aborted) {
+      const reason = args.signal?.reason;
+      throw error instanceof SmokeInterruptedError
+        ? error
+        : reason instanceof Error
+          ? reason
+          : new WindowsReleaseSmokeError("Windows release smoke aborted.");
+    }
+    if (error instanceof WindowsReleaseSmokeError || isProcessOrCdpDead(error)) {
+      throw error;
+    }
+  };
   for (;;) {
     if (args.signal?.aborted) {
       const reason = args.signal.reason;
@@ -3074,18 +3096,27 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
         ? reason
         : new WindowsReleaseSmokeError("Windows release smoke aborted.");
     }
-    const remainingMs = Math.max(1, deadline - Date.now());
-    const attemptController = new AbortController();
-    const attemptTimer = setTimeout(
-      () => attemptController.abort(new Error("timeout")),
-      Math.min(2_000, remainingMs),
-    );
-    const onParentAbort = () => attemptController.abort(args.signal?.reason);
-    args.signal?.addEventListener("abort", onParentAbort, { once: true });
-    try {
-      let currentBaseUrl = fixedBaseUrl;
-      if (args.resolveBootstrap) {
-        const resolved = await args.resolveBootstrap();
+    let currentBaseUrl = fixedBaseUrl;
+    let bootstrapTimedOut = false;
+    if (args.resolveBootstrap) {
+      const remainingBootstrapMs = deadline - Date.now();
+      if (remainingBootstrapMs <= 0) {
+        const targetLabel = lastUrl ?? `port ${String(args.backendPort)}`;
+        throw new WindowsReleaseSmokeError(
+          `WSL primary backend for distro ${args.distro} did not become ready at ${targetLabel} within ${String(timeoutMs)} ms: ${lastErrorMessage}`,
+        );
+      }
+      const bootstrapController = new AbortController();
+      const bootstrapTimer = setTimeout(() => {
+        bootstrapTimedOut = true;
+        bootstrapController.abort(new Error("WSL primary bootstrap lookup timed out."));
+      }, remainingBootstrapMs);
+      const onBootstrapParentAbort = () => bootstrapController.abort(args.signal?.reason);
+      args.signal?.addEventListener("abort", onBootstrapParentAbort, { once: true });
+      try {
+        const bootstrapPromise = args.resolveBootstrap();
+        bootstrapPromise.catch(() => undefined);
+        const resolved = await raceWithAbort(bootstrapPromise, bootstrapController.signal);
         if (!resolved.ready) {
           lastConcreteErrorMessage = resolved.reason;
           lastErrorMessage = resolved.reason;
@@ -3093,8 +3124,29 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
         } else {
           currentBaseUrl = resolved.baseUrl;
         }
+      } catch (error) {
+        rethrowFatalVerifyError(error);
+        const message = formatErrorMessage(error);
+        if (!bootstrapController.signal.aborted) {
+          lastConcreteErrorMessage = message;
+        }
+        lastErrorMessage = lastConcreteErrorMessage ?? message;
+        currentBaseUrl = undefined;
+      } finally {
+        clearTimeout(bootstrapTimer);
+        args.signal?.removeEventListener("abort", onBootstrapParentAbort);
       }
-      if (currentBaseUrl !== undefined) {
+    }
+    if (currentBaseUrl !== undefined && !bootstrapTimedOut) {
+      const remainingMs = Math.max(1, deadline - Date.now());
+      const attemptController = new AbortController();
+      const attemptTimer = setTimeout(
+        () => attemptController.abort(new Error("timeout")),
+        Math.min(2_000, remainingMs),
+      );
+      const onParentAbort = () => attemptController.abort(args.signal?.reason);
+      args.signal?.addEventListener("abort", onParentAbort, { once: true });
+      try {
         const url = new URL("/.well-known/bibcode/environment", currentBaseUrl).toString();
         lastUrl = url;
         const response = await fetch(url, {
@@ -3139,41 +3191,28 @@ async function verifyWslPrimaryBackendReadyDefault(args: {
           lastConcreteErrorMessage = `HTTP ${String(response.status)} from ${url}`;
           lastErrorMessage = lastConcreteErrorMessage;
         }
+      } catch (error) {
+        rethrowFatalVerifyError(error);
+        const causeMessage =
+          error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+        const message = causeMessage
+          ? `${formatErrorMessage(error)}: ${causeMessage}`
+          : formatErrorMessage(error);
+        if (/redirect/iu.test(message)) {
+          throw new WindowsReleaseSmokeError(
+            `WSL primary backend for distro ${args.distro} failed HTTP redirect check at ${lastUrl ?? `port ${String(args.backendPort)}`}: ${message}`,
+          );
+        }
+        if (!attemptController.signal.aborted) {
+          lastConcreteErrorMessage = message;
+        }
+        lastErrorMessage = lastConcreteErrorMessage ?? message;
+      } finally {
+        clearTimeout(attemptTimer);
+        args.signal?.removeEventListener("abort", onParentAbort);
       }
-    } catch (error) {
-      if (error instanceof SmokeInterruptedError || args.signal?.aborted) {
-        const reason = args.signal?.reason;
-        throw error instanceof SmokeInterruptedError
-          ? error
-          : reason instanceof Error
-            ? reason
-            : new WindowsReleaseSmokeError("Windows release smoke aborted.");
-      }
-      if (error instanceof WindowsReleaseSmokeError) {
-        throw error;
-      }
-      if (isProcessOrCdpDead(error)) {
-        throw error;
-      }
-      const causeMessage =
-        error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
-      const message = causeMessage
-        ? `${formatErrorMessage(error)}: ${causeMessage}`
-        : formatErrorMessage(error);
-      if (/redirect/iu.test(message)) {
-        throw new WindowsReleaseSmokeError(
-          `WSL primary backend for distro ${args.distro} failed HTTP redirect check at ${lastUrl ?? `port ${String(args.backendPort)}`}: ${message}`,
-        );
-      }
-      if (!attemptController.signal.aborted) {
-        lastConcreteErrorMessage = message;
-      }
-      lastErrorMessage = lastConcreteErrorMessage ?? message;
-    } finally {
-      clearTimeout(attemptTimer);
-      args.signal?.removeEventListener("abort", onParentAbort);
     }
-    if (Date.now() >= deadline) {
+    if (bootstrapTimedOut || Date.now() >= deadline) {
       const targetLabel = lastUrl ?? `port ${String(args.backendPort)}`;
       throw new WindowsReleaseSmokeError(
         `WSL primary backend for distro ${args.distro} did not become ready at ${targetLabel} within ${String(timeoutMs)} ms: ${lastErrorMessage}`,
@@ -4441,15 +4480,28 @@ export async function runWindowsReleaseSmokeScenarios(
                             !document.querySelector('[aria-label="Run WSL only"]')
                           );
                         };
-                        const directRecoveryBtn = Array.from(document.querySelectorAll('button')).find((b) => {
-                          const text = (b.textContent || "").trim();
-                          return !b.disabled && text === "Switch to Windows";
-                        });
+                        let directRecoveryBtn = null;
+                        let trigger = null;
+                        while (Date.now() < deadline) {
+                          directRecoveryBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+                            const text = (b.textContent || "").trim();
+                            return !b.disabled && text === "Switch to Windows";
+                          });
+                          if (directRecoveryBtn) break;
+                          const candidateTrigger = document.querySelector('button[aria-label="WSL backend"]');
+                          if (candidateTrigger && !candidateTrigger.disabled) {
+                            trigger = candidateTrigger;
+                            break;
+                          }
+                          await sleep(50);
+                        }
                         if (directRecoveryBtn) {
                           directRecoveryBtn.click();
                         } else {
-                          const trigger = document.querySelector('button[aria-label="WSL backend"]');
-                          if (!trigger) throw new Error("WSL backend selector not found.");
+                          if (!trigger) {
+                            const disabledTrigger = document.querySelector('button[aria-label="WSL backend"]');
+                            throw new Error(disabledTrigger ? "WSL backend selector stayed disabled." : "WSL backend selector not found.");
+                          }
                           trigger.click();
                           let pickedOff = false;
                           while (Date.now() < deadline) {
@@ -4463,7 +4515,7 @@ export async function runWindowsReleaseSmokeScenarios(
                           while (Date.now() < deadline) {
                             const confirm = Array.from(document.querySelectorAll('button')).find((b) => {
                               const text = (b.textContent || "").trim();
-                              return text === "Switch to Windows" || text === "Disable WSL";
+                              return !b.disabled && (text === "Switch to Windows" || text === "Disable WSL");
                             });
                             if (confirm) { confirm.click(); break; }
                             if (assertCleanOffOrContinue(true)) return { enabled: false };

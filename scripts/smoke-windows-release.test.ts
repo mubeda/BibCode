@@ -12009,10 +12009,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                   onClick: () => {
                     clicked.push("Switch to Windows");
                     trigger.textContent = "Off";
-                    rowContent.replaceChildren(
-                      dom.el({ tag: "h3", text: "WSL backend" }),
-                      trigger,
-                    );
+                    rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
                   },
                 }),
               );
@@ -12402,11 +12399,14 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         }
       }
 
-      const closedDriver = await connectBoundedCdpPage("ws://127.0.0.1:9333/devtools/page/r9-closed", {
-        stepTimeoutMs: 500,
-        overallTimeoutMs: 5_000,
-        WebSocketImpl: ClosedCheckFakeWs as unknown as typeof WebSocket,
-      });
+      const closedDriver = await connectBoundedCdpPage(
+        "ws://127.0.0.1:9333/devtools/page/r9-closed",
+        {
+          stepTimeoutMs: 500,
+          overallTimeoutMs: 5_000,
+          WebSocketImpl: ClosedCheckFakeWs as unknown as typeof WebSocket,
+        },
+      );
       closedDriver.close();
 
       const result = await runWindowsReleaseSmokeScenarios(closedDriver, {
