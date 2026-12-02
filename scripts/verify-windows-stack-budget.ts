@@ -1036,16 +1036,35 @@ function findMatchingCommandNames(name: string, allCommands: ReadonlySet<string>
   return matches;
 }
 
-function sumDistinctMeasurements(measurements: readonly PeFunctionStackMeasurement[]): number {
-  const byBegin = new Map<number, number>();
+function distinctMeasurements(
+  measurements: readonly PeFunctionStackMeasurement[],
+): PeFunctionStackMeasurement[] {
+  const byBegin = new Map<number, PeFunctionStackMeasurement>();
   for (const measurement of measurements) {
-    byBegin.set(measurement.beginAddress, measurement.totalBytes);
+    const existing = byBegin.get(measurement.beginAddress);
+    if (
+      !existing ||
+      (existing.functionRva !== existing.beginAddress &&
+        measurement.functionRva === measurement.beginAddress)
+    ) {
+      byBegin.set(measurement.beginAddress, measurement);
+    }
   }
+  return [...byBegin.values()];
+}
+
+function sumDistinctMeasurements(measurements: readonly PeFunctionStackMeasurement[]): number {
   let total = 0;
-  for (const bytes of byBegin.values()) {
-    total += bytes;
+  for (const measurement of distinctMeasurements(measurements)) {
+    total += measurement.totalBytes;
   }
   return total;
+}
+
+function formatContributingSymbols(measurements: readonly PeFunctionStackMeasurement[]): string {
+  return distinctMeasurements(measurements)
+    .map((m) => `${m.symbolName} (${m.totalBytes} B)`)
+    .join(" + ");
 }
 
 function pickWorstMeasurement(
@@ -1586,6 +1605,7 @@ export async function verifyWindowsStackBudget(
   // Verify coverage for all 32 sync + 40 async commands and compute worst UI IPC stack
   let worstUiCommand = "";
   let worstUiBytes = 0;
+  let worstUiFrames: PeFunctionStackMeasurement[] = [];
 
   for (const cmd of inventory.sync) {
     const frames = uiCmdFrames.get(cmd);
@@ -1599,13 +1619,12 @@ export async function verifyWindowsStackBudget(
       });
     }
     const worstWrapper = pickWorstMeasurement(frames, new Set([dispatcherMeasurement.beginAddress]));
-    const bytes = sumDistinctMeasurements([
-      dispatcherMeasurement,
-      ...(worstWrapper ? [worstWrapper] : []),
-    ]);
+    const cmdFrames = [dispatcherMeasurement, ...(worstWrapper ? [worstWrapper] : [])];
+    const bytes = sumDistinctMeasurements(cmdFrames);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
+      worstUiFrames = distinctMeasurements(cmdFrames);
     }
   }
 
@@ -1649,15 +1668,17 @@ export async function verifyWindowsStackBudget(
     }
     const worstSpawn = pickWorstMeasurement(spawnCandidates, excludeAfterResolver);
 
-    const bytes = sumDistinctMeasurements([
+    const cmdFrames = [
       dispatcherMeasurement,
       ...(worstWrapper ? [worstWrapper] : []),
       ...(worstResolver ? [worstResolver] : []),
       ...(worstSpawn ? [worstSpawn] : []),
-    ]);
+    ];
+    const bytes = sumDistinctMeasurements(cmdFrames);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
+      worstUiFrames = distinctMeasurements(cmdFrames);
     }
   }
 
@@ -1678,20 +1699,23 @@ export async function verifyWindowsStackBudget(
         ...(worstResolver ? [worstResolver.beginAddress] : []),
       ]);
       const worstSpawn = pickWorstMeasurement(allSpawns, spawnExcludes);
-      const bytes = sumDistinctMeasurements([
+      const unmappedFrames = [
         dispatcherMeasurement,
         unmapped.measurement,
         ...(worstResolver ? [worstResolver] : []),
         ...(worstSpawn ? [worstSpawn] : []),
-      ]);
+      ];
+      const bytes = sumDistinctMeasurements(unmappedFrames);
       if (bytes > worstUiBytes) {
         worstUiBytes = bytes;
         worstUiCommand = unmapped.symbol;
+        worstUiFrames = distinctMeasurements(unmappedFrames);
       }
     }
   }
 
   if (worstUiBytes > UI_STACK_BUDGET_BYTES) {
+    const uiDetail = worstUiFrames.length > 0 ? ` [${formatContributingSymbols(worstUiFrames)}]` : "";
     throw new WindowsStackBudgetError({
       code: "UI_IPC_STACK_EXCEEDED",
       arch: image.arch,
@@ -1699,7 +1723,7 @@ export async function verifyWindowsStackBudget(
       symbolName: worstUiCommand || dispatcherFn.name,
       measuredBytes: worstUiBytes,
       budgetBytes: UI_STACK_BUDGET_BYTES,
-      message: `${image.arch} ui-ipc stack budget exceeded on ${worstUiCommand || dispatcherFn.name}: ${worstUiBytes} > ${UI_STACK_BUDGET_BYTES}`,
+      message: `${image.arch} ui-ipc stack budget exceeded on ${worstUiCommand || dispatcherFn.name}${uiDetail}: ${worstUiBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
   }
 
@@ -1788,7 +1812,9 @@ export async function verifyWindowsStackBudget(
     }
   }
 
-  const measureStartupTask = (anchorName: string): number => {
+  const measureStartupTask = (
+    anchorName: string,
+  ): { readonly totalBytes: number; readonly frames: PeFunctionStackMeasurement[] } => {
     const uiSpawn: PeFunctionStackMeasurement[] = [];
     const workerBodies: PeFunctionStackMeasurement[] = [];
     for (const fn of sym.funcs) {
@@ -1833,21 +1859,28 @@ export async function verifyWindowsStackBudget(
         message: `Missing required startup spawn site for ${anchorName} (${image.arch})`,
       });
     }
-    return sumDistinctMeasurements([...setupAppFrames, ...uiSpawn]);
+    const frames = distinctMeasurements([...setupAppFrames, ...uiSpawn]);
+    return {
+      totalBytes: sumDistinctMeasurements(frames),
+      frames,
+    };
   };
 
-  const startupBackendBytes = measureStartupTask("startup_backend_task");
-  const startupUpdateBytes = measureStartupTask("startup_update_checks_task");
-  const startupTotalBytes = Math.max(startupBackendBytes, startupUpdateBytes);
+  const startupBackend = measureStartupTask("startup_backend_task");
+  const startupUpdate = measureStartupTask("startup_update_checks_task");
+  const worstStartup =
+    startupBackend.totalBytes >= startupUpdate.totalBytes ? startupBackend : startupUpdate;
+  const startupTotalBytes = worstStartup.totalBytes;
   if (startupTotalBytes > UI_STACK_BUDGET_BYTES) {
+    const symbolList = worstStartup.frames.map((f) => f.symbolName).join(" + ");
     throw new WindowsStackBudgetError({
       code: "UI_STARTUP_STACK_EXCEEDED",
       arch: image.arch,
       category: "ui-startup",
-      symbolName: "bibcode_desktop_lib::setup_desktop_app",
+      symbolName: symbolList || "bibcode_desktop_lib::setup_desktop_app",
       measuredBytes: startupTotalBytes,
       budgetBytes: UI_STACK_BUDGET_BYTES,
-      message: `${image.arch} ui-startup stack budget exceeded: ${startupTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
+      message: `${image.arch} ui-startup stack budget exceeded (${formatContributingSymbols(worstStartup.frames)}): ${startupTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
   }
 
@@ -2002,21 +2035,23 @@ export async function verifyWindowsStackBudget(
   ]);
   const worstBlockOnFrame = pickWorstMeasurement(exitBlockOnFrames, exitNonBlockOnBegins);
 
-  const exitTotalBytes = sumDistinctMeasurements([
+  const exitFrames = distinctMeasurements([
     ...runEventFrames,
     ...outerRunFrames,
     ...(worstBlockOnFrame ? [worstBlockOnFrame] : []),
     ...prepareExitFrames,
   ]);
+  const exitTotalBytes = sumDistinctMeasurements(exitFrames);
   if (exitTotalBytes > UI_STACK_BUDGET_BYTES) {
+    const symbolList = exitFrames.map((f) => f.symbolName).join(" + ");
     throw new WindowsStackBudgetError({
       code: "UI_EXIT_STACK_EXCEEDED",
       arch: image.arch,
       category: "ui-exit",
-      symbolName: "bibcode_desktop_lib::handle_desktop_run_event",
+      symbolName: symbolList || "bibcode_desktop_lib::handle_desktop_run_event",
       measuredBytes: exitTotalBytes,
       budgetBytes: UI_STACK_BUDGET_BYTES,
-      message: `${image.arch} ui-exit stack budget exceeded: ${exitTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
+      message: `${image.arch} ui-exit stack budget exceeded (${formatContributingSymbols(exitFrames)}): ${exitTotalBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
   }
 
@@ -2259,7 +2294,21 @@ if (isExecutedAsCli()) {
     const report = await verifyWindowsStackBudget(parsed);
     process.stdout.write(formatReportTable(report));
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    if (error instanceof WindowsStackBudgetError) {
+      const fields = [
+        `[windows-stack-budget] FAILED code=${error.code}`,
+        `arch=${error.arch}`,
+        `category=${error.category}`,
+        error.symbolName ? `symbols=${error.symbolName}` : undefined,
+        error.measuredBytes !== undefined ? `measured=${error.measuredBytes}` : undefined,
+        error.budgetBytes !== undefined ? `budget=${error.budgetBytes}` : undefined,
+      ]
+        .filter(Boolean)
+        .join(" ");
+      console.error(`${fields}\n${error.message}`);
+    } else {
+      console.error(error instanceof Error ? error.message : String(error));
+    }
     process.exitCode = 1;
   }
 }
