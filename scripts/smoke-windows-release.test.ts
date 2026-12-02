@@ -3027,11 +3027,21 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         className: "text-destructive",
         text: "Desktop bridge unavailable",
       });
+      const raceEmptyNotice = raceDom.el({
+        tag: "p",
+        text: "No new SSH hosts were discovered.",
+      });
       const raceRefresh = raceDom.el({
         tag: "button",
         text: "Refresh",
-        onClick: () => {
+        onClick: (btn) => {
+          btn.disabled = true;
           raceErr.textContent = "";
+          raceEmptyNotice.textContent = "";
+          setTimeout(() => {
+            btn.disabled = false;
+            raceEmptyNotice.textContent = "No new SSH hosts were discovered.";
+          }, 10);
         },
       });
       const raceHost = raceDom.el({ tag: "input" });
@@ -3069,6 +3079,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           children: [
             raceDom.el({ tag: "button", text: "SSH" }),
             raceRefresh,
+            raceEmptyNotice,
             raceDom.el({ tag: "label", text: "SSH host or alias", children: [raceHost] }),
             raceDom.el({ tag: "label", text: "Username", children: [raceUser] }),
             raceDom.el({ tag: "label", text: "Port", children: [racePort] }),

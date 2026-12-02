@@ -2316,6 +2316,7 @@ const NON_NATIVE_SSH_ERROR_PATTERNS: ReadonlyArray<RegExp> = [
   /only available in the desktop app/iu,
   /failed to discover ssh hosts/iu,
   /desktop ssh host discovery is unavailable/iu,
+  /desktop ipc|ipc transport|channel closed|bridge unavailable|invoke failed/iu,
 ];
 
 function assertNativeSshBridgeError(errorText: string, refusedPort: number): void {
@@ -2329,44 +2330,112 @@ function assertNativeSshBridgeError(errorText: string, refusedPort: number): voi
       `SSH initiation did not prove native desktop_bridge_ensure_ssh_environment execution (error=${errorText}).`,
     );
   }
-  const hasNativeFailureDetail =
-    trimmed.includes("127.0.0.1") ||
-    trimmed.includes(String(refusedPort)) ||
-    /(?:refused|10061|timed out|ssh_timeout|did not start bibcode|ssh launch command|failed to run ssh|connect to host)/iu.test(
+  const hasConcreteNativeSshDetail =
+    /(?:connection refused|os error 10061|connect to host|did not start bibcode|ssh_timeout|ssh launch command|failed to run ssh)/iu.test(
       trimmed,
-    );
-  if (!hasNativeFailureDetail) {
+    ) ||
+    (/\bssh\b/iu.test(trimmed) &&
+      (/(?:timed out|refused)/iu.test(trimmed) ||
+        trimmed.includes("127.0.0.1") ||
+        trimmed.includes(String(refusedPort))));
+  if (!hasConcreteNativeSshDetail) {
     throw new WindowsReleaseSmokeError(
       `SSH initiation returned a non-specific error instead of a native loopback SSH bridge failure (error=${errorText}).`,
     );
   }
 }
 
+function parseIpv4Octets(host: string): readonly [number, number, number, number] | null {
+  const segments = host.split(".");
+  if (segments.length !== 4 || segments.some((segment) => !/^\d+$/u.test(segment))) return null;
+  const octets = segments.map(Number);
+  if (octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) return null;
+  return octets as [number, number, number, number];
+}
+
+function parseIpv4MappedIpv6Octets(
+  host: string,
+): readonly [number, number, number, number] | null {
+  const hexMatch = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(host);
+  if (hexMatch !== null) {
+    const high = Number.parseInt(hexMatch[1]!, 16);
+    const low = Number.parseInt(hexMatch[2]!, 16);
+    return [high >>> 8, high & 0xff, low >>> 8, low & 0xff];
+  }
+  const dottedMatch = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d+\.\d+\.\d+\.\d+)$/u.exec(host);
+  if (dottedMatch !== null) {
+    return parseIpv4Octets(dottedMatch[1]!);
+  }
+  return null;
+}
+
+function expandIpv6Groups(host: string): ReadonlyArray<number> | null {
+  if (!host.includes(":") || host.includes(".")) return null;
+  const halves = host.split("::");
+  if (halves.length > 2) return null;
+  const parseGroupList = (part: string): ReadonlyArray<number> | null => {
+    if (part.length === 0) return [];
+    const tokens = part.split(":");
+    const values: number[] = [];
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/u.test(token)) return null;
+      values.push(Number.parseInt(token, 16));
+    }
+    return values;
+  };
+  const left = parseGroupList(halves[0] ?? "");
+  if (left === null) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseGroupList(halves[1] ?? "");
+  if (right === null) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
+}
+
 function assertNonLoopbackHttpUrl(rawUrl: string): void {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
-  } catch (error) {
-    throw new WindowsReleaseSmokeError(
-      `Generated pairing browserUrl is not a valid URL (${rawUrl}): ${formatErrorMessage(error)}`,
-    );
+  } catch {
+    throw new WindowsReleaseSmokeError("Generated pairing browserUrl is not a valid URL.");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new WindowsReleaseSmokeError(
-      `Generated pairing browserUrl must use http or https, received ${rawUrl}.`,
+      `Generated pairing browserUrl must use http or https, received protocol ${parsed.protocol}.`,
     );
   }
-  const bareHost = parsed.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  if (parsed.port === "0") {
+    throw new WindowsReleaseSmokeError(
+      `Generated pairing browserUrl must use a non-zero port, received host ${parsed.hostname || "(empty)"}.`,
+    );
+  }
+  const bareHost = parsed.hostname
+    .replace(/^\[|\]$/gu, "")
+    .replace(/%.*$/u, "")
+    .toLowerCase();
+  const cleanHost = bareHost.replace(/\.+$/u, "");
+  const ipv4 = parseIpv4Octets(cleanHost);
+  const mappedIpv4 = parseIpv4MappedIpv6Octets(cleanHost);
+  const effectiveIpv4 = ipv4 ?? mappedIpv4;
+  const ipv6Groups = expandIpv6Groups(cleanHost);
+  const isIpv6UnspecifiedOrLoopback =
+    ipv6Groups !== null &&
+    ipv6Groups.slice(0, 7).every((group) => group === 0) &&
+    (ipv6Groups[7] === 0 || ipv6Groups[7] === 1);
+
   if (
-    bareHost.length === 0 ||
-    bareHost === "localhost" ||
-    bareHost === "::1" ||
-    bareHost === "0:0:0:0:0:0:0:1" ||
-    bareHost === "0.0.0.0" ||
-    bareHost.startsWith("127.")
+    cleanHost.length === 0 ||
+    cleanHost === "localhost" ||
+    cleanHost.endsWith(".localhost") ||
+    isIpv6UnspecifiedOrLoopback ||
+    effectiveIpv4?.[0] === 127 ||
+    effectiveIpv4?.[0] === 0
   ) {
     throw new WindowsReleaseSmokeError(
-      `Generated pairing browserUrl must be non-loopback for elevated wide share, received ${rawUrl}.`,
+      `Generated pairing browserUrl must be non-loopback for elevated wide share, received host ${parsed.hostname || "(empty)"}.`,
     );
   }
 }
@@ -2441,7 +2510,7 @@ export async function runWindowsReleaseSmokeScenarios(
           if (select && refresh && settled && !text.includes("Loading…")) {
             refresh.click();
             await sleep(100);
-            const reachableAt = text.match(/Reachable at [^\r\n]+/u)?.[0] ?? "";
+            const reachableAt = text.match(/Reachable at [^\\r\\n]+/u)?.[0]?.trim() ?? "";
             const exposureText = text.includes("Limited to this machine.")
               ? "Limited to this machine."
               : text.includes("WSL network address is unavailable.")
@@ -2536,7 +2605,7 @@ export async function runWindowsReleaseSmokeScenarios(
               const widened = text.includes("Reachable at") || text.includes("Reachable from the network.");
               if (text.includes("Pairing code") && text.includes("BiBCode link") && !text.includes("Generating…") && widened) {
                 const codes = Array.from(document.querySelectorAll('code')).map((c) => c.textContent || "");
-                const reachableAt = text.match(/Reachable at [^\r\n]+/u)?.[0] ?? "";
+                const reachableAt = text.match(/Reachable at [^\\r\\n]+/u)?.[0]?.trim() ?? "";
                 return {
                   pairingCode: codes[0] || "",
                   browserUrl: codes[2] || "",
@@ -2679,23 +2748,60 @@ export async function runWindowsReleaseSmokeScenarios(
             const dialog = document.querySelector('[role="dialog"]');
             const refresh = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Refresh");
             if (refresh && !refresh.disabled) {
-              refresh.click();
-              const loadingDeadline = Math.min(deadline, Date.now() + 250);
-              while (Date.now() < loadingDeadline && !refresh.disabled && !refresh.querySelector('.animate-spin')) {
-                await sleep(15);
+              const scope = refresh.closest('.overflow-hidden') || dialog;
+              const getHostButtons = () => Array.from(scope.querySelectorAll('button')).filter((b) => {
+                const txt = (b.textContent || "").trim();
+                return b !== refresh && !b.className.includes("w-full") && (txt === "Add environment" || txt === "Adding…");
+              });
+              const preScopeText = (scope.textContent || "").trim();
+              const preHostCount = getHostButtons().length;
+              let sawLoading = Boolean(refresh.disabled || refresh.querySelector('.animate-spin'));
+              let sawResultMutation = false;
+              const markState = () => {
+                if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin')) || (scope.textContent || "").includes("Loading")) {
+                  sawLoading = true;
+                }
+                const curText = (scope.textContent || "").trim();
+                const curHosts = getHostButtons().length;
+                if (curText !== preScopeText || curHosts !== preHostCount) {
+                  sawResultMutation = true;
+                }
+              };
+              const observer = typeof MutationObserver === "function" ? new MutationObserver(markState) : null;
+              observer?.observe(dialog, { subtree: true, childList: true, attributes: true, characterData: true });
+              try {
+                refresh.click();
+                const loadingStartDeadline = Math.min(deadline, Date.now() + 1000);
+                while (Date.now() < deadline) {
+                  markState();
+                  const discoveryErr = dialog.querySelector('.text-destructive');
+                  const discoveryErrText = discoveryErr ? (discoveryErr.textContent || "").trim() : "";
+                  if (discoveryErrText.length > 0 && !refresh.disabled && !refresh.querySelector('.animate-spin')) {
+                    throw new Error("SSH host discovery failed: " + discoveryErrText);
+                  }
+                  const isStillLoading = Boolean(refresh.disabled || refresh.querySelector('.animate-spin'));
+                  if (!isStillLoading && (sawLoading || sawResultMutation)) {
+                    const hostCount = getHostButtons().length;
+                    const hasEmptyState = (scope.textContent || "").includes("No new SSH hosts were discovered.");
+                    if (hostCount > 0 || hasEmptyState) {
+                      return { settled: true, hostCount };
+                    }
+                  }
+                  if (!sawLoading && !sawResultMutation && Date.now() >= loadingStartDeadline) {
+                    throw new Error("SSH host discovery Refresh button did not trigger loading or update discovery results.");
+                  }
+                  await sleep(15);
+                }
+                if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin'))) {
+                  throw new Error("Timed out waiting for SSH host discovery Refresh to settle.");
+                }
+                if (!sawLoading && !sawResultMutation) {
+                  throw new Error("SSH host discovery Refresh button did not trigger loading or update discovery results.");
+                }
+                throw new Error("Timed out waiting for SSH host discovery results to render.");
+              } finally {
+                observer?.disconnect();
               }
-              while (Date.now() < deadline && (refresh.disabled || Boolean(refresh.querySelector('.animate-spin')))) {
-                await sleep(25);
-              }
-              if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin'))) {
-                throw new Error("Timed out waiting for SSH host discovery Refresh to settle.");
-              }
-              const discoveryErr = dialog.querySelector('.text-destructive');
-              const discoveryErrText = discoveryErr ? (discoveryErr.textContent || "").trim() : "";
-              if (discoveryErrText.length > 0) {
-                throw new Error("SSH host discovery failed: " + discoveryErrText);
-              }
-              return { settled: true, hostCount: 0 };
             }
             await sleep(50);
           }
@@ -2990,23 +3096,57 @@ export async function runWindowsReleaseSmokeScenarios(
               const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
               const trigger = document.querySelector('button[aria-label="WSL backend"]');
               if (!trigger) throw new Error("WSL backend selector not found.");
+              const assertCleanOffOrContinue = () => {
+                const heading = Array.from(document.querySelectorAll('h3')).find((h) => {
+                  const t = (h.textContent || "").trim();
+                  return t === "WSL backend" || t === "WSL backend unavailable";
+                });
+                const currentTrigger = document.querySelector('button[aria-label="WSL backend"]');
+                const scope =
+                  (heading && (heading.closest('.border-t') || heading.parentElement?.parentElement?.parentElement?.parentElement)) ||
+                  (currentTrigger && currentTrigger.closest('.border-t')) ||
+                  document.body;
+                const rowText = scope.innerText || scope.textContent || "";
+                const alertTexts = Array.from(scope.querySelectorAll('.text-destructive, [role="alert"]'))
+                  .map((node) => (node.textContent || "").trim())
+                  .filter(Boolean);
+                if (
+                  rowText.includes("Couldn't load the WSL backend state.") ||
+                  rowText.includes("Desktop bridge unavailable") ||
+                  rowText.includes("Desktop integration is unavailable") ||
+                  rowText.includes("WSL backend state unavailable") ||
+                  rowText.includes("WSL backend couldn't start:") ||
+                  alertTexts.length > 0
+                ) {
+                  throw new Error("WSL backend disable entered error state: " + (alertTexts.join("; ") || rowText.trim()));
+                }
+                return (
+                  Boolean(currentTrigger) &&
+                  (currentTrigger.textContent || "").trim() === "Off" &&
+                  !document.querySelector('[aria-label="Run WSL only"]')
+                );
+              };
               trigger.click();
+              let pickedOff = false;
               while (Date.now() < deadline) {
                 const offOption = Array.from(document.querySelectorAll('[role="option"]')).find((o) => (o.textContent || "").trim() === "Off");
-                if (offOption) { offOption.click(); break; }
+                if (offOption) { offOption.click(); pickedOff = true; break; }
                 await sleep(50);
+              }
+              if (!pickedOff) {
+                throw new Error("WSL Off option not found in UI selector.");
               }
               while (Date.now() < deadline) {
                 const confirm = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Disable WSL");
                 if (confirm) { confirm.click(); break; }
-                if (!document.querySelector('[aria-label="Run WSL only"]')) return { enabled: false };
+                if (assertCleanOffOrContinue()) return { enabled: false };
                 await sleep(50);
               }
               while (Date.now() < deadline) {
-                if (!document.querySelector('[aria-label="Run WSL only"]')) return { enabled: false };
+                if (assertCleanOffOrContinue()) return { enabled: false };
                 await sleep(50);
               }
-              throw new Error("Timed out waiting for WSL backend to stop.");
+              throw new Error("Timed out waiting for WSL backend to stop cleanly with Off state.");
             })()`,
             stepTimeoutMs + 2_000,
           );
