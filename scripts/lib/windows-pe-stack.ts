@@ -816,11 +816,11 @@ export function decodeX64Instruction(code: Buffer, pos: number): X64DecodedInstr
   const okResult = (
     nextPos: number,
     options?: {
-      readonly kind?: Extract<X64DecodedInstruction, { readonly ok: true }>["kind"];
-      readonly rel?: number;
-      readonly immediate?: number;
-      readonly immediateError?: string;
-      readonly modifiesRsp?: boolean;
+      readonly kind?: Extract<X64DecodedInstruction, { readonly ok: true }>["kind"] | undefined;
+      readonly rel?: number | undefined;
+      readonly immediate?: number | undefined;
+      readonly immediateError?: string | undefined;
+      readonly modifiesRsp?: boolean | undefined;
     },
   ): X64DecodedInstruction => {
     if (nextPos > code.length) {
