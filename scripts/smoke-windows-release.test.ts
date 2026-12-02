@@ -8,6 +8,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeNet from "node:net";
+import * as NodeVM from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -30,6 +31,7 @@ import {
   snapshotAndRestoreDeepLinkHandler,
   validateWindowsSmokePaths,
   verifyExecutableSha256,
+  verifyLiveWslPrerequisites,
   type BoundedCdpDriver,
   type CommandExecResult,
   type SmokePathFs,
@@ -2200,6 +2202,916 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       ).rejects.toThrow(/already exists/i);
       expect(snapshotSpy).not.toHaveBeenCalled();
       expect(launchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("Batch 3 regression tests (WSL, SSH, Share, and Firewall verification)", () => {
+    interface FakeDomNodeInit {
+      tag?: string;
+      text?: string;
+      className?: string;
+      attrs?: Record<string, string>;
+      disabled?: boolean;
+      value?: string;
+      children?: FakeDomNode[];
+      onClick?: ((self: FakeDomNode) => void) | undefined;
+    }
+
+    class FakeDomNode {
+      tagName: string;
+      ownText: string;
+      className: string;
+      attrs: Record<string, string>;
+      disabled: boolean;
+      _value: string;
+      children: FakeDomNode[] = [];
+      parentElement: FakeDomNode | null = null;
+      onClick: ((self: FakeDomNode) => void) | undefined;
+      private readonly onMutate: () => void;
+
+      constructor(init: FakeDomNodeInit, onMutate: () => void) {
+        this.tagName = (init.tag ?? "div").toUpperCase();
+        this.ownText = init.text ?? "";
+        this.className = init.className ?? "";
+        this.attrs = { ...init.attrs };
+        this.disabled = init.disabled ?? false;
+        this._value = init.value ?? "";
+        this.onClick = init.onClick;
+        this.onMutate = onMutate;
+        for (const child of init.children ?? []) {
+          this.appendChild(child);
+        }
+      }
+
+      get value(): string {
+        return this._value;
+      }
+
+      set value(next: string) {
+        this._value = next;
+      }
+
+      get options(): FakeDomNode[] {
+        return this.children.filter((c) => c.tagName === "OPTION");
+      }
+
+      get textContent(): string {
+        if (this.children.length === 0) return this.ownText;
+        return [this.ownText, ...this.children.map((c) => c.textContent)].filter(Boolean).join(" ");
+      }
+
+      set textContent(next: string) {
+        this.ownText = next;
+        this.children = [];
+        this.onMutate();
+      }
+
+      get innerText(): string {
+        return this.textContent;
+      }
+
+      appendChild(child: FakeDomNode): void {
+        child.parentElement = this;
+        this.children.push(child);
+        this.onMutate();
+      }
+
+      replaceChildren(...next: FakeDomNode[]): void {
+        this.children = [];
+        for (const child of next) {
+          child.parentElement = this;
+          this.children.push(child);
+        }
+        this.onMutate();
+      }
+
+      click(): void {
+        this.onClick?.(this);
+      }
+
+      dispatchEvent(_event: unknown): boolean {
+        return true;
+      }
+
+      matchesSingle(part: string): boolean {
+        const attrMatches = [...part.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/gu)];
+        let remainder = part.replace(/\[[^\]]+\]/gu, "");
+        const classMatches = [...remainder.matchAll(/\.([a-zA-Z0-9_-]+)/gu)].map((m) => m[1]!);
+        remainder = remainder.replace(/\.[a-zA-Z0-9_-]+/gu, "").trim();
+        if (remainder && this.tagName !== remainder.toUpperCase()) return false;
+        for (const cls of classMatches) {
+          const classes = this.className.split(/\s+/u).filter(Boolean);
+          if (!classes.includes(cls)) return false;
+        }
+        for (const [, name, expected] of attrMatches) {
+          if (expected === undefined) {
+            if (!name || !Object.hasOwn(this.attrs, name)) return false;
+          } else if (!name || this.attrs[name] !== expected) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      matches(selector: string): boolean {
+        return selector
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .some((single) => {
+            const parts = single.match(/(?:\[[^\]]*\]|\S)+/gu) ?? [];
+            if (parts.length === 0) return false;
+            if (parts.length === 1) return this.matchesSingle(parts[0]!);
+            if (!this.matchesSingle(parts[parts.length - 1]!)) return false;
+            let cursor = this.parentElement;
+            let idx = parts.length - 2;
+            while (cursor && idx >= 0) {
+              if (cursor.matchesSingle(parts[idx]!)) idx -= 1;
+              cursor = cursor.parentElement;
+            }
+            return idx < 0;
+          });
+      }
+
+      querySelectorAll(selector: string): FakeDomNode[] {
+        const hits: FakeDomNode[] = [];
+        const walk = (node: FakeDomNode) => {
+          for (const child of node.children) {
+            if (child.matches(selector)) hits.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return hits;
+      }
+
+      querySelector(selector: string): FakeDomNode | null {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+
+      closest(selector: string): FakeDomNode | null {
+        if (this.matches(selector)) return this;
+        let cursor = this.parentElement;
+        while (cursor) {
+          if (cursor.matches(selector)) return cursor;
+          cursor = cursor.parentElement;
+        }
+        return null;
+      }
+    }
+
+    function createFakeDomHarness() {
+      const observers = new Set<() => void>();
+      const notify = () => {
+        for (const cb of observers) cb();
+      };
+      const el = (init: FakeDomNodeInit) => new FakeDomNode(init, notify);
+      const body = el({ tag: "body" });
+
+      const FakeInput = { prototype: {} as Record<string, unknown> };
+      Object.defineProperty(FakeInput.prototype, "value", {
+        configurable: true,
+        get(this: FakeDomNode) {
+          return this._value;
+        },
+        set(this: FakeDomNode, v: string) {
+          this._value = v;
+          notify();
+        },
+      });
+
+      class FakeEvent {
+        readonly type: string;
+        constructor(type: string) {
+          this.type = type;
+        }
+      }
+
+      class FakeMutationObserver {
+        private readonly cb: () => void;
+        constructor(cb: () => void) {
+          this.cb = cb;
+        }
+        observe(): void {
+          observers.add(this.cb);
+        }
+        disconnect(): void {
+          observers.delete(this.cb);
+        }
+      }
+
+      const document = {
+        body,
+        querySelector: (sel: string) => body.querySelector(sel),
+        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
+        dispatchEvent: () => true,
+      };
+
+      const evaluate = async <T = unknown>(expr: string): Promise<T> =>
+        await (NodeVM.runInNewContext(expr, {
+          document,
+          HTMLInputElement: FakeInput,
+          Event: FakeEvent,
+          KeyboardEvent: FakeEvent,
+          MutationObserver: FakeMutationObserver,
+          Date,
+          setTimeout,
+          clearTimeout,
+          Array,
+          Object,
+          Error,
+        }) as Promise<T>);
+
+      return { body, el, evaluate, notify };
+    }
+
+    function makeDomBackedDriver(
+      evaluateFn: <T = unknown>(expr: string) => Promise<T>,
+    ): BoundedCdpDriver {
+      return {
+        page: {} as never,
+        send: vi.fn(),
+        click: vi.fn(),
+        typeCharacter: vi.fn(),
+        pressKey: vi.fn(),
+        close: vi.fn(),
+        waitFor: vi.fn(),
+        evaluate: evaluateFn as BoundedCdpDriver["evaluate"],
+      };
+    }
+
+    it("rejects trailing-slash or parent-relative /.bibcode paths, HOME aliases, and bad WSLENV propagation in verifyLiveWslPrerequisites", () => {
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+      const runWithEnvLine = (envStdout: string, env: Record<string, string | undefined> = {}) => {
+        const seenEnvs: Array<Record<string, string | undefined> | undefined> = [];
+        const res = verifyLiveWslPrerequisites({
+          cwd: String.raw`C:\ci-build`,
+          env,
+          fileExists: (candidate) => candidate === linuxBin,
+          wslRunner: ((
+            args: ReadonlyArray<string>,
+            passedEnv?: Readonly<Record<string, string | undefined>>,
+          ) => {
+            if (args[0] === "-l") {
+              return {
+                status: 0,
+                stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n",
+                stderr: "",
+              };
+            }
+            if (args.includes("wslpath")) {
+              return {
+                status: 0,
+                stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+                stderr: "",
+              };
+            }
+            if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+            if (args.includes("env")) {
+              seenEnvs.push(passedEnv);
+              return { status: 0, stdout: envStdout, stderr: "" };
+            }
+            return { status: 1, stdout: "", stderr: "unexpected" };
+          }) as unknown as (args: ReadonlyArray<string>) => CommandExecResult,
+        });
+        return { res, seenEnvs };
+      };
+
+      for (const badHome of [
+        "HOME=/home/test-user\nBIBCODE_HOME=/home/test-user/.bibcode/\n",
+        "HOME=/root\nBIBCODE_HOME=/root/.bibcode/\n",
+        "HOME=/home/test-user\nBIBCODE_HOME=/home/test-user/.bibcode/nested\n",
+        "HOME=/home/test-user\nBIBCODE_HOME=/tmp/../home/test-user/.bibcode\n",
+        "HOME=/home/test-user\nBIBCODE_HOME=/home/test-user\n",
+      ]) {
+        expect(runWithEnvLine(badHome).res.ok).toBe(false);
+      }
+
+      // Passing explicit child env with untranslated WSLENV=BIBCODE_HOME (missing /p) must refuse!
+      const badWslEnv = runWithEnvLine(
+        "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-1\n",
+        {
+          BIBCODE_HOME: String.raw`C:\smoke\bibcode-home`,
+          WSLENV: "BIBCODE_HOME",
+        },
+      );
+      expect(badWslEnv.res.ok).toBe(false);
+
+      // Verify explicit child env is forwarded to wslRunner!
+      const childEnv = { BIBCODE_HOME: String.raw`C:\smoke\bibcode-home` };
+      const good = runWithEnvLine(
+        "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-1\n",
+        childEnv,
+      );
+      expect(good.res.ok).toBe(true);
+      expect(good.seenEnvs[0]).toEqual(childEnv);
+    });
+
+    it("refuses WSL selector substring fallback (Ubuntu matching Ubuntu-24.04) and leaves WSL untouched", async () => {
+      const dom = createFakeDomHarness();
+      const clickedOptions: string[] = [];
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+
+      const setupShareAndSsh = (expr: string): unknown | undefined => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          };
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 };
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          };
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: true,
+            selectedValue: "Off",
+            statusText: "WSL backend",
+            errorText: "",
+          };
+        }
+        return undefined;
+      };
+
+      const trigger = dom.el({
+        tag: "button",
+        attrs: { "aria-label": "WSL backend" },
+        text: "Off",
+        onClick: () => {
+          dom.body.appendChild(
+            dom.el({
+              tag: "div",
+              attrs: { role: "option" },
+              text: "Off",
+              onClick: () => clickedOptions.push("Off"),
+            }),
+          );
+          dom.body.appendChild(
+            dom.el({
+              tag: "div",
+              attrs: { role: "option" },
+              text: "Ubuntu-24.04",
+              onClick: () => {
+                clickedOptions.push("Ubuntu-24.04");
+                dom.body.appendChild(
+                  dom.el({
+                    tag: "button",
+                    text: "Run both backends",
+                    onClick: () => {
+                      dom.body.appendChild(
+                        dom.el({ tag: "input", attrs: { "aria-label": "Run WSL only" } }),
+                      );
+                    },
+                  }),
+                );
+              },
+            }),
+          );
+        },
+      });
+      dom.body.appendChild(trigger);
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const preset = setupShareAndSsh(expr);
+        if (preset !== undefined) return preset as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: true,
+        stepTimeoutMs: 250,
+        cwd: String.raw`C:\ci-build`,
+        env: {},
+        fileExists: (candidate) => candidate === linuxBin,
+        wslRunner: (args) => {
+          if (args[0] === "-l") {
+            return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+          }
+          if (args.includes("wslpath")) {
+            return {
+              status: 0,
+              stdout: "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+              stderr: "",
+            };
+          }
+          if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+          if (args.includes("env")) {
+            return {
+              status: 0,
+              stdout: "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-1\n",
+              stderr: "",
+            };
+          }
+          return { status: 1, stdout: "", stderr: "unexpected" };
+        },
+      });
+
+      expect(clickedOptions).toEqual([]);
+      const wslLive = result.scenarios.find((s) => s.id === "wsl-live-restart");
+      expect(wslLive?.status).toBe("failed");
+      expect(wslLive?.error).toMatch(/Ubuntu/i);
+      expect(wslLive?.error).not.toContain("selector not found");
+    });
+
+    it("fails closed on firewall query errors and rejects Profile including Public", async () => {
+      const capturedScripts: string[] = [];
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("generateWideOffer")) {
+          return {
+            pairingCode: "bibcode://pair?code=TEST1234",
+            browserUrl: "http://192.168.1.50:3773/pair",
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("revokeGeneratedOffer")) {
+          return { revoked: true, offerVisible: false } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        } as T;
+      });
+
+      let queryCount = 0;
+      const badProfileResult = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+        powerShell: (script) => {
+          capturedScripts.push(script);
+          if (script.includes("Remove-NetFirewallRule")) {
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          queryCount += 1;
+          if (queryCount === 1) return { status: 0, stdout: "[]", stderr: "" };
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              {
+                name: "{bad-profile}",
+                displayName: "BiBCode Remote Access",
+                direction: "Inbound",
+                action: "Allow",
+                enabled: "True",
+                profile: "Domain, Private, Public",
+                protocol: "TCP",
+                program: VALID_EXE,
+              },
+            ]),
+            stderr: "",
+          };
+        },
+      });
+
+      const queryScripts = capturedScripts.filter((s) => s.includes("Get-NetFirewallRule"));
+      expect(queryScripts.length).toBeGreaterThan(0);
+      for (const script of queryScripts) {
+        expect(script).not.toContain("-ErrorAction SilentlyContinue");
+        expect(script).toContain("-ErrorAction Stop");
+      }
+      const elevated = badProfileResult.scenarios.find(
+        (s) => s.id === "elevated-generate-firewall",
+      );
+      expect(elevated?.status).toBe("failed");
+      expect(elevated?.error).toMatch(/profile/i);
+    });
+
+    it("rejects stale SSH discovery errors, async click race, and non-native SSH error text", async () => {
+      // 1. Stale discovery error + async submit race in ConnectTab DOM
+      const dom = createFakeDomHarness();
+      const errBanner = dom.el({
+        tag: "div",
+        className: "text-destructive",
+        text: "Failed to discover SSH hosts.",
+      });
+      const refreshBtn = dom.el({ tag: "button", text: "Refresh" });
+      const hostInput = dom.el({ tag: "input" });
+      const userInput = dom.el({ tag: "input" });
+      const portInput = dom.el({ tag: "input" });
+      let submitClicks = 0;
+      const submitBtn = dom.el({
+        tag: "button",
+        className: "w-full",
+        text: "Add environment",
+        onClick: (btn) => {
+          submitClicks += 1;
+          setTimeout(() => {
+            btn.disabled = true;
+            btn.textContent = "Adding…";
+            errBanner.textContent = "";
+            setTimeout(() => {
+              btn.disabled = false;
+              btn.textContent = "Add environment";
+              errBanner.textContent =
+                "Could not prepare the SSH environment: SSH launch command failed with status exit code: 255: ssh: connect to host 127.0.0.1 port 54321: Connection refused";
+            }, 25);
+          }, 10);
+        },
+      });
+      const dialog = dom.el({
+        tag: "div",
+        attrs: { role: "dialog" },
+        children: [
+          dom.el({ tag: "button", text: "SSH" }),
+          refreshBtn,
+          dom.el({ tag: "label", text: "SSH host or alias", children: [hostInput] }),
+          dom.el({ tag: "label", text: "Username", children: [userInput] }),
+          dom.el({ tag: "label", text: "Port", children: [portInput] }),
+          errBanner,
+          submitBtn,
+        ],
+      });
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      dom.body.appendChild(dialog);
+
+      const discoveryErrDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        }
+        return await dom.evaluate<T>(expr);
+      });
+
+      const discoveryFailResult = await runWindowsReleaseSmokeScenarios(discoveryErrDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 300,
+        reserveRefusedPort: async () => 54321,
+      });
+      const sshDiscoveryFail = discoveryFailResult.scenarios.find(
+        (s) => s.id === "native-ssh-initiation",
+      );
+      expect(sshDiscoveryFail?.status).toBe("failed");
+      expect(sshDiscoveryFail?.error).toMatch(/discover/i);
+      expect(submitClicks).toBe(0);
+
+      // 1b. Async React submit race: stale .text-destructive exists at t=0, submit transitions through disabled="Adding..." then settles with native SSH error.
+      const raceDom = createFakeDomHarness();
+      const raceErr = raceDom.el({
+        tag: "div",
+        className: "text-destructive",
+        text: "Desktop bridge unavailable",
+      });
+      const raceRefresh = raceDom.el({
+        tag: "button",
+        text: "Refresh",
+        onClick: () => {
+          raceErr.textContent = "";
+        },
+      });
+      const raceHost = raceDom.el({ tag: "input" });
+      const raceUser = raceDom.el({ tag: "input" });
+      const racePort = raceDom.el({ tag: "input" });
+      let raceClearedAfterRefresh = false;
+      const raceSubmit = raceDom.el({
+        tag: "button",
+        className: "w-full",
+        text: "Add environment",
+        onClick: (btn) => {
+          if (!raceClearedAfterRefresh) {
+            raceErr.textContent = "Desktop bridge unavailable";
+          }
+          setTimeout(() => {
+            btn.disabled = true;
+            btn.textContent = "Adding…";
+            raceErr.textContent = "";
+            setTimeout(() => {
+              btn.disabled = false;
+              btn.textContent = "Add environment";
+              raceErr.textContent =
+                "Could not prepare the SSH environment: SSH launch command failed with status exit code: 255: ssh: connect to host 127.0.0.1 port 54323: Connection refused";
+            }, 25);
+          }, 10);
+        },
+      });
+      raceDom.body.appendChild(
+        raceDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }),
+      );
+      raceDom.body.appendChild(
+        raceDom.el({
+          tag: "div",
+          attrs: { role: "dialog" },
+          children: [
+            raceDom.el({ tag: "button", text: "SSH" }),
+            raceRefresh,
+            raceDom.el({ tag: "label", text: "SSH host or alias", children: [raceHost] }),
+            raceDom.el({ tag: "label", text: "Username", children: [raceUser] }),
+            raceDom.el({ tag: "label", text: "Port", children: [racePort] }),
+            raceErr,
+            raceSubmit,
+          ],
+        }),
+      );
+      const raceDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("discoverSshHosts")) {
+          const out = await raceDom.evaluate<T>(expr);
+          // Re-inject a stale error right before submit to prove submitManualSsh waits for click->Adding...->settled!
+          raceClearedAfterRefresh = false;
+          raceErr.textContent = "Desktop bridge unavailable";
+          return out;
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        }
+        return await raceDom.evaluate<T>(expr);
+      });
+      const raceResult = await runWindowsReleaseSmokeScenarios(raceDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 500,
+        reserveRefusedPort: async () => 54323,
+      });
+      const raceSsh = raceResult.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(raceSsh?.status).toBe("passed");
+      expect(raceSsh?.detail).toContain("127.0.0.1 port 54323");
+
+      // 2. Non-native errors ("Desktop bridge unavailable", generic "Failed to connect SSH host.") must be rejected.
+      for (const bogusErr of [
+        "Desktop bridge unavailable",
+        "Failed to discover SSH hosts.",
+        "SSH environments are only available in the desktop app.",
+        "Failed to connect SSH host.",
+      ]) {
+        const bogusDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh"))
+            return { errorText: bogusErr, dialogClosed: true } as T;
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        });
+        const bogusResult = await runWindowsReleaseSmokeScenarios(bogusDriver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: false,
+          reserveRefusedPort: async () => 54322,
+        });
+        expect(bogusResult.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe(
+          "failed",
+        );
+      }
+    });
+
+    it("fails wsl-settings-inspect when Local environment shows a WSL state load or bridge error", async () => {
+      const dom = createFakeDomHarness();
+      dom.body.appendChild(dom.el({ tag: "button", text: "Local environment" }));
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          className: "border-t border-border/60 px-4",
+          children: [
+            dom.el({ tag: "h3", text: "WSL backend" }),
+            dom.el({ tag: "p", text: "Couldn't load the WSL backend state." }),
+            dom.el({
+              tag: "span",
+              className: "block text-destructive",
+              text: "Bridge read timed out",
+            }),
+          ],
+        }),
+      );
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 250,
+      });
+
+      const wslInspect = result.scenarios.find((s) => s.id === "wsl-settings-inspect");
+      expect(wslInspect?.status).toBe("failed");
+      expect(wslInspect?.error).toMatch(
+        /Bridge read timed out|Couldn't load the WSL backend state/i,
+      );
+    });
+
+    it("requires initial local-only exposure, non-loopback browserUrl, and network-reachable transition on elevated Generate", async () => {
+      const makePsWithRules = (getRuleOnGenerate: () => Record<string, unknown> | null) => {
+        let rules: Array<Record<string, unknown>> = [];
+        return {
+          generateRule: () => {
+            const r = getRuleOnGenerate();
+            if (r) rules = [r];
+          },
+          revokeRule: () => {
+            rules = [];
+          },
+          powerShell: vi.fn((script: string, env: Readonly<Record<string, string>> = {}) => {
+            if (script.includes("Remove-NetFirewallRule")) {
+              const names = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
+              rules = rules.filter((r) => !names.has(String(r.name)));
+              return { status: 0, stdout: "", stderr: "" };
+            }
+            return { status: 0, stdout: JSON.stringify(rules), stderr: "" };
+          }),
+        };
+      };
+
+      // 1. Initial exposure already network-reachable -> must fail!
+      const ps1 = makePsWithRules(() => ({
+        name: "{r1}",
+        displayName: "BiBCode Remote Access",
+        direction: "Inbound",
+        action: "Allow",
+        enabled: "True",
+        profile: "Domain, Private",
+        protocol: "TCP",
+        program: VALID_EXE,
+      }));
+      const alreadyWideDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("generateWideOffer")) {
+          ps1.generateRule();
+          return {
+            pairingCode: "bibcode://pair?code=TEST1234",
+            browserUrl: "http://192.168.1.50:3773/pair",
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("revokeGeneratedOffer")) {
+          ps1.revokeRule();
+          return { revoked: true, offerVisible: false } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        } as T;
+      });
+      const alreadyWideRes = await runWindowsReleaseSmokeScenarios(alreadyWideDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+        powerShell: ps1.powerShell,
+      });
+      expect(
+        alreadyWideRes.scenarios.find((s) => s.id === "elevated-generate-firewall")?.status,
+      ).toBe("failed");
+
+      // 2. Post-Generate loopback browserUrl (127.0.0.1) -> must fail even with valid firewall rule!
+      const ps2 = makePsWithRules(() => ({
+        name: "{r2}",
+        displayName: "BiBCode Remote Access",
+        direction: "Inbound",
+        action: "Allow",
+        enabled: "True",
+        profile: "Domain, Private",
+        protocol: "TCP",
+        program: VALID_EXE,
+      }));
+      const loopbackUrlDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("generateWideOffer")) {
+          ps2.generateRule();
+          return {
+            pairingCode: "bibcode://pair?code=TEST1234",
+            browserUrl: "http://127.0.0.1:3773/pair",
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("revokeGeneratedOffer")) {
+          ps2.revokeRule();
+          return { revoked: true, offerVisible: false } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        } as T;
+      });
+      const loopbackUrlRes = await runWindowsReleaseSmokeScenarios(loopbackUrlDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: true,
+        allowLiveWsl: false,
+        runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+        powerShell: ps2.powerShell,
+      });
+      const elevatedLoopback = loopbackUrlRes.scenarios.find(
+        (s) => s.id === "elevated-generate-firewall",
+      );
+      expect(elevatedLoopback?.status).toBe("failed");
+      expect(elevatedLoopback?.error).toMatch(/loopback|browserUrl/i);
     });
   });
 });
