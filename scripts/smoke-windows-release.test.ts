@@ -10272,38 +10272,41 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 text: "Ubuntu (default)",
                 onClick: () => {
                   clickedButtons.push("option:Ubuntu (default)");
-                  const dialogBtns = [
-                    dom.el({
-                      tag: "button",
-                      text: "Cancel",
-                      onClick: () => {
-                        clickedButtons.push("Cancel");
-                        for (const btn of dialogBtns) btn.remove();
-                      },
-                    }),
-                    dom.el({
-                      tag: "button",
-                      text: "Use only WSL",
-                      onClick: () => {
-                        clickedButtons.push("Use only WSL");
-                        trigger.textContent = "Ubuntu";
-                        rowContent.replaceChildren(
-                          dom.el({ tag: "h3", text: "WSL backend" }),
-                          trigger,
-                          dom.el({
-                            tag: "span",
-                            attrs: {
-                              role: "switch",
-                              "aria-label": "Run WSL only",
-                              "aria-checked": "true",
-                              "data-checked": "",
-                            },
-                          }),
-                        );
-                      },
-                    }),
-                  ];
-                  for (const btn of dialogBtns) dom.body.appendChild(btn);
+                  const dialogEl = dom.el({
+                    tag: "div",
+                    children: [
+                      dom.el({
+                        tag: "button",
+                        text: "Cancel",
+                        onClick: () => {
+                          clickedButtons.push("Cancel");
+                          dialogEl.replaceChildren();
+                        },
+                      }),
+                      dom.el({
+                        tag: "button",
+                        text: "Use only WSL",
+                        onClick: () => {
+                          clickedButtons.push("Use only WSL");
+                          trigger.textContent = "Ubuntu";
+                          rowContent.replaceChildren(
+                            dom.el({ tag: "h3", text: "WSL backend" }),
+                            trigger,
+                            dom.el({
+                              tag: "span",
+                              attrs: {
+                                role: "switch",
+                                "aria-label": "Run WSL only",
+                                "aria-checked": "true",
+                                "data-checked": "",
+                              },
+                            }),
+                          );
+                        },
+                      }),
+                    ],
+                  });
+                  dom.body.appendChild(dialogEl);
                 },
               }),
             );
