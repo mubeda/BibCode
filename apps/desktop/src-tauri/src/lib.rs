@@ -849,6 +849,7 @@ fn find_fn_body(tokens: &[RustToken], mut idx: usize) -> (Option<&[RustToken]>, 
 fn scan_unboxed_async_commands(
     tokens: &[RustToken],
     registered: &[&str],
+    seen: &mut std::collections::HashSet<String>,
     offenders: &mut Vec<String>,
 ) {
     let mut idx = 0_usize;
@@ -860,7 +861,7 @@ fn scan_unboxed_async_commands(
                 tokens: inner,
             }) = tokens.get(idx + 2)
         {
-            scan_unboxed_async_commands(inner, registered, offenders);
+            scan_unboxed_async_commands(inner, registered, seen, offenders);
             idx += 3;
             continue;
         }
@@ -877,18 +878,23 @@ fn scan_unboxed_async_commands(
                 let (body, next_idx) = find_fn_body(tokens, idx + fn_offset + 2);
                 if let Some(body) = body
                     && registered.contains(&name.as_str())
-                    && !is_boxed_command_body(body)
                 {
-                    offenders.push(name.clone());
+                    seen.insert(name.clone());
+                    if !is_boxed_command_body(body) {
+                        offenders.push(name.clone());
+                    }
                 }
                 idx = next_idx;
                 continue;
             }
         }
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "fn")
-            && matches!(tokens.get(idx + 1), Some(RustToken::Ident(_)))
+            && let Some(RustToken::Ident(name)) = tokens.get(idx + 1)
         {
-            let (_, next_idx) = find_fn_body(tokens, idx + 2);
+            let (body, next_idx) = find_fn_body(tokens, idx + 2);
+            if body.is_some() && registered.contains(&name.as_str()) {
+                seen.insert(name.clone());
+            }
             idx = next_idx;
             continue;
         }
@@ -900,7 +906,13 @@ fn scan_unboxed_async_commands(
 fn find_unboxed_async_tauri_commands(source: &str, registered: &[&str]) -> Vec<String> {
     let tokens = RustLexer::new(source).tokenize_group(None);
     let mut offenders = Vec::new();
-    scan_unboxed_async_commands(&tokens, registered, &mut offenders);
+    let mut seen = std::collections::HashSet::new();
+    scan_unboxed_async_commands(&tokens, registered, &mut seen, &mut offenders);
+    for &name in registered {
+        if !seen.contains(name) {
+            offenders.push(format!("{name} (missing definition in scanned source)"));
+        }
+    }
     offenders
 }
 
@@ -1271,6 +1283,24 @@ pub async fn sample_trailing_comma_boxed_async(app: AppHandle<Runtime>) -> Resul
         assert!(
             offenders.is_empty(),
             "expected boxed async and sync commands to pass, got: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_rejects_missing_registered_command() {
+        let fixture = r#"
+#[tauri::command]
+pub async fn desktop_preview_create_tab() -> Result<(), String> {
+    crate::box_desktop_command(async move { Ok(()) }).await
+}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(
+            fixture,
+            &["desktop_preview_create_tab", "desktop_preview_tunnel_close"],
+        );
+        assert_eq!(
+            offenders,
+            vec!["desktop_preview_tunnel_close (missing definition in scanned source)".to_string()]
         );
     }
 
