@@ -45,6 +45,8 @@ pub struct GitManagerWorktreeEntry {
 #[serde(rename_all = "camelCase")]
 pub struct GitManagerRefEntry {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
     pub tip_sha: String,
     pub upstream: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,6 +190,7 @@ enum RawRefKind {
 struct RawRef {
     kind: RawRefKind,
     name: String,
+    full_name: String,
     tip_sha: String,
     upstream: Option<String>,
     upstream_remote: Option<String>,
@@ -352,6 +355,7 @@ pub async fn build_refs_snapshot(
         };
         let mut entry = GitManagerRefEntry {
             name: reference.name,
+            full_name: Some(reference.full_name),
             tip_sha: reference.tip_sha,
             upstream: (!is_tag && !is_remote)
                 .then_some(reference.upstream)
@@ -484,7 +488,8 @@ fn parse_refs(output: &str) -> Result<Vec<RawRef>, GitManagerRefsError> {
                 ),
                 _ => return Err(GitManagerRefsError::MalformedRefs),
             };
-            let (kind, name) = parse_ref_name(name).ok_or(GitManagerRefsError::MalformedRefs)?;
+            let (kind, short_name) =
+                parse_ref_name(name).ok_or(GitManagerRefsError::MalformedRefs)?;
             if !valid_object_id(tip_sha) {
                 return Err(GitManagerRefsError::MalformedRefs);
             }
@@ -503,7 +508,8 @@ fn parse_refs(output: &str) -> Result<Vec<RawRef>, GitManagerRefsError> {
                 .then(|| trimmed_upstream_remote.to_owned());
             Ok(RawRef {
                 kind,
-                name: name.to_owned(),
+                name: short_name.to_owned(),
+                full_name: (*name).to_owned(),
                 tip_sha: (*tip_sha).to_owned(),
                 upstream: (!upstream.is_empty()).then(|| short_ref_name(upstream).to_owned()),
                 upstream_remote,

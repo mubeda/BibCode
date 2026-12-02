@@ -301,7 +301,7 @@ mod telemetry {
             .await
             .expect("search refs read");
         repository
-            .git_manager_range_diff(cwd, PARENT_SHA, SHA, "tracked.txt", &cancellation)
+            .git_manager_range_diff(cwd, PARENT_SHA, SHA, "tracked.txt", None, &cancellation)
             .await
             .expect("range diff read");
         repository

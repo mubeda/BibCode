@@ -4371,6 +4371,7 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "main".into(),
+                full_name: None,
                 tip_sha: git(cwd, &["rev-parse", "HEAD"]),
                 upstream: None,
                 upstream_remote: None,
@@ -4827,6 +4828,7 @@ mod tests {
             remotes: vec!["origin".into()],
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "topic".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/topic".into()),
                 upstream_remote: None,
@@ -4890,6 +4892,7 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "topic".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
                 upstream_remote: None,
@@ -4935,6 +4938,7 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "release".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
                 upstream_remote: None,

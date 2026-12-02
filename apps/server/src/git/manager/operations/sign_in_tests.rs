@@ -134,6 +134,7 @@ fn snapshot() -> GitManagerRefsSnapshot {
         remotes: vec!["origin".to_owned()],
         local_branches: vec![GitManagerRefEntry {
             name: "topic".to_owned(),
+            full_name: None,
             tip_sha: "a".repeat(40),
             upstream: Some("origin/topic".to_owned()),
             upstream_remote: None,

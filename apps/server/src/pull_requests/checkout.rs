@@ -416,6 +416,7 @@ fn guard(
         input.refs.push(GuardedRef {
             reference: GitManagerRefEntry {
                 name: branch.into(),
+                full_name: None,
                 tip_sha: String::new(),
                 upstream: None,
                 upstream_remote: None,

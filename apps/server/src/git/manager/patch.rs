@@ -107,6 +107,16 @@ pub fn diff_generation(diff: &ParsedFileDiff) -> u64 {
     u64::from_be_bytes(bytes) & GENERATION_MASK
 }
 
+/// Computes a JS-safe generation digest directly over raw diff text without parsing hunks/lines.
+#[must_use]
+pub fn raw_diff_generation(diff: &str) -> u64 {
+    let digest = Sha256::digest(diff.as_bytes());
+    let bytes: [u8; 8] = digest[..8]
+        .try_into()
+        .expect("SHA-256 prefix has a fixed length");
+    u64::from_be_bytes(bytes) & GENERATION_MASK
+}
+
 /// Largest value the client contract (`NonNegativeInt`) accepts without loss.
 const GENERATION_MASK: u64 = (1 << 53) - 1;
 

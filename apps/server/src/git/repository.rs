@@ -1882,24 +1882,24 @@ impl GitRepository {
         base_sha: &str,
         head_sha: &str,
         path: &str,
+        old_path: Option<&str>,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, GitCommandError> {
         let range = format!("{base_sha}...{head_sha}");
-        self.git_manager_diff_read(
-            "GitManager.getDiff.range",
-            cwd,
-            &[
-                "diff".into(),
-                "--patch".into(),
-                "--no-color".into(),
-                range,
-                "--".into(),
-                path.into(),
-            ],
-            false,
-            cancellation,
-        )
-        .await
+        let mut args = vec![
+            "diff".into(),
+            "--patch".into(),
+            "--no-color".into(),
+            "-M".into(),
+            range,
+            "--".into(),
+        ];
+        if let Some(old_path) = old_path.filter(|old| !old.is_empty() && *old != path) {
+            args.push(old_path.into());
+        }
+        args.push(path.into());
+        self.git_manager_diff_read("GitManager.getDiff.range", cwd, &args, false, cancellation)
+            .await
     }
 
     pub(crate) async fn git_manager_has_any_commits(

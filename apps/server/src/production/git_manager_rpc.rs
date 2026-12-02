@@ -28,7 +28,9 @@ use crate::{
                 commit_message_body, discard_partial, discard_paths, parse_undo_commit_message,
                 run_branch_or_sync_operation, stage_partial, unstage_partial,
             },
-            patch::{diff_generation, parse_working_tree_diff},
+            patch::{
+                ParsedFileDiff, diff_generation, parse_working_tree_diff, raw_diff_generation,
+            },
             refs::{
                 GitManagerImageBlobError, GitManagerRefsError, GitManagerRefsSnapshot,
                 build_refs_snapshot, read_image_blob,
@@ -1455,6 +1457,8 @@ enum GitManagerDiffSource {
         #[serde(rename = "headRef")]
         head_ref: String,
         path: String,
+        #[serde(rename = "oldPath", default, skip_serializing_if = "Option::is_none")]
+        old_path: Option<String>,
     },
 }
 
@@ -1467,12 +1471,21 @@ impl GitManagerDiffSource {
             | Self::Range { path, .. } => path,
         }
     }
+
+    fn old_path(&self) -> Option<&str> {
+        match self {
+            Self::Range { old_path, .. } => old_path.as_deref(),
+            Self::WorkingTree { .. } | Self::Commit { .. } | Self::Stash { .. } => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct GitManagerGetDiffInput {
     cwd: PathBuf,
     source: GitManagerDiffSource,
+    #[serde(rename = "allowLargeText", default)]
+    allow_large_text: bool,
 }
 
 #[derive(Deserialize)]
@@ -1699,12 +1712,11 @@ async fn get_diff(
     cancellation: &CancellationToken,
 ) -> RpcResult {
     let operation = "gitManager.getDiff";
-    validate_pathspecs(
-        "GitManager.getDiff",
-        &input.cwd,
-        &[input.source.path().to_owned()],
-    )
-    .map_err(|_| {
+    let mut pathspecs = vec![input.source.path().to_owned()];
+    if let Some(old_path) = input.source.old_path() {
+        pathspecs.push(old_path.to_owned());
+    }
+    validate_pathspecs("GitManager.getDiff", &input.cwd, &pathspecs).map_err(|_| {
         operation_error(
             operation,
             "invalid-path",
@@ -1739,6 +1751,7 @@ async fn get_diff(
         base_ref,
         head_ref,
         path,
+        old_path,
     } = &input.source
         && is_image_path(path)
     {
@@ -1752,7 +1765,14 @@ async fn get_diff(
         )
         .await?;
         let metadata = repository
-            .git_manager_range_diff(&input.cwd, &base_sha, &head_sha, path, cancellation)
+            .git_manager_range_diff(
+                &input.cwd,
+                &base_sha,
+                &head_sha,
+                path,
+                old_path.as_deref(),
+                cancellation,
+            )
             .await
             .map_err(|error| git_error(operation, error))?;
         return render_two_sided_image_diff(
@@ -1760,6 +1780,7 @@ async fn get_diff(
             &input.cwd,
             &merge_base_sha,
             &head_sha,
+            old_path.as_deref().unwrap_or(path),
             path,
             metadata,
             cancellation,
@@ -1822,6 +1843,7 @@ async fn get_diff(
             base_ref,
             head_ref,
             path,
+            old_path,
         } => {
             let (base_sha, head_sha, _) = resolve_range_refs(
                 operation,
@@ -1833,12 +1855,19 @@ async fn get_diff(
             )
             .await?;
             repository
-                .git_manager_range_diff(&input.cwd, &base_sha, &head_sha, path, cancellation)
+                .git_manager_range_diff(
+                    &input.cwd,
+                    &base_sha,
+                    &head_sha,
+                    path,
+                    old_path.as_deref(),
+                    cancellation,
+                )
                 .await
                 .map_err(|error| git_error(operation, error))?
         }
     };
-    Ok(render_diff(input.source, output))
+    Ok(render_diff(input.source, output, input.allow_large_text))
 }
 
 async fn resolve_range_refs(
@@ -1908,24 +1937,27 @@ async fn render_commit_image_diff(
         &before_commitish,
         sha,
         path,
+        path,
         metadata_output,
         cancellation,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_two_sided_image_diff(
     source: GitManagerDiffSource,
     cwd: &std::path::Path,
     before_commitish: &str,
     after_commitish: &str,
-    path: &str,
+    before_path: &str,
+    after_path: &str,
     metadata_output: ProcessOutput,
     cancellation: &CancellationToken,
 ) -> RpcResult {
     let (before, after) = tokio::join!(
-        read_image_blob(cwd, before_commitish, path, cancellation),
-        read_image_blob(cwd, after_commitish, path, cancellation),
+        read_image_blob(cwd, before_commitish, before_path, cancellation),
+        read_image_blob(cwd, after_commitish, after_path, cancellation),
     );
     let before = match before {
         Ok(value) => value,
@@ -1969,7 +2001,7 @@ async fn render_two_sided_image_diff(
         ));
     }
     let generation = diff_generation(&parse_working_tree_diff(&metadata_output.stdout));
-    let mime_type = mime_guess::from_path(path)
+    let mime_type = mime_guess::from_path(after_path)
         .first_raw()
         .unwrap_or("application/octet-stream");
     Ok(json!({
@@ -2017,15 +2049,30 @@ fn is_image_path(path: &str) -> bool {
         })
 }
 
-fn render_diff(source: GitManagerDiffSource, output: ProcessOutput) -> Value {
+fn render_diff(
+    source: GitManagerDiffSource,
+    output: ProcessOutput,
+    allow_large_text: bool,
+) -> Value {
+    render_diff_with_parser(source, output, allow_large_text, parse_working_tree_diff)
+}
+
+fn render_diff_with_parser<F>(
+    source: GitManagerDiffSource,
+    output: ProcessOutput,
+    allow_large_text: bool,
+    parse_diff: F,
+) -> Value
+where
+    F: FnOnce(&str) -> ParsedFileDiff,
+{
     let truncated = output.stdout_truncated;
-    let generation = diff_generation(&parse_working_tree_diff(&output.stdout));
     let byte_length = if truncated {
         MAX_DIFF_BUFFER_SIZE + 1
     } else {
         output.stdout.len()
     };
-    let longest_line_length = if byte_length <= MAX_REASONABLE_DIFF_SIZE {
+    let longest_line_length = if !truncated && byte_length <= MAX_REASONABLE_DIFF_SIZE {
         output
             .stdout
             .lines()
@@ -2035,14 +2082,24 @@ fn render_diff(source: GitManagerDiffSource, output: ProcessOutput) -> Value {
     } else {
         0
     };
+    let size_class = classify_diff_size(byte_length, longest_line_length, truncated);
+    let generation = match size_class {
+        DiffSizeClass::Patch => diff_generation(&parse_diff(&output.stdout)),
+        DiffSizeClass::LargeText => raw_diff_generation(&output.stdout),
+        DiffSizeClass::Unrenderable => 0,
+    };
     let metadata = json!({
         "generation": generation,
         "source": source,
         "byteLength": byte_length,
         "longestLineLength": longest_line_length,
     });
-    let mut value = match classify_diff_size(byte_length, longest_line_length, truncated) {
+    let mut value = match size_class {
         DiffSizeClass::Patch => json!({
+            "_tag": "patch",
+            "patch": output.stdout,
+        }),
+        DiffSizeClass::LargeText if allow_large_text => json!({
             "_tag": "patch",
             "patch": output.stdout,
         }),
@@ -3209,6 +3266,295 @@ mod tests {
             huge_diff["byteLength"]
                 .as_u64()
                 .is_some_and(|len| len > MAX_REASONABLE_DIFF_SIZE as u64)
+        );
+        assert!(huge_diff.get("patch").is_none());
+
+        let allowed_huge_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": cap,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": "main",
+                            "headRef": "HEAD",
+                            "path": "huge.txt"
+                        },
+                        "allowLargeText": true
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("range huge diff with allowLargeText");
+        assert_eq!(allowed_huge_diff["_tag"], "patch");
+        assert!(
+            allowed_huge_diff["patch"]
+                .as_str()
+                .is_some_and(|patch| patch.contains(&oversized))
+        );
+    }
+
+    #[test]
+    fn render_diff_classifies_oversized_and_truncated_diffs_before_parsing() {
+        let source = GitManagerDiffSource::WorkingTree {
+            path: "large.txt".to_owned(),
+            staged: false,
+        };
+        let huge_output = ProcessOutput {
+            exit_code: 0,
+            stdout: "x".repeat(MAX_REASONABLE_DIFF_SIZE + 64),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let huge_initial =
+            render_diff_with_parser(source.clone(), huge_output.clone(), false, |_| {
+                panic!("parse_working_tree_diff must not run for large-text diff");
+            });
+        assert_eq!(huge_initial["_tag"], "large-text");
+        assert!(huge_initial.get("patch").is_none());
+
+        let huge_allowed = render_diff_with_parser(source.clone(), huge_output, true, |_| {
+            panic!("parse_working_tree_diff must not run for allowLargeText diff");
+        });
+        assert_eq!(huge_allowed["_tag"], "patch");
+        assert_eq!(huge_initial["generation"], huge_allowed["generation"]);
+
+        let long_line_output = ProcessOutput {
+            exit_code: 0,
+            stdout: format!("+{}", "a".repeat(MAX_DIFF_LINE_CHARACTERS + 5)),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let long_line = render_diff_with_parser(source.clone(), long_line_output, false, |_| {
+            panic!("parse_working_tree_diff must not run for long-line large-text diff");
+        });
+        assert_eq!(long_line["_tag"], "large-text");
+
+        let truncated_output = ProcessOutput {
+            exit_code: 0,
+            stdout: "partial".to_owned(),
+            stderr: String::new(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+        };
+        let unrenderable = render_diff_with_parser(source.clone(), truncated_output, true, |_| {
+            panic!("parse_working_tree_diff must not run for truncated unrenderable diff");
+        });
+        assert_eq!(unrenderable["_tag"], "unrenderable");
+        assert!(unrenderable.get("patch").is_none());
+
+        let small_output = ProcessOutput {
+            exit_code: 0,
+            stdout: "@@ -1 +1 @@\n-old\n+new\n".to_owned(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let mut parsed_normal = false;
+        let normal = render_diff_with_parser(source, small_output, false, |text| {
+            parsed_normal = true;
+            parse_working_tree_diff(text)
+        });
+        assert!(parsed_normal);
+        assert_eq!(normal["_tag"], "patch");
+    }
+
+    #[tokio::test]
+    async fn compare_branch_disambiguates_colliding_refs_pins_tips_and_diffs_pure_renames() {
+        let remote_dir = TempDir::new().expect("bare remote");
+        git(remote_dir.path(), &["init", "-q", "--bare"]);
+
+        let seed_dir = TempDir::new().expect("seed clone");
+        let seed = seed_dir.path();
+        git(seed, &["init", "-q", "-b", "main"]);
+        git(seed, &["config", "user.name", "Git Manager Test"]);
+        git(seed, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(
+            seed.join("old-name.txt"),
+            "renamed body line 1\nline 2\nline 3\nline 4\n",
+        )
+        .expect("old file");
+        git(seed, &["add", "old-name.txt"]);
+        git(seed, &["commit", "-q", "-m", "initial"]);
+        git(
+            seed,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote_dir.path().to_str().unwrap(),
+            ],
+        );
+        git(seed, &["push", "-q", "origin", "main"]);
+
+        // Create remote branch `topic` with commit A + pure file rename.
+        git(seed, &["checkout", "-q", "-b", "topic"]);
+        git(seed, &["mv", "old-name.txt", "new-name.txt"]);
+        git(seed, &["commit", "-q", "-m", "remote pure rename"]);
+        let remote_topic_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(seed)
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+        git(seed, &["push", "-q", "origin", "topic"]);
+
+        // Create a colliding LOCAL branch literally named `origin/topic` on `main` + different file.
+        git(seed, &["checkout", "-q", "main"]);
+        git(seed, &["checkout", "-q", "-b", "origin/topic"]);
+        fs::write(seed.join("local-only.txt"), "local colliding branch\n").expect("local file");
+        git(seed, &["add", "local-only.txt"]);
+        git(seed, &["commit", "-q", "-m", "local origin/topic commit"]);
+        let local_colliding_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(seed)
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+        assert_ne!(remote_topic_sha, local_colliding_sha);
+
+        let refs = GitManagerRpcServices
+            .handle_read_unary(
+                request("gitManager.getRefs", json!({ "cwd": seed })),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("getRefs");
+        let local_entry = refs["localBranches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "origin/topic")
+            .expect("local colliding branch");
+        assert_eq!(local_entry["fullName"], "refs/heads/origin/topic");
+        let remote_entry = refs["remoteBranches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "origin/topic")
+            .expect("remote branch");
+        assert_eq!(remote_entry["fullName"], "refs/remotes/origin/topic");
+
+        // Compare explicitly against the qualified remote ref.
+        let compare_remote = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": seed,
+                        "baseBranch": "refs/heads/main",
+                        "targetBranch": "refs/remotes/origin/topic"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compare qualified remote ref");
+        assert_eq!(compare_remote["status"], "ok");
+        assert_eq!(compare_remote["headTipSha"], remote_topic_sha);
+        assert_eq!(
+            compare_remote["aheadCommits"][0]["subject"],
+            "remote pure rename"
+        );
+        let renamed_file = compare_remote["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == "new-name.txt")
+            .expect("renamed file in compare");
+        assert_eq!(renamed_file["status"], "renamed");
+        assert_eq!(renamed_file["oldPath"], "old-name.txt");
+
+        // Verify range diff with oldPath renders a rename rather than a full addition.
+        let rename_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": seed,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": compare_remote["baseTipSha"],
+                            "headRef": compare_remote["headTipSha"],
+                            "path": "new-name.txt",
+                            "oldPath": "old-name.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("rename range diff");
+        assert_eq!(rename_diff["_tag"], "patch");
+        let rename_patch = rename_diff["patch"].as_str().expect("patch text");
+        assert!(
+            rename_patch.contains("rename from old-name.txt"),
+            "{rename_patch}"
+        );
+        assert!(
+            rename_patch.contains("rename to new-name.txt"),
+            "{rename_patch}"
+        );
+        assert!(!rename_patch.contains("--- /dev/null"), "{rename_patch}");
+
+        // Advancing local `origin/topic` must not disturb reading the pinned old SHA diff.
+        fs::write(seed.join("extra.txt"), "advanced\n").expect("extra");
+        git(seed, &["add", "extra.txt"]);
+        git(seed, &["commit", "-q", "-m", "advance branch"]);
+        let stale_safe_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": seed,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": compare_remote["baseTipSha"],
+                            "headRef": compare_remote["headTipSha"],
+                            "path": "new-name.txt",
+                            "oldPath": "old-name.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("immutable SHA range diff still matches snapshot");
+        assert_eq!(stale_safe_diff["patch"], rename_patch);
+
+        // Unsafe ref injection must still be rejected cleanly.
+        let invalid = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": seed,
+                        "baseBranch": "main",
+                        "targetBranch": "main~1"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("rev syntax must fail compareBranch");
+        assert_eq!(invalid["code"], "invalid-request");
+        assert_eq!(
+            invalid["message"],
+            "The requested branch reference is invalid."
         );
     }
 }

@@ -41,6 +41,7 @@ export type GitManagerWorktreeEntry = typeof GitManagerWorktreeEntry.Type;
 
 export const GitManagerRefEntry = Schema.Struct({
   name: TrimmedNonEmptyStringSchema,
+  fullName: Schema.optional(TrimmedNonEmptyStringSchema),
   tipSha: TrimmedNonEmptyStringSchema,
   upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
   upstreamRemote: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
@@ -123,6 +124,7 @@ export const GitManagerDiffSource = Schema.Union([
     baseRef: TrimmedNonEmptyStringSchema,
     headRef: TrimmedNonEmptyStringSchema,
     path: TrimmedNonEmptyStringSchema,
+    oldPath: Schema.optional(TrimmedNonEmptyStringSchema),
   }),
 ]);
 export type GitManagerDiffSource = typeof GitManagerDiffSource.Type;
@@ -168,6 +170,7 @@ export type GitManagerChangedFileStatus = typeof GitManagerChangedFileStatus.Typ
 
 export const GitManagerChangedFile = Schema.Struct({
   path: TrimmedNonEmptyStringSchema,
+  oldPath: Schema.optional(TrimmedNonEmptyStringSchema),
   status: GitManagerChangedFileStatus,
   insertions: NonNegativeInt,
   deletions: NonNegativeInt,
@@ -464,6 +467,8 @@ export type GitManagerCompareBranchInput = typeof GitManagerCompareBranchInput.T
 export const GitManagerCompareBranchResult = Schema.Struct({
   status: Schema.Literals(["ok", "no-merge-base"]),
   mergeBaseSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  baseTipSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  headTipSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   aheadCount: NonNegativeInt,
   behindCount: NonNegativeInt,
   aheadTruncated: Schema.Boolean,
@@ -477,6 +482,7 @@ export type GitManagerCompareBranchResult = typeof GitManagerCompareBranchResult
 export const GitManagerGetDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   source: GitManagerDiffSource,
+  allowLargeText: Schema.optional(Schema.Boolean),
 });
 export type GitManagerGetDiffInput = typeof GitManagerGetDiffInput.Type;
 

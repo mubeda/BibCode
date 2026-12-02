@@ -33,6 +33,8 @@ pub enum GitManagerChangedFileStatus {
 #[serde(rename_all = "camelCase")]
 pub struct GitManagerChangedFile {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     pub status: GitManagerChangedFileStatus,
     pub insertions: u64,
     pub deletions: u64,
@@ -64,6 +66,7 @@ pub enum GitManagerStashError {
 #[derive(Clone, Debug)]
 struct RawChangedFile {
     path: String,
+    old_path: Option<String>,
     status: GitManagerChangedFileStatus,
 }
 
@@ -105,16 +108,21 @@ pub fn parse_stash_file_list(stdout: &str) -> Vec<GitManagerChangedFile> {
                 index += 1;
                 continue;
             };
-            let (path, consumed) = if status.starts_with(['R', 'C']) {
+            let (path, old_path, consumed) = if status.starts_with(['R', 'C']) {
                 match fields.get(index + 2).filter(|path| !path.is_empty()) {
-                    Some(new_path) => ((*new_path).to_owned(), 3),
-                    None => ((*first_path).to_owned(), 2),
+                    Some(new_path) => (
+                        (*new_path).to_owned(),
+                        (*first_path != *new_path).then(|| (*first_path).to_owned()),
+                        3,
+                    ),
+                    None => ((*first_path).to_owned(), None, 2),
                 }
             } else {
-                ((*first_path).to_owned(), 2)
+                ((*first_path).to_owned(), None, 2)
             };
             raw_files.push(RawChangedFile {
                 path,
+                old_path,
                 status: changed_file_status(status),
             });
             index += consumed;
@@ -143,6 +151,7 @@ pub fn parse_stash_file_list(stdout: &str) -> Vec<GitManagerChangedFile> {
         let (insertions, deletions) = stats.remove(&file.path).unwrap_or_default();
         files.push(GitManagerChangedFile {
             path: file.path,
+            old_path: file.old_path,
             status: file.status,
             insertions,
             deletions,
@@ -153,6 +162,7 @@ pub fn parse_stash_file_list(stdout: &str) -> Vec<GitManagerChangedFile> {
             .into_iter()
             .map(|(path, (insertions, deletions))| GitManagerChangedFile {
                 path,
+                old_path: None,
                 status: GitManagerChangedFileStatus::Modified,
                 insertions,
                 deletions,
@@ -386,9 +396,11 @@ mod tests {
 
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].path, "tracked.txt");
+        assert_eq!(files[0].old_path, None);
         assert_eq!(files[0].status, GitManagerChangedFileStatus::Modified);
         assert_eq!((files[0].insertions, files[0].deletions), (3, 1));
         assert_eq!(files[1].path, "new.txt");
+        assert_eq!(files[1].old_path.as_deref(), Some("old.txt"));
         assert_eq!(files[1].status, GitManagerChangedFileStatus::Renamed);
         assert_eq!((files[1].insertions, files[1].deletions), (0, 0));
     }
@@ -452,6 +464,7 @@ mod tests {
             entries[0].files,
             vec![GitManagerChangedFile {
                 path: "notes.md".into(),
+                old_path: None,
                 status: GitManagerChangedFileStatus::Added,
                 insertions: 1,
                 deletions: 0,

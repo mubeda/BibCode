@@ -369,6 +369,7 @@ mod tests {
         GuardedRef {
             reference: GitManagerRefEntry {
                 name: name.into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/main".into()),
                 upstream_remote: None,

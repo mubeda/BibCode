@@ -21,6 +21,7 @@ use super::generation::{
     RepositoryStateObservation, current_repository_generation, observe_repository_state,
     repository_key,
 };
+use super::operations::is_branch_name;
 use super::stash::{GitManagerChangedFile, parse_stash_file_list};
 
 pub const MAX_PINNED_TIPS: usize = 512;
@@ -218,6 +219,8 @@ pub enum GitManagerCompareBranchStatus {
 pub struct GitManagerCompareBranchResult {
     pub status: GitManagerCompareBranchStatus,
     pub merge_base_sha: Option<String>,
+    pub base_tip_sha: Option<String>,
+    pub head_tip_sha: Option<String>,
     pub ahead_count: u64,
     pub behind_count: u64,
     pub ahead_truncated: bool,
@@ -1219,14 +1222,20 @@ async fn search_commits_with_budget(
 }
 
 pub(crate) fn valid_compare_ref(value: &str) -> bool {
-    !value.is_empty()
-        && value.trim() == value
-        && !value.starts_with('-')
-        && !value.contains("..")
-        && !value.contains("@{")
-        && !value
-            .chars()
-            .any(|character| character.is_control() || character.is_whitespace())
+    if value == "HEAD" || valid_object_id(value) {
+        return true;
+    }
+    if let Some(rest) = value
+        .strip_prefix("refs/heads/")
+        .or_else(|| value.strip_prefix("refs/remotes/"))
+        .or_else(|| value.strip_prefix("refs/tags/"))
+    {
+        return is_branch_name(rest);
+    }
+    if value.starts_with("refs/") {
+        return false;
+    }
+    is_branch_name(value)
 }
 
 pub(crate) async fn resolve_compare_ref(
@@ -1258,10 +1267,15 @@ pub(crate) async fn resolve_compare_ref(
     Ok(None)
 }
 
-fn empty_no_merge_base_result() -> GitManagerCompareBranchResult {
+fn empty_no_merge_base_result(
+    base_tip_sha: Option<String>,
+    head_tip_sha: Option<String>,
+) -> GitManagerCompareBranchResult {
     GitManagerCompareBranchResult {
         status: GitManagerCompareBranchStatus::NoMergeBase,
         merge_base_sha: None,
+        base_tip_sha,
+        head_tip_sha,
         ahead_count: 0,
         behind_count: 0,
         ahead_truncated: false,
@@ -1309,7 +1323,7 @@ pub async fn compare_branch(
             .git_manager_has_any_commits(cwd, cancellation)
             .await?
         {
-            return Ok(empty_no_merge_base_result());
+            return Ok(empty_no_merge_base_result(None, None));
         }
         return Err(GitManagerGraphError::CompareBranchNotFound);
     };
@@ -1317,7 +1331,7 @@ pub async fn compare_branch(
         .git_manager_compare_merge_base(cwd, &base_sha, &target_sha, cancellation)
         .await?;
     if merge_base_output.exit_code == 1 {
-        return Ok(empty_no_merge_base_result());
+        return Ok(empty_no_merge_base_result(Some(base_sha), Some(target_sha)));
     }
     if merge_base_output.exit_code != 0 {
         return Err(GitManagerGraphError::MalformedHistory);
@@ -1343,6 +1357,8 @@ pub async fn compare_branch(
     Ok(GitManagerCompareBranchResult {
         status: GitManagerCompareBranchStatus::Ok,
         merge_base_sha: Some(merge_base_sha),
+        base_tip_sha: Some(base_sha),
+        head_tip_sha: Some(target_sha),
         ahead_count,
         behind_count,
         ahead_truncated,
@@ -2949,5 +2965,42 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         );
         assert!(cache.get(&k2).is_none(), "LRU entry k2 should be evicted");
         assert!(cache.get(&k4).is_some(), "most recent k4 should remain");
+    }
+
+    #[test]
+    fn valid_compare_ref_accepts_safe_refs_and_rejects_injection_or_rev_syntax() {
+        assert!(valid_compare_ref("HEAD"));
+        assert!(valid_compare_ref(&"a".repeat(40)));
+        assert!(valid_compare_ref("main"));
+        assert!(valid_compare_ref("origin/topic"));
+        assert!(valid_compare_ref("refs/heads/origin/topic"));
+        assert!(valid_compare_ref("refs/remotes/origin/topic"));
+        assert!(valid_compare_ref("refs/tags/v1.0.0"));
+
+        for rejected in [
+            "",
+            " main",
+            "-n",
+            "--output=/tmp/evil",
+            "+main",
+            "/main",
+            "main/",
+            "main.",
+            "main..other",
+            "main@{0}",
+            "main~1",
+            "main^2",
+            "main:file.txt",
+            "refs/heads/../HEAD",
+            "refs/heads/.hidden",
+            "refs/heads/branch.lock",
+            "refs/stash",
+            "refs/pull/1/head",
+        ] {
+            assert!(
+                !valid_compare_ref(rejected),
+                "expected {rejected:?} to be rejected by valid_compare_ref"
+            );
+        }
     }
 }

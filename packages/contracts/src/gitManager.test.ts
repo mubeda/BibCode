@@ -3,12 +3,15 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   GitManagerBlockedReason,
+  GitManagerChangedFile,
   GitManagerCommitEntry,
   GitManagerCommitPage,
+  GitManagerCompareBranchResult,
   GitManagerConflictState,
   GitManagerDiff,
   GitManagerDiscardResult,
   GitManagerDiffSource,
+  GitManagerGetDiffInput,
   GitManagerMergePreview,
   GitManagerOperationError,
   GitManagerOperationEvent,
@@ -22,6 +25,9 @@ import {
 } from "./gitManager.ts";
 
 const decodeGitManagerBlockedReason = Schema.decodeUnknownSync(GitManagerBlockedReason);
+const decodeGitManagerChangedFile = Schema.decodeUnknownSync(GitManagerChangedFile);
+const decodeGitManagerCompareBranchResult = Schema.decodeUnknownSync(GitManagerCompareBranchResult);
+const decodeGitManagerGetDiffInput = Schema.decodeUnknownSync(GitManagerGetDiffInput);
 const decodeGitManagerPreviewMergeInput = Schema.decodeUnknownSync(GitManagerPreviewMergeInput);
 const decodeGitManagerWorktreeEntry = Schema.decodeUnknownSync(GitManagerWorktreeEntry);
 const decodeGitManagerRefEntry = Schema.decodeUnknownSync(GitManagerRefEntry);
@@ -399,5 +405,62 @@ describe("Git Credential Manager sign-in (#325)", () => {
       });
       expect("expectedDestination" in decoded && decoded.expectedDestination).toBe(destination);
     }
+  });
+
+  it("decodes ref fullName, rename oldPath, compare tip SHAs, and allowLargeText opt-in", () => {
+    const ref = decodeGitManagerRefEntry({
+      name: "origin/topic",
+      fullName: "refs/remotes/origin/topic",
+      tipSha: "a".repeat(40),
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    });
+    expect(ref.fullName).toBe("refs/remotes/origin/topic");
+
+    const renamed = decodeGitManagerChangedFile({
+      path: "src/new.ts",
+      oldPath: "src/old.ts",
+      status: "renamed",
+      insertions: 0,
+      deletions: 0,
+    });
+    expect(renamed.oldPath).toBe("src/old.ts");
+
+    const rangeDiffInput = decodeGitManagerGetDiffInput({
+      cwd: "/repo",
+      source: {
+        _tag: "range",
+        baseRef: "refs/heads/main",
+        headRef: "refs/remotes/origin/topic",
+        path: "src/new.ts",
+        oldPath: "src/old.ts",
+      },
+      allowLargeText: true,
+    });
+    expect(rangeDiffInput.allowLargeText).toBe(true);
+    expect(rangeDiffInput.source._tag === "range" && rangeDiffInput.source.oldPath).toBe(
+      "src/old.ts",
+    );
+
+    const compare = decodeGitManagerCompareBranchResult({
+      status: "ok",
+      mergeBaseSha: "a".repeat(40),
+      baseTipSha: "b".repeat(40),
+      headTipSha: "c".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [],
+      behindCommits: [],
+      files: [renamed],
+    });
+    expect(compare.baseTipSha).toBe("b".repeat(40));
+    expect(compare.headTipSha).toBe("c".repeat(40));
   });
 });
