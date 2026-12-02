@@ -173,6 +173,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       for (const badExe of [
         String.raw`C:\Program Files\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Program Files (x86)\BiBCode\bibcode-desktop.exe`,
+        String.raw`C:\temp\..\Program Files\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Users\test-user\AppData\Local\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Users\test-user\AppData\Local\Programs\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Windows\System32\bibcode-desktop.exe`,
@@ -270,6 +271,22 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           powerShell: () => ({ status: 1, stdout: "", stderr: "CIM failed" }),
         }),
       ).toThrow(WindowsReleaseSmokeError);
+
+      expect(() =>
+        assertNoRunningDesktopInstance({
+          powerShell: () => ({
+            status: 0,
+            stdout: JSON.stringify([
+              {
+                ProcessId: 4243,
+                Name: "BiBCode.exe",
+                ExecutablePath: String.raw`C:\Program Files\BiBCode\BiBCode.exe`,
+              },
+            ]),
+            stderr: "",
+          }),
+        }),
+      ).toThrow(/BiBCode\.exe/i);
     });
   });
 
@@ -1819,6 +1836,91 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         });
         relock.release();
       }
+    });
+
+    it("enforces --allow-elevated-firewall elevation and rule-absence preflight BEFORE deep-link snapshot or desktop launch", async () => {
+      const parentDir = makeTempDir("bibcode-preflight-parent-");
+      const lockDir = makeTempDir("bibcode-preflight-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      const snapshotSpy = vi.fn(() => () => undefined);
+      const launchSpy = vi.fn(async () => {
+        throw new Error("launchDesktop must not be called when elevated preflight fails");
+      });
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "preflight-unelevated",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: snapshotSpy,
+            launchDesktop: launchSpy,
+            runWhoamiGroups: () => ({
+              status: 0,
+              stdout: "Mandatory Label\\Medium Mandatory Level  Label  S-1-16-8192",
+              stderr: "",
+            }),
+          },
+        ),
+      ).rejects.toThrow(/elevat/i);
+      expect(snapshotSpy).not.toHaveBeenCalled();
+      expect(launchSpy).not.toHaveBeenCalled();
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "preflight-existing-rule",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: snapshotSpy,
+            launchDesktop: launchSpy,
+            runWhoamiGroups: () => ({
+              status: 0,
+              stdout: "Mandatory Label\\High Mandatory Level  Label  S-1-16-12288",
+              stderr: "",
+            }),
+            powerShell: () => ({
+              status: 0,
+              stdout: JSON.stringify([
+                {
+                  name: "{existing-rule}",
+                  displayName: "BiBCode Remote Access",
+                  direction: "Inbound",
+                  action: "Allow",
+                  enabled: "True",
+                  profile: "Domain, Private",
+                  protocol: "TCP",
+                  program: String.raw`C:\Program Files\BiBCode\BiBCode.exe`,
+                },
+              ]),
+              stderr: "",
+            }),
+          },
+        ),
+      ).rejects.toThrow(/already exists/i);
+      expect(snapshotSpy).not.toHaveBeenCalled();
+      expect(launchSpy).not.toHaveBeenCalled();
     });
   });
 });
