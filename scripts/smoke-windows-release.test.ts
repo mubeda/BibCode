@@ -1681,8 +1681,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           throw new Error("Must not remove hijacked rule owned by another executable");
         }
         queryCalls += 1;
-        // Query 1: preflight absent; Query 2: post-generate verify; Query 3: pre-revoke ownership check!
-        if (queryCalls >= 3) {
+        // Query 1: preflight absent; Query 2: pre-generate absent; Query 3: post-generate verify; Query 4: pre-revoke ownership check!
+        if (queryCalls >= 4) {
           hijackedRules = [
             {
               name: "{other-owner}",
@@ -2909,7 +2909,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             return { status: 0, stdout: "", stderr: "" };
           }
           queryCount += 1;
-          if (queryCount === 1) return { status: 0, stdout: "[]", stderr: "" };
+          if (queryCount <= 2) return { status: 0, stdout: "[]", stderr: "" };
           return {
             status: 0,
             stdout: JSON.stringify([
@@ -2971,7 +2971,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             return { status: 0, stdout: "", stderr: "" };
           }
           deniedQueryIdx += 1;
-          if (deniedQueryIdx === 1) return { status: 0, stdout: "[]", stderr: "" };
+          if (deniedQueryIdx <= 2) return { status: 0, stdout: "[]", stderr: "" };
           return {
             status: 1,
             stdout: "",
@@ -6400,7 +6400,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 return { status: 0, stdout: "", stderr: "" };
               }
               queryCallsB += 1;
-              if (queryCallsB === 4) {
+              if (queryCallsB === 5) {
                 liveRulesB.push({
                   name: "{rule-b}",
                   displayName: "BiBCode Remote Access",
@@ -6530,7 +6530,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 return { status: 0, stdout: "", stderr: "" };
               }
               queryCallsC += 1;
-              if (queryCallsC === 4) {
+              if (queryCallsC === 5) {
                 liveRulesC.push({
                   name: "{rule-b}",
                   displayName: "BiBCode Remote Access",
@@ -7304,7 +7304,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             return { status: 0, stdout: "", stderr: "" };
           }
           emptyQueryIdx += 1;
-          if (emptyQueryIdx === 1) return { status: 0, stdout: "[]", stderr: "" };
+          if (emptyQueryIdx <= 2) return { status: 0, stdout: "[]", stderr: "" };
           return {
             status: 0,
             stdout: JSON.stringify([
@@ -7381,8 +7381,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             return { status: 0, stdout: "", stderr: "" };
           }
           mismatchQueryIdx += 1;
-          if (mismatchQueryIdx === 1) return { status: 0, stdout: "[]", stderr: "" };
-          if (mismatchQueryIdx === 2) {
+          if (mismatchQueryIdx <= 2) return { status: 0, stdout: "[]", stderr: "" };
+          if (mismatchQueryIdx === 3) {
             return {
               status: 0,
               stdout: JSON.stringify([
@@ -9813,7 +9813,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 return { status: 0, stdout: "", stderr: "" };
               }
               queryCountA += 1;
-              if (queryCountA >= 4) {
+              if (queryCountA >= 5) {
                 // Rule A vanished right before inner finally cleanup query, leaving only foreign rule B!
                 liveRulesA = liveRulesA.filter((r) => r.name !== "{smoke-rule-a}");
               }
