@@ -1286,8 +1286,34 @@ fn tokens_mention_stack_directive(tokens: &[RustToken]) -> bool {
 }
 
 #[cfg(test)]
-fn tokens_emit_windows_msvc_stack_reserve(tokens: &[RustToken]) -> bool {
-    tokens.windows(3).any(|window| match window {
+fn tokens_contain_ident(tokens: &[RustToken], target: &str) -> bool {
+    tokens.iter().any(|token| match token {
+        RustToken::Ident(word) => word == target,
+        RustToken::Group { tokens: inner, .. } => tokens_contain_ident(inner, target),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn tokens_contain_attribute(tokens: &[RustToken]) -> bool {
+    tokens.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [
+                RustToken::Punct('#'),
+                RustToken::Group { delimiter: '[', .. }
+            ]
+        )
+    }) || tokens.iter().any(|token| match token {
+        RustToken::Group { tokens: inner, .. } => tokens_contain_attribute(inner),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn is_stack_reserve_println_stmt(stmt: &[RustToken]) -> bool {
+    matches!(
+        stmt,
         [
             RustToken::Ident(macro_name),
             RustToken::Punct('!'),
@@ -1295,14 +1321,47 @@ fn tokens_emit_windows_msvc_stack_reserve(tokens: &[RustToken]) -> bool {
                 delimiter: '(',
                 tokens: args,
             },
-        ] if macro_name == "println" => matches!(
-            args.as_slice(),
-            [RustToken::Str(arg)]
-                if arg == "cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
-                    || arg == "cargo::rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
-        ),
-        _ => false,
-    })
+        ] if macro_name == "println"
+            && matches!(
+                args.as_slice(),
+                [RustToken::Str(arg)]
+                    if arg == "cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
+                        || arg == "cargo::rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
+            )
+    )
+}
+
+#[cfg(test)]
+fn tokens_emit_windows_msvc_stack_reserve(tokens: &[RustToken]) -> bool {
+    let mut stmt_start = 0_usize;
+    for idx in 0..=tokens.len() {
+        let is_end = idx == tokens.len() || matches!(tokens.get(idx), Some(RustToken::Punct(';')));
+        if !is_end {
+            continue;
+        }
+        let stmt = &tokens[stmt_start..idx];
+        if is_stack_reserve_println_stmt(stmt) {
+            let prefix = &tokens[..stmt_start];
+            return !tokens_contain_attribute(prefix) && !tokens_contain_ident(prefix, "return");
+        }
+        stmt_start = idx + 1;
+    }
+    false
+}
+
+#[cfg(test)]
+fn collect_rust_string_literals<'a>(tokens: &'a [RustToken], out: &mut Vec<&'a str>) {
+    for token in tokens {
+        match token {
+            RustToken::Str(value) => {
+                if !out.contains(&value.as_str()) {
+                    out.push(value.as_str());
+                }
+            }
+            RustToken::Group { tokens: inner, .. } => collect_rust_string_literals(inner, out),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1354,6 +1413,29 @@ fn extract_windows_msvc_stack_gate(source: &str) -> Result<Vec<RustToken>, Strin
                 if matched_condition.is_some() {
                     return Err("build.rs contains multiple /STACK gates".to_string());
                 }
+                if pos > 0
+                    && matches!(main_body.get(pos - 1), Some(RustToken::Ident(word)) if word == "else")
+                {
+                    return Err(
+                        "build.rs /STACK gate must not sit in an else-if branch".to_string()
+                    );
+                }
+                if pos >= 2
+                    && matches!(
+                        &main_body[pos - 2..pos],
+                        [
+                            RustToken::Punct('#'),
+                            RustToken::Group { delimiter: '[', .. }
+                        ]
+                    )
+                {
+                    return Err("build.rs /STACK gate must not carry an attribute".to_string());
+                }
+                if tokens_contain_ident(&main_body[..pos], "return") {
+                    return Err(
+                        "build.rs must not return before the /STACK gate in fn main()".to_string(),
+                    );
+                }
                 if matches!(main_body.get(cursor + 1), Some(RustToken::Ident(word)) if word == "else")
                 {
                     return Err("build.rs /STACK gate must not carry an else branch".to_string());
@@ -1378,18 +1460,27 @@ fn extract_windows_msvc_stack_gate(source: &str) -> Result<Vec<RustToken>, Strin
 #[cfg(test)]
 fn verify_windows_msvc_stack_reserve_gate(source: &str) -> Result<Vec<RustToken>, String> {
     let condition_tokens = extract_windows_msvc_stack_gate(source)?;
-    const TARGET_CASES: &[(&str, &str, bool)] = &[
-        ("windows", "msvc", true),
-        ("windows", "gnu", false),
-        ("linux", "gnu", false),
-        ("macos", "", false),
-    ];
-    for &(target_os, target_env, expected) in TARGET_CASES {
-        let actual = eval_build_target_condition(&condition_tokens, target_os, target_env)?;
-        if actual != expected {
-            return Err(format!(
-                "build.rs stack reserve predicate evaluated to {actual} for ({target_os:?}, {target_env:?}), expected {expected}"
-            ));
+    let mut os_values = vec!["windows", "linux", "macos", "__unmatched_os__"];
+    let mut env_values = vec!["msvc", "gnu", "musl", "", "__unmatched_env__"];
+    let mut literals = Vec::new();
+    collect_rust_string_literals(&condition_tokens, &mut literals);
+    for literal in literals {
+        if !os_values.contains(&literal) {
+            os_values.push(literal);
+        }
+        if !env_values.contains(&literal) {
+            env_values.push(literal);
+        }
+    }
+    for &target_os in &os_values {
+        for &target_env in &env_values {
+            let expected = target_os == "windows" && target_env == "msvc";
+            let actual = eval_build_target_condition(&condition_tokens, target_os, target_env)?;
+            if actual != expected {
+                return Err(format!(
+                    "build.rs stack reserve predicate evaluated to {actual} for ({target_os:?}, {target_env:?}), expected {expected}"
+                ));
+            }
         }
     }
     Ok(condition_tokens)
@@ -2060,6 +2151,131 @@ fn main() {
             verify_windows_msvc_stack_reserve_gate(outside_leak).is_err(),
             "ungated /STACK emission must be rejected"
         );
+    }
+
+    #[test]
+    fn windows_msvc_stack_reserve_gate_rejects_cfg_attribute_on_println() {
+        let cfg_on_println = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        #[cfg(target_arch = "x86_64")]
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(cfg_on_println).is_err(),
+            "#[cfg(...)] on /STACK println! must be rejected"
+        );
+
+        let nested_if_in_gate = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        if cfg!(target_arch = "x86_64") {
+            println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+        }
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(nested_if_in_gate).is_err(),
+            "nested if inside /STACK gate must be rejected"
+        );
+    }
+
+    #[test]
+    fn windows_msvc_stack_reserve_gate_rejects_else_if_and_early_return() {
+        let else_if_gate = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    } else if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(else_if_gate).is_err(),
+            "else if /STACK gate must be rejected"
+        );
+
+        let early_return = r#"
+fn main() {
+    return;
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(early_return).is_err(),
+            "top-level return before /STACK gate must be rejected"
+        );
+
+        let nested_early_return = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").is_err() {
+        return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(nested_early_return).is_err(),
+            "nested return before /STACK gate must be rejected"
+        );
+    }
+
+    #[test]
+    fn windows_msvc_stack_reserve_gate_rejects_negated_non_equivalent_predicate() {
+        let negated = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        let err = verify_windows_msvc_stack_reserve_gate(negated)
+            .expect_err("!= Ok(\"macos\") && != Ok(\"gnu\") must be rejected");
+        assert!(err.contains("musl"), "unexpected error: {err}");
+
+        let condition = super::extract_windows_msvc_stack_gate(negated)
+            .expect("negated gate still extracts condition");
+        assert_eq!(
+            eval_build_target_condition(&condition, "linux", "musl"),
+            Ok(true)
+        );
+        assert_eq!(
+            eval_build_target_condition(&condition, "__unmatched_os__", "__unmatched_env__"),
+            Ok(true)
+        );
+
+        let excluded_known_os = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        let err = verify_windows_msvc_stack_reserve_gate(excluded_known_os)
+            .expect_err("negated OS list without windows equality must be rejected");
+        assert!(err.contains("__unmatched_os__"), "unexpected error: {err}");
     }
 
     #[test]
