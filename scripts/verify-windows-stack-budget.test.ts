@@ -464,7 +464,7 @@ function buildCompliantFixture(options: {
       continue;
     }
     const slotSize =
-      options.arch === "arm64" && spec.useChkstk && spec.callTargetSym !== undefined ? 64 : 32;
+      options.arch === "arm64" && (spec.useChkstk || spec.callTargetSym !== undefined) ? 64 : 32;
     const rva = nextTextRva;
     nextTextRva += slotSize;
     if (spec.foldGroup) {
@@ -606,7 +606,9 @@ function buildCompliantFixture(options: {
     } else {
       const slotSize = rvaToSize.get(rva) ?? 32;
       const alignedBytes = Math.ceil(spec.stackBytes / 16) * 16;
-      const saveLinkReg = Boolean(spec.callTargetSym && targetRva !== undefined);
+      const saveLinkReg = Boolean(
+        (spec.callTargetSym && targetRva !== undefined) || spec.useChkstk,
+      );
       const localBytes =
         saveLinkReg && !spec.probeOnlyChkstk
           ? Math.max(0, Math.max(16, alignedBytes) - 16)
@@ -3491,7 +3493,8 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     const pe = parsePeImage(NodeFS.readFileSync(fixture.binaryPath));
     const sym = await indexSymFunctionsStream(fixture.symPath);
     const workerFn = sym.funcs.find(
-      (f) => f.name === "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+      (f) =>
+        f.name === "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
     )!;
     const bytes = pe.sliceRva(workerFn.rva, workerFn.size)!;
     const words: number[] = [];
