@@ -756,7 +756,7 @@ function scanX64ChkstkProbe(
     return undefined;
   }
   const prologLen = Math.min(sizeOfProlog, Math.max(0, endAddress - beginAddress));
-  if (prologLen < 5) {
+  if (prologLen < 3) {
     return undefined;
   }
   const prolog = image.sliceRva(beginAddress, prologLen);
@@ -769,37 +769,45 @@ function scanX64ChkstkProbe(
   }
 
   let probedBytes: number | undefined;
-  for (let i = 0; i <= prolog.length - 5; i += 1) {
-    if (prolog[i] !== 0xe8) {
-      continue;
-    }
-    const callRva = beginAddress + i;
-    const rel32 = prolog.readInt32LE(i + 1);
-    const targetRva = (callRva + 5 + rel32) >>> 0;
-    const isKnownChkstk = chkstkRvas.has(targetRva);
-    const hasSubRspRax = isX64SubRspRax(prolog, i + 5);
-    if (isKnownChkstk && !hasSubRspRax) {
-      throw new PeStackDecodeError(
-        "INVALID_CHKSTK_PROLOGUE",
-        `x64 call __chkstk at RVA 0x${callRva.toString(16)} in ${symbolName} is not followed by sub rsp, rax within SizeOfProlog`,
-        { symbolName, rva: callRva },
-      );
-    }
-    if (!isKnownChkstk) {
-      if (!hasSubRspRax) {
-        continue;
-      }
-      if (chkstkRvas.size > 0) {
+  for (let i = 0; i <= prolog.length - 3; i += 1) {
+    if (i <= prolog.length - 5 && prolog[i] === 0xe8) {
+      const callRva = beginAddress + i;
+      const rel32 = prolog.readInt32LE(i + 1);
+      const targetRva = (callRva + 5 + rel32) >>> 0;
+      const isKnownChkstk = chkstkRvas.has(targetRva);
+      const hasSubRspRax = isX64SubRspRax(prolog, i + 5);
+      if (isKnownChkstk && !hasSubRspRax) {
         throw new PeStackDecodeError(
-          "UNRESOLVED_CHKSTK_PROBE",
-          `x64 call at RVA 0x${callRva.toString(16)} before sub rsp, rax targets 0x${targetRva.toString(16)} outside __chkstk in ${symbolName}`,
+          "INVALID_CHKSTK_PROLOGUE",
+          `x64 call __chkstk at RVA 0x${callRva.toString(16)} in ${symbolName} is not followed by sub rsp, rax within SizeOfProlog`,
           { symbolName, rva: callRva },
         );
       }
+      if (!isKnownChkstk) {
+        if (!hasSubRspRax) {
+          continue;
+        }
+        if (chkstkRvas.size > 0) {
+          throw new PeStackDecodeError(
+            "UNRESOLVED_CHKSTK_PROBE",
+            `x64 call at RVA 0x${callRva.toString(16)} before sub rsp, rax targets 0x${targetRva.toString(16)} outside __chkstk in ${symbolName}`,
+            { symbolName, rva: callRva },
+          );
+        }
+      }
+      const currentProbe = readX64RaxImmediateBeforeCall(prolog, i, symbolName, callRva);
+      probedBytes = (probedBytes ?? 0) + currentProbe;
+      i += 7;
+      continue;
     }
-    const currentProbe = readX64RaxImmediateBeforeCall(prolog, i, symbolName, callRva);
-    probedBytes = (probedBytes ?? 0) + currentProbe;
-    i += 7;
+    if (isX64SubRspRax(prolog, i)) {
+      const subRva = beginAddress + i;
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `x64 sub rsp, rax at RVA 0x${subRva.toString(16)} in ${symbolName} is not preceded by a direct call __chkstk`,
+        { symbolName, rva: subRva },
+      );
+    }
   }
   return probedBytes;
 }
@@ -1178,6 +1186,39 @@ function readArm64X15ImmediateBeforeBl(
   );
 }
 
+interface Arm64BackwardBranch {
+  readonly branchOffset: number;
+  readonly targetOffset: number;
+}
+
+function collectArm64BackwardBranches(funcBytes: Buffer): readonly Arm64BackwardBranch[] {
+  const branches: Arm64BackwardBranch[] = [];
+  for (let off = 0; off <= funcBytes.length - 4; off += 4) {
+    const insn = funcBytes.readUInt32LE(off);
+    let deltaInsns: number | undefined;
+    if ((insn & 0xfc000000) >>> 0 === 0x14000000) {
+      // b imm26
+      deltaInsns = (insn << 6) >> 6;
+    } else if ((insn & 0xff000010) >>> 0 === 0x54000000) {
+      // b.cond imm19
+      deltaInsns = (insn << 8) >> 13;
+    } else if ((insn & 0x7e000000) >>> 0 === 0x34000000) {
+      // cbz / cbnz imm19
+      deltaInsns = (insn << 8) >> 13;
+    } else if ((insn & 0x7e000000) >>> 0 === 0x36000000) {
+      // tbz / tbnz imm14
+      deltaInsns = (insn << 13) >> 18;
+    }
+    if (deltaInsns !== undefined) {
+      const targetOffset = off + deltaInsns * 4;
+      if (targetOffset >= 0 && targetOffset <= off) {
+        branches.push({ branchOffset: off, targetOffset });
+      }
+    }
+  }
+  return branches;
+}
+
 function scanArm64ChkstkProbe(
   image: ParsedPeImage,
   beginAddress: number,
@@ -1202,10 +1243,27 @@ function scanArm64ChkstkProbe(
     );
   }
 
+  const backwardBranches = collectArm64BackwardBranches(funcBytes);
   let inPrologProbedBytes: number | undefined;
-  let postPrologProbedBytes: number | undefined;
+  let currentPostPrologBytes = 0;
+  let peakPostPrologBytes: number | undefined;
   for (let off = 0; off <= funcBytes.length - 4; off += 4) {
     const insn = funcBytes.readUInt32LE(off);
+    if (off >= prologByteLength) {
+      if (insn === 0x910003bf) {
+        // mov sp, x29 resets dynamic stack allocation to the fixed frame pointer.
+        currentPostPrologBytes = 0;
+        continue;
+      }
+      if ((insn & 0xff8003ff) >>> 0 === 0x910003ff) {
+        // add sp, sp, #imm12{, lsl #12} deallocates dynamic stack space.
+        const sh = (insn >>> 22) & 1;
+        const imm12 = (insn >>> 10) & 0xfff;
+        const restoreBytes = imm12 << (sh ? 12 : 0);
+        currentPostPrologBytes = Math.max(0, currentPostPrologBytes - restoreBytes);
+        continue;
+      }
+    }
     if ((insn & 0xfc000000) >>> 0 === 0x94000000) {
       const blRva = beginAddress + off;
       const imm26 = (insn << 6) >> 6;
@@ -1254,10 +1312,20 @@ function scanArm64ChkstkProbe(
     if (off < prologByteLength) {
       inPrologProbedBytes = (inPrologProbedBytes ?? 0) + probe;
     } else {
-      postPrologProbedBytes = (postPrologProbedBytes ?? 0) + probe;
+      if (backwardBranches.some((b) => b.targetOffset <= off && b.branchOffset >= off)) {
+        throw new PeStackDecodeError(
+          "UNBOUNDED_LOOP_CHKSTK_PROBE",
+          `ARM64 post-prologue __chkstk probe at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} lies inside a backward-branch loop`,
+          { symbolName, rva: beginAddress + off },
+        );
+      }
+      currentPostPrologBytes += probe;
+      if (peakPostPrologBytes === undefined || currentPostPrologBytes > peakPostPrologBytes) {
+        peakPostPrologBytes = currentPostPrologBytes;
+      }
     }
   }
-  return { inPrologProbedBytes, postPrologProbedBytes };
+  return { inPrologProbedBytes, postPrologProbedBytes: peakPostPrologBytes };
 }
 
 export function measurePeFunctionStackBytes(
