@@ -1524,8 +1524,7 @@ export async function verifyWindowsStackBudget(
     // Non-worker UI-side symbols split by call-chain role: resolver vs spawn
     const isResolverRole = execPath.includes("InvokeResolver");
     const isSpawnRole =
-      execPath.includes("tauri::async_runtime::spawn") ||
-      execPath.includes("box_desktop_command");
+      execPath.includes("tauri::async_runtime::spawn") || execPath.includes("box_desktop_command");
     if (
       (isResolverRole || isSpawnRole) &&
       !name.includes("startup_backend_task") &&
@@ -1573,7 +1572,8 @@ export async function verifyWindowsStackBudget(
       } else if (!isPublicAlias) {
         const childInlines = inlinesByParentRva.get(rva) ?? [];
         const mapsViaInline = childInlines.some(
-          (inl) => inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
+          (inl) =>
+            inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
         );
         if (!mapsViaInline) {
           unmappedDispatcherChildFrames.push({ symbol: name, measurement: m });
@@ -1618,7 +1618,10 @@ export async function verifyWindowsStackBudget(
         message: `Sync desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const worstWrapper = pickWorstMeasurement(frames, new Set([dispatcherMeasurement.beginAddress]));
+    const worstWrapper = pickWorstMeasurement(
+      frames,
+      new Set([dispatcherMeasurement.beginAddress]),
+    );
     const cmdFrames = [dispatcherMeasurement, ...(worstWrapper ? [worstWrapper] : [])];
     const bytes = sumDistinctMeasurements(cmdFrames);
     if (bytes > worstUiBytes) {
@@ -1639,7 +1642,10 @@ export async function verifyWindowsStackBudget(
         message: `Async desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const worstWrapper = pickWorstMeasurement(frames, new Set([dispatcherMeasurement.beginAddress]));
+    const worstWrapper = pickWorstMeasurement(
+      frames,
+      new Set([dispatcherMeasurement.beginAddress]),
+    );
     const excludeAfterWrapper = new Set<number>([
       dispatcherMeasurement.beginAddress,
       ...(worstWrapper ? [worstWrapper.beginAddress] : []),
@@ -1655,8 +1661,7 @@ export async function verifyWindowsStackBudget(
     ]);
 
     const cmdSpawns = uiCmdSpawnFrames.get(cmd);
-    const spawnCandidates =
-      cmdSpawns && cmdSpawns.length > 0 ? cmdSpawns : uiGenericSpawnFrames;
+    const spawnCandidates = cmdSpawns && cmdSpawns.length > 0 ? cmdSpawns : uiGenericSpawnFrames;
     if (spawnCandidates.length === 0) {
       throw new WindowsStackBudgetError({
         code: "MISSING_ASYNC_COMMAND_SPAWN",
@@ -1683,10 +1688,7 @@ export async function verifyWindowsStackBudget(
   }
 
   if (unmappedDispatcherChildFrames.length > 0) {
-    const allResolvers = [
-      ...uiGenericResolverFrames,
-      ...[...uiCmdResolverFrames.values()].flat(),
-    ];
+    const allResolvers = [...uiGenericResolverFrames, ...[...uiCmdResolverFrames.values()].flat()];
     const allSpawns = [...uiGenericSpawnFrames, ...[...uiCmdSpawnFrames.values()].flat()];
     for (const unmapped of unmappedDispatcherChildFrames) {
       const baseExcludes = new Set<number>([
@@ -1715,7 +1717,8 @@ export async function verifyWindowsStackBudget(
   }
 
   if (worstUiBytes > UI_STACK_BUDGET_BYTES) {
-    const uiDetail = worstUiFrames.length > 0 ? ` [${formatContributingSymbols(worstUiFrames)}]` : "";
+    const uiDetail =
+      worstUiFrames.length > 0 ? ` [${formatContributingSymbols(worstUiFrames)}]` : "";
     throw new WindowsStackBudgetError({
       code: "UI_IPC_STACK_EXCEEDED",
       arch: image.arch,
@@ -1747,9 +1750,7 @@ export async function verifyWindowsStackBudget(
       !isWorkerPollSymbolName(fn.name) &&
       executingPathContainsAnchor(fn.name, "setup_desktop_app")
     ) {
-      setupAppFrames.push(
-        measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }),
-      );
+      setupAppFrames.push(measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }));
     }
   }
   for (const inl of sym.inlines) {

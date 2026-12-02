@@ -450,9 +450,7 @@ function buildCompliantFixture(options: {
     const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
     const xdataRva = xdataBaseRva + xdataCursor;
     const targetSym = spec.callTargetSym ?? spec.tailCallTargetSym;
-    const targetRva = targetSym
-      ? placed.find((p) => p.spec.symName === targetSym)?.rva
-      : undefined;
+    const targetRva = targetSym ? placed.find((p) => p.spec.symName === targetSym)?.rva : undefined;
     if (targetSym && targetRva === undefined) {
       throw new Error(`Missing target symbol in synthetic fixture: ${targetSym}`);
     }
@@ -732,8 +730,7 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
     expect(
       indexed.publics.some(
         (p) =>
-          p.rva === 0x1050 &&
-          p.name === "bibcode_desktop_lib::bridge::desktop_preview_go_forward",
+          p.rva === 0x1050 && p.name === "bibcode_desktop_lib::bridge::desktop_preview_go_forward",
       ),
     ).toBe(true);
     expect(indexed.inlineOrigins.get(0)).toBe(
@@ -1272,7 +1269,8 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       stackOverrides: new Map([["dispatcher", 32_000]]),
       extraSpecs: [
         {
-          symName: "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
+          symName:
+            "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
           stackBytes: 150_000,
         },
         {
@@ -1325,7 +1323,8 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
           stackBytes: 45_000,
         },
         {
-          symName: "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
+          symName:
+            "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
           stackBytes: 100_000,
         },
       ],
@@ -1491,7 +1490,8 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       extraSpecs: [
         {
-          symName: "tauri::async_runtime::block_on<bibcode_desktop_lib::crash_monitor::stop::async_fn$0>",
+          symName:
+            "tauri::async_runtime::block_on<bibcode_desktop_lib::crash_monitor::stop::async_fn$0>",
           stackBytes: 258_000,
         },
       ],
@@ -1532,14 +1532,12 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       rawPollOverrideSymbol:
         "tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::desktop_preview_create_tab::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
-      extraSpecs: [
-        ...[...inventory.async]
-          .filter((cmd) => cmd !== "desktop_preview_create_tab")
-          .map((cmd) => ({
-            symName: `tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::${cmd}::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>`,
-            stackBytes: 16_384,
-          })),
-      ],
+      extraSpecs: [...inventory.async]
+        .filter((cmd) => cmd !== "desktop_preview_create_tab")
+        .map((cmd) => ({
+          symName: `tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::${cmd}::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>`,
+          stackBytes: 16_384,
+        })),
     });
     await expect(
       verifyWindowsStackBudget({

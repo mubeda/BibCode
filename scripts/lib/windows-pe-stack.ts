@@ -1185,7 +1185,10 @@ function scanArm64ChkstkProbe(
   prologByteLength: number,
   chkstkRvas: ReadonlySet<number>,
   symbolName: string,
-): { readonly inPrologProbedBytes: number | undefined; readonly postPrologProbedBytes: number | undefined } {
+): {
+  readonly inPrologProbedBytes: number | undefined;
+  readonly postPrologProbedBytes: number | undefined;
+} {
   const funcLenBytes = Math.max(0, endAddress - beginAddress);
   if (funcLenBytes < 4) {
     return { inPrologProbedBytes: undefined, postPrologProbedBytes: undefined };
