@@ -600,6 +600,123 @@ cancel it, finish the run, and remove the generated rules with the helper in
 approving a prompt, or generating an **Another device** pairing offer requires
 explicit operator approval recorded in the report.
 
+## Shipped-release smoke (isolated NSIS payload)
+
+Required R10 shipped-release smoke qualification validates the shipped Windows
+x64 release binary (`codegen-units = 1`, without the `desktop-e2e` feature) on a
+Windows x64 host using a disposable Windows account or virtual machine with zero
+active `bibcode-desktop.exe` or `BiBCode.exe` processes. Running the same
+isolated smoke against an ARM64 NSIS payload on a Windows 11 ARM64 host is
+optional additional evidence, while PE stack-budget verification
+(`scripts/verify-windows-stack-budget.ts`) remains required for both x64 and
+ARM64:
+
+1. Obtain the shipped Windows NSIS installer (`*-setup.exe`) and symbol archive
+   for the target architecture (`x64` for required smoke qualification, or
+   `arm64` for optional ARM64 smoke or standalone PE verification) — either
+   from a local
+   `node scripts/build-desktop-artifact.ts --platform win --target nsis --arch <x64|arm64> --symbols`
+   build or from a `release.yml` (`validate_only: true`) `validated-release-assets`
+   artifact.
+2. Extract `bibcode-desktop.exe` from the NSIS installer into a dedicated
+   temporary directory outside installed or system paths (for example with
+   `7z x` or a silent install `/S /D=<temp-prefix>`, never launching the restored
+   Cargo target path directly). Verify that the extracted PE's CodeView RSDS
+   debug ID matches the verified symbol/binary identity (for example by running
+   `node scripts/verify-windows-stack-budget.ts --binary <extracted-payload-dir>\bibcode-desktop.exe --symbols-store <extracted-symbols-dir> --arch <x64|arm64>`).
+   When verifying a downloaded or historical installer, run
+   `scripts/verify-windows-stack-budget.ts` from a checkout matching that
+   artifact's source revision or pass
+   `--commands-dir <checkout>\apps\desktop\src-tauri\src` pointing to that
+   revision so the registered command inventory matches the extracted binary.
+   Record the extracted payload's SHA-256 digest:
+
+   ```powershell
+   $payloadSha256 = (Get-FileHash -Algorithm SHA256 '<extracted-payload-dir>\bibcode-desktop.exe').Hash.ToLowerInvariant()
+   ```
+
+3. Run the isolated release smoke harness:
+
+   ```powershell
+   node scripts/smoke-windows-release.ts `
+     --executable '<extracted-payload-dir>\bibcode-desktop.exe' `
+     --expected-sha256 $payloadSha256 `
+     --json-out '<smoke-report-dir>\windows-release-smoke.json'
+   ```
+
+   `scripts/smoke-windows-release.ts` enforces strict host isolation before and
+   during the run:
+
+   - acquires an exclusive per-account lock in `%TEMP%`
+     (`bibcode-windows-release-smoke-<account>.lock`);
+   - refuses installed or system executable locations (`Program Files`,
+     `Program Files (x86)`, `%LOCALAPPDATA%\BiBCode`,
+     `%LOCALAPPDATA%\Programs`, `%SystemRoot%`/`%WINDIR%`) and refuses default
+     profile roots (`~/.bibcode`, `%LOCALAPPDATA%\BiBCode`, `%APPDATA%\BiBCode`);
+   - refuses to launch while any `bibcode-desktop.exe` or `BiBCode.exe` process
+     is already running;
+   - snapshots `HKCU\Software\Classes\bibcode` before launch and restores it in
+     teardown;
+   - launches the executable with a dedicated ephemeral `BIBCODE_HOME`, an
+     isolated `WEBVIEW2_USER_DATA_FOLDER`, `WSLENV` propagating `BIBCODE_HOME/p`,
+     and an isolated non-production `BIBCODE_PORT` (`!= 3773`).
+
+4. By default (without capability flags), the script executes the non-gated
+   scenarios over bounded CDP, closes the app cleanly via `WM_CLOSE`
+   (`CloseGuard` + `RunEvent::ExitRequested`, requiring exit code `0`), and
+   scans Windows Application Event 1000 records between launch and post-exit
+   for any crash (such as `0xc00000fd`) matching the canonical launched
+   executable path:
+
+   - `share-this-host`: opens **Settings → Remote Servers → Share this host**
+     and verifies address options and exposure state settle;
+   - `native-ssh-initiation`: runs SSH host discovery in **Add Server → SSH**
+     and initiates a connection to a non-routable loopback fixture target
+     (`test-user@127.0.0.1:<refused-port>`), verifying the native bridge
+     handles the attempt and returns the expected error without crashing;
+   - `wsl-settings-inspect`: opens **Local environment** settings and verifies
+     the WSL backend section settles without error.
+
+5. Optional capability-gated scenarios run only when explicitly enabled:
+
+   - `--allow-elevated-firewall`: run only in an exclusive elevated session
+     (`S-1-16-12288` or `S-1-16-16384` in `whoami /groups`) on a disposable VM
+     with zero pre-existing `BiBCode Remote Access` firewall rules. Passing
+     `--allow-elevated-firewall` in a non-elevated session or when a
+     pre-existing `BiBCode Remote Access` rule exists fails immediately during
+     preflight before launching the desktop executable (emitting no JSON report
+     and not running core scenarios); to collect core evidence and emit
+     `elevated-generate-firewall` as `unavailable` in the JSON report on a
+     non-elevated host, omit `--allow-elevated-firewall`. When enabled, it
+     executes `elevated-generate-firewall`, verifying loopback-to-wide **Another
+     device** pairing offer generation, exact `BiBCode Remote Access` rule
+     properties (enabled, inbound allow, program-scoped to the canonical
+     executable, TCP, Domain/Private profiles), and ownership-verified
+     **Revoke**. A passing `--allow-elevated-firewall` run verifies removal of
+     the created rule; on a failed or ambiguous multi-rule run, outer teardown
+     deliberately leaves surviving same-executable rules in place rather than
+     deleting rules it cannot prove it created (and reports them in teardown
+     errors), so operators must inspect any reported surviving rules before
+     reusing the VM.
+   - `--allow-live-wsl`: run only on a host with WSL installed, an available
+     Linux distribution, a Windows-side Linux `bibcode` binary
+     (`BIBCODE_WSL_SERVER_BINARY` or `target/<linux-triple>/{debug,release}/bibcode`
+     executable inside the distro), `WSLENV` propagating `BIBCODE_HOME/p` as an
+     isolated non-default Linux path, and zero pre-existing
+     `BiBCode Remote Access` firewall rules. Executes `wsl-live-restart`,
+     toggling the WSL backend on, verifying primary bootstrap readiness, and
+     toggling it back off cleanly.
+
+   When `--allow-elevated-firewall` is omitted (so core scenarios still run and
+   emit `elevated-generate-firewall` as `evidenceClass: "unavailable"` /
+   `status: "unavailable"` with `unavailableReason`), or when `--allow-live-wsl`
+   is omitted or live WSL host prerequisites are unavailable,
+   `scripts/smoke-windows-release.ts` records those unexecuted or
+   host-unavailable flows in the JSON report as unavailable evidence per
+   [Testing Runbooks](./README.md#evidence-classes). Record run-specific
+   versions, digests, paths, and JSON reports in the execution report rather
+   than in this living runbook.
+
 ## Packaged UI scenarios
 
 Include the shared [Pull Requests smoke](./cross-platform-validation.md#pull-requests-web-shell-validation):
