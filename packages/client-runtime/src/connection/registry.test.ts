@@ -350,6 +350,21 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         ) {
           return { replaced: false, current: currentEntry, previous: null };
         }
+        const currentIdentities = yield* Ref.get(acceptedStorageIdentities);
+        if (replacement.expectedAcceptedIdentity !== undefined) {
+          const currentAccepted =
+            currentIdentities.get(replacement.expectedAcceptedIdentity.targetKey) ?? null;
+          if (currentAccepted !== replacement.expectedAcceptedIdentity.storageInstanceId) {
+            return { replaced: false, current: currentEntry, previous: null };
+          }
+        }
+        if (replacement.nextAcceptedIdentity !== undefined) {
+          const currentAccepted =
+            currentIdentities.get(replacement.nextAcceptedIdentity.targetKey) ?? null;
+          if (currentAccepted !== replacement.nextAcceptedIdentity.expectedStorageInstanceId) {
+            return { replaced: false, current: currentEntry, previous: null };
+          }
+        }
         const currentCredential =
           (yield* Ref.get(storedCredentials)).get(currentTarget.connectionId) ?? null;
         if (
@@ -394,6 +409,18 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
           }
           return next;
         });
+        if (replacement.nextAcceptedIdentity !== undefined) {
+          const nextIdentity = replacement.nextAcceptedIdentity;
+          yield* Ref.update(acceptedStorageIdentities, (current) => {
+            const next = new Map(current);
+            if (nextIdentity.storageInstanceId === null) {
+              next.delete(nextIdentity.targetKey);
+            } else {
+              next.set(nextIdentity.targetKey, nextIdentity.storageInstanceId);
+            }
+            return next;
+          });
+        }
         return {
           replaced: true,
           current: { target: nextTarget, profile: Option.some(nextProfile) },
@@ -402,6 +429,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
             profile: currentProfile,
             credential: currentCredential,
           },
+          ...(replacement.nextAcceptedIdentity !== undefined
+            ? { acceptedIdentityUpdated: true }
+            : {}),
         };
       }),
     removeIfMatching: (registration) =>

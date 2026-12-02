@@ -374,16 +374,20 @@ const confirmPairingStep = Effect.fn("clientRuntime.connection.pairingAdd.confir
           }
           // Ambiguous: the confirmation may have committed server-side,
           // so removing/reverting the durable local credential is no longer safe.
+          // Wake the supervisor inside this uninterruptible section so an
+          // interrupt cannot leave a re-paired environment stuck at desired=false.
+          options.markAuthorityOwned();
+          yield* options.registry.retryNow(options.environmentId);
           return false;
         }
+        options.markAuthorityOwned();
+        yield* options.registry.retryNow(options.environmentId);
         return true;
       }),
     );
-    options.markAuthorityOwned();
 
     // Interruptible from here on. The supervisor connecting with the saved
     // credential is the bearer proof, so pairing opens no extra socket.
-    yield* options.registry.retryNow(options.environmentId);
     if (!confirmed) {
       const proof = yield* pairingBearerProof(options.registry, options.environmentId);
       if (proof === "rejected") {
@@ -710,6 +714,7 @@ export const rePairSavedBearerServer = Effect.fn(
       let previousDesired: boolean | undefined = undefined;
       let replacedWritten = false;
       let identityWritten = false;
+      let identityAppliedAtomically = false;
       let previousStorageInstanceId: string | null = previousAccepted;
       let authorityOwned = false;
       let cleanupCompleted = false;
@@ -721,7 +726,7 @@ export const rePairSavedBearerServer = Effect.fn(
       const restorePreviousSavedServer = () =>
         Effect.gen(function* () {
           const cleanupFailures: string[] = [];
-          if (identityWritten) {
+          if (identityWritten && !identityAppliedAtomically) {
             const failure = yield* identities
               .rollbackAcceptance(identity, previousStorageInstanceId)
               .pipe(
@@ -747,6 +752,15 @@ export const rePairSavedBearerServer = Effect.fn(
                   credential: snapshot.credential,
                   expectedHostKey: payload.hostKey,
                   expectedCredentialToken: verified.credential,
+                  ...(identityAppliedAtomically && previousAccepted !== identity.storageInstanceId
+                    ? {
+                        nextAcceptedIdentity: {
+                          targetKey,
+                          expectedStorageInstanceId: identity.storageInstanceId,
+                          storageInstanceId: previousStorageInstanceId,
+                        },
+                      }
+                    : {}),
                 },
                 previousDesired !== undefined ? { desired: previousDesired } : undefined,
               )
@@ -775,6 +789,15 @@ export const rePairSavedBearerServer = Effect.fn(
                     targetKey,
                     storageInstanceId: previousAccepted,
                   },
+                  ...(previousAccepted !== identity.storageInstanceId
+                    ? {
+                        nextAcceptedIdentity: {
+                          targetKey,
+                          expectedStorageInstanceId: previousAccepted,
+                          storageInstanceId: identity.storageInstanceId,
+                        },
+                      }
+                    : {}),
                   serverEnvironmentId: descriptor.environmentId,
                   httpBaseUrl,
                   wsBaseUrl: deriveWsBaseUrl(httpBaseUrl),
@@ -798,9 +821,13 @@ export const rePairSavedBearerServer = Effect.fn(
             previousSnapshot = result.previous;
             previousDesired = result.previousDesired;
             replacedWritten = true;
+            if (result.acceptedIdentityUpdated === true) {
+              identityAppliedAtomically = true;
+              identityWritten = previousAccepted !== identity.storageInstanceId;
+            }
           }),
         );
-        if (previousAccepted !== identity.storageInstanceId) {
+        if (previousAccepted !== identity.storageInstanceId && !identityAppliedAtomically) {
           yield* Effect.uninterruptible(
             Effect.gen(function* () {
               type IdentityTransitionOutcome =

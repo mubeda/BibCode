@@ -1061,6 +1061,9 @@ export const connectionStorageLayer = Layer.effectContext(
                     replaced: true,
                     current: result.current,
                     previous: result.previous,
+                    ...(result.acceptedIdentityUpdated === true
+                      ? { acceptedIdentityUpdated: true }
+                      : {}),
                   },
                 }
               : {

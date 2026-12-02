@@ -614,13 +614,17 @@ describe("ConnectionCatalogDocument", () => {
         hostKey: "pk-loser",
         expiresAt: null,
         credential: new BearerConnectionCredential({ token: "loser-cred" }),
-      } as unknown as Parameters<typeof replaceConnectionInCatalog>[1],
+      },
     );
     expect(mismatched.replaced).toBe(false);
     expect(mismatched.document.acceptedStorageIdentities).toEqual([
       { targetKey, storageInstanceId: "store-winner" },
     ]);
-    expect(mismatched.document.credentials[0]?.credential.token).toBe("old-token");
+    expect(
+      mismatched.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? mismatched.document.credentials[0].credential.token
+        : null,
+    ).toBe("old-token");
 
     // Commits profile, credential, and acceptedStorageIdentities in one atomic document update.
     const committed = replaceConnectionInCatalog(initial, {
@@ -640,12 +644,17 @@ describe("ConnectionCatalogDocument", () => {
         token: "committed-cred",
         expiresAt: "2027-01-01T00:00:00.000Z",
       }),
-    } as unknown as Parameters<typeof replaceConnectionInCatalog>[1]);
+    });
     expect(committed.replaced).toBe(true);
+    expect(committed.acceptedIdentityUpdated).toBe(true);
     expect(committed.document.acceptedStorageIdentities).toEqual([
       { targetKey, storageInstanceId: "store-committed" },
     ]);
-    expect(committed.document.credentials[0]?.credential.token).toBe("committed-cred");
+    expect(
+      committed.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? committed.document.credentials[0].credential.token
+        : null,
+    ).toBe("committed-cred");
 
     // Atomic rollback restores null acceptedStorageIdentity (removes key) alongside previous entry.
     const rolledBack = replaceConnectionInCatalog(committed.document, {
@@ -663,9 +672,14 @@ describe("ConnectionCatalogDocument", () => {
       hostKey: null,
       expiresAt: null,
       credential: new BearerConnectionCredential({ token: "old-token" }),
-    } as unknown as Parameters<typeof replaceConnectionInCatalog>[1]);
+    });
     expect(rolledBack.replaced).toBe(true);
+    expect(rolledBack.acceptedIdentityUpdated).toBe(true);
     expect(rolledBack.document.acceptedStorageIdentities).toEqual([]);
-    expect(rolledBack.document.credentials[0]?.credential.token).toBe("old-token");
+    expect(
+      rolledBack.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? rolledBack.document.credentials[0].credential.token
+        : null,
+    ).toBe("old-token");
   });
 });

@@ -1927,8 +1927,14 @@ describe("rePairSavedBearerServer", () => {
         catalogRef: Ref.Ref<ConnectionCatalogDocument>,
         registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
       ) => Effect.Effect<void>;
+      readonly beforeReplaceConnection?: (
+        catalogRef: Ref.Ref<ConnectionCatalogDocument>,
+      ) => Effect.Effect<void>;
       readonly beforeRelabel?: () => Effect.Effect<void>;
-      readonly onConfirmPairing?: (prepared: PreparedConnection) => Effect.Effect<void>;
+      readonly onConfirmPairing?: (
+        prepared: PreparedConnection,
+        registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
+      ) => Effect.Effect<void>;
       readonly onReplaceConnectionResult?: (
         result: Persistence.ConnectionReplacementResult,
         doc: ConnectionCatalogDocument,
@@ -1943,17 +1949,24 @@ describe("rePairSavedBearerServer", () => {
         register: (registration) =>
           Ref.update(options.catalogRef, (doc) => registerConnectionInCatalog(doc, registration)),
         replaceConnection: (replacement) =>
-          Ref.modify(options.catalogRef, (doc) => {
-            const res = replaceConnectionInCatalog(doc, replacement);
-            const nextDoc = res.replaced ? res.document : doc;
-            const out: Persistence.ConnectionReplacementResult = {
-              replaced: res.replaced,
-              current: res.current,
-              previous: res.previous,
-            };
-            options.onReplaceConnectionResult?.(out, nextDoc);
-            return [out, nextDoc] as const;
-          }),
+          (options.beforeReplaceConnection?.(options.catalogRef) ?? Effect.void).pipe(
+            Effect.andThen(
+              Ref.modify(options.catalogRef, (doc) => {
+                const res = replaceConnectionInCatalog(doc, replacement);
+                const nextDoc = res.replaced ? res.document : doc;
+                const out: Persistence.ConnectionReplacementResult = {
+                  replaced: res.replaced,
+                  current: res.current,
+                  previous: res.previous,
+                  ...(res.acceptedIdentityUpdated === true
+                    ? { acceptedIdentityUpdated: true }
+                    : {}),
+                };
+                options.onReplaceConnectionResult?.(out, nextDoc);
+                return [out, nextDoc] as const;
+              }),
+            ),
+          ),
         removeIfMatching: (registration) =>
           Ref.modify(options.catalogRef, (doc) => {
             const res = removeConnectionRegistrationFromCatalog(doc, registration);
@@ -2242,7 +2255,10 @@ describe("rePairSavedBearerServer", () => {
             return {
               client: {
                 [WS_METHODS.authConfirmPairing]: () =>
-                  (options.onConfirmPairing?.(prepared) ?? Effect.void).pipe(Effect.as({})),
+                  (activeRegistry !== undefined
+                    ? (options.onConfirmPairing?.(prepared, activeRegistry) ?? Effect.void)
+                    : Effect.void
+                  ).pipe(Effect.as({})),
               } as unknown as RpcSession.RpcSession["client"],
               connected: Effect.void,
               ready: Effect.void,
@@ -2317,12 +2333,18 @@ describe("rePairSavedBearerServer", () => {
                 newHostConnects.push(entry.profile.value.hostKey);
               }
             },
-            beforeIdentityTransition: (_targetKey, _ref, reg) =>
+            onConfirmPairing: (_prepared, reg) =>
               Effect.gen(function* () {
                 // Yield to let any prematurely-started supervisor execute verifyPreparedStorageIdentity!
                 for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
                 desiredDuringTransition = (yield* reg.state(savedEnvId).pipe(Effect.orDie)).desired;
                 connectsDuringTransition = newHostConnects.length;
+                expect((yield* Ref.get(catalogRef)).acceptedStorageIdentities).toEqual([
+                  {
+                    targetKey: storageIdentityTargetKey(savedTarget),
+                    storageInstanceId: STORAGE_IDENTITY,
+                  },
+                ]);
               }),
           });
 
@@ -2357,7 +2379,7 @@ describe("rePairSavedBearerServer", () => {
                 storageInstanceId: STORAGE_IDENTITY,
                 credential: "minted-raced-cred",
               }),
-            beforeIdentityTransition: (targetKey, ref) =>
+            beforeReplaceConnection: (ref) =>
               Effect.gen(function* () {
                 for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
                 if (!racedOnce) {
@@ -2367,7 +2389,10 @@ describe("rePairSavedBearerServer", () => {
                     acceptedStorageIdentities: replaceCatalogValue(
                       doc.acceptedStorageIdentities,
                       (c) => c.targetKey,
-                      { targetKey, storageInstanceId: "external-winner-store" },
+                      {
+                        targetKey: storageIdentityTargetKey(savedTarget),
+                        storageInstanceId: "external-winner-store",
+                      },
                     ),
                   }));
                 }
@@ -2436,7 +2461,7 @@ describe("rePairSavedBearerServer", () => {
                 aConnects.push(entry.profile.value.hostKey);
               }
             },
-            beforeIdentityTransition: (_targetKey, _ref, reg) =>
+            onConfirmPairing: (_prepared, reg) =>
               Effect.gen(function* () {
                 for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
                 aDesiredBeforeIdentity = (yield* reg.state(savedEnvId).pipe(Effect.orDie)).desired;

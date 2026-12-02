@@ -2060,6 +2060,8 @@ describe("connectionStorageLayer", () => {
         const targetStore = yield* ConnectionTargetStore;
         const profileStore = yield* ProfileStore.ConnectionProfileStore;
         const credentialStore = yield* CredentialStore.ConnectionCredentialStore;
+        const acceptedIdentityStore = yield* AcceptedStorageIdentityStore;
+        const targetKey = `bearer:${connectionId}`;
 
         yield* registrationStore.register(bearerRegistration());
         yield* registrationStore.relabel(environmentId, "Build Box");
@@ -2076,8 +2078,15 @@ describe("connectionStorageLayer", () => {
             token: "repaired-token",
             expiresAt: "2027-01-01T00:00:00.000Z",
           }),
+          nextAcceptedIdentity: {
+            targetKey,
+            expectedStorageInstanceId: null,
+            storageInstanceId: "store-updated",
+          },
         });
         expect(result.replaced).toBe(true);
+        expect(result.acceptedIdentityUpdated).toBe(true);
+        expect(yield* acceptedIdentityStore.get(targetKey)).toEqual(Option.some("store-updated"));
         expect((yield* targetStore.list)[0]?.label).toBe("Build Box");
         expect(yield* profileStore.get(connectionId)).toEqual(
           Option.some(
@@ -2141,6 +2150,24 @@ describe("connectionStorageLayer", () => {
             credential: new BearerConnectionCredential({ token: "stale" }),
           }),
         ).toMatchObject({ replaced: false });
+        expect(
+          yield* registrationStore.replaceConnection({
+            environmentId,
+            expectedConnectionId: connectionId,
+            expectedHostKey: "pk-updated",
+            nextAcceptedIdentity: {
+              targetKey,
+              expectedStorageInstanceId: null,
+              storageInstanceId: "store-stale",
+            },
+            httpBaseUrl: "https://stale.example.test/",
+            wsBaseUrl: "wss://stale.example.test/",
+            hostKey: "pk-other",
+            expiresAt: "2027-04-01T00:00:00.000Z",
+            credential: new BearerConnectionCredential({ token: "stale" }),
+          }),
+        ).toMatchObject({ replaced: false });
+        expect(yield* acceptedIdentityStore.get(targetKey)).toEqual(Option.some("store-updated"));
 
         // Concurrent deletion refuses cleanly without recreating a deleted row.
         yield* registrationStore.remove(bearerRegistration().target);

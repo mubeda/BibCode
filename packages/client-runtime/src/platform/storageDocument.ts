@@ -308,6 +308,16 @@ export function replaceConnectionInCatalog(
       return { document, replaced: false, current, previous: null };
     }
   }
+  if (replacement.nextAcceptedIdentity !== undefined) {
+    const nextIdentity = replacement.nextAcceptedIdentity;
+    const currentAccepted =
+      document.acceptedStorageIdentities.find(
+        (candidate) => candidate.targetKey === nextIdentity.targetKey,
+      )?.storageInstanceId ?? null;
+    if (currentAccepted !== nextIdentity.expectedStorageInstanceId) {
+      return { document, replaced: false, current, previous: null };
+    }
+  }
   const currentCredential =
     document.credentials.find((candidate) => candidate.connectionId === currentTarget.connectionId)
       ?.credential ?? null;
@@ -335,6 +345,19 @@ export function replaceConnectionInCatalog(
     hostKey: replacement.hostKey,
     expiresAt: replacement.expiresAt,
   });
+  const nextAcceptedStorageIdentities =
+    replacement.nextAcceptedIdentity === undefined
+      ? document.acceptedStorageIdentities
+      : replacement.nextAcceptedIdentity.storageInstanceId === null
+        ? removeCatalogValue(
+            document.acceptedStorageIdentities,
+            (value) => value.targetKey,
+            replacement.nextAcceptedIdentity.targetKey,
+          )
+        : replaceCatalogValue(document.acceptedStorageIdentities, (value) => value.targetKey, {
+            targetKey: replacement.nextAcceptedIdentity.targetKey,
+            storageInstanceId: replacement.nextAcceptedIdentity.storageInstanceId,
+          });
   const nextDocument: ConnectionCatalogDocument = {
     ...document,
     targets: document.targets.map((candidate) =>
@@ -348,6 +371,7 @@ export function replaceConnectionInCatalog(
             connectionId: currentTarget.connectionId,
             credential: replacement.credential,
           }),
+    acceptedStorageIdentities: nextAcceptedStorageIdentities,
   };
 
   return {
@@ -359,6 +383,7 @@ export function replaceConnectionInCatalog(
       profile: currentProfile,
       credential: currentCredential,
     },
+    ...(replacement.nextAcceptedIdentity !== undefined ? { acceptedIdentityUpdated: true } : {}),
   };
 }
 

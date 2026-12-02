@@ -65,6 +65,11 @@ export interface ConnectionReplacement {
     readonly targetKey: string;
     readonly storageInstanceId: string | null;
   };
+  readonly nextAcceptedIdentity?: {
+    readonly targetKey: string;
+    readonly expectedStorageInstanceId: string | null;
+    readonly storageInstanceId: string | null;
+  };
   readonly serverEnvironmentId?: EnvironmentId | null;
   readonly httpBaseUrl: string;
   readonly wsBaseUrl: string;
@@ -82,6 +87,7 @@ export interface ConnectionReplacementResult {
     readonly profile: BearerConnectionProfile;
     readonly credential: ConnectionCredential | null;
   } | null;
+  readonly acceptedIdentityUpdated?: boolean;
 }
 
 export class ConnectionRegistrationStore extends Context.Service<
