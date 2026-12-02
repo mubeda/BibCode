@@ -1534,4 +1534,102 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
       expect(contrastRatio(theme.background, theme.foreground)).toBeGreaterThanOrEqual(4.5);
     }
   });
+
+  it("restores keyboard focus to the replacement chip on Allow and to a surviving footer control on Don't allow", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      rafCallbacks.push(callback);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    setupEnvironment({
+      claude: "ask",
+      codex: "ask",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+
+    // 1. Allow Claude -> focus moves to the replacement Claude usage chip button.
+    const claudeTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    await act(async () => {
+      claudeTrigger?.click();
+    });
+    const allowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow",
+    );
+    expect(allowButton).toBeDefined();
+    allowButton?.focus();
+    expect(document.activeElement).toBe(allowButton);
+
+    mountedHarness.updateSettings.mockImplementation(async () => {
+      mountedHarness.environment = {
+        ...mountedHarness.environment!,
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { usageAccess: { claude: "allow", codex: "ask" } },
+        },
+      };
+      return { _tag: "Success", value: {} };
+    });
+
+    await act(async () => {
+      allowButton?.click();
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(16);
+      }
+    });
+
+    const claudeChipButton = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Claude usage"]',
+    );
+    expect(claudeChipButton).not.toBeNull();
+    expect(document.activeElement).toBe(claudeChipButton);
+
+    // 2. Don't allow Codex -> focus moves to a surviving footer button instead of document.body.
+    const codexTrigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Codex?"),
+    );
+    await act(async () => {
+      codexTrigger?.click();
+    });
+    const dontAllowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Don't allow",
+    );
+    expect(dontAllowButton).toBeDefined();
+    dontAllowButton?.focus();
+    expect(document.activeElement).toBe(dontAllowButton);
+
+    mountedHarness.updateSettings.mockImplementation(async () => {
+      mountedHarness.environment = {
+        ...mountedHarness.environment!,
+        serverConfig: {
+          environment: { capabilities: { usageAccess: true } },
+          settings: { usageAccess: { claude: "allow", codex: "deny" } },
+        },
+      };
+      return { _tag: "Success", value: {} };
+    });
+
+    await act(async () => {
+      dontAllowButton?.click();
+      await Promise.resolve();
+    });
+    await mountStatusBar();
+    await act(async () => {
+      while (rafCallbacks.length > 0) {
+        rafCallbacks.shift()?.(32);
+      }
+    });
+
+    const statusBar = host.querySelector('[data-testid="app-status-bar"]');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(statusBar?.contains(document.activeElement)).toBe(true);
+  });
 });
