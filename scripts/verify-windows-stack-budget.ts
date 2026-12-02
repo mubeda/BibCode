@@ -1053,19 +1053,40 @@ function extractFirstGenericArg(symbolName: string): string | undefined {
   return undefined;
 }
 
-export function isExactFunctionPath(execPath: string, targetPath: string): boolean {
-  let index = execPath.indexOf(targetPath);
+export function isExactQualifiedFunctionPath(execPath: string, qualifiedPath: string): boolean {
+  const normalized = execPath.trim().replace(/^::+/, "");
+  return normalized === qualifiedPath || normalized.startsWith(`${qualifiedPath}::`);
+}
+
+export function hasPathSegment(execPath: string, segmentPath: string): boolean {
+  let index = execPath.indexOf(segmentPath);
   while (index >= 0) {
     const beforeOk = index === 0 || execPath.slice(index - 2, index) === "::";
-    const afterIndex = index + targetPath.length;
+    const afterIndex = index + segmentPath.length;
     const afterOk =
       afterIndex === execPath.length || execPath.slice(afterIndex, afterIndex + 2) === "::";
     if (beforeOk && afterOk) {
       return true;
     }
-    index = execPath.indexOf(targetPath, index + 1);
+    index = execPath.indexOf(segmentPath, index + 1);
   }
   return false;
+}
+
+function isDesktopBoxingExecPath(execPath: string): boolean {
+  return (
+    isExactQualifiedFunctionPath(execPath, "bibcode_desktop_lib") &&
+    hasPathSegment(execPath, "box_desktop_command")
+  );
+}
+
+function isDropInPlaceCellSymbol(execPath: string, fullName: string): boolean {
+  return (
+    (isExactQualifiedFunctionPath(execPath, "core::ptr::drop_in_place") ||
+      isExactQualifiedFunctionPath(execPath, "std::ptr::drop_in_place") ||
+      isExactQualifiedFunctionPath(execPath, "drop_in_place")) &&
+    fullName.includes("tokio::runtime::task::core::Cell<")
+  );
 }
 
 export type PollFutureClassification =
@@ -1149,10 +1170,9 @@ export function classifyPollFutureArg(symbolName: string): PollFutureClassificat
 function isTokioRuntimeTaskSymbol(symbolName: string): boolean {
   const execPath = stripGenericArgs(symbolName);
   return (
-    isExactFunctionPath(execPath, "tokio::runtime::task::raw::poll") ||
-    isExactFunctionPath(execPath, "tokio::runtime::task::raw::shutdown") ||
-    (isExactFunctionPath(execPath, "drop_in_place") &&
-      symbolName.includes("tokio::runtime::task::core::Cell<"))
+    isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::poll") ||
+    isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::shutdown") ||
+    isDropInPlaceCellSymbol(execPath, symbolName)
   );
 }
 
@@ -1678,7 +1698,8 @@ export async function verifyWindowsStackBudget(
   const workerDropCellFrames: PeFunctionStackMeasurement[] = [];
 
   const isDesktopOrServerExecPath = (execPath: string): boolean =>
-    execPath.includes("bibcode_desktop_lib::") || execPath.includes("bibcode_server::");
+    isExactQualifiedFunctionPath(execPath, "bibcode_desktop_lib") ||
+    isExactQualifiedFunctionPath(execPath, "bibcode_server");
 
   const appendToCommandMap = (
     map: Map<string, PeFunctionStackMeasurement[]>,
@@ -1788,7 +1809,7 @@ export async function verifyWindowsStackBudget(
     const matchedCmds = findMatchingCommandNames(name, allCommands);
     const execCmds = findExecutingCommandNames(name, allCommands);
 
-    if (isExactFunctionPath(execPath, "tokio::runtime::task::raw::poll")) {
+    if (isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::poll")) {
       sawAnyRawPoll = true;
       const pollClass = classifyPollFutureArg(name);
       if (
@@ -1802,7 +1823,7 @@ export async function verifyWindowsStackBudget(
       }
       return;
     }
-    if (isExactFunctionPath(execPath, "tokio::runtime::task::raw::shutdown")) {
+    if (isExactQualifiedFunctionPath(execPath, "tokio::runtime::task::raw::shutdown")) {
       if (
         isDesktopOrServerExecPath(execPath) ||
         name.includes("bibcode_desktop_lib::") ||
@@ -1816,10 +1837,7 @@ export async function verifyWindowsStackBudget(
       }
       return;
     }
-    if (
-      isExactFunctionPath(execPath, "drop_in_place") &&
-      name.includes("tokio::runtime::task::core::Cell<")
-    ) {
+    if (isDropInPlaceCellSymbol(execPath, name)) {
       if (
         isDesktopOrServerExecPath(execPath) ||
         name.includes("bibcode_desktop_lib::") ||
@@ -1866,9 +1884,9 @@ export async function verifyWindowsStackBudget(
     }
 
     // Non-worker UI-side symbols split by call-chain role: resolver, boxing, spawn
-    const isResolverRole = isExactFunctionPath(execPath, "InvokeResolver");
-    const isBoxingRole = isExactFunctionPath(execPath, "box_desktop_command");
-    const isSpawnRole = isExactFunctionPath(execPath, "tauri::async_runtime::spawn");
+    const isResolverRole = hasPathSegment(execPath, "InvokeResolver");
+    const isBoxingRole = isDesktopBoxingExecPath(execPath);
+    const isSpawnRole = isExactQualifiedFunctionPath(execPath, "tauri::async_runtime::spawn");
     if (
       (isResolverRole || isBoxingRole || isSpawnRole) &&
       !name.includes("startup_backend_task") &&
@@ -1907,8 +1925,8 @@ export async function verifyWindowsStackBudget(
           const parentExec = stripGenericArgs(parentFuncName);
           if (
             parentFuncRva === dispatcherFn.rva ||
-            isExactFunctionPath(parentExec, "InvokeResolver") ||
-            isExactFunctionPath(parentExec, "box_desktop_command")
+            hasPathSegment(parentExec, "InvokeResolver") ||
+            isDesktopBoxingExecPath(parentExec)
           ) {
             genericList.push(m);
           }
@@ -2080,13 +2098,13 @@ export async function verifyWindowsStackBudget(
   }
 
   // 2. Startup path: setup_desktop_app (+ outer .setup closure if distinct) + startup/shared spawn & boxing
-  const setupAppFrames: PeFunctionStackMeasurement[] = [];
+  const setupCoreFrames: PeFunctionStackMeasurement[] = [];
   for (const fn of sym.funcs) {
     if (
       !isWorkerPollSymbolName(fn.name) &&
       executingPathContainsAnchor(fn.name, "setup_desktop_app")
     ) {
-      setupAppFrames.push(measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }));
+      setupCoreFrames.push(measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }));
     }
   }
   for (const inl of sym.inlines) {
@@ -2096,12 +2114,12 @@ export async function verifyWindowsStackBudget(
       !isWorkerParent(inl.parentFuncName, inl.parentFuncRva) &&
       executingPathContainsAnchor(inl.name, "setup_desktop_app")
     ) {
-      setupAppFrames.push(
+      setupCoreFrames.push(
         measureAt(inl.rva, inl.name, "ui-startup", { allowFramelessLeaf: false }),
       );
     }
   }
-  if (setupAppFrames.length === 0) {
+  if (setupCoreFrames.length === 0) {
     throw new WindowsStackBudgetError({
       code: "MISSING_STARTUP_ANCHOR",
       arch: image.arch,
@@ -2111,7 +2129,7 @@ export async function verifyWindowsStackBudget(
     });
   }
   const setupTargetRvas = new Set<number>();
-  for (const frame of setupAppFrames) {
+  for (const frame of setupCoreFrames) {
     setupTargetRvas.add(frame.beginAddress);
     setupTargetRvas.add(frame.functionRva);
   }
@@ -2135,6 +2153,7 @@ export async function verifyWindowsStackBudget(
       }
     }
   }
+  const directOuterSetupFrames: PeFunctionStackMeasurement[] = [];
   const tailSetupClosures: PeFunctionStackMeasurement[] = [];
   for (const closure of topRunClosures) {
     if (closure.rva === dispatcherFn.rva) {
@@ -2159,131 +2178,263 @@ export async function verifyWindowsStackBudget(
       closure.name,
     );
     if (matchesByInline || callSummary.hasDirectCall) {
-      setupAppFrames.push(closureMeasured);
+      directOuterSetupFrames.push(closureMeasured);
     } else if (callSummary.hasTailCall) {
       tailSetupClosures.push(closureMeasured);
     }
   }
+  const setupAppFrames: PeFunctionStackMeasurement[] = [
+    ...setupCoreFrames,
+    ...directOuterSetupFrames,
+  ];
 
-  // Detect direct and tail calls from startup callers to physical shared box_desktop_command / spawn frames
-  const physicalBoxingFrames: {
-    readonly rva: number;
+  // Detect direct and tail calls from startup callers to physical shared box_desktop_command / spawn frames (including covered PUBLIC aliases)
+  interface PhysicalStartupCalleeEntry {
+    readonly beginAddress: number;
+    readonly rvas: Set<number>;
+    readonly names: string[];
     readonly measurement: PeFunctionStackMeasurement;
-  }[] = [];
-  const physicalSpawnFrames: {
-    readonly rva: number;
-    readonly measurement: PeFunctionStackMeasurement;
-  }[] = [];
-  for (const fn of sym.funcs) {
-    if (isWorkerPollSymbolName(fn.name) || isTokioRuntimeTaskSymbol(fn.name)) {
+  }
+  const physicalBoxingMap = new Map<number, PhysicalStartupCalleeEntry>();
+  const physicalSpawnMap = new Map<number, PhysicalStartupCalleeEntry>();
+  const recordPhysicalStartupCallee = (
+    map: Map<number, PhysicalStartupCalleeEntry>,
+    rva: number,
+    name: string,
+  ): void => {
+    const measurement = measureAt(rva, name, "ui-startup");
+    let entry = map.get(measurement.beginAddress);
+    if (!entry) {
+      entry = {
+        beginAddress: measurement.beginAddress,
+        rvas: new Set([measurement.beginAddress, rva]),
+        names: [name],
+        measurement,
+      };
+      map.set(measurement.beginAddress, entry);
+    } else {
+      entry.rvas.add(rva);
+      if (!entry.names.includes(name)) {
+        entry.names.push(name);
+      }
+    }
+  };
+  for (const symRecord of [...sym.funcs, ...coveredPublicAliases]) {
+    if (isWorkerPollSymbolName(symRecord.name) || isTokioRuntimeTaskSymbol(symRecord.name)) {
       continue;
     }
-    const execPath = stripGenericArgs(fn.name);
-    if (isExactFunctionPath(execPath, "box_desktop_command")) {
-      physicalBoxingFrames.push({
-        rva: fn.rva,
-        measurement: measureAt(fn.rva, fn.name, "ui-startup"),
-      });
-    } else if (isExactFunctionPath(execPath, "tauri::async_runtime::spawn")) {
-      physicalSpawnFrames.push({
-        rva: fn.rva,
-        measurement: measureAt(fn.rva, fn.name, "ui-startup"),
-      });
+    const execPath = stripGenericArgs(symRecord.name);
+    if (isDesktopBoxingExecPath(execPath)) {
+      recordPhysicalStartupCallee(physicalBoxingMap, symRecord.rva, symRecord.name);
+    } else if (isExactQualifiedFunctionPath(execPath, "tauri::async_runtime::spawn")) {
+      recordPhysicalStartupCallee(physicalSpawnMap, symRecord.rva, symRecord.name);
     }
   }
 
-  const startupCallers = distinctMeasurements([
-    ...setupAppFrames,
-    ...physicalStartupHelperFrames.filter((helper) =>
-      distinctMeasurements(setupAppFrames).some(
-        (caller) =>
-          inspectCallsInBudget(
-            caller.beginAddress,
-            caller.endAddress,
-            new Set([helper.functionRva, helper.beginAddress]),
-            "ui-startup",
-            caller.symbolName,
-          ).hasDirectCall,
-      ),
-    ),
-  ]);
-  const directSharedStartupFrames: PeFunctionStackMeasurement[] = [];
-  const tailStartupCalleePaths: PeFunctionStackMeasurement[][] = [];
+  interface StartupCallerEntry {
+    readonly caller: PeFunctionStackMeasurement;
+    readonly liveStack: readonly PeFunctionStackMeasurement[];
+    readonly anchorHint: string | undefined;
+  }
+  const startupCallerEntries: StartupCallerEntry[] = [];
+  for (const outer of distinctMeasurements(directOuterSetupFrames)) {
+    startupCallerEntries.push({ caller: outer, liveStack: [outer], anchorHint: undefined });
+  }
+  for (const core of distinctMeasurements(setupCoreFrames)) {
+    const callingOuters = distinctMeasurements(directOuterSetupFrames).filter(
+      (outer) =>
+        outer.beginAddress !== core.beginAddress &&
+        inspectCallsInBudget(
+          outer.beginAddress,
+          outer.endAddress,
+          new Set([core.beginAddress, core.functionRva]),
+          "ui-startup",
+          outer.symbolName,
+        ).hasDirectCall,
+    );
+    if (callingOuters.length > 0) {
+      for (const outer of callingOuters) {
+        startupCallerEntries.push({
+          caller: core,
+          liveStack: distinctMeasurements([outer, core]),
+          anchorHint: undefined,
+        });
+      }
+    } else if (!directOuterSetupFrames.some((outer) => outer.beginAddress === core.beginAddress)) {
+      startupCallerEntries.push({ caller: core, liveStack: [core], anchorHint: undefined });
+    }
+  }
 
-  for (const boxEntry of physicalBoxingFrames) {
-    const boxRvas = new Set([boxEntry.rva, boxEntry.measurement.beginAddress]);
-    let boxDirect = false;
-    let boxTail = false;
-    for (const caller of startupCallers) {
+  const tailStartupCalleePaths: PeFunctionStackMeasurement[][] = [];
+  const baseCallerSnapshot = [...startupCallerEntries];
+  for (const helper of distinctMeasurements(physicalStartupHelperFrames)) {
+    const helperAnchor = executingPathContainsAnchor(helper.symbolName, "startup_backend_task")
+      ? "startup_backend_task"
+      : "startup_update_checks_task";
+    const helperRvas = new Set([helper.functionRva, helper.beginAddress]);
+    for (const callerEntry of baseCallerSnapshot) {
       const summary = inspectCallsInBudget(
-        caller.beginAddress,
-        caller.endAddress,
-        boxRvas,
+        callerEntry.caller.beginAddress,
+        callerEntry.caller.endAddress,
+        helperRvas,
         "ui-startup",
-        caller.symbolName,
+        callerEntry.caller.symbolName,
       );
       if (summary.hasDirectCall) {
-        boxDirect = true;
+        startupCallerEntries.push({
+          caller: helper,
+          liveStack: distinctMeasurements([...callerEntry.liveStack, helper]),
+          anchorHint: helperAnchor,
+        });
       }
       if (summary.hasTailCall) {
-        boxTail = true;
+        tailStartupCalleePaths.push(
+          distinctMeasurements([
+            ...callerEntry.liveStack.filter(
+              (f) => f.beginAddress !== callerEntry.caller.beginAddress,
+            ),
+            helper,
+          ]),
+        );
       }
     }
-    if (boxDirect) {
-      directSharedStartupFrames.push(boxEntry.measurement);
-    } else if (boxTail) {
-      const boxDirectSpawns: PeFunctionStackMeasurement[] = [];
-      for (const spawnEntry of physicalSpawnFrames) {
-        const spawnSummary = inspectCallsInBudget(
-          boxEntry.measurement.beginAddress,
-          boxEntry.measurement.endAddress,
-          new Set([spawnEntry.rva, spawnEntry.measurement.beginAddress]),
-          "ui-startup",
-          boxEntry.measurement.symbolName,
-        );
-        if (spawnSummary.hasDirectCall) {
-          boxDirectSpawns.push(spawnEntry.measurement);
-        } else if (spawnSummary.hasTailCall) {
-          tailStartupCalleePaths.push([spawnEntry.measurement]);
+  }
+
+  interface StartupDirectCallPath {
+    readonly frames: readonly PeFunctionStackMeasurement[];
+    readonly names: readonly string[];
+    readonly anchorHint: string | undefined;
+  }
+  const directStartupCallPaths: StartupDirectCallPath[] = [];
+  const directlyCalledCalleeBegins = new Set<number>();
+  const tailCalledCalleeBegins = new Set<number>();
+
+  for (const callerEntry of startupCallerEntries) {
+    for (const boxEntry of physicalBoxingMap.values()) {
+      const boxSummary = inspectCallsInBudget(
+        callerEntry.caller.beginAddress,
+        callerEntry.caller.endAddress,
+        boxEntry.rvas,
+        "ui-startup",
+        callerEntry.caller.symbolName,
+      );
+      if (boxSummary.hasDirectCall) {
+        directlyCalledCalleeBegins.add(boxEntry.beginAddress);
+        const liveWithBox = distinctMeasurements([...callerEntry.liveStack, boxEntry.measurement]);
+        let boxHadDirectSpawn = false;
+        for (const spawnEntry of physicalSpawnMap.values()) {
+          const spawnSummary = inspectCallsInBudget(
+            boxEntry.measurement.beginAddress,
+            boxEntry.measurement.endAddress,
+            spawnEntry.rvas,
+            "ui-startup",
+            boxEntry.measurement.symbolName,
+          );
+          if (spawnSummary.hasDirectCall) {
+            boxHadDirectSpawn = true;
+            directlyCalledCalleeBegins.add(spawnEntry.beginAddress);
+            directStartupCallPaths.push({
+              frames: distinctMeasurements([...liveWithBox, spawnEntry.measurement]),
+              names: [...boxEntry.names, ...spawnEntry.names],
+              anchorHint: callerEntry.anchorHint,
+            });
+          }
+          if (spawnSummary.hasTailCall) {
+            tailCalledCalleeBegins.add(spawnEntry.beginAddress);
+            // boxEntry pops on tail jump to spawnEntry; frames beneath boxEntry remain live.
+            tailStartupCalleePaths.push(
+              distinctMeasurements([
+                ...callerEntry.liveStack.filter((f) => f.beginAddress !== boxEntry.beginAddress),
+                spawnEntry.measurement,
+              ]),
+            );
+          }
+        }
+        if (!boxHadDirectSpawn) {
+          directStartupCallPaths.push({
+            frames: liveWithBox,
+            names: boxEntry.names,
+            anchorHint: callerEntry.anchorHint,
+          });
         }
       }
-      tailStartupCalleePaths.push(distinctMeasurements([boxEntry.measurement, ...boxDirectSpawns]));
+      if (boxSummary.hasTailCall) {
+        tailCalledCalleeBegins.add(boxEntry.beginAddress);
+        const liveBeneathBox = callerEntry.liveStack.filter(
+          (f) => f.beginAddress !== callerEntry.caller.beginAddress,
+        );
+        for (const spawnEntry of physicalSpawnMap.values()) {
+          const spawnSummary = inspectCallsInBudget(
+            boxEntry.measurement.beginAddress,
+            boxEntry.measurement.endAddress,
+            spawnEntry.rvas,
+            "ui-startup",
+            boxEntry.measurement.symbolName,
+          );
+          if (spawnSummary.hasDirectCall) {
+            directlyCalledCalleeBegins.add(spawnEntry.beginAddress);
+            tailStartupCalleePaths.push(
+              distinctMeasurements([
+                ...liveBeneathBox,
+                boxEntry.measurement,
+                spawnEntry.measurement,
+              ]),
+            );
+          }
+          if (spawnSummary.hasTailCall) {
+            tailCalledCalleeBegins.add(spawnEntry.beginAddress);
+            tailStartupCalleePaths.push(
+              distinctMeasurements([...liveBeneathBox, spawnEntry.measurement]),
+            );
+          }
+        }
+        tailStartupCalleePaths.push(
+          distinctMeasurements([...liveBeneathBox, boxEntry.measurement]),
+        );
+      }
+    }
+
+    for (const spawnEntry of physicalSpawnMap.values()) {
+      const spawnSummary = inspectCallsInBudget(
+        callerEntry.caller.beginAddress,
+        callerEntry.caller.endAddress,
+        spawnEntry.rvas,
+        "ui-startup",
+        callerEntry.caller.symbolName,
+      );
+      if (spawnSummary.hasDirectCall) {
+        directlyCalledCalleeBegins.add(spawnEntry.beginAddress);
+        directStartupCallPaths.push({
+          frames: distinctMeasurements([...callerEntry.liveStack, spawnEntry.measurement]),
+          names: spawnEntry.names,
+          anchorHint: callerEntry.anchorHint,
+        });
+      }
+      if (spawnSummary.hasTailCall) {
+        tailCalledCalleeBegins.add(spawnEntry.beginAddress);
+        const liveBeneathSpawn = callerEntry.liveStack.filter(
+          (f) => f.beginAddress !== callerEntry.caller.beginAddress,
+        );
+        tailStartupCalleePaths.push(
+          distinctMeasurements([...liveBeneathSpawn, spawnEntry.measurement]),
+        );
+      }
     }
   }
 
-  const spawnInspectionCallers = distinctMeasurements([
-    ...startupCallers,
-    ...directSharedStartupFrames,
+  const physicalCalleeBegins = new Set<number>([
+    ...physicalBoxingMap.keys(),
+    ...physicalSpawnMap.keys(),
   ]);
-  for (const spawnEntry of physicalSpawnFrames) {
-    const spawnRvas = new Set([spawnEntry.rva, spawnEntry.measurement.beginAddress]);
-    let spawnDirect = false;
-    let spawnTail = false;
-    for (const caller of spawnInspectionCallers) {
-      const summary = inspectCallsInBudget(
-        caller.beginAddress,
-        caller.endAddress,
-        spawnRvas,
-        "ui-startup",
-        caller.symbolName,
-      );
-      if (summary.hasDirectCall) {
-        spawnDirect = true;
-      }
-      if (summary.hasTailCall) {
-        spawnTail = true;
-      }
-    }
-    if (spawnDirect) {
-      directSharedStartupFrames.push(spawnEntry.measurement);
-    } else if (spawnTail) {
-      tailStartupCalleePaths.push([spawnEntry.measurement]);
-    }
-  }
+  const tailOnlyCalleeBegins = new Set<number>(
+    [...tailCalledCalleeBegins].filter((b) => !directlyCalledCalleeBegins.has(b)),
+  );
 
   const measureStartupTask = (
     anchorName: string,
   ): { readonly totalBytes: number; readonly frames: PeFunctionStackMeasurement[] } => {
+    const otherAnchorName =
+      anchorName === "startup_backend_task" ? "startup_update_checks_task" : "startup_backend_task";
     const uiSpawn: PeFunctionStackMeasurement[] = [];
     const workerBodies: PeFunctionStackMeasurement[] = [];
     const classifyRecord = (
@@ -2311,14 +2462,17 @@ export async function verifyWindowsStackBudget(
       const isStartupUiExec =
         containsAnchorName(execPath, anchorName) ||
         containsAnchorName(execPath, "setup_desktop_app") ||
-        isExactFunctionPath(execPath, "tauri::async_runtime::spawn") ||
-        isExactFunctionPath(execPath, "box_desktop_command");
+        isExactQualifiedFunctionPath(execPath, "tauri::async_runtime::spawn") ||
+        isDesktopBoxingExecPath(execPath);
       if (isStartupUiExec) {
         uiSpawn.push(measureAt(rva, name, "ui-startup"));
       }
     };
     for (const fn of sym.funcs) {
       classifyRecord(fn.rva, fn.name, false);
+    }
+    for (const pub of coveredPublicAliases) {
+      classifyRecord(pub.rva, pub.name, false);
     }
     for (const inl of sym.inlines) {
       if (inl.name) {
@@ -2334,7 +2488,7 @@ export async function verifyWindowsStackBudget(
         message: `Missing required startup worker poll body for ${anchorName} (${image.arch})`,
       });
     }
-    if (uiSpawn.length === 0 && directSharedStartupFrames.length === 0) {
+    if (uiSpawn.length === 0) {
       throw new WindowsStackBudgetError({
         code: "MISSING_STARTUP_SPAWN",
         arch: image.arch,
@@ -2343,14 +2497,48 @@ export async function verifyWindowsStackBudget(
         message: `Missing required startup spawn site for ${anchorName} (${image.arch})`,
       });
     }
-    const frames = distinctMeasurements([
+
+    const baseAnchorFrames = distinctMeasurements([
       ...setupAppFrames,
-      ...uiSpawn,
-      ...directSharedStartupFrames,
+      ...uiSpawn.filter((m) => !physicalCalleeBegins.has(m.beginAddress)),
     ]);
+    const candidatePaths: PeFunctionStackMeasurement[][] = [baseAnchorFrames];
+
+    for (const m of uiSpawn) {
+      if (
+        physicalCalleeBegins.has(m.beginAddress) &&
+        !directlyCalledCalleeBegins.has(m.beginAddress) &&
+        !tailOnlyCalleeBegins.has(m.beginAddress)
+      ) {
+        candidatePaths.push(distinctMeasurements([...baseAnchorFrames, m]));
+      }
+    }
+
+    for (const callPath of directStartupCallPaths) {
+      if (callPath.anchorHint !== undefined && callPath.anchorHint !== anchorName) {
+        continue;
+      }
+      const attributedToAnchor =
+        callPath.names.some((n) => containsAnchorName(n, anchorName)) ||
+        !callPath.names.some((n) => containsAnchorName(n, otherAnchorName));
+      if (attributedToAnchor) {
+        candidatePaths.push(distinctMeasurements([...baseAnchorFrames, ...callPath.frames]));
+      }
+    }
+
+    let bestFrames = candidatePaths[0]!;
+    let bestBytes = sumDistinctMeasurements(bestFrames);
+    for (let i = 1; i < candidatePaths.length; i += 1) {
+      const pathFrames = candidatePaths[i]!;
+      const bytes = sumDistinctMeasurements(pathFrames);
+      if (bytes > bestBytes) {
+        bestBytes = bytes;
+        bestFrames = pathFrames;
+      }
+    }
     return {
-      totalBytes: sumDistinctMeasurements(frames),
-      frames,
+      totalBytes: bestBytes,
+      frames: bestFrames,
     };
   };
 
@@ -2450,7 +2638,7 @@ export async function verifyWindowsStackBudget(
   for (const fn of sym.funcs) {
     if (
       !isWorkerPollSymbolName(fn.name) &&
-      isExactFunctionPath(stripGenericArgs(fn.name), "tauri::async_runtime::block_on")
+      isExactQualifiedFunctionPath(stripGenericArgs(fn.name), "tauri::async_runtime::block_on")
     ) {
       allBlockOnRecords.push({
         rva: fn.rva,
@@ -2460,11 +2648,24 @@ export async function verifyWindowsStackBudget(
       });
     }
   }
+  for (const pub of coveredPublicAliases) {
+    if (
+      !isWorkerPollSymbolName(pub.name) &&
+      isExactQualifiedFunctionPath(stripGenericArgs(pub.name), "tauri::async_runtime::block_on")
+    ) {
+      allBlockOnRecords.push({
+        rva: pub.rva,
+        name: pub.name,
+        isInline: false,
+        measurement: measureAt(pub.rva, pub.name, "ui-exit"),
+      });
+    }
+  }
   for (const inl of sym.inlines) {
     if (
       inl.name &&
       !isWorkerParent(inl.parentFuncName, inl.parentFuncRva) &&
-      isExactFunctionPath(stripGenericArgs(inl.name), "tauri::async_runtime::block_on")
+      isExactQualifiedFunctionPath(stripGenericArgs(inl.name), "tauri::async_runtime::block_on")
     ) {
       allBlockOnRecords.push({
         rva: inl.rva,
@@ -2515,61 +2716,123 @@ export async function verifyWindowsStackBudget(
     }
   }
 
+  const stillLiveOutersFor = (caller: PeFunctionStackMeasurement): PeFunctionStackMeasurement[] =>
+    outerRunFrames.filter((outer) => {
+      if (outer.beginAddress === caller.beginAddress) {
+        return false;
+      }
+      return inspectCallsInBudget(
+        outer.beginAddress,
+        outer.endAddress,
+        new Set([caller.beginAddress, caller.functionRva]),
+        "ui-exit",
+        outer.symbolName,
+      ).hasDirectCall;
+    });
+
   const directExitCallers = distinctMeasurements([...runEventFrames, ...outerRunFrames]);
   const allExitCallers = distinctMeasurements([...directExitCallers, ...tailOuterRunFrames]);
   const directExitCallerBegins = new Set(directExitCallers.map((f) => f.beginAddress));
+  const exitNonBlockOnBegins = new Set<number>([
+    ...runEventFrames.map((f) => f.beginAddress),
+    ...outerRunFrames.map((f) => f.beginAddress),
+    ...prepareExitFrames.map((f) => f.beginAddress),
+  ]);
   const directExitBlockOnFrames: PeFunctionStackMeasurement[] = [];
-  const tailExitBlockOnFrames: PeFunctionStackMeasurement[] = [];
+  const exitCandidatePaths: PeFunctionStackMeasurement[][] = [];
+  let sawAnyExitBlockOn = false;
+
   for (const rec of allBlockOnRecords) {
     const refsPrepare = containsAnchorName(rec.name, "prepare_desktop_runtime_for_exit");
     const inlinedInDirectCaller =
       rec.isInline && directExitCallerBegins.has(rec.measurement.beginAddress);
-    let hasDirectCall = false;
-    let hasTailCall = false;
-    if (!rec.isInline) {
-      const targetSet = new Set([rec.rva, rec.measurement.beginAddress]);
-      for (const caller of directExitCallers) {
-        const callSummary = inspectCallsInBudget(
-          caller.beginAddress,
-          caller.endAddress,
-          targetSet,
-          "ui-exit",
-          caller.symbolName,
-        );
+    if (inlinedInDirectCaller) {
+      sawAnyExitBlockOn = true;
+      directExitBlockOnFrames.push(rec.measurement);
+      continue;
+    }
+    if (rec.isInline) {
+      if (allExitCallers.some((caller) => caller.beginAddress === rec.measurement.beginAddress)) {
+        sawAnyExitBlockOn = true;
+        directExitBlockOnFrames.push(rec.measurement);
+      }
+      continue;
+    }
+
+    const targetSet = new Set([rec.rva, rec.measurement.beginAddress]);
+    let hasAnyCallerEdge = false;
+    let hasTailCallerEdge = false;
+    for (const runCaller of distinctMeasurements(runEventFrames)) {
+      const callSummary = inspectCallsInBudget(
+        runCaller.beginAddress,
+        runCaller.endAddress,
+        targetSet,
+        "ui-exit",
+        runCaller.symbolName,
+      );
+      if (callSummary.hasDirectCall || callSummary.hasTailCall) {
+        sawAnyExitBlockOn = true;
+        hasAnyCallerEdge = true;
+        const liveOuters = stillLiveOutersFor(runCaller);
         if (callSummary.hasDirectCall) {
-          hasDirectCall = true;
+          directExitBlockOnFrames.push(rec.measurement);
+          exitCandidatePaths.push(
+            distinctMeasurements([...liveOuters, runCaller, rec.measurement, ...prepareExitFrames]),
+          );
         }
         if (callSummary.hasTailCall) {
-          hasTailCall = true;
-        }
-      }
-      if (!hasDirectCall && !hasTailCall) {
-        for (const caller of tailOuterRunFrames) {
-          const callSummary = inspectCallsInBudget(
-            caller.beginAddress,
-            caller.endAddress,
-            targetSet,
-            "ui-exit",
-            caller.symbolName,
+          hasTailCallerEdge = true;
+          // runCaller pops on tail jump to block_on; any outer .run closure that directly called runCaller stays live!
+          exitCandidatePaths.push(distinctMeasurements([...liveOuters, runCaller]));
+          exitCandidatePaths.push(
+            distinctMeasurements([...liveOuters, rec.measurement, ...prepareExitFrames]),
           );
-          if (callSummary.hasTailCall) {
-            hasTailCall = true;
-          }
         }
       }
     }
-    if (inlinedInDirectCaller || hasDirectCall || (refsPrepare && !hasTailCall)) {
-      directExitBlockOnFrames.push(rec.measurement);
-    } else if (hasTailCall) {
-      tailExitBlockOnFrames.push(rec.measurement);
-    } else if (
-      rec.isInline &&
-      allExitCallers.some((caller) => caller.beginAddress === rec.measurement.beginAddress)
-    ) {
+    for (const outerCaller of distinctMeasurements(outerRunFrames)) {
+      const callSummary = inspectCallsInBudget(
+        outerCaller.beginAddress,
+        outerCaller.endAddress,
+        targetSet,
+        "ui-exit",
+        outerCaller.symbolName,
+      );
+      if (callSummary.hasDirectCall) {
+        sawAnyExitBlockOn = true;
+        hasAnyCallerEdge = true;
+        directExitBlockOnFrames.push(rec.measurement);
+      }
+      if (callSummary.hasTailCall) {
+        sawAnyExitBlockOn = true;
+        hasAnyCallerEdge = true;
+        hasTailCallerEdge = true;
+        exitCandidatePaths.push(distinctMeasurements([...runEventFrames, ...outerRunFrames]));
+        exitCandidatePaths.push(distinctMeasurements([rec.measurement, ...prepareExitFrames]));
+      }
+    }
+    for (const tailOuter of distinctMeasurements(tailOuterRunFrames)) {
+      const callSummary = inspectCallsInBudget(
+        tailOuter.beginAddress,
+        tailOuter.endAddress,
+        targetSet,
+        "ui-exit",
+        tailOuter.symbolName,
+      );
+      if (callSummary.hasTailCall) {
+        sawAnyExitBlockOn = true;
+        hasAnyCallerEdge = true;
+        hasTailCallerEdge = true;
+        exitCandidatePaths.push([tailOuter]);
+        exitCandidatePaths.push(distinctMeasurements([rec.measurement, ...prepareExitFrames]));
+      }
+    }
+    if (!hasAnyCallerEdge && refsPrepare && !hasTailCallerEdge) {
+      sawAnyExitBlockOn = true;
       directExitBlockOnFrames.push(rec.measurement);
     }
   }
-  if (directExitBlockOnFrames.length === 0 && tailExitBlockOnFrames.length === 0) {
+  if (!sawAnyExitBlockOn) {
     throw new WindowsStackBudgetError({
       code: "MISSING_EXIT_BLOCK_ON",
       arch: image.arch,
@@ -2579,12 +2842,6 @@ export async function verifyWindowsStackBudget(
     });
   }
 
-  const exitNonBlockOnBegins = new Set<number>([
-    ...runEventFrames.map((f) => f.beginAddress),
-    ...outerRunFrames.map((f) => f.beginAddress),
-    ...prepareExitFrames.map((f) => f.beginAddress),
-  ]);
-  const exitCandidatePaths: PeFunctionStackMeasurement[][] = [];
   if (directExitBlockOnFrames.length > 0) {
     const worstDirectBlockOn = pickWorstMeasurement(directExitBlockOnFrames, exitNonBlockOnBegins);
     exitCandidatePaths.push(
@@ -2595,12 +2852,6 @@ export async function verifyWindowsStackBudget(
         ...prepareExitFrames,
       ]),
     );
-  }
-  if (tailExitBlockOnFrames.length > 0) {
-    exitCandidatePaths.push(distinctMeasurements([...runEventFrames, ...outerRunFrames]));
-    for (const tailBlockOn of tailExitBlockOnFrames) {
-      exitCandidatePaths.push(distinctMeasurements([tailBlockOn, ...prepareExitFrames]));
-    }
   }
   for (const tailClosure of tailOuterRunFrames) {
     exitCandidatePaths.push([tailClosure]);
