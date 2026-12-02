@@ -370,6 +370,7 @@ mod tests {
                 name: name.into(),
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/main".into()),
+                upstream_remote: None,
                 ahead: 0,
                 behind: 0,
                 current: false,

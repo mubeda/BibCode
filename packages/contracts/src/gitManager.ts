@@ -43,6 +43,7 @@ export const GitManagerRefEntry = Schema.Struct({
   name: TrimmedNonEmptyStringSchema,
   tipSha: TrimmedNonEmptyStringSchema,
   upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstreamRemote: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   ahead: NonNegativeInt,
   behind: NonNegativeInt,
   current: Schema.Boolean,

@@ -110,6 +110,25 @@ describe("Git Manager wire schemas", () => {
     ).toBe(1_700_000_000_000);
   });
 
+  it("decodes optional upstreamRemote when present, null, or absent from older servers", () => {
+    const base = {
+      name: "topic",
+      tipSha: "abc123",
+      upstream: "origin/fork/topic",
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    };
+    expect(decodeGitManagerRefEntry(base).upstreamRemote).toBeUndefined();
+    expect(decodeGitManagerRefEntry({ ...base, upstreamRemote: null }).upstreamRemote).toBeNull();
+    expect(decodeGitManagerRefEntry({ ...base, upstreamRemote: "origin" }).upstreamRemote).toBe(
+      "origin",
+    );
+  });
+
   it("decodes the complete repository refs snapshot", () => {
     const decoded = decodeGitManagerRefsSnapshot({
       generation: 7,

@@ -1,7 +1,11 @@
 import type { GitManagerRefEntry } from "@bibcode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { remoteDeleteBlockedReason, splitRemoteBranchRef } from "./remoteBranchRef";
+import {
+  remoteDeleteBlockedReason,
+  resolveUpstreamRemote,
+  splitRemoteBranchRef,
+} from "./remoteBranchRef";
 
 function remoteRef(name: string, isDefault = false): GitManagerRefEntry {
   return {
@@ -67,5 +71,32 @@ describe("remoteDeleteBlockedReason", () => {
     expect(
       remoteDeleteBlockedReason(ref, splitRemoteBranchRef(ref.name, ["origin", "upstream"])),
     ).toBeNull();
+  });
+});
+
+describe("resolveUpstreamRemote", () => {
+  it("prefers authoritative upstreamRemote over slash-remote prefix guessing", () => {
+    const branch: GitManagerRefEntry = {
+      ...remoteRef("topic"),
+      upstream: "origin/fork/topic",
+      upstreamRemote: "origin",
+    };
+    expect(resolveUpstreamRemote(branch, ["origin", "origin/fork"])).toBe("origin");
+  });
+
+  it("falls back to longest-prefix matching when upstreamRemote is omitted by older servers", () => {
+    const branch = remoteRef("topic");
+    expect(
+      resolveUpstreamRemote({ ...branch, upstream: "release/topic" }, ["origin", "release"]),
+    ).toBe("release");
+    expect(resolveUpstreamRemote({ ...branch, upstream: null }, ["origin", "release"])).toBe(
+      "origin",
+    );
+    expect(
+      resolveUpstreamRemote(
+        { ...branch, upstream: "origin/fork/topic", upstreamRemote: "removed-remote" },
+        ["origin", "origin/fork"],
+      ),
+    ).toBe("origin/fork");
   });
 });

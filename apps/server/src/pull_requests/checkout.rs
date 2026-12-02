@@ -418,6 +418,7 @@ fn guard(
                 name: branch.into(),
                 tip_sha: String::new(),
                 upstream: None,
+                upstream_remote: None,
                 ahead: 0,
                 behind: 0,
                 current: false,

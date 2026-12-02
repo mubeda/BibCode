@@ -38,13 +38,18 @@ export function remoteDeleteBlockedReason(
 }
 
 /**
- * Resolves the remote for a branch's upstream ref (picking the longest matching remote name),
- * falling back to the first configured remote when no upstream matches.
+ * Resolves the remote for a branch's upstream ref: prefers Git's authoritative
+ * `upstreamRemote` when non-empty and configured, falling back to longest-prefix matching on
+ * `upstream` for older servers that omit `upstreamRemote`, then the first configured remote.
  */
 export function resolveUpstreamRemote(
   branch: GitManagerRefEntry | null,
   remotes: ReadonlyArray<string>,
 ): string | null {
+  const upstreamRemote = branch?.upstreamRemote?.trim() ?? "";
+  if (upstreamRemote.length > 0 && remotes.includes(upstreamRemote)) {
+    return upstreamRemote;
+  }
   const upstream = branch?.upstream ?? null;
   if (upstream !== null) {
     let bestMatch: string | null = null;

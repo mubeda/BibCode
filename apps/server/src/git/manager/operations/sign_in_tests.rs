@@ -136,6 +136,7 @@ fn snapshot() -> GitManagerRefsSnapshot {
             name: "topic".to_owned(),
             tip_sha: "a".repeat(40),
             upstream: Some("origin/topic".to_owned()),
+            upstream_remote: None,
             ahead: 0,
             behind: 0,
             current: false,
