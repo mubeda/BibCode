@@ -873,12 +873,25 @@ fn find_fn_body(tokens: &[RustToken], mut idx: usize) -> (Option<&[RustToken]>, 
 }
 
 #[cfg(test)]
-fn is_tauri_command_async_attr(tokens: &[RustToken]) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TauriCommandAttr {
+    Sync,
+    Async,
+}
+
+#[cfg(test)]
+fn classify_tauri_command_attr(tokens: &[RustToken]) -> Option<TauriCommandAttr> {
     let slice = match tokens {
         [RustToken::Punct(':'), RustToken::Punct(':'), rest @ ..] => rest,
         _ => tokens,
     };
-    let args = match slice {
+    let args: Option<&[RustToken]> = match slice {
+        [
+            RustToken::Ident(tauri_kw),
+            RustToken::Punct(':'),
+            RustToken::Punct(':'),
+            RustToken::Ident(command_kw),
+        ] if tauri_kw == "tauri" && command_kw == "command" => None,
         [
             RustToken::Ident(tauri_kw),
             RustToken::Punct(':'),
@@ -888,20 +901,71 @@ fn is_tauri_command_async_attr(tokens: &[RustToken]) -> bool {
                 delimiter: '(',
                 tokens: args,
             },
-            ..,
-        ] if tauri_kw == "tauri" && command_kw == "command" => args,
+        ] if tauri_kw == "tauri" && command_kw == "command" => Some(args),
+        [RustToken::Ident(command_kw)] if command_kw == "command" => None,
         [
             RustToken::Ident(command_kw),
             RustToken::Group {
                 delimiter: '(',
                 tokens: args,
             },
-            ..,
-        ] if command_kw == "command" => args,
-        _ => return false,
+        ] if command_kw == "command" => Some(args),
+        _ => return None,
     };
-    args.iter()
-        .any(|token| matches!(token, RustToken::Ident(word) if word == "async"))
+    let is_async = args.is_some_and(|args| {
+        args.iter()
+            .any(|token| matches!(token, RustToken::Ident(word) if word == "async"))
+    });
+    Some(if is_async {
+        TauriCommandAttr::Async
+    } else {
+        TauriCommandAttr::Sync
+    })
+}
+
+#[cfg(test)]
+fn cfg_predicate_requires_test(tokens: &[RustToken]) -> bool {
+    match tokens {
+        [RustToken::Ident(word)] => word == "test",
+        [
+            RustToken::Ident(combinator),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: inner,
+            },
+        ] if combinator == "all" => inner
+            .split(|token| matches!(token, RustToken::Punct(',')))
+            .filter(|part| !part.is_empty())
+            .any(cfg_predicate_requires_test),
+        [
+            RustToken::Ident(combinator),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: inner,
+            },
+        ] if combinator == "any" => {
+            let mut parts = inner
+                .split(|token| matches!(token, RustToken::Punct(',')))
+                .filter(|part| !part.is_empty())
+                .peekable();
+            parts.peek().is_some() && parts.all(cfg_predicate_requires_test)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn is_cfg_test_attr(tokens: &[RustToken]) -> bool {
+    matches!(
+        tokens,
+        [
+            RustToken::Ident(cfg_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: predicate,
+            },
+        ] if cfg_kw == "cfg" && cfg_predicate_requires_test(predicate)
+    )
 }
 
 #[cfg(test)]
@@ -912,7 +976,8 @@ fn scan_unboxed_async_commands(
     offenders: &mut Vec<String>,
 ) {
     let mut idx = 0_usize;
-    let mut pending_command_async = false;
+    let mut pending_command_attr: Option<TauriCommandAttr> = None;
+    let mut pending_cfg_test = false;
     while idx < tokens.len() {
         if matches!(tokens.get(idx), Some(RustToken::Punct('#')))
             && let Some(RustToken::Group {
@@ -920,8 +985,16 @@ fn scan_unboxed_async_commands(
                 tokens: attr,
             }) = tokens.get(idx + 1)
         {
-            if is_tauri_command_async_attr(attr) {
-                pending_command_async = true;
+            if is_cfg_test_attr(attr) {
+                pending_cfg_test = true;
+            }
+            if let Some(attr_kind) = classify_tauri_command_attr(attr) {
+                pending_command_attr = Some(match (pending_command_attr, attr_kind) {
+                    (Some(TauriCommandAttr::Async), _) | (_, TauriCommandAttr::Async) => {
+                        TauriCommandAttr::Async
+                    }
+                    _ => TauriCommandAttr::Sync,
+                });
             }
             idx += 2;
             continue;
@@ -943,7 +1016,10 @@ fn scan_unboxed_async_commands(
             continue;
         }
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "extern") {
-            idx += if matches!(tokens.get(idx + 1), Some(RustToken::Other)) {
+            idx += if matches!(
+                tokens.get(idx + 1),
+                Some(RustToken::Str(_) | RustToken::Other)
+            ) {
                 2
             } else {
                 1
@@ -957,13 +1033,17 @@ fn scan_unboxed_async_commands(
                 tokens: inner,
             }) = tokens.get(idx + 2)
         {
-            pending_command_async = false;
-            scan_unboxed_async_commands(inner, registered, seen, offenders);
+            let cfg_test = std::mem::take(&mut pending_cfg_test);
+            pending_command_attr = None;
+            if !cfg_test {
+                scan_unboxed_async_commands(inner, registered, seen, offenders);
+            }
             idx += 3;
             continue;
         }
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "async") {
-            pending_command_async = false;
+            pending_command_attr = None;
+            let cfg_test = std::mem::take(&mut pending_cfg_test);
             let fn_offset = if matches!(tokens.get(idx + 1), Some(RustToken::Ident(word)) if word == "unsafe")
             {
                 2
@@ -974,7 +1054,8 @@ fn scan_unboxed_async_commands(
                 && let Some(RustToken::Ident(name)) = tokens.get(idx + fn_offset + 1)
             {
                 let (body, next_idx) = find_fn_body(tokens, idx + fn_offset + 2);
-                if let Some(body) = body
+                if !cfg_test
+                    && let Some(body) = body
                     && registered.contains(&name.as_str())
                 {
                     seen.insert(name.clone());
@@ -989,20 +1070,30 @@ fn scan_unboxed_async_commands(
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "fn")
             && let Some(RustToken::Ident(name)) = tokens.get(idx + 1)
         {
-            let command_async = std::mem::take(&mut pending_command_async);
+            let cfg_test = std::mem::take(&mut pending_cfg_test);
+            let command_attr = pending_command_attr.take();
             let (body, next_idx) = find_fn_body(tokens, idx + 2);
-            if body.is_some() && registered.contains(&name.as_str()) {
+            if !cfg_test && body.is_some() && registered.contains(&name.as_str()) {
                 seen.insert(name.clone());
-                if command_async {
-                    offenders.push(format!(
-                        "{name} (#[tauri::command(async)] must be a boxed async fn)"
-                    ));
+                match command_attr {
+                    Some(TauriCommandAttr::Async) => {
+                        offenders.push(format!(
+                            "{name} (#[tauri::command(async)] must be a boxed async fn)"
+                        ));
+                    }
+                    None => {
+                        offenders.push(format!(
+                            "{name} (missing recognized non-async #[tauri::command] attribute)"
+                        ));
+                    }
+                    Some(TauriCommandAttr::Sync) => {}
                 }
             }
             idx = next_idx;
             continue;
         }
-        pending_command_async = false;
+        pending_command_attr = None;
+        pending_cfg_test = false;
         idx += 1;
     }
 }
@@ -1707,6 +1798,9 @@ pub(crate) fn sample_short() {}
 #[tauri::command(rename_all = "camelCase", async)]
 pub unsafe fn sample_reordered() {}
 
+#[tauri::command(async)]
+pub extern "Rust" fn sample_extern() {}
+
 #[tauri::command]
 fn sync_sample() {}
 
@@ -1719,11 +1813,12 @@ fn sync_renamed_sample() {}
                 "sample",
                 "sample_short",
                 "sample_reordered",
+                "sample_extern",
                 "sync_sample",
                 "sync_renamed_sample",
             ],
         );
-        assert_eq!(offenders.len(), 3, "unexpected offenders: {offenders:?}");
+        assert_eq!(offenders.len(), 4, "unexpected offenders: {offenders:?}");
         assert!(
             offenders[0].starts_with("sample "),
             "expected sample offender, got: {:?}",
@@ -1738,6 +1833,70 @@ fn sync_renamed_sample() {}
             offenders[2].starts_with("sample_reordered "),
             "expected sample_reordered offender, got: {:?}",
             offenders
+        );
+        assert!(
+            offenders[3].starts_with("sample_extern "),
+            "expected sample_extern offender, got: {:?}",
+            offenders
+        );
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_ignores_cfg_test_modules() {
+        let fixture = r#"
+include!("commands.rs");
+
+#[cfg(test)]
+mod tests {
+    fn sample() {}
+}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(fixture, &["sample"]);
+        assert_eq!(
+            offenders,
+            vec!["sample (missing definition in scanned source)".to_string()]
+        );
+
+        let nested_cfg_test = r#"
+#[cfg(all(test, windows))]
+pub mod win_tests {
+    #[tauri::command]
+    fn sample_win() {}
+}
+
+#[cfg(not(test))]
+mod prod {
+    #[tauri::command]
+    fn sample_prod() {}
+}
+"#;
+        let offenders =
+            find_unboxed_async_tauri_commands(nested_cfg_test, &["sample_win", "sample_prod"]);
+        assert_eq!(
+            offenders,
+            vec!["sample_win (missing definition in scanned source)".to_string()]
+        );
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_rejects_plain_fn_without_tauri_command_attr() {
+        let fixture = r#"
+use tauri::command as ipc;
+
+#[ipc(async)]
+fn sample() -> impl std::future::Future<Output = ()> {
+    async {}
+}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(fixture, &["sample"]);
+        assert_eq!(
+            offenders.len(),
+            1,
+            "expected unrecognized command attribute to fail closed: {offenders:?}"
+        );
+        assert!(
+            offenders[0].starts_with("sample "),
+            "expected sample offender, got: {offenders:?}"
         );
     }
 
