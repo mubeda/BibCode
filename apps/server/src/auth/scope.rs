@@ -27,6 +27,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "filesystem.browse"
         | "gitManager.getCommits"
         | "gitManager.searchCommits"
+        | "gitManager.compareBranch"
         | "gitManager.getDiff"
         | "gitManager.getRefs"
         | "gitManager.getRemoteTags"
@@ -427,6 +428,7 @@ mod tests {
             "pipelines.subscribe",
             "gitManager.getCommits",
             "gitManager.searchCommits",
+            "gitManager.compareBranch",
             "gitManager.getDiff",
             "gitManager.getRefs",
             "gitManager.getRemoteTags",

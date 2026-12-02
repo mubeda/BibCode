@@ -8,12 +8,14 @@ import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSu
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
   GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON,
   GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
   GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON,
   GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
   GIT_MANAGER_PULL_REQUESTS_DISABLED_REASON,
   GIT_MANAGER_REWRITE_DISABLED_REASON,
+  GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
   GIT_MANAGER_STASH_MERGE_DISABLED_REASON,
   GIT_MANAGER_TAG_DISABLED_REASON,
   resolveGitManagerAvailability,
@@ -125,6 +127,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       liveSignal: GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON,
       mergeInto: GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
       commitSearch: GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
+      setUpstream: GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
+      branchCompare: GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
     });
   });
 
@@ -137,6 +141,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
           gitManagerLiveSignal: true,
           gitManagerMergeIntoOperations: true,
           gitManagerCommitSearch: true,
+          gitManagerSetUpstream: true,
+          gitManagerBranchCompare: true,
         }),
       },
     } as ServerConfig;
@@ -150,6 +156,8 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       liveSignal: null,
       mergeInto: null,
       commitSearch: null,
+      setUpstream: null,
+      branchCompare: null,
     });
   });
 });

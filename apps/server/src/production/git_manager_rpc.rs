@@ -15,7 +15,8 @@ use crate::{
         manager::{
             graph::{
                 GitManagerGraphError, MAX_DIFF_BUFFER_SIZE, MAX_DIFF_LINE_CHARACTERS,
-                MAX_REASONABLE_DIFF_SIZE, page, search_commits,
+                MAX_REASONABLE_DIFF_SIZE, compare_branch, page, resolve_compare_ref,
+                search_commits, valid_compare_ref,
             },
             guards::{GuardInput, evaluate_guards},
             in_progress::detect_in_progress_operation,
@@ -57,6 +58,7 @@ const OPERATION_STREAM_CAPACITY: usize = 8;
 
 pub const GIT_MANAGER_UNARY_METHODS: &[&str] = &[
     "gitManager.commit",
+    "gitManager.compareBranch",
     "gitManager.discard",
     "gitManager.discardPartial",
     "gitManager.getCommits",
@@ -624,6 +626,21 @@ impl ConfiguredGitManagerRpcServices {
                         input.pinned_tips.as_deref(),
                         input.cursor.as_deref(),
                         input.limit.unwrap_or(100),
+                        &cancellation,
+                    )
+                    .await
+                    .map_err(|error| graph_error(&request.tag, error)),
+                )
+            }
+            "gitManager.compareBranch" => {
+                let input: GitManagerCompareBranchInput = decode(request.payload, &request.tag)?;
+                encode_result(
+                    compare_branch(
+                        &self.repository,
+                        &input.cwd,
+                        &input.base_branch,
+                        &input.target_branch,
+                        input.commit_limit,
                         &cancellation,
                     )
                     .await
@@ -1211,6 +1228,7 @@ pub fn register_git_manager_rpc(
             "gitManager.getRefs"
                 | "gitManager.getCommits"
                 | "gitManager.searchCommits"
+                | "gitManager.compareBranch"
                 | "gitManager.getDiff"
                 | "gitManager.getStashes"
                 | "gitManager.getRemoteTags"
@@ -1234,6 +1252,7 @@ pub fn register_git_manager_rpc(
         "gitManager.getRefs",
         "gitManager.getCommits",
         "gitManager.searchCommits",
+        "gitManager.compareBranch",
         "gitManager.getDiff",
         "gitManager.getStashes",
         "gitManager.getRemoteTags",
@@ -1406,12 +1425,37 @@ struct GitManagerSearchCommitsInput {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GitManagerCompareBranchInput {
+    cwd: PathBuf,
+    base_branch: String,
+    target_branch: String,
+    commit_limit: Option<usize>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "_tag", rename_all = "kebab-case")]
 enum GitManagerDiffSource {
-    WorkingTree { path: String, staged: bool },
-    Commit { sha: String, path: String },
-    Stash { sha: String, path: String },
+    WorkingTree {
+        path: String,
+        staged: bool,
+    },
+    Commit {
+        sha: String,
+        path: String,
+    },
+    Stash {
+        sha: String,
+        path: String,
+    },
+    Range {
+        #[serde(rename = "baseRef")]
+        base_ref: String,
+        #[serde(rename = "headRef")]
+        head_ref: String,
+        path: String,
+    },
 }
 
 impl GitManagerDiffSource {
@@ -1419,7 +1463,8 @@ impl GitManagerDiffSource {
         match self {
             Self::WorkingTree { path, .. }
             | Self::Commit { path, .. }
-            | Self::Stash { path, .. } => path,
+            | Self::Stash { path, .. }
+            | Self::Range { path, .. } => path,
         }
     }
 }
@@ -1690,6 +1735,37 @@ async fn get_diff(
         )
         .await;
     }
+    if let GitManagerDiffSource::Range {
+        base_ref,
+        head_ref,
+        path,
+    } = &input.source
+        && is_image_path(path)
+    {
+        let (base_sha, head_sha, merge_base_sha) = resolve_range_refs(
+            operation,
+            repository,
+            &input.cwd,
+            base_ref,
+            head_ref,
+            cancellation,
+        )
+        .await?;
+        let metadata = repository
+            .git_manager_range_diff(&input.cwd, &base_sha, &head_sha, path, cancellation)
+            .await
+            .map_err(|error| git_error(operation, error))?;
+        return render_two_sided_image_diff(
+            input.source.clone(),
+            &input.cwd,
+            &merge_base_sha,
+            &head_sha,
+            path,
+            metadata,
+            cancellation,
+        )
+        .await;
+    }
     let output = match &input.source {
         GitManagerDiffSource::WorkingTree { path, staged } => {
             let mut output = repository
@@ -1742,8 +1818,79 @@ async fn get_diff(
                 .await
                 .map_err(|error| stash_error(operation, error))?
         }
+        GitManagerDiffSource::Range {
+            base_ref,
+            head_ref,
+            path,
+        } => {
+            let (base_sha, head_sha, _) = resolve_range_refs(
+                operation,
+                repository,
+                &input.cwd,
+                base_ref,
+                head_ref,
+                cancellation,
+            )
+            .await?;
+            repository
+                .git_manager_range_diff(&input.cwd, &base_sha, &head_sha, path, cancellation)
+                .await
+                .map_err(|error| git_error(operation, error))?
+        }
     };
     Ok(render_diff(input.source, output))
+}
+
+async fn resolve_range_refs(
+    operation: &str,
+    repository: &GitRepository,
+    cwd: &std::path::Path,
+    base_ref: &str,
+    head_ref: &str,
+    cancellation: &CancellationToken,
+) -> Result<(String, String, String), Value> {
+    if !valid_compare_ref(base_ref) || !valid_compare_ref(head_ref) {
+        return Err(operation_error(
+            operation,
+            "invalid-range-ref",
+            "The requested range ref is invalid.",
+        ));
+    }
+    let (base_sha, head_sha) = tokio::try_join!(
+        resolve_compare_ref(repository, cwd, base_ref, cancellation),
+        resolve_compare_ref(repository, cwd, head_ref, cancellation),
+    )
+    .map_err(|error| git_error(operation, error))?;
+    let (Some(base_sha), Some(head_sha)) = (base_sha, head_sha) else {
+        return Err(operation_error(
+            operation,
+            "range-ref-not-found",
+            "The requested range ref could not be resolved.",
+        ));
+    };
+    let merge_base_output = repository
+        .git_manager_compare_merge_base(cwd, &base_sha, &head_sha, cancellation)
+        .await
+        .map_err(|error| git_error(operation, error))?;
+    if merge_base_output.exit_code == 1 {
+        return Err(operation_error(
+            operation,
+            "no-merge-base",
+            "These branches have no common history to compare.",
+        ));
+    }
+    if merge_base_output.exit_code != 0 {
+        return Err(operation_error(
+            operation,
+            "git-command-failed",
+            "Git could not compute the merge base for the requested range.",
+        ));
+    }
+    Ok((
+        base_sha,
+        head_sha,
+        merge_base_output.stdout.trim().to_owned(),
+    ))
 }
 
 async fn render_commit_image_diff(
@@ -1755,9 +1902,30 @@ async fn render_commit_image_diff(
     cancellation: &CancellationToken,
 ) -> RpcResult {
     let before_commitish = format!("{sha}^");
+    render_two_sided_image_diff(
+        source,
+        cwd,
+        &before_commitish,
+        sha,
+        path,
+        metadata_output,
+        cancellation,
+    )
+    .await
+}
+
+async fn render_two_sided_image_diff(
+    source: GitManagerDiffSource,
+    cwd: &std::path::Path,
+    before_commitish: &str,
+    after_commitish: &str,
+    path: &str,
+    metadata_output: ProcessOutput,
+    cancellation: &CancellationToken,
+) -> RpcResult {
     let (before, after) = tokio::join!(
-        read_image_blob(cwd, &before_commitish, path, cancellation),
-        read_image_blob(cwd, sha, path, cancellation),
+        read_image_blob(cwd, before_commitish, path, cancellation),
+        read_image_blob(cwd, after_commitish, path, cancellation),
     );
     let before = match before {
         Ok(value) => value,
@@ -1963,6 +2131,16 @@ fn graph_error(operation: &str, error: GitManagerGraphError) -> Value {
             operation,
             "search-cursor-expired",
             "Search cursor expired; run the search again.",
+        ),
+        GitManagerGraphError::InvalidCompareRef => operation_error(
+            operation,
+            "invalid-request",
+            "The requested branch reference is invalid.",
+        ),
+        GitManagerGraphError::CompareBranchNotFound => operation_error(
+            operation,
+            "branch-not-found",
+            "The requested branch could not be resolved.",
         ),
         GitManagerGraphError::MalformedHistory => operation_error(
             operation,
@@ -2785,6 +2963,253 @@ mod tests {
         assert_eq!(rejected["blocked"]["code"], "operation-in-flight");
         release.add_permits(1);
         held.await.expect("held catalog mutation joins");
+    }
+
+    #[tokio::test]
+    async fn compare_branch_uses_three_dot_merge_base_and_range_diff_excludes_unrelated_base_changes()
+     {
+        assert!(!crate::diagnostics::profiler::latency::is_long_running(
+            "gitManager.compareBranch"
+        ));
+        assert_eq!(
+            crate::auth::required_scope("gitManager.compareBranch"),
+            Some("orchestration:read")
+        );
+        assert!(GIT_MANAGER_UNARY_METHODS.contains(&"gitManager.compareBranch"));
+
+        let repository = TempDir::new().expect("temporary repository");
+        let repo = repository.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "Git Manager Test"]);
+        git(repo, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(repo.join("shared.txt"), "base\n").expect("shared file");
+        fs::write(repo.join("main-only.txt"), "v1\n").expect("main-only file");
+        git(repo, &["add", "shared.txt", "main-only.txt"]);
+        git(repo, &["commit", "-q", "-m", "root commit"]);
+
+        git(repo, &["checkout", "-q", "-b", "feature"]);
+        fs::write(repo.join("feature.txt"), "feature change\n").expect("feature file");
+        git(repo, &["add", "feature.txt"]);
+        git(repo, &["commit", "-q", "-m", "feature commit"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+        fs::write(repo.join("main-only.txt"), "v2 on main after branch\n").expect("main v2");
+        git(repo, &["add", "main-only.txt"]);
+        git(repo, &["commit", "-q", "-m", "unrelated main commit"]);
+
+        let compared = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": repo,
+                        "baseBranch": "main",
+                        "targetBranch": "feature"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compareBranch response");
+
+        assert_eq!(compared["status"], "ok");
+        assert!(
+            compared["mergeBaseSha"]
+                .as_str()
+                .is_some_and(valid_object_id)
+        );
+        assert_eq!(compared["aheadCount"], 1);
+        assert_eq!(compared["behindCount"], 1);
+        assert_eq!(compared["aheadTruncated"], false);
+        assert_eq!(compared["behindTruncated"], false);
+        assert_eq!(compared["aheadCommits"][0]["subject"], "feature commit");
+        assert_eq!(
+            compared["behindCommits"][0]["subject"],
+            "unrelated main commit"
+        );
+        let files = compared["files"].as_array().expect("compared files");
+        assert_eq!(
+            files.len(),
+            1,
+            "only branch-introduced file should appear: {files:?}"
+        );
+        assert_eq!(files[0]["path"], "feature.txt");
+        assert_eq!(files[0]["status"], "added");
+
+        let feature_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": repo,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": "main",
+                            "headRef": "feature",
+                            "path": "feature.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("range diff for feature.txt");
+        assert_eq!(feature_diff["_tag"], "patch");
+        assert!(
+            feature_diff["patch"]
+                .as_str()
+                .is_some_and(|patch| patch.contains("+feature change"))
+        );
+
+        let unrelated_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": repo,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": "main",
+                            "headRef": "feature",
+                            "path": "main-only.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("range diff for unrelated main-only.txt");
+        assert_eq!(unrelated_diff["_tag"], "patch");
+        assert_eq!(
+            unrelated_diff["patch"], "",
+            "three-dot range diff must exclude unrelated main changes after merge-base"
+        );
+    }
+
+    #[tokio::test]
+    async fn compare_branch_caps_commits_and_handles_no_merge_base_unborn_detached_and_size_ladder()
+    {
+        // 1. Unborn repo
+        let unborn = TempDir::new().expect("unborn repo");
+        git(unborn.path(), &["init", "-q", "-b", "main"]);
+        let unborn_res = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": unborn.path(),
+                        "baseBranch": "main",
+                        "targetBranch": "HEAD"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unborn compare");
+        assert_eq!(unborn_res["status"], "no-merge-base");
+        assert_eq!(unborn_res["mergeBaseSha"], Value::Null);
+        assert_eq!(unborn_res["aheadCount"], 0);
+        assert_eq!(unborn_res["behindCount"], 0);
+
+        // 2. Orphan / no-merge-base
+        let orphan_repo = TempDir::new().expect("orphan repo");
+        let repo = orphan_repo.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.name", "Git Manager Test"]);
+        git(repo, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(repo.join("main.txt"), "main\n").expect("main file");
+        git(repo, &["add", "main.txt"]);
+        git(repo, &["commit", "-q", "-m", "main commit"]);
+        git(repo, &["checkout", "-q", "--orphan", "orphan"]);
+        git(repo, &["rm", "-rf", "-q", "."]);
+        fs::write(repo.join("orphan.txt"), "orphan\n").expect("orphan file");
+        git(repo, &["add", "orphan.txt"]);
+        git(repo, &["commit", "-q", "-m", "orphan commit"]);
+
+        let no_base = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": repo,
+                        "baseBranch": "main",
+                        "targetBranch": "orphan"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("disjoint histories compare");
+        assert_eq!(no_base["status"], "no-merge-base");
+        assert_eq!(no_base["mergeBaseSha"], Value::Null);
+        assert_eq!(no_base["files"], json!([]));
+
+        // 3. Detached HEAD & 200-commit cap + large-text range diff ladder
+        let cap_repo = TempDir::new().expect("cap repo");
+        let cap = cap_repo.path();
+        git(cap, &["init", "-q", "-b", "main"]);
+        git(cap, &["config", "user.name", "Git Manager Test"]);
+        git(cap, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(cap.join("base.txt"), "0\n").expect("base file");
+        git(cap, &["add", "base.txt"]);
+        git(cap, &["commit", "-q", "-m", "base"]);
+        git(cap, &["checkout", "-q", "-b", "topic"]);
+        for idx in 1..=205 {
+            fs::write(cap.join("base.txt"), format!("{idx}\n")).expect("step file");
+            git(cap, &["add", "base.txt"]);
+            git(cap, &["commit", "-q", "-m", &format!("step {idx}")]);
+        }
+        // Add a >4.4 MB file to test pre-parser range diff size ladder
+        let oversized = "x".repeat(MAX_REASONABLE_DIFF_SIZE + 1024);
+        fs::write(cap.join("huge.txt"), &oversized).expect("huge file");
+        git(cap, &["add", "huge.txt"]);
+        git(cap, &["commit", "-q", "-m", "add huge"]);
+
+        git(cap, &["checkout", "-q", "--detach", "topic"]);
+        let capped = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": cap,
+                        "baseBranch": "main",
+                        "targetBranch": "HEAD",
+                        "commitLimit": 250
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("detached capped compare");
+        assert_eq!(capped["status"], "ok");
+        assert_eq!(capped["aheadCount"], 206);
+        assert_eq!(capped["aheadTruncated"], true);
+        assert_eq!(capped["aheadCommits"].as_array().map(Vec::len), Some(200));
+
+        let huge_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": cap,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": "main",
+                            "headRef": "HEAD",
+                            "path": "huge.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("range huge diff");
+        assert_eq!(huge_diff["_tag"], "large-text");
+        assert!(
+            huge_diff["byteLength"]
+                .as_u64()
+                .is_some_and(|len| len > MAX_REASONABLE_DIFF_SIZE as u64)
+        );
     }
 }
 

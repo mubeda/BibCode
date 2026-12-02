@@ -103,6 +103,7 @@ async fn production_runtime_registers_every_git_manager_method() {
         git_manager_methods,
         [
             ("gitManager.commit", MethodMode::Unary),
+            ("gitManager.compareBranch", MethodMode::Unary),
             ("gitManager.discard", MethodMode::Unary),
             ("gitManager.discardPartial", MethodMode::Unary),
             ("gitManager.getCommits", MethodMode::Unary),

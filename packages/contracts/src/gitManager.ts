@@ -119,6 +119,11 @@ export const GitManagerDiffSource = Schema.Union([
     sha: TrimmedNonEmptyStringSchema,
     path: TrimmedNonEmptyStringSchema,
   }),
+  Schema.TaggedStruct("range", {
+    baseRef: TrimmedNonEmptyStringSchema,
+    headRef: TrimmedNonEmptyStringSchema,
+    path: TrimmedNonEmptyStringSchema,
+  }),
 ]);
 export type GitManagerDiffSource = typeof GitManagerDiffSource.Type;
 
@@ -244,6 +249,11 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     name: TrimmedNonEmptyStringSchema,
     newName: TrimmedNonEmptyStringSchema,
+  }),
+  Schema.TaggedStruct("set-upstream", {
+    ...GitManagerOperationBase.fields,
+    branch: TrimmedNonEmptyStringSchema,
+    upstream: TrimmedNonEmptyStringSchema,
   }),
   Schema.TaggedStruct("branch-delete", {
     ...GitManagerOperationBase.fields,
@@ -442,6 +452,27 @@ export const GitManagerSearchCommitsResult = Schema.Struct({
   exhausted: Schema.Boolean,
 });
 export type GitManagerSearchCommitsResult = typeof GitManagerSearchCommitsResult.Type;
+
+export const GitManagerCompareBranchInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  baseBranch: TrimmedNonEmptyStringSchema,
+  targetBranch: TrimmedNonEmptyStringSchema,
+  commitLimit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(200))),
+});
+export type GitManagerCompareBranchInput = typeof GitManagerCompareBranchInput.Type;
+
+export const GitManagerCompareBranchResult = Schema.Struct({
+  status: Schema.Literals(["ok", "no-merge-base"]),
+  mergeBaseSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  aheadCount: NonNegativeInt,
+  behindCount: NonNegativeInt,
+  aheadTruncated: Schema.Boolean,
+  behindTruncated: Schema.Boolean,
+  aheadCommits: Schema.Array(GitManagerCommitEntry),
+  behindCommits: Schema.Array(GitManagerCommitEntry),
+  files: Schema.Array(GitManagerChangedFile),
+});
+export type GitManagerCompareBranchResult = typeof GitManagerCompareBranchResult.Type;
 
 export const GitManagerGetDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,

@@ -18,6 +18,8 @@ export function makeTestExecutionEnvironmentCapabilities(
     vcsStatusSummary: false,
     gitManagerReads: false,
     gitManagerCommitSearch: false,
+    gitManagerSetUpstream: false,
+    gitManagerBranchCompare: false,
     gitManagerCommitOperations: false,
     gitManagerBranchSyncOperations: false,
     gitManagerStashMergeOperations: false,

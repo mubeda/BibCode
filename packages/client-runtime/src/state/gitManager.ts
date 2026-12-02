@@ -135,6 +135,11 @@ export function createGitManagerEnvironmentAtoms<R, E>(
           ...(input.limit === undefined ? {} : { limit: input.limit }),
         }),
     }),
+    compareBranch: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:compare-branch",
+      tag: WS_METHODS.gitManagerCompareBranch,
+      staleTimeMs: 10_000,
+    }),
     getRetainedCommitPages: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:git-manager:retained-history",
       staleTimeMs: 10_000,

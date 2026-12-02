@@ -21,9 +21,11 @@ use super::generation::{
     RepositoryStateObservation, current_repository_generation, observe_repository_state,
     repository_key,
 };
+use super::stash::{GitManagerChangedFile, parse_stash_file_list};
 
 pub const MAX_PINNED_TIPS: usize = 512;
 pub const COMMIT_PAGE_SIZE: usize = 100;
+pub const MAX_COMPARE_COMMITS: usize = 200;
 pub const MAX_DIFF_BUFFER_SIZE: usize = 70_000_000;
 pub const MAX_REASONABLE_DIFF_SIZE: usize = MAX_DIFF_BUFFER_SIZE / 16;
 pub const MAX_DIFF_LINE_CHARACTERS: usize = 5_000;
@@ -204,6 +206,27 @@ pub struct GitManagerSearchCommitsResult {
     pub exhausted: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitManagerCompareBranchStatus {
+    Ok,
+    NoMergeBase,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitManagerCompareBranchResult {
+    pub status: GitManagerCompareBranchStatus,
+    pub merge_base_sha: Option<String>,
+    pub ahead_count: u64,
+    pub behind_count: u64,
+    pub ahead_truncated: bool,
+    pub behind_truncated: bool,
+    pub ahead_commits: Vec<GitManagerCommitEntry>,
+    pub behind_commits: Vec<GitManagerCommitEntry>,
+    pub files: Vec<GitManagerChangedFile>,
+}
+
 #[derive(Debug, Error)]
 pub enum GitManagerGraphError {
     #[error("the pinned Git history tips can no longer be resolved")]
@@ -212,6 +235,10 @@ pub enum GitManagerGraphError {
     InvalidSearchCursor,
     #[error("Search cursor expired; run the search again.")]
     SearchCursorExpired,
+    #[error("the requested branch reference is invalid")]
+    InvalidCompareRef,
+    #[error("the requested branch could not be resolved")]
+    CompareBranchNotFound,
     #[error("Git returned malformed commit history data")]
     MalformedHistory,
     #[error(transparent)]
@@ -1188,6 +1215,141 @@ async fn search_commits_with_budget(
         commits,
         next_cursor,
         exhausted: !has_more,
+    })
+}
+
+pub(crate) fn valid_compare_ref(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && !value.contains("@{")
+        && !value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
+
+pub(crate) async fn resolve_compare_ref(
+    repository: &GitRepository,
+    cwd: &Path,
+    reference: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, GitCommandError> {
+    let candidates: Vec<String> = if reference == "HEAD" || reference.starts_with("refs/") {
+        vec![reference.to_owned()]
+    } else {
+        vec![
+            format!("refs/heads/{reference}"),
+            format!("refs/remotes/{reference}"),
+            reference.to_owned(),
+        ]
+    };
+    for candidate in candidates {
+        let output = repository
+            .git_manager_resolve_merge_tip(cwd, &candidate, cancellation)
+            .await?;
+        if output.exit_code == 0 {
+            let sha = output.stdout.trim();
+            if valid_object_id(sha) {
+                return Ok(Some(sha.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn empty_no_merge_base_result() -> GitManagerCompareBranchResult {
+    GitManagerCompareBranchResult {
+        status: GitManagerCompareBranchStatus::NoMergeBase,
+        merge_base_sha: None,
+        ahead_count: 0,
+        behind_count: 0,
+        ahead_truncated: false,
+        behind_truncated: false,
+        ahead_commits: Vec::new(),
+        behind_commits: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+fn parse_compare_counts(stdout: &str) -> Result<(u64, u64), GitManagerGraphError> {
+    let mut parts = stdout.trim().split('\t');
+    let (Some(behind), Some(ahead), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(GitManagerGraphError::MalformedHistory);
+    };
+    let behind_count = behind
+        .parse::<u64>()
+        .map_err(|_| GitManagerGraphError::MalformedHistory)?;
+    let ahead_count = ahead
+        .parse::<u64>()
+        .map_err(|_| GitManagerGraphError::MalformedHistory)?;
+    Ok((behind_count, ahead_count))
+}
+
+pub async fn compare_branch(
+    repository: &GitRepository,
+    cwd: &Path,
+    base_branch: &str,
+    target_branch: &str,
+    commit_limit: Option<usize>,
+    cancellation: &CancellationToken,
+) -> Result<GitManagerCompareBranchResult, GitManagerGraphError> {
+    if !valid_compare_ref(base_branch) || !valid_compare_ref(target_branch) {
+        return Err(GitManagerGraphError::InvalidCompareRef);
+    }
+    let limit = commit_limit
+        .unwrap_or(MAX_COMPARE_COMMITS)
+        .clamp(1, MAX_COMPARE_COMMITS);
+    let (base_sha, target_sha) = tokio::try_join!(
+        resolve_compare_ref(repository, cwd, base_branch, cancellation),
+        resolve_compare_ref(repository, cwd, target_branch, cancellation),
+    )?;
+    let (Some(base_sha), Some(target_sha)) = (base_sha, target_sha) else {
+        if !repository
+            .git_manager_has_any_commits(cwd, cancellation)
+            .await?
+        {
+            return Ok(empty_no_merge_base_result());
+        }
+        return Err(GitManagerGraphError::CompareBranchNotFound);
+    };
+    let merge_base_output = repository
+        .git_manager_compare_merge_base(cwd, &base_sha, &target_sha, cancellation)
+        .await?;
+    if merge_base_output.exit_code == 1 {
+        return Ok(empty_no_merge_base_result());
+    }
+    if merge_base_output.exit_code != 0 {
+        return Err(GitManagerGraphError::MalformedHistory);
+    }
+    let merge_base_sha = merge_base_output.stdout.trim().to_owned();
+    if !valid_object_id(&merge_base_sha) {
+        return Err(GitManagerGraphError::MalformedHistory);
+    }
+    let ahead_range = format!("{base_sha}..{target_sha}");
+    let behind_range = format!("{target_sha}..{base_sha}");
+    let (counts_output, ahead_output, behind_output, files_output) = tokio::try_join!(
+        repository.git_manager_merge_ahead_behind(cwd, &base_sha, &target_sha, cancellation),
+        repository.git_manager_compare_log(cwd, &ahead_range, limit, cancellation),
+        repository.git_manager_compare_log(cwd, &behind_range, limit, cancellation),
+        repository.git_manager_compare_files(cwd, &base_sha, &target_sha, cancellation),
+    )?;
+    let (behind_count, ahead_count) = parse_compare_counts(&counts_output.stdout)?;
+    let ahead_commits = parse_log_records(&ahead_output.stdout)?;
+    let behind_commits = parse_log_records(&behind_output.stdout)?;
+    let ahead_truncated = ahead_count > ahead_commits.len() as u64;
+    let behind_truncated = behind_count > behind_commits.len() as u64;
+    let files = parse_stash_file_list(&files_output.stdout);
+    Ok(GitManagerCompareBranchResult {
+        status: GitManagerCompareBranchStatus::Ok,
+        merge_base_sha: Some(merge_base_sha),
+        ahead_count,
+        behind_count,
+        ahead_truncated,
+        behind_truncated,
+        ahead_commits,
+        behind_commits,
+        files,
     })
 }
 

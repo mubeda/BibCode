@@ -330,6 +330,12 @@ pub enum GitManagerOperationRequest {
         name: String,
         new_name: String,
     },
+    SetUpstream {
+        cwd: PathBuf,
+        project_id: String,
+        branch: String,
+        upstream: String,
+    },
     BranchDelete {
         cwd: PathBuf,
         project_id: String,
@@ -528,6 +534,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { .. } => "branch-create",
             Self::BranchCheckout { .. } => "branch-checkout",
             Self::BranchRename { .. } => "branch-rename",
+            Self::SetUpstream { .. } => "set-upstream",
             Self::BranchDelete { .. } => "branch-delete",
             Self::RemoteBranchDelete { .. } => "remote-branch-delete",
             Self::Fetch { .. } => "fetch",
@@ -563,6 +570,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { cwd, .. }
             | Self::BranchCheckout { cwd, .. }
             | Self::BranchRename { cwd, .. }
+            | Self::SetUpstream { cwd, .. }
             | Self::BranchDelete { cwd, .. }
             | Self::RemoteBranchDelete { cwd, .. }
             | Self::Fetch { cwd, .. }
@@ -601,6 +609,7 @@ impl GitManagerOperationRequest {
         !matches!(
             self,
             Self::RemoteBranchDelete { .. }
+                | Self::SetUpstream { .. }
                 | Self::Fetch { .. }
                 | Self::Push { .. }
                 | Self::PublishBranch { .. }
@@ -617,6 +626,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { project_id, .. }
             | Self::BranchCheckout { project_id, .. }
             | Self::BranchRename { project_id, .. }
+            | Self::SetUpstream { project_id, .. }
             | Self::BranchDelete { project_id, .. }
             | Self::RemoteBranchDelete { project_id, .. }
             | Self::Fetch { project_id, .. }
@@ -656,6 +666,7 @@ impl GitManagerOperationRequest {
                     ..
                 }
                 | Self::BranchRename { .. }
+                | Self::SetUpstream { .. }
                 | Self::BranchDelete { .. }
                 | Self::RemoteBranchDelete { .. }
                 | Self::Fetch { .. }
@@ -1125,6 +1136,9 @@ fn blocked_reason_for_operation(
         ),
         GitManagerOperationRequest::BranchRename { name, .. } => {
             (Some(name.as_str()), "rename-branch")
+        }
+        GitManagerOperationRequest::SetUpstream { branch, .. } => {
+            (Some(branch.as_str()), "set-upstream")
         }
         GitManagerOperationRequest::BranchDelete { name, .. } => {
             (Some(name.as_str()), "delete-branch")
@@ -1625,6 +1639,53 @@ async fn execute_operation_steps(
                 .await
                 .map_err(|error| git_command_error(operation, error, Vec::new()))?;
             require_last_success(operation, outputs)?
+        }
+        GitManagerOperationRequest::SetUpstream {
+            cwd,
+            branch,
+            upstream,
+            ..
+        } => {
+            if !is_branch_name(branch) {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The branch name is invalid.",
+                ));
+            }
+            if !snapshot
+                .local_branches
+                .iter()
+                .any(|reference| reference.name == *branch)
+            {
+                return Err(local_branch_not_found(operation));
+            }
+            let remote_ref_name = upstream.strip_prefix("refs/remotes/").unwrap_or(upstream);
+            if !is_branch_name(remote_ref_name) {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The upstream ref name is invalid.",
+                ));
+            }
+            let Some(remote_entry) = snapshot
+                .remote_branches
+                .iter()
+                .find(|reference| reference.name == remote_ref_name)
+            else {
+                return Err(operation_error(
+                    operation,
+                    "remote-branch-not-found",
+                    "The selected upstream branch does not exist on any configured remote. Fetch and choose an upstream branch again.",
+                ));
+            };
+            let qualified_upstream = format!("refs/remotes/{}", remote_entry.name);
+            one_output(
+                operation,
+                repository
+                    .git_manager_set_upstream(cwd, branch, &qualified_upstream, cancellation)
+                    .await,
+            )?
         }
         GitManagerOperationRequest::BranchDelete {
             cwd,
@@ -7657,6 +7718,126 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn set_upstream_links_existing_remote_ref_through_guards_without_network() {
+        let remote = tempfile::tempdir().expect("bare remote");
+        git(remote.path(), &["init", "--bare", "-q"]);
+        let repository = tempfile::tempdir().expect("temporary repository");
+        git(repository.path(), &["init", "-q", "-b", "main"]);
+        git(
+            repository.path(),
+            &["config", "user.email", "git-manager@example.test"],
+        );
+        git(
+            repository.path(),
+            &["config", "user.name", "Git Manager Test"],
+        );
+        std::fs::write(repository.path().join("base.txt"), "base\n").expect("base file");
+        git(repository.path(), &["add", "base.txt"]);
+        git(repository.path(), &["commit", "-q", "-m", "base"]);
+        git(
+            repository.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.path().to_str().expect("remote path"),
+            ],
+        );
+        git(repository.path(), &["push", "-q", "origin", "main"]);
+        git(repository.path(), &["checkout", "-q", "-b", "topic"]);
+
+        // Remove the bare remote directory so any network call would fail, proving set-upstream is local.
+        std::fs::remove_dir_all(remote.path()).expect("remove remote after fetch");
+
+        let decoded: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
+            "_tag": "set-upstream",
+            "cwd": repository.path(),
+            "projectId": "project-1",
+            "branch": "topic",
+            "upstream": "origin/main"
+        }))
+        .expect("set-upstream request decodes");
+        assert!(decoded.is_implemented_through_phase_16());
+
+        let snapshot = build_refs_snapshot(
+            &GitRepository::default(),
+            repository.path(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("snapshot");
+
+        let mut local_deleted = false;
+        let outcome = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &decoded,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("set-upstream succeeds locally");
+        assert_eq!(outcome.operation, "set-upstream");
+
+        let configured_remote = git(
+            repository.path(),
+            &["config", "--get", "branch.topic.remote"],
+        );
+        let configured_merge = git(
+            repository.path(),
+            &["config", "--get", "branch.topic.merge"],
+        );
+        assert_eq!(configured_remote.trim(), "origin");
+        assert_eq!(configured_merge.trim(), "refs/heads/main");
+
+        let missing_remote = GitManagerOperationRequest::SetUpstream {
+            cwd: repository.path().to_path_buf(),
+            project_id: "project-1".to_owned(),
+            branch: "topic".to_owned(),
+            upstream: "origin/does-not-exist".to_owned(),
+        };
+        let error = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &missing_remote,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing remote ref fails");
+        assert_eq!(error.code, "remote-branch-not-found");
+        assert!(error.blocked.is_none());
+
+        let invalid_branch = GitManagerOperationRequest::SetUpstream {
+            cwd: repository.path().to_path_buf(),
+            project_id: "project-1".to_owned(),
+            branch: "--bad".to_owned(),
+            upstream: "origin/main".to_owned(),
+        };
+        let invalid_error = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &invalid_branch,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("option-like branch fails");
+        assert_eq!(invalid_error.code, "invalid-request");
+        assert!(invalid_error.blocked.is_none());
+
+        let mut merge_snapshot = snapshot.clone();
+        merge_snapshot.in_progress_operation = Some(crate::git::GitManagerInProgressOperation {
+            kind: crate::git::GitManagerInProgressKind::Merge,
+            current: None,
+            total: None,
+        });
+        let blocked = blocked_reason_for_operation(&merge_snapshot, &decoded)
+            .expect("merge in progress blocks set-upstream");
+        assert_eq!(blocked.code, "merge-in-progress");
     }
 }
 

@@ -1876,6 +1876,135 @@ impl GitRepository {
             .await
     }
 
+    pub(crate) async fn git_manager_range_diff(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        head_sha: &str,
+        path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let range = format!("{base_sha}...{head_sha}");
+        self.git_manager_diff_read(
+            "GitManager.getDiff.range",
+            cwd,
+            &[
+                "diff".into(),
+                "--patch".into(),
+                "--no-color".into(),
+                range,
+                "--".into(),
+                path.into(),
+            ],
+            false,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_has_any_commits(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let output = self
+            .git_manager_bounded_read(
+                "GitManager.compareBranch.hasCommits",
+                cwd,
+                &strings(&["rev-list", "-n", "1", "--all", "--"]),
+                true,
+                4 * 1024,
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && !output.stdout.trim().is_empty())
+    }
+
+    pub(crate) async fn git_manager_compare_merge_base(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        target_sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        self.git_manager_bounded_read(
+            "GitManager.compareBranch.mergeBase",
+            cwd,
+            &["merge-base".into(), base_sha.into(), target_sha.into()],
+            true,
+            64 * 1024,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_compare_log(
+        &self,
+        cwd: &Path,
+        range: &str,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let format = concat!(
+            "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
+            "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
+        );
+        let args = vec![
+            "log".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-z".to_owned(),
+            "--date=raw".to_owned(),
+            "--name-only".to_owned(),
+            "--date-order".to_owned(),
+            format!("--max-count={limit}"),
+            format.to_owned(),
+            range.to_owned(),
+            "--".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.compareBranch.log",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_compare_files(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        target_sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let range = format!("{base_sha}...{target_sha}");
+        self.git_manager_bounded_read(
+            "GitManager.compareBranch.files",
+            cwd,
+            &[
+                "diff".into(),
+                "--raw".into(),
+                "--numstat".into(),
+                "-z".into(),
+                "--no-color".into(),
+                "--find-renames".into(),
+                range,
+                "--".into(),
+            ],
+            false,
+            GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+            cancellation,
+        )
+        .await
+    }
+
     pub(crate) async fn git_manager_stash_list(
         &self,
         cwd: &Path,
@@ -4918,6 +5047,28 @@ impl GitRepository {
             )
             .await?;
         Ok(vec![first, retry])
+    }
+
+    pub(crate) async fn git_manager_set_upstream(
+        &self,
+        cwd: &Path,
+        branch: &str,
+        upstream: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        self.execute(
+            "GitManager.setUpstream",
+            cwd,
+            &[
+                "branch".into(),
+                format!("--set-upstream-to={upstream}"),
+                "--".into(),
+                branch.into(),
+            ],
+            true,
+            cancellation,
+        )
+        .await
     }
 
     pub(crate) async fn git_manager_delete_branch(

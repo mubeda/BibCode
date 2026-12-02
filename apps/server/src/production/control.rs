@@ -3735,6 +3735,8 @@ fn environment_descriptor(
     });
     // Outside the literal above, which is at `json!`'s recursion limit.
     capabilities["gitManagerCommitSearch"] = json!(true);
+    capabilities["gitManagerSetUpstream"] = json!(true);
+    capabilities["gitManagerBranchCompare"] = json!(true);
     capabilities["terminalUserInputClaim"] = json!(true);
     capabilities["terminalPasteAssembly"] = json!(true);
     capabilities["agentMessaging"] = json!(true);
@@ -10518,6 +10520,8 @@ done
         for capability in [
             "gitManagerReads",
             "gitManagerCommitSearch",
+            "gitManagerSetUpstream",
+            "gitManagerBranchCompare",
             "gitManagerCommitOperations",
             "gitManagerBranchSyncOperations",
             "gitManagerStashMergeOperations",

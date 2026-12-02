@@ -35,6 +35,7 @@ const MUTATING_OPERATIONS: &[&str] = &[
     "reset",
     "resolve-conflict",
     "revert",
+    "set-upstream",
     "squash",
     "squash-merge",
     "stage-partial",
@@ -693,6 +694,7 @@ mod tests {
             "reset",
             "resolve-conflict",
             "revert",
+            "set-upstream",
             "squash",
             "squash-merge",
             "stage-partial",
@@ -744,6 +746,7 @@ mod tests {
             "reorder",
             "reset",
             "revert",
+            "set-upstream",
             "squash",
             "squash-merge",
             "stage-partial",
@@ -970,6 +973,29 @@ mod tests {
             reasons
                 .iter()
                 .all(|reason| reason.message.contains("/repo/wt-feature"))
+        );
+    }
+
+    #[test]
+    fn set_upstream_is_guarded_by_lock_and_in_progress_without_blocking_worktree_occupancy() {
+        assert!(MUTATING_OPERATIONS.contains(&"set-upstream"));
+
+        let occupied = evaluate_guards(&GuardInput {
+            refs: vec![branch(
+                "feature",
+                Occupancy::Worktree("/repo/wt-feature".into()),
+            )],
+            dirty: true,
+            default_branch: Some("main".into()),
+            current_branch: Some("main".into()),
+            in_progress: None,
+            lock_held: false,
+        });
+        assert!(
+            !occupied["feature"]
+                .iter()
+                .any(|reason| reason.operation == "set-upstream"),
+            "set-upstream only updates branch tracking config and should not be blocked by worktree occupancy"
         );
     }
 }

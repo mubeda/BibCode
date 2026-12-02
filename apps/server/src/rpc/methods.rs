@@ -84,6 +84,7 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     mutation_stream("git.runStackedAction"),
     mutation_unary("git.signIn"),
     mutation_unary("gitManager.commit"),
+    read_unary("gitManager.compareBranch"),
     mutation_unary("gitManager.discard"),
     mutation_unary("gitManager.discardPartial"),
     read_unary("gitManager.getCommits"),

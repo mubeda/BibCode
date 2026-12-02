@@ -16,6 +16,8 @@ const decodeExecutionEnvironmentDescriptor = Schema.decodeUnknownSync(
 const gitManagerCapabilities = [
   "gitManagerReads",
   "gitManagerCommitSearch",
+  "gitManagerSetUpstream",
+  "gitManagerBranchCompare",
   "gitManagerCommitOperations",
   "gitManagerBranchSyncOperations",
   "gitManagerStashMergeOperations",
