@@ -20,6 +20,7 @@ import {
   normalizeWindowsArchToken,
   parseVerifyWindowsStackArgs,
   resolveMatchingSymPath,
+  stripGenericArgs,
   verifyWindowsStackBudget,
 } from "./verify-windows-stack-budget.ts";
 
@@ -1054,5 +1055,16 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/desktop_bridge_apply_server_exposure/);
+
+    expect(
+      stripGenericArgs(
+        "tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::foo::async_fn$0<fn() -> ()>>",
+      ),
+    ).toBe("tauri::async_runtime::spawn");
+    expect(
+      stripGenericArgs(
+        "<bibcode_desktop_lib::bridge::foo::closure$0 as core::future::future::Future>::poll",
+      ),
+    ).toBe("core::future::future::Future::poll");
   });
 });

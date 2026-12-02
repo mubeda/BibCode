@@ -683,19 +683,92 @@ function stripTrailingParens(symbol: string): string {
   return symbol.endsWith("()") ? symbol.slice(0, -2) : symbol;
 }
 
+function findTopLevelAsSeparator(inner: string): number {
+  let depth = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if ((ch === "-" || ch === "=") && inner[i + 1] === ">") {
+      i += 1;
+      continue;
+    }
+    if (ch === "<") {
+      depth += 1;
+    } else if (ch === ">") {
+      if (depth > 0) {
+        depth -= 1;
+      }
+    } else if (depth === 0 && inner.startsWith(" as ", i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function stripGenericArgs(symbolName: string): string {
+  const trimmed = stripTrailingParens(symbolName.trim());
+  let out = "";
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i]!;
+    if ((ch === "-" || ch === "=") && trimmed[i + 1] === ">") {
+      out += trimmed.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch !== "<") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    let depth = 1;
+    let j = i + 1;
+    while (j < trimmed.length && depth > 0) {
+      const c = trimmed[j]!;
+      if ((c === "-" || c === "=") && trimmed[j + 1] === ">") {
+        j += 2;
+        continue;
+      }
+      if (c === "<") {
+        depth += 1;
+      } else if (c === ">") {
+        depth -= 1;
+      }
+      j += 1;
+    }
+    if (depth !== 0) {
+      out += trimmed.slice(i);
+      break;
+    }
+    const inner = trimmed.slice(i + 1, j - 1);
+    const isUfcsTarget = (out.length === 0 || out.endsWith("::")) && trimmed.startsWith("::", j);
+    if (isUfcsTarget) {
+      const asIndex = findTopLevelAsSeparator(inner);
+      if (asIndex >= 0) {
+        out += stripGenericArgs(inner.slice(asIndex + 4));
+      }
+    }
+    i = j;
+  }
+  return out.replace(/:{3,}/g, "::").replace(/::$/, "");
+}
+
 function isTopLevelRunClosure(name: string): boolean {
   return /^bibcode_desktop_lib::run::(?:closure\$\d+|\{\{closure\}\})(?:\(\))?$/.test(name);
 }
 
 function isWorkerPollSymbolName(name: string): boolean {
+  const execPath = stripGenericArgs(name);
   if (
-    name.includes("::async_fn$") ||
-    name.includes("::async_block$") ||
-    name.includes("::{async_fn#") ||
-    name.includes("::{async_block#") ||
-    name.includes("::GenFuture") ||
-    /\bas core::future::future::Future>::poll\b/.test(name) ||
-    /Future\s*>::poll\b/.test(name)
+    execPath.includes("::async_fn$") ||
+    execPath.includes("::async_block$") ||
+    execPath.includes("::{async_fn#") ||
+    execPath.includes("::{async_block#") ||
+    execPath.includes("::GenFuture") ||
+    execPath === "core::future::future::Future::poll" ||
+    execPath === "core::future::Future::poll" ||
+    execPath.endsWith("::core::future::future::Future::poll") ||
+    execPath.endsWith("::core::future::Future::poll") ||
+    /(?:^|::)Future::poll(?:::|$)/.test(execPath)
   ) {
     return true;
   }
@@ -953,10 +1026,11 @@ export async function verifyWindowsStackBudget(
     name.includes("bibcode_desktop_lib::") || name.includes("bibcode_server::");
 
   const recordUiAndWorkerSymbol = (rva: number, name: string, isInline: boolean): void => {
+    const execPath = stripGenericArgs(name);
     const isWorker = isWorkerPollSymbolName(name);
     const matchedCmds = findMatchingCommandNames(name, allCommands);
 
-    if (name.startsWith("tokio::runtime::task::raw::poll")) {
+    if (execPath.startsWith("tokio::runtime::task::raw::poll")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<") || !name.includes("<")) {
         const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
@@ -964,7 +1038,7 @@ export async function verifyWindowsStackBudget(
       }
       return;
     }
-    if (name.startsWith("tokio::runtime::task::raw::shutdown")) {
+    if (execPath.startsWith("tokio::runtime::task::raw::shutdown")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<") || !name.includes("<")) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerShutdownFrames.push(m);
@@ -972,7 +1046,7 @@ export async function verifyWindowsStackBudget(
       }
       return;
     }
-    if (name.includes("drop_in_place<tokio::runtime::task::core::Cell<")) {
+    if (execPath.includes("drop_in_place") && name.includes("tokio::runtime::task::core::Cell<")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<")) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerDropCellFrames.push(m);
@@ -999,9 +1073,9 @@ export async function verifyWindowsStackBudget(
 
     // Non-worker UI-side symbols
     if (
-      name.includes("tauri::async_runtime::spawn") ||
-      name.includes("InvokeResolver") ||
-      name.includes("box_desktop_command")
+      execPath.includes("tauri::async_runtime::spawn") ||
+      execPath.includes("InvokeResolver") ||
+      execPath.includes("box_desktop_command")
     ) {
       if (!name.includes("startup_backend_task") && !name.includes("startup_update_checks_task")) {
         const m = measureAt(rva, name, "ui-ipc");
@@ -1085,17 +1159,6 @@ export async function verifyWindowsStackBudget(
       worstUiBytes = bytes;
       worstUiCommand = cmd;
     }
-
-    const workerBodies = workerCmdBodies.get(cmd);
-    if (!workerBodies || workerBodies.length === 0) {
-      throw new WindowsStackBudgetError({
-        code: "MISSING_ASYNC_COMMAND_WORKER",
-        arch: image.arch,
-        category: "worker-coverage",
-        symbolName: cmd,
-        message: `Async desktop command ${cmd} is missing a worker-side poll body frame (${image.arch})`,
-      });
-    }
   }
 
   if (worstUiBytes > UI_STACK_BUDGET_BYTES) {
@@ -1108,6 +1171,19 @@ export async function verifyWindowsStackBudget(
       budgetBytes: UI_STACK_BUDGET_BYTES,
       message: `${image.arch} ui-ipc stack budget exceeded on ${worstUiCommand || dispatcherFn.name}: ${worstUiBytes} > ${UI_STACK_BUDGET_BYTES}`,
     });
+  }
+
+  for (const cmd of inventory.async) {
+    const workerBodies = workerCmdBodies.get(cmd);
+    if (!workerBodies || workerBodies.length === 0) {
+      throw new WindowsStackBudgetError({
+        code: "MISSING_ASYNC_COMMAND_WORKER",
+        arch: image.arch,
+        category: "worker-coverage",
+        symbolName: cmd,
+        message: `Async desktop command ${cmd} is missing a worker-side poll body frame (${image.arch})`,
+      });
+    }
   }
 
   // 2. Startup path: setup_desktop_app (+ outer .setup closure if distinct) + max(startup_backend_task spawn, startup_update_checks_task spawn)
