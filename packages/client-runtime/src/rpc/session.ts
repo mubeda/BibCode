@@ -651,6 +651,10 @@ export const make = Effect.gen(function* () {
           yield* Deferred.fail(outerDisconnected, staleCredentialReconnectError());
           return;
         }
+        if (disposition3 === "keep-staged-transient") {
+          yield* Deferred.fail(outerDisconnected, attempt3Error);
+          return;
+        }
         yield* Deferred.fail(outerDisconnected, attempt2Error);
         return;
       }
