@@ -360,14 +360,26 @@ async fn prepare_desktop_runtime_for_exit<R: tauri::Runtime>(
     backend_result
 }
 
+pub(crate) fn box_desktop_command<'a, T, F>(
+    future: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(future)
+}
+
 #[cfg(all(feature = "desktop-e2e", not(test)))]
 #[tauri::command]
 async fn desktop_e2e_prepare_for_exit(
     app_handle: tauri::AppHandle<bridge::DesktopRuntime>,
 ) -> Result<(), String> {
-    // The teardown closes the window next; an edit a spec left unsaved must not hold it (R62).
-    app_handle.state::<window::CloseGuard>().disarm();
-    prepare_desktop_runtime_for_exit(&app_handle).await
+    box_desktop_command(async move {
+        // The teardown closes the window next; an edit a spec left unsaved must not hold it (R62).
+        app_handle.state::<window::CloseGuard>().disarm();
+        prepare_desktop_runtime_for_exit(&app_handle).await
+    })
+    .await
 }
 
 fn desktop_context<R: tauri::Runtime>() -> tauri::Context<R> {
@@ -451,11 +463,417 @@ const DESKTOP_BRIDGE_COMMAND_NAMES: &[&str] = desktop_bridge_commands!(bridge_co
 const DESKTOP_PREVIEW_COMMAND_NAMES: &[&str] = desktop_preview_commands!(bridge_command_names);
 
 #[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustToken {
+    Ident(String),
+    Punct(char),
+    Group {
+        delimiter: char,
+        tokens: Vec<RustToken>,
+    },
+    Other,
+}
+
+#[cfg(test)]
+struct RustLexer<'a> {
+    source: &'a str,
+    pos: usize,
+}
+
+#[cfg(test)]
+impl<'a> RustLexer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self { source, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.source[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn advance(&mut self, bytes: usize) {
+        self.pos += bytes;
+    }
+
+    fn skip_line_comment(&mut self) {
+        if let Some(newline) = self.rest().find('\n') {
+            self.advance(newline + 1);
+        } else {
+            self.pos = self.source.len();
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        self.advance(2);
+        let mut depth = 1_usize;
+        while depth > 0 && self.pos < self.source.len() {
+            if self.rest().starts_with("/*") {
+                depth += 1;
+                self.advance(2);
+            } else if self.rest().starts_with("*/") {
+                depth -= 1;
+                self.advance(2);
+            } else if let Some(ch) = self.peek() {
+                self.advance(ch.len_utf8());
+            }
+        }
+    }
+
+    fn try_skip_raw_string(&mut self) -> bool {
+        let rest = self.rest();
+        let prefix_len = if rest.starts_with("br") || rest.starts_with("cr") {
+            2
+        } else if rest.starts_with('r') {
+            1
+        } else {
+            return false;
+        };
+        let after_prefix = &rest[prefix_len..];
+        let hashes = after_prefix
+            .bytes()
+            .take_while(|byte| *byte == b'#')
+            .count();
+        if !after_prefix[hashes..].starts_with('"') {
+            return false;
+        }
+        self.advance(prefix_len + hashes + 1);
+        while let Some(ch) = self.peek() {
+            self.advance(ch.len_utf8());
+            if ch == '"'
+                && self
+                    .rest()
+                    .bytes()
+                    .take(hashes)
+                    .filter(|b| *b == b'#')
+                    .count()
+                    == hashes
+            {
+                self.advance(hashes);
+                return true;
+            }
+        }
+        true
+    }
+
+    fn skip_quoted_string(&mut self, prefix_len: usize) {
+        self.advance(prefix_len + 1);
+        while let Some(ch) = self.peek() {
+            self.advance(ch.len_utf8());
+            if ch == '\\' {
+                if let Some(escaped) = self.peek() {
+                    self.advance(escaped.len_utf8());
+                }
+            } else if ch == '"' {
+                break;
+            }
+        }
+    }
+
+    fn try_skip_char_literal(&mut self, prefix_len: usize) -> bool {
+        let after = &self.rest()[prefix_len..];
+        if !after.starts_with('\'') {
+            return false;
+        }
+        let mut chars = after[1..].chars();
+        match chars.next() {
+            Some('\\') => {
+                self.advance(prefix_len + 2);
+                if let Some(escaped) = self.peek() {
+                    self.advance(escaped.len_utf8());
+                }
+                while let Some(ch) = self.peek() {
+                    if ch == '\n' {
+                        break;
+                    }
+                    self.advance(ch.len_utf8());
+                    if ch == '\'' {
+                        break;
+                    }
+                }
+                true
+            }
+            Some(ch) if ch != '\'' && ch != '\n' && ch != '\r' && chars.next() == Some('\'') => {
+                self.advance(prefix_len + 1 + ch.len_utf8() + 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn skip_lifetime(&mut self) {
+        self.advance(1);
+        while let Some(ch) = self.peek() {
+            if ch.is_alphanumeric() || ch == '_' {
+                self.advance(ch.len_utf8());
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn tokenize_group(&mut self, closing: Option<char>) -> Vec<RustToken> {
+        let mut tokens = Vec::new();
+        while let Some(ch) = self.peek() {
+            if Some(ch) == closing {
+                self.advance(ch.len_utf8());
+                break;
+            }
+            if ch.is_whitespace() {
+                self.advance(ch.len_utf8());
+                continue;
+            }
+            let rest = self.rest();
+            if rest.starts_with("//") {
+                self.skip_line_comment();
+                continue;
+            }
+            if rest.starts_with("/*") {
+                self.skip_block_comment();
+                continue;
+            }
+            if self.try_skip_raw_string() {
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if (rest.starts_with("b\"") || rest.starts_with("c\"")) && rest.len() >= 2 {
+                self.skip_quoted_string(1);
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if ch == '"' {
+                self.skip_quoted_string(0);
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if rest.starts_with("b'") && self.try_skip_char_literal(1) {
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if ch == '\'' {
+                if !self.try_skip_char_literal(0) {
+                    self.skip_lifetime();
+                }
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if let Some(after_raw) = rest.strip_prefix("r#")
+                && let Some(start) = after_raw.chars().next()
+                && (start.is_alphabetic() || start == '_')
+            {
+                self.advance(2);
+                while let Some(next) = self.peek() {
+                    if next.is_alphanumeric() || next == '_' {
+                        self.advance(next.len_utf8());
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if ch.is_alphabetic() || ch == '_' {
+                let start = self.pos;
+                self.advance(ch.len_utf8());
+                while let Some(next) = self.peek() {
+                    if next.is_alphanumeric() || next == '_' {
+                        self.advance(next.len_utf8());
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(RustToken::Ident(self.source[start..self.pos].to_string()));
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                self.advance(ch.len_utf8());
+                while let Some(next) = self.peek() {
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        self.advance(next.len_utf8());
+                    } else {
+                        break;
+                    }
+                }
+                tokens.push(RustToken::Other);
+                continue;
+            }
+            if let Some(expected_close) = match ch {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                _ => None,
+            } {
+                self.advance(1);
+                let inner = self.tokenize_group(Some(expected_close));
+                tokens.push(RustToken::Group {
+                    delimiter: ch,
+                    tokens: inner,
+                });
+                continue;
+            }
+            self.advance(ch.len_utf8());
+            tokens.push(RustToken::Punct(ch));
+        }
+        tokens
+    }
+}
+
+#[cfg(test)]
+fn is_boxed_command_body(body: &[RustToken]) -> bool {
+    let mut slice = body;
+    if matches!(slice.first(), Some(RustToken::Ident(word)) if word == "return") {
+        slice = &slice[1..];
+    }
+    if matches!(slice.last(), Some(RustToken::Punct(';'))) {
+        slice = &slice[..slice.len() - 1];
+    }
+    let slice = match slice {
+        [
+            RustToken::Ident(crate_kw),
+            RustToken::Punct(':'),
+            RustToken::Punct(':'),
+            RustToken::Ident(helper),
+            rest @ ..,
+        ] if crate_kw == "crate" && helper == "box_desktop_command" => rest,
+        [RustToken::Ident(helper), rest @ ..] if helper == "box_desktop_command" => rest,
+        _ => return false,
+    };
+    let [
+        RustToken::Group {
+            delimiter: '(',
+            tokens: args,
+        },
+        RustToken::Punct('.'),
+        RustToken::Ident(await_kw),
+    ] = slice
+    else {
+        return false;
+    };
+    if await_kw != "await" {
+        return false;
+    }
+    matches!(
+        args.as_slice(),
+        [
+            RustToken::Ident(async_kw),
+            RustToken::Ident(move_kw),
+            RustToken::Group { delimiter: '{', .. },
+        ] if async_kw == "async" && move_kw == "move"
+    )
+}
+
+#[cfg(test)]
+fn find_fn_body(tokens: &[RustToken], mut idx: usize) -> (Option<&[RustToken]>, usize) {
+    if matches!(tokens.get(idx), Some(RustToken::Punct('<'))) {
+        let mut depth = 0_usize;
+        while let Some(token) = tokens.get(idx) {
+            match token {
+                RustToken::Punct('<') => depth += 1,
+                RustToken::Punct('>') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        idx += 1;
+                        break;
+                    }
+                }
+                RustToken::Group { delimiter: '{', .. } | RustToken::Punct(';') if depth == 0 => {
+                    break;
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
+    if !matches!(
+        tokens.get(idx),
+        Some(RustToken::Group { delimiter: '(', .. })
+    ) {
+        return (None, idx);
+    }
+    idx += 1;
+    while let Some(token) = tokens.get(idx) {
+        match token {
+            RustToken::Group {
+                delimiter: '{',
+                tokens: body,
+            } => return (Some(body.as_slice()), idx + 1),
+            RustToken::Punct(';') => return (None, idx + 1),
+            _ => idx += 1,
+        }
+    }
+    (None, idx)
+}
+
+#[cfg(test)]
+fn scan_unboxed_async_commands(
+    tokens: &[RustToken],
+    registered: &[&str],
+    offenders: &mut Vec<String>,
+) {
+    let mut idx = 0_usize;
+    while idx < tokens.len() {
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "mod")
+            && matches!(tokens.get(idx + 1), Some(RustToken::Ident(_)))
+            && let Some(RustToken::Group {
+                delimiter: '{',
+                tokens: inner,
+            }) = tokens.get(idx + 2)
+        {
+            scan_unboxed_async_commands(inner, registered, offenders);
+            idx += 3;
+            continue;
+        }
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "async") {
+            let fn_offset = if matches!(tokens.get(idx + 1), Some(RustToken::Ident(word)) if word == "unsafe")
+            {
+                2
+            } else {
+                1
+            };
+            if matches!(tokens.get(idx + fn_offset), Some(RustToken::Ident(word)) if word == "fn")
+                && let Some(RustToken::Ident(name)) = tokens.get(idx + fn_offset + 1)
+            {
+                let (body, next_idx) = find_fn_body(tokens, idx + fn_offset + 2);
+                if let Some(body) = body
+                    && registered.contains(&name.as_str())
+                    && !is_boxed_command_body(body)
+                {
+                    offenders.push(name.clone());
+                }
+                idx = next_idx;
+                continue;
+            }
+        }
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "fn")
+            && matches!(tokens.get(idx + 1), Some(RustToken::Ident(_)))
+        {
+            let (_, next_idx) = find_fn_body(tokens, idx + 2);
+            idx = next_idx;
+            continue;
+        }
+        idx += 1;
+    }
+}
+
+#[cfg(test)]
+fn find_unboxed_async_tauri_commands(source: &str, registered: &[&str]) -> Vec<String> {
+    let tokens = RustLexer::new(source).tokenize_group(None);
+    let mut offenders = Vec::new();
+    scan_unboxed_async_commands(&tokens, registered, &mut offenders);
+    offenders
+}
+
+#[cfg(test)]
 mod tests {
     use serde::Deserialize;
     use serde_json::Value;
 
-    use super::{DESKTOP_BRIDGE_COMMAND_NAMES, DESKTOP_PREVIEW_COMMAND_NAMES};
+    use super::{
+        DESKTOP_BRIDGE_COMMAND_NAMES, DESKTOP_PREVIEW_COMMAND_NAMES,
+        find_unboxed_async_tauri_commands,
+    };
 
     #[test]
     fn main_window_is_created_by_setup_so_it_can_handle_new_windows() {
@@ -649,19 +1067,66 @@ mod tests {
             .map(|(handler, _)| handler)
             .expect("explicit generate_handler invocation should exist");
 
-        let registered_with_prefix = |prefix: &str| {
-            let mut commands = handler
-                .lines()
-                .filter_map(|line| {
-                    line.trim()
-                        .strip_prefix(prefix)
-                        .and_then(|line| line.strip_suffix(','))
-                        .map(str::to_string)
-                })
-                .collect::<Vec<_>>();
-            commands.sort();
-            commands
-        };
+        let tokens = super::RustLexer::new(handler).tokenize_group(None);
+        let mut entries = Vec::new();
+        let mut current = String::new();
+        let mut idx = 0_usize;
+        while idx < tokens.len() {
+            if matches!(tokens.get(idx), Some(super::RustToken::Punct('#')))
+                && matches!(
+                    tokens.get(idx + 1),
+                    Some(super::RustToken::Group { delimiter: '[', .. })
+                )
+            {
+                idx += 2;
+                continue;
+            }
+            match &tokens[idx] {
+                super::RustToken::Punct(',') => {
+                    if !current.is_empty() {
+                        entries.push(std::mem::take(&mut current));
+                    }
+                }
+                super::RustToken::Ident(ident) => current.push_str(ident),
+                super::RustToken::Punct(ch) => current.push(*ch),
+                super::RustToken::Group { delimiter, .. } => current.push(*delimiter),
+                super::RustToken::Other => current.push_str("<other>"),
+            }
+            idx += 1;
+        }
+        if !current.is_empty() {
+            entries.push(current);
+        }
+
+        let mut bridge_registered = Vec::new();
+        let mut preview_registered = Vec::new();
+        let mut has_e2e_prepare_for_exit = false;
+        let mut unexpected = Vec::new();
+
+        for entry in entries {
+            if let Some(command) = entry.strip_prefix("bridge::") {
+                bridge_registered.push(command.to_string());
+            } else if let Some(command) = entry.strip_prefix("preview::commands::") {
+                preview_registered.push(command.to_string());
+            } else if entry == "desktop_e2e_prepare_for_exit" {
+                has_e2e_prepare_for_exit = true;
+            } else {
+                unexpected.push(entry);
+            }
+        }
+
+        assert!(
+            unexpected.is_empty(),
+            "unexpected command entries in generate_handler!: {unexpected:?}"
+        );
+        assert!(
+            has_e2e_prepare_for_exit,
+            "desktop_e2e_prepare_for_exit should remain registered in generate_handler!"
+        );
+
+        bridge_registered.sort();
+        preview_registered.sort();
+
         let audited = |commands: &[&str]| {
             let mut commands = commands
                 .iter()
@@ -671,13 +1136,117 @@ mod tests {
             commands
         };
 
-        assert_eq!(
-            registered_with_prefix("bridge::"),
-            audited(DESKTOP_BRIDGE_COMMAND_NAMES)
+        assert_eq!(bridge_registered, audited(DESKTOP_BRIDGE_COMMAND_NAMES));
+        assert_eq!(preview_registered, audited(DESKTOP_PREVIEW_COMMAND_NAMES));
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_rejects_unwrapped_async_fixture() {
+        let fixture = r#"
+#[tauri::command]
+pub async fn sample_public_async(
+    state: State<'_, AppState>,
+    payload: String,
+) -> Result<String, String> {
+    state.process(&payload).await
+}
+
+#[tauri::command]
+async fn sample_private_async(app: AppHandle<Runtime>) -> Result<(), String> {
+    cleanup(&app).await
+}
+
+#[tauri::command]
+pub async fn sample_prelude_unboxed(x: String) -> Result<(), String> {
+    let trimmed = x.trim().to_string();
+    crate::box_desktop_command(async move { work(trimmed).await }).await
+}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(
+            fixture,
+            &[
+                "sample_public_async",
+                "sample_private_async",
+                "sample_prelude_unboxed",
+            ],
         );
         assert_eq!(
-            registered_with_prefix("preview::commands::"),
-            audited(DESKTOP_PREVIEW_COMMAND_NAMES)
+            offenders,
+            vec![
+                "sample_public_async".to_string(),
+                "sample_private_async".to_string(),
+                "sample_prelude_unboxed".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_accepts_boxed_async_and_sync_fixtures() {
+        let fixture = r#"
+#[tauri::command]
+pub fn sample_sync_command(flag: bool) -> bool {
+    flag
+}
+
+#[tauri::command]
+fn sample_private_sync_command() -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn sample_crate_boxed_async(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<String, String> {
+    crate::box_desktop_command(async move {
+        // Inner comment with { braces } and "strings".
+        let note = "async fn fake() {}";
+        state.run(&name, note).await
+    })
+    .await
+}
+
+#[tauri::command]
+async fn sample_local_boxed_async(app: AppHandle<Runtime>) -> Result<(), String> {
+    box_desktop_command(async move { finish(&app).await }).await
+}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(
+            fixture,
+            &[
+                "sample_sync_command",
+                "sample_private_sync_command",
+                "sample_crate_boxed_async",
+                "sample_local_boxed_async",
+            ],
+        );
+        assert!(
+            offenders.is_empty(),
+            "expected boxed async and sync commands to pass, got: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn registered_preview_async_commands_box_their_bodies() {
+        let offenders = find_unboxed_async_tauri_commands(
+            include_str!("preview/commands.rs"),
+            DESKTOP_PREVIEW_COMMAND_NAMES,
+        );
+        assert!(
+            offenders.is_empty(),
+            "unboxed async preview commands: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn registered_lib_async_commands_box_their_bodies() {
+        let offenders = find_unboxed_async_tauri_commands(
+            include_str!("lib.rs"),
+            &["desktop_e2e_prepare_for_exit"],
+        );
+        assert!(
+            offenders.is_empty(),
+            "unboxed async lib commands: {offenders:?}"
         );
     }
 
