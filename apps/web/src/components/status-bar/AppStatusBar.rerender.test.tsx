@@ -29,6 +29,7 @@ const harness = vi.hoisted(() => ({
   refreshProviderUsage: vi.fn(),
   consumeCodexRateLimitReset: vi.fn(),
   navigate: vi.fn(),
+  environmentOverrides: new Map<string, Record<string, unknown>>(),
 }));
 
 vi.mock("./ProfilerRecordingSegment", () => ({ ProfilerRecordingSegment: () => null }));
@@ -38,7 +39,7 @@ vi.mock("../../state/environments", () => ({
   useEnvironment: (environmentId: EnvironmentId | null) =>
     environmentId === null
       ? null
-      : {
+      : (harness.environmentOverrides.get(environmentId) ?? {
           environmentId,
           label: environmentId,
           connection: { phase: "connected", error: null, traceId: null },
@@ -46,7 +47,7 @@ vi.mock("../../state/environments", () => ({
             environment: { capabilities: { usageAccess: true } },
             settings: { usageAccess: { claude: "allow", codex: "allow" } },
           },
-        },
+        }),
   usePrimaryEnvironment: () =>
     harness.primaryEnvironmentId === null ? null : { environmentId: harness.primaryEnvironmentId },
   usePrimaryLocalEnvironmentForSelected: () =>
@@ -290,6 +291,7 @@ beforeEach(() => {
   harness.refreshProviderUsage.mockReset().mockResolvedValue({ _tag: "Success" });
   harness.consumeCodexRateLimitReset.mockReset();
   harness.navigate.mockReset();
+  harness.environmentOverrides.clear();
 
   const initialRemoteDiagnostics: AsyncResult.AsyncResult<ServerProcessDiagnosticsResult, Error> =
     AsyncResult.success(diagnostics(700_000_000));
@@ -821,5 +823,28 @@ describe("AppStatusBar real hook rerenders", () => {
     expect([...new Set(harness.processDiagnosticsCalls.slice(callsBeforeSelectingLocal))]).toEqual([
       primaryEnvironmentId,
     ]);
+  });
+
+  it("refreshes the providerUsage atom in the registry when consent leaves allow externally", async () => {
+    const usageAtom = harness.usageAtom as Atom.Writable<
+      AsyncResult.AsyncResult<ServerProviderUsageResult, Error>,
+      AsyncResult.AsyncResult<ServerProviderUsageResult, Error>
+    >;
+    registry.set(usageAtom, AsyncResult.success(codexUsage(100)));
+    await renderStatusBar();
+
+    const refreshSpy = vi.spyOn(registry, "refresh");
+    harness.environmentOverrides.set(remoteEnvironmentId, {
+      environmentId: remoteEnvironmentId,
+      label: remoteEnvironmentId,
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "allow" } },
+      },
+    });
+    await renderStatusBar();
+
+    expect(refreshSpy).toHaveBeenCalledWith(usageAtom);
   });
 });

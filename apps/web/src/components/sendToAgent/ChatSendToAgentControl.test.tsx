@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   buttonProps: [] as Array<Record<string, unknown>>,
   liveHints: null as ((row: unknown) => unknown) | null,
   usageData: null as unknown,
+  usageQueryRefresh: vi.fn(),
   environment: null as {
     serverConfig: {
       environment: { capabilities: { usageAccess: boolean } };
@@ -43,7 +44,7 @@ vi.mock("~/state/environments", () => ({
   useEnvironment: () => h.environment,
 }));
 vi.mock("~/state/query", () => ({
-  useEnvironmentQuery: () => ({ data: h.usageData }),
+  useEnvironmentQuery: () => ({ data: h.usageData, refresh: h.usageQueryRefresh }),
 }));
 vi.mock("~/state/server", () => ({
   serverEnvironment: { providerUsage: () => null },
@@ -115,6 +116,7 @@ beforeEach(() => {
   h.buttonProps.length = 0;
   h.liveHints = null;
   h.usageData = null;
+  h.usageQueryRefresh.mockReset();
   h.environment = null;
   h.messageReads = 0;
   h.rowReads = 0;
@@ -224,6 +226,7 @@ describe("ChatSendToAgentControl", () => {
     h.menuOpen = true;
     render();
     expect(h.liveHints?.(claudeRow)).toMatchObject({ kind: "usage-limit", text: "Out of usage" });
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
 
     // Capable server consent switched away from allow while menu stays open and cached snapshot stays 100%.
     h.environment = {
@@ -234,8 +237,10 @@ describe("ChatSendToAgentControl", () => {
     };
     render();
     expect(h.liveHints?.(claudeRow)).toBeNull();
+    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
 
-    // Older server fallback consent: allow -> ask immediately clears hint too.
+    // Older server fallback consent: allow -> ask immediately clears hint and invalidates cache too.
+    h.usageQueryRefresh.mockClear();
     h.environment = {
       serverConfig: {
         environment: { capabilities: { usageAccess: false } },
@@ -252,5 +257,6 @@ describe("ChatSendToAgentControl", () => {
       setFallbackUsageAccess(threadRef.environmentId, "claude", "ask");
     });
     expect(h.liveHints?.(claudeRow)).toBeNull();
+    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
   });
 });

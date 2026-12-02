@@ -18,6 +18,7 @@ const h = vi.hoisted(() => ({
     hintFor: (row: unknown) => unknown;
   },
   usageData: null as unknown,
+  usageQueryRefresh: vi.fn(),
   environment: null as {
     serverConfig: {
       environment: { capabilities: { usageAccess: boolean } };
@@ -41,7 +42,9 @@ vi.mock("~/state/entities", () => ({
 vi.mock("~/state/environments", () => ({
   useEnvironment: () => h.environment,
 }));
-vi.mock("~/state/query", () => ({ useEnvironmentQuery: () => ({ data: h.usageData }) }));
+vi.mock("~/state/query", () => ({
+  useEnvironmentQuery: () => ({ data: h.usageData, refresh: h.usageQueryRefresh }),
+}));
 vi.mock("~/state/server", () => ({ serverEnvironment: { providerUsage: () => null } }));
 vi.mock("~/state/sendRequests", () => ({
   useSendRequest: () => h.send,
@@ -160,6 +163,7 @@ beforeEach(() => {
   h.buttonProps.length = 0;
   h.live = null;
   h.usageData = null;
+  h.usageQueryRefresh.mockReset();
   h.environment = null;
   h.menuOpen = false;
   h.terminalWrites = 0;
@@ -706,6 +710,7 @@ describe("TerminalSendComposer", () => {
       kind: "usage-limit",
       text: "Out of usage",
     });
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
 
     h.environment = {
       serverConfig: {
@@ -716,8 +721,10 @@ describe("TerminalSendComposer", () => {
     render();
     await act(async () => {});
     expect(h.live?.hintFor(claudeRow)).toBeNull();
+    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
 
-    // Older server fallback consent: allow -> deny drops hint immediately.
+    // Older server fallback consent: allow -> deny drops hint and invalidates cache immediately.
+    h.usageQueryRefresh.mockClear();
     h.environment = {
       serverConfig: {
         environment: { capabilities: { usageAccess: false } },
@@ -738,5 +745,6 @@ describe("TerminalSendComposer", () => {
       setFallbackUsageAccess(threadRef.environmentId, "claude", "deny");
     });
     expect(h.live?.hintFor(claudeRow)).toBeNull();
+    expect(h.usageQueryRefresh).toHaveBeenCalledTimes(1);
   });
 });

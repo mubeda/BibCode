@@ -1442,4 +1442,55 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
       input: { providers: ["codex"], force: true },
     });
   });
+
+  it("refreshes cached providerUsage immediately when consent is revoked externally", async () => {
+    const environmentId = setupEnvironment({
+      claude: "allow",
+      codex: "allow",
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    await mountStatusBar();
+    mountedHarness.usageQuery.refresh.mockClear();
+
+    // Another client revokes Claude via settingsUpdated (without clicking StatusBarSettingsSection).
+    mountedHarness.environment = {
+      ...mountedHarness.environment!,
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "allow" } },
+      },
+    };
+    await mountStatusBar();
+    expect(mountedHarness.usageQuery.refresh).toHaveBeenCalledTimes(1);
+
+    // Switching to another environment with deny must not count as a revocation.
+    mountedHarness.usageQuery.refresh.mockClear();
+    setupEnvironment({
+      id: "env-other-legacy",
+      usageAccessSupported: false,
+      statusBarItems: ["claude", "codex", "resource-usage"],
+    });
+    const legacyId = mountedHarness.environmentId!;
+    const storageKey = fallbackUsageAccessStorageKey(legacyId);
+    const allowPayload = JSON.stringify({ claude: "allow", codex: "ask" });
+    localStorage.setItem(storageKey, allowPayload);
+    setFallbackUsageAccess(legacyId, "claude", "allow");
+    await mountStatusBar();
+    expect(mountedHarness.usageQuery.refresh).not.toHaveBeenCalled();
+
+    // Cross-window storage event revokes Claude on the older server -> refreshes immediately.
+    const askPayload = JSON.stringify({ claude: "ask", codex: "ask" });
+    localStorage.setItem(storageKey, askPayload);
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: storageKey,
+          newValue: askPayload,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(mountedHarness.usageQuery.refresh).toHaveBeenCalledTimes(1);
+    expect(environmentId).not.toBe(legacyId);
+  });
 });
