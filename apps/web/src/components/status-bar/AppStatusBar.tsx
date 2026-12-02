@@ -404,10 +404,12 @@ function ProviderUsageConsentControl({
         side="top"
         viewportClassName="p-3"
       >
-        <div className="space-y-2.5 text-xs">
+        <div className="space-y-2.5 text-xs" data-text-surface="popover">
           <div>
-            <h2 className="font-medium text-foreground text-sm">Allow {providerName} usage?</h2>
-            <p className="mt-1 text-muted-foreground">
+            <h2 className="font-medium text-popover-foreground text-sm">
+              Allow {providerName} usage?
+            </h2>
+            <p className="mt-1 text-popover-foreground">
               Read {providerName} sign-in on {environmentLabel ?? "this environment"} to show usage
               in the status bar.
             </p>
@@ -431,9 +433,10 @@ function ProviderUsageConsentControl({
             </Button>
             <Button
               aria-busy={isSubmitting}
+              className="border-foreground bg-foreground text-background [:hover,[data-pressed]]:bg-foreground/90 [:active,[data-pressed]]:bg-foreground/80"
               disabled={isSubmitting}
               size="xs"
-              variant="default"
+              variant="secondary"
               onClick={() => void handleDecision("allow")}
             >
               Allow
