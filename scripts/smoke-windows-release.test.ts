@@ -1846,9 +1846,12 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         executableSha256: "a".repeat(64),
         allowElevatedFirewall: false,
         allowLiveWsl: true,
+        backendPort: 45184,
         cwd: String.raw`C:\ci-build`,
         env: {},
         fileExists: (candidate) => candidate === linuxBin,
+        powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+        verifyWslPrimaryBackendReady: async () => undefined,
         wslRunner: (args) => {
           if (args[0] === "-l")
             return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
@@ -2660,6 +2663,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         cwd: String.raw`C:\ci-build`,
         env: {},
         fileExists: (candidate) => candidate === linuxBin,
+        powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
         wslRunner: (args) => {
           if (args[0] === "-l") {
             return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
@@ -2790,9 +2794,12 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           accountKey: "wsl-exact-user",
           assertNoRunning: () => undefined,
           snapshotDeepLink: () => () => undefined,
+          powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+          verifyWslPrimaryBackendReady: async () => undefined,
           launchDesktop: async (paths) => ({
             pid: 9040,
             cdpPort: 9455,
+            backendPort: 45277,
             startedAtMs: 1_000,
             childEnv: {
               BIBCODE_HOME: paths.bibcodeHome,
@@ -3581,9 +3588,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         executableSha256: "a".repeat(64),
         allowElevatedFirewall: true,
         allowLiveWsl: true,
+        backendPort: 45357,
         cwd: String.raw`C:\ci-build`,
         env: {},
         fileExists: (candidate) => candidate === linuxBin,
+        verifyWslPrimaryBackendReady: async () => undefined,
         runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
         powerShell: (script, env = {}) => {
           if (script.includes("Remove-NetFirewallRule")) {
@@ -3929,6 +3938,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               exposureText: "Limited to this machine.",
             } as T;
           }
+          if (expr.includes("precheckGenerateWideOffer")) {
+            return { ready: true } as T;
+          }
           if (expr.includes("generateWideOffer")) {
             rules = [
               {
@@ -4071,6 +4083,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               exposureText: "Limited to this machine.",
             } as T;
           }
+          if (expr.includes("precheckGenerateWideOffer")) {
+            return { ready: true } as T;
+          }
           if (expr.includes("generateWideOffer")) {
             rules = [
               {
@@ -4176,6 +4191,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               addressOptions: ["192.168.1.50"],
               exposureText: "Limited to this machine.",
             } as T;
+          }
+          if (expr.includes("precheckGenerateWideOffer")) {
+            return { ready: true } as T;
           }
           if (expr.includes("generateWideOffer")) {
             rules = [
@@ -5061,10 +5079,13 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         executableSha256: "a".repeat(64),
         allowElevatedFirewall: false,
         allowLiveWsl: true,
+        backendPort: 45130,
         stepTimeoutMs: 300,
         cwd: String.raw`C:\ci-build`,
         env: {},
         fileExists: (candidate) => candidate === linuxBin,
+        powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+        verifyWslPrimaryBackendReady: async () => undefined,
         wslRunner: (args) => {
           if (args[0] === "-l") {
             return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
@@ -5160,6 +5181,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               addressOptions: ["192.168.1.50"],
               exposureText: "Limited to this machine.",
             } as T;
+          }
+          if (expr.includes("precheckGenerateWideOffer")) {
+            return { ready: true } as T;
           }
           if (expr.includes("generateWideOffer")) {
             rules = [
@@ -6576,6 +6600,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         accountKey: "r4-empty",
         pid: 701,
         isPidAlive: () => false,
+        staleEmptyGraceMs: 0,
       });
       expect(NodeFS.existsSync(emptyRecoverPath)).toBe(false);
       expect(
@@ -6670,6 +6695,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           accountKey: "r4-clean-block",
           pid: 704,
           isPidAlive: (pid) => pid === 809,
+          staleEmptyGraceMs: 0,
         });
       } catch (err) {
         liveCleanErr = err;
@@ -6683,6 +6709,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         accountKey: "r4-clean-block",
         pid: 705,
         isPidAlive: () => false,
+        staleEmptyGraceMs: 0,
       });
       expect(NodeFS.existsSync(cleanBlockRecoverPath)).toBe(false);
       expect(NodeFS.existsSync(cleanBlockCleanPath)).toBe(false);
@@ -7904,6 +7931,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         cwd: String.raw`C:\ci-build`,
         env: { ...session.childEnv, BIBCODE_WSL_SERVER_BINARY: linuxBin },
         fileExists: (candidate) => candidate === linuxBin,
+        powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+        verifyWslPrimaryBackendReady: async () => undefined,
         wslRunner: (args) => {
           if (args[0] === "-l") {
             return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
@@ -8017,6 +8046,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         cwd: String.raw`C:\ci-build`,
         env: {},
         fileExists: (candidate) => candidate === linuxBin,
+        powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
         wslRunner: (args) => {
           if (args[0] === "-l") {
             return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
@@ -8673,9 +8703,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(NodeFS.existsSync(guardRecoverPath)).toBe(true);
       expect(NodeFS.readFileSync(guardRecoverPath, "utf8")).toBe("");
       expect(NodeFS.readFileSync(guardLockPath, "utf8")).toBe(deadLockPayload);
-      expect(
-        NodeFS.readdirSync(lockDir).some((name) => name.includes(".recover.clean.")),
-      ).toBe(false);
+      expect(NodeFS.readdirSync(lockDir).some((name) => name.includes(".recover.clean."))).toBe(
+        false,
+      );
 
       // Boundary check via injected nowMs: 4999ms still blocks; 5000ms recovers cleanly.
       expect(() =>
@@ -8686,7 +8716,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           isPidAlive: () => false,
           linkSync: enotsupLink,
           nowMs: () => recoverStatMtime + 4_999,
-        } as Parameters<typeof acquireSmokeAccountLock>[0]),
+        }),
       ).toThrow(/holds lock/i);
 
       const recoveredAfterGrace = acquireSmokeAccountLock({
@@ -8696,7 +8726,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         isPidAlive: () => false,
         linkSync: enotsupLink,
         nowMs: () => recoverStatMtime + 5_000,
-      } as Parameters<typeof acquireSmokeAccountLock>[0]);
+      });
       expect(NodeFS.existsSync(guardRecoverPath)).toBe(false);
       expect((JSON.parse(NodeFS.readFileSync(guardLockPath, "utf8")) as { pid: number }).pid).toBe(
         6103,
@@ -8905,7 +8935,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               attrs: { "aria-label": "Share address" },
               children: [domB.el({ tag: "option", value: "lan-1", text: "192.168.1.50 (LAN)" })],
             }),
-            domB.el({ tag: "button", attrs: { "aria-label": "Refresh addresses" }, text: "Refresh" }),
+            domB.el({
+              tag: "button",
+              attrs: { "aria-label": "Refresh addresses" },
+              text: "Refresh",
+            }),
             domB.el({
               tag: "button",
               text: "Generate pairing offer",
@@ -9173,12 +9207,6 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         powerShell: emptyFirewallPs,
         wslRunner,
         verifyWslPrimaryBackendReady: async () => undefined,
-      } as Parameters<typeof runWindowsReleaseSmokeScenarios>[1] & {
-        verifyWslPrimaryBackendReady?: (args: {
-          readonly backendPort: number;
-          readonly distro: string;
-          readonly signal?: AbortSignal;
-        }) => Promise<void>;
       });
       expect(wrongDistroRes.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
         "failed",
@@ -9200,9 +9228,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         powerShell: emptyFirewallPs,
         wslRunner,
       });
-      const unreachableScenario = unreachableRes.scenarios.find(
-        (s) => s.id === "wsl-live-restart",
-      );
+      const unreachableScenario = unreachableRes.scenarios.find((s) => s.id === "wsl-live-restart");
       expect(unreachableScenario?.status).toBe("failed");
       expect(unreachableScenario?.error).toMatch(/127\.0\.0\.1|backend|environment|ready/i);
       expect(unreachableUi.clickedButtons).toEqual(["Use only WSL"]);
@@ -9252,6 +9278,40 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         );
         expect(envDescriptorHits).toBeGreaterThanOrEqual(1);
         expect(healthyUi.clickedButtons).toEqual(["Use only WSL", "Switch to Windows"]);
+
+        // Case D: Injectable verifyWslPrimaryBackendReady receives isolated backendPort, distro, and signal.
+        const injectedUi = buildWslUiDriver("Ubuntu");
+        const controllerD = new AbortController();
+        const readyCallsD: Array<{
+          readonly backendPort: number;
+          readonly distro: string;
+          readonly hasSignal: boolean;
+        }> = [];
+        const injectedRes = await runWindowsReleaseSmokeScenarios(injectedUi.driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: true,
+          backendPort: 45678,
+          signal: controllerD.signal,
+          stepTimeoutMs: 1_000,
+          cwd: String.raw`C:\ci-build`,
+          env: {},
+          fileExists: (candidate) => candidate === linuxBin,
+          powerShell: emptyFirewallPs,
+          wslRunner,
+          verifyWslPrimaryBackendReady: async ({ backendPort, distro, signal }) => {
+            readyCallsD.push({
+              backendPort,
+              distro,
+              hasSignal: signal === controllerD.signal,
+            });
+          },
+        });
+        expect(injectedRes.scenarios.find((s) => s.id === "wsl-live-restart")?.status).toBe(
+          "passed",
+        );
+        expect(readyCallsD).toEqual([{ backendPort: 45678, distro: "Ubuntu", hasSignal: true }]);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
@@ -9325,9 +9385,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
       const directUpperKeys = Object.keys(directSpawnEnv ?? {}).map((k) => k.toUpperCase());
       expect(new Set(directUpperKeys).size).toBe(directUpperKeys.length);
-      expect(resolveWindowsSideWslBinaryCandidates(String.raw`C:\repo`, directSpawnEnv ?? {})[0]).toBe(
-        secondBin,
-      );
+      expect(
+        resolveWindowsSideWslBinaryCandidates(String.raw`C:\repo`, directSpawnEnv ?? {})[0],
+      ).toBe(secondBin);
 
       // End-to-end runWindowsReleaseSmoke with both duplicate variants and uppercase undefined + mixed-case path.
       for (const rawBaseEnv of [
@@ -9514,7 +9574,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                   timeoutMs: 1_000,
                 },
                 {
-                  baseEnv: launchOpts?.baseEnv,
+                  ...(launchOpts?.baseEnv !== undefined ? { baseEnv: launchOpts.baseEnv } : {}),
                   spawn: (_exe, _args, spawnOpts) => {
                     spawnedChildEnv = spawnOpts.env;
                     return fakeChild as unknown as ReturnType<typeof NodeChildProcess.spawn>;
@@ -9527,6 +9587,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                     webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
                   }),
                   connectCdp: async () => driver,
+                  sendWmClose: () => {
+                    fakeChild.exitCode = 0;
+                    fakeChild.emit("exit", 0, null);
+                    return true;
+                  },
                   killProcessTree: () => {
                     fakeChild.exitCode = 0;
                     fakeChild.emit("exit", 0, null);
@@ -9536,9 +9601,6 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
               return runLaunchedSession;
             },
             queryEvent1000: async () => [],
-          } as Parameters<typeof runWindowsReleaseSmoke>[1] & {
-            baseEnv?: Readonly<Record<string, string | undefined>>;
-            verifyWslPrimaryBackendReady?: () => Promise<void>;
           },
         );
 
