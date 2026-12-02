@@ -105,6 +105,69 @@ describe("checkout-keyed co-authors and undo draft restoration", () => {
     useSourceControlPanelStore.getState().clearCwdDraft(cwdKey, "Undo title\n\nUndo body");
     expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toBeUndefined();
   });
+
+  it("preserves an existing checkout draft (summary, description, and co-authors) in recoverable alternatives on restoreCwdUndoDraft", () => {
+    const cwdKey = sourceControlDraftKey({ environmentId: "env-a", cwd: "/repo" });
+    const store = useSourceControlPanelStore.getState();
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+
+    store.setCwdMessage(cwdKey, "Original WIP summary\n\nOriginal WIP description");
+    store.setCwdCoAuthors(cwdKey, [alice]);
+
+    useSourceControlPanelStore
+      .getState()
+      .restoreCwdUndoDraft(cwdKey, "Undone commit summary\n\nUndone commit body", [bob]);
+
+    const active = useSourceControlPanelStore.getState().byCwdKey[cwdKey];
+    expect(active).toMatchObject({
+      message: "Undone commit summary\n\nUndone commit body",
+      coAuthors: [bob],
+      alternateDrafts: [
+        {
+          message: "Original WIP summary\n\nOriginal WIP description",
+          coAuthors: [alice],
+        },
+      ],
+    });
+    expect(saved(cwdKey)).toMatchObject({
+      message: "Undone commit summary\n\nUndone commit body",
+      coAuthors: [bob],
+      alternateDrafts: [
+        {
+          message: "Original WIP summary\n\nOriginal WIP description",
+          coAuthors: [alice],
+        },
+      ],
+    });
+
+    // Recovering the displaced draft puts both its message and co-authors back and preserves the undo draft.
+    useSourceControlPanelStore.getState().useCwdAlternateDraft(cwdKey, 0);
+
+    expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toMatchObject({
+      message: "Original WIP summary\n\nOriginal WIP description",
+      coAuthors: [alice],
+      alternateDrafts: [
+        {
+          message: "Undone commit summary\n\nUndone commit body",
+          coAuthors: [bob],
+        },
+      ],
+    });
+  });
+
+  it("preserves a displaced draft that only has co-authors when restoreCwdUndoDraft runs", () => {
+    const cwdKey = sourceControlDraftKey({ environmentId: "env-a", cwd: "/repo" });
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    useSourceControlPanelStore.getState().setCwdCoAuthors(cwdKey, [alice]);
+
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(cwdKey, "Undone title", []);
+
+    expect(saved(cwdKey)).toMatchObject({
+      message: "Undone title",
+      alternateDrafts: [{ message: "", coAuthors: [alice] }],
+    });
+  });
 });
 
 describe("source control store loading", () => {
@@ -390,6 +453,48 @@ describe("source control drafts in several tabs (#219)", () => {
     expect(saved(ONE)).toEqual({ message: "From A" });
     expect(saved(TWO)).toBeUndefined();
   });
+
+  it("preserves a newer saved draft message from another window when setCwdCoAuthors runs before storage events arrive", async () => {
+    const [a, b] = [await openTab(), await openTab()];
+    const ada = { name: "Ada Lovelace", email: "ada@example.test" };
+    a.store().setCwdMessage(ONE, "Shared initial draft");
+    await hear();
+
+    // Window 1 saves a newer message; Window 2 has not heard the storage event yet.
+    a.store().setCwdMessage(ONE, "Newer message from window 1");
+    b.store().setCwdCoAuthors(ONE, [ada]);
+
+    expect(saved(ONE)).toEqual({
+      message: "Newer message from window 1",
+      coAuthors: [ada],
+    });
+    expect(b.store().byCwdKey[ONE]).toEqual({
+      message: "Newer message from window 1",
+      coAuthors: [ada],
+    });
+  });
+
+  it("preserves both a genuinely unsaved local message edit and another window's newer saved message on setCwdCoAuthors", async () => {
+    const [a, b] = [await openTab(), await openTab()];
+    const ada = { name: "Ada Lovelace", email: "ada@example.test" };
+    a.store().setCwdMessage(ONE, "Initial");
+    await hear();
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    refusing = true;
+    b.store().setCwdMessage(ONE, "Unsaved local edit in window 2");
+    refusing = false;
+    warn.mockRestore();
+
+    a.store().setCwdMessage(ONE, "Newer message from window 1");
+    b.store().setCwdCoAuthors(ONE, [ada]);
+
+    expect(saved(ONE)).toEqual({
+      message: "Unsaved local edit in window 2",
+      coAuthors: [ada],
+      alternates: ["Newer message from window 1"],
+    });
+  });
 });
 
 function DraftWriter() {
@@ -445,5 +550,30 @@ describe("SourceControlDraftConflict", () => {
       [...container.querySelectorAll("li")][1]?.querySelectorAll("button")[1]?.click(),
     );
     expect(saved(repo)).toEqual({ message: "Middle\nbody", alternates: ["Newest"] });
+  });
+
+  it("recovers displaced full draft alternates including co-authors from SourceControlDraftConflict", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const store = useSourceControlPanelStore.getState();
+    store.setCwdMessage(repo, "Original draft\n\nBody");
+    store.setCwdCoAuthors(repo, [alice]);
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(repo, "Undone commit", [bob]);
+
+    await act(async () =>
+      root?.render(
+        createElement(SourceControlDraftConflict, { environmentId: "env-a", cwd: "/repo" }),
+      ),
+    );
+    expect(container.textContent).toContain("Original draft");
+    expect(container.textContent).toContain("1 co-author");
+
+    await act(async () => container.querySelector<HTMLButtonElement>("li button")?.click());
+    expect(saved(repo)).toEqual({
+      message: "Original draft\n\nBody",
+      coAuthors: [alice],
+      alternateDrafts: [{ message: "Undone commit", coAuthors: [bob] }],
+    });
   });
 });
