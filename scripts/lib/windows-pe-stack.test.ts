@@ -700,6 +700,84 @@ describe("x64 PE stack decoding", () => {
       measurePeFunctionStackBytes(image, fnUnresolvedRaxRva, "fn_unresolved_no_sym", new Set()),
     ).toThrow(PeStackDecodeError);
   });
+
+  it("fails closed when indirect or unmatched sub rsp, rax appears inside x64 SizeOfProlog", () => {
+    const fnIndirectR11Rva = SYNTHETIC_PE_TEXT_RVA;
+    // mov eax, 300000; call r11 (41 ff d3); sub rsp, rax (48 29 c4); ret
+    const fnIndirectR11Prolog = Buffer.concat([
+      x64MovEaxImm32(300_000),
+      Buffer.from([0x41, 0xff, 0xd3]),
+      Buffer.from([0x48, 0x29, 0xc4]),
+    ]);
+
+    const fnIndirectRaxMsvcRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
+    // mov eax, 300000; call rax (ff d0); sub rsp, rax (48 2b e0)
+    const fnIndirectRaxMsvcProlog = Buffer.concat([
+      x64MovEaxImm32(300_000),
+      Buffer.from([0xff, 0xd0]),
+      Buffer.from([0x48, 0x2b, 0xe0]),
+    ]);
+
+    const fnBareSubRva = SYNTHETIC_PE_TEXT_RVA + 0x40;
+    // sub rsp, rax (48 29 c4) in a 3-byte prolog
+    const fnBareSubProlog = Buffer.from([0x48, 0x29, 0xc4]);
+
+    const text = Buffer.alloc(0x60, 0xc3);
+    fnIndirectR11Prolog.copy(text, fnIndirectR11Rva - SYNTHETIC_PE_TEXT_RVA);
+    fnIndirectRaxMsvcProlog.copy(text, fnIndirectRaxMsvcRva - SYNTHETIC_PE_TEXT_RVA);
+    fnBareSubProlog.copy(text, fnBareSubRva - SYNTHETIC_PE_TEXT_RVA);
+
+    const ui1 = packX64UnwindInfo({
+      sizeOfProlog: fnIndirectR11Prolog.length,
+      codes: [unwindSlot(fnIndirectR11Prolog.length, 1, 0), 8_192 / 8],
+    });
+    const ui2 = packX64UnwindInfo({
+      sizeOfProlog: fnIndirectRaxMsvcProlog.length,
+      codes: [unwindSlot(fnIndirectRaxMsvcProlog.length, 1, 0), 8_192 / 8],
+    });
+    const ui3 = packX64UnwindInfo({
+      sizeOfProlog: fnBareSubProlog.length,
+      codes: [unwindSlot(fnBareSubProlog.length, 1, 0), 8_192 / 8],
+    });
+
+    const pdata = Buffer.concat([
+      packX64PdataEntry(fnIndirectR11Rva, fnIndirectR11Rva + 32, SYNTHETIC_PE_XDATA_RVA),
+      packX64PdataEntry(
+        fnIndirectRaxMsvcRva,
+        fnIndirectRaxMsvcRva + 32,
+        SYNTHETIC_PE_XDATA_RVA + ui1.length,
+      ),
+      packX64PdataEntry(
+        fnBareSubRva,
+        fnBareSubRva + 32,
+        SYNTHETIC_PE_XDATA_RVA + ui1.length + ui2.length,
+      ),
+    ]);
+
+    const image = parsePeImage(
+      syntheticPeX64({
+        text,
+        pdata,
+        xdata: Buffer.concat([ui1, ui2, ui3]),
+      }),
+    );
+
+    for (const [rva, name] of [
+      [fnIndirectR11Rva, "fn_indirect_r11_chkstk"],
+      [fnIndirectRaxMsvcRva, "fn_indirect_rax_msvc_chkstk"],
+      [fnBareSubRva, "fn_bare_sub_rsp_rax"],
+    ] as const) {
+      expect(() => measurePeFunctionStackBytes(image, rva, name, new Set())).toThrow(
+        PeStackDecodeError,
+      );
+      try {
+        measurePeFunctionStackBytes(image, rva, name, new Set());
+      } catch (error) {
+        expect(error).toBeInstanceOf(PeStackDecodeError);
+        expect((error as PeStackDecodeError).code).toBe("UNRESOLVED_CHKSTK_PROBE");
+      }
+    }
+  });
 });
 
 describe("ARM64 PE stack decoding", () => {
@@ -1252,5 +1330,196 @@ describe("ARM64 PE stack decoding", () => {
     expect(() =>
       measurePeFunctionStackBytes(image, fnRva, "arm64_stray_sub_sp", new Set()),
     ).toThrow(PeStackDecodeError);
+  });
+
+  it("tracks peak live ARM64 post-prologue probes across mov sp, x29 / add sp, sp, #imm and fails closed on backward-branch loop probes", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x300, 0);
+    ARM64_RET.copy(text, 0);
+
+    // 150,000 bytes = 9,375 * 16 (0x249f * 16)
+    const ARM64_MOV_SP_X29 = arm64Insn(0x910003bf);
+    const ARM64_ADD_SP_4096 = arm64Insn(0x914007ff); // add sp, sp, #1, lsl #12 (4096 bytes)
+
+    // (a) Backward-branch loop over 150,000 B post-prologue probe (b.ne back to movz) -> MUST FAIL UNBOUNDED_LOOP_CHKSTK_PROBE
+    const fnLoopRva = chkstkRva + 0x40;
+    const fnLoopInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // stp x29, x30, [sp, #-32]! (save_fplr_x 32)
+      arm64Insn(0x910003fd), // mov x29, sp (prologByteLength = 8)
+      arm64MovzX15(9375), // offset 8
+      arm64Bl(fnLoopRva + 12, chkstkRva), // offset 12
+      ARM64_SUB_SP_X15_LSL4, // offset 16
+      arm64Insn(0x54ffffa1), // offset 20: b.ne -12 (-> offset 8)
+      ARM64_RET,
+    ]);
+    fnLoopInsns.copy(text, fnLoopRva - chkstkRva);
+
+    // (b1) Two sequential 150,000 B probes separated by mov sp, x29 -> peak 150,032 (not 300,032)
+    const fnMovSpRestoredRva = chkstkRva + 0x80;
+    const fnMovSpRestoredInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(9375),
+      arm64Bl(fnMovSpRestoredRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_MOV_SP_X29,
+      arm64MovzX15(9375),
+      arm64Bl(fnMovSpRestoredRva + 28, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnMovSpRestoredInsns.copy(text, fnMovSpRestoredRva - chkstkRva);
+
+    // (b2) Probe 4,096 B, restore via add sp, sp, #4096, then probe 150,000 B -> peak 150,032
+    const fnAddSpRestoredRva = chkstkRva + 0xc0;
+    const fnAddSpRestoredInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(256), // 4,096 B
+      arm64Bl(fnAddSpRestoredRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_ADD_SP_4096,
+      arm64MovzX15(9375), // 150,000 B
+      arm64Bl(fnAddSpRestoredRva + 28, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnAddSpRestoredInsns.copy(text, fnAddSpRestoredRva - chkstkRva);
+
+    // (b3) Two un-restored straight-line 150,000 B probes -> 300,032
+    const fnUnrestoredRva = chkstkRva + 0x100;
+    const fnUnrestoredInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(9375),
+      arm64Bl(fnUnrestoredRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      arm64MovzX15(9375),
+      arm64Bl(fnUnrestoredRva + 24, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnUnrestoredInsns.copy(text, fnUnrestoredRva - chkstkRva);
+
+    // (a2) Backward unconditional b loop over probe
+    const fnBUncondLoopRva = chkstkRva + 0x140;
+    const fnBUncondLoopInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(9375),
+      arm64Bl(fnBUncondLoopRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      arm64Insn(0x17fffffd), // b -12 (-> offset 8)
+      ARM64_RET,
+    ]);
+    fnBUncondLoopInsns.copy(text, fnBUncondLoopRva - chkstkRva);
+
+    // (a3) Backward cbnz loop over probe
+    const fnCbnzLoopRva = chkstkRva + 0x180;
+    const fnCbnzLoopInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(9375),
+      arm64Bl(fnCbnzLoopRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      arm64Insn(0xb5ffffa0), // cbnz x0, -12
+      ARM64_RET,
+    ]);
+    fnCbnzLoopInsns.copy(text, fnCbnzLoopRva - chkstkRva);
+
+    // (a4) Backward tbz loop over probe
+    const fnTbzLoopRva = chkstkRva + 0x1c0;
+    const fnTbzLoopInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0x910003fd),
+      arm64MovzX15(9375),
+      arm64Bl(fnTbzLoopRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      arm64Insn(0x3607ffa0), // tbz w0, #0, -12
+      ARM64_RET,
+    ]);
+    fnTbzLoopInsns.copy(text, fnTbzLoopRva - chkstkRva);
+
+    const makeXdata = (len: number): Buffer =>
+      packArm64Xdata({ functionLengthBytes: len, opcodes: [0x83, 0xe1, 0xe4] });
+
+    const xBlocks = [
+      makeXdata(fnLoopInsns.length),
+      makeXdata(fnMovSpRestoredInsns.length),
+      makeXdata(fnAddSpRestoredInsns.length),
+      makeXdata(fnUnrestoredInsns.length),
+      makeXdata(fnBUncondLoopInsns.length),
+      makeXdata(fnCbnzLoopInsns.length),
+      makeXdata(fnTbzLoopInsns.length),
+    ];
+    const xOffsets: number[] = [];
+    let cursor = 0;
+    for (const block of xBlocks) {
+      xOffsets.push(SYNTHETIC_PE_XDATA_RVA + cursor);
+      cursor += block.length;
+    }
+
+    const pdata = Buffer.concat([
+      packArm64PdataXdata(fnLoopRva, xOffsets[0]!),
+      packArm64PdataXdata(fnMovSpRestoredRva, xOffsets[1]!),
+      packArm64PdataXdata(fnAddSpRestoredRva, xOffsets[2]!),
+      packArm64PdataXdata(fnUnrestoredRva, xOffsets[3]!),
+      packArm64PdataXdata(fnBUncondLoopRva, xOffsets[4]!),
+      packArm64PdataXdata(fnCbnzLoopRva, xOffsets[5]!),
+      packArm64PdataXdata(fnTbzLoopRva, xOffsets[6]!),
+    ]);
+
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata,
+        xdata: Buffer.concat(xBlocks),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    for (const [rva, name] of [
+      [fnLoopRva, "arm64_loop_bcond_probe"],
+      [fnBUncondLoopRva, "arm64_loop_b_probe"],
+      [fnCbnzLoopRva, "arm64_loop_cbnz_probe"],
+      [fnTbzLoopRva, "arm64_loop_tbz_probe"],
+    ] as const) {
+      expect(() => measurePeFunctionStackBytes(image, rva, name, chkstkSet)).toThrow(
+        PeStackDecodeError,
+      );
+      try {
+        measurePeFunctionStackBytes(image, rva, name, chkstkSet);
+      } catch (error) {
+        expect(error).toBeInstanceOf(PeStackDecodeError);
+        expect((error as PeStackDecodeError).code).toBe("UNBOUNDED_LOOP_CHKSTK_PROBE");
+      }
+    }
+
+    const movSpRestored = measurePeFunctionStackBytes(
+      image,
+      fnMovSpRestoredRva,
+      "arm64_mov_sp_x29_restored",
+      chkstkSet,
+    );
+    expect(movSpRestored.probedBytes).toBe(150_000);
+    expect(movSpRestored.totalBytes).toBe(150_032);
+
+    const addSpRestored = measurePeFunctionStackBytes(
+      image,
+      fnAddSpRestoredRva,
+      "arm64_add_sp_restored",
+      chkstkSet,
+    );
+    expect(addSpRestored.probedBytes).toBe(150_000);
+    expect(addSpRestored.totalBytes).toBe(150_032);
+
+    const unrestored = measurePeFunctionStackBytes(
+      image,
+      fnUnrestoredRva,
+      "arm64_unrestored_sequential",
+      chkstkSet,
+    );
+    expect(unrestored.probedBytes).toBe(300_000);
+    expect(unrestored.totalBytes).toBe(300_032);
   });
 });
