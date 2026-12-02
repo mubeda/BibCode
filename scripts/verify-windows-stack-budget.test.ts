@@ -146,6 +146,8 @@ function buildCompliantFixture(options: {
   readonly probeOnlyChkstkFns?: ReadonlySet<string>;
   readonly framelessLeafCommands?: ReadonlySet<string>;
   readonly framelessAnchors?: ReadonlySet<string>;
+  readonly omitAsyncSpawn?: boolean;
+  readonly noInlineSpawnCommands?: ReadonlySet<string>;
   readonly extraSpecs?: readonly SyntheticFnSpec[];
   readonly omitPublicChkstk?: boolean;
   readonly corruptAllocZFn?: string;
@@ -262,10 +264,19 @@ function buildCompliantFixture(options: {
   }
   for (const asyncCmd of inventory.async) {
     if (!options.omitUiCommands?.has(asyncCmd)) {
+      const cmdInlines: { readonly name: string; readonly offsetInFn?: number }[] = [
+        { name: `bibcode_desktop_lib::bridge::${asyncCmd}`, offsetInFn: 4 },
+      ];
+      if (!options.omitAsyncSpawn && !options.noInlineSpawnCommands?.has(asyncCmd)) {
+        cmdInlines.push({
+          name: `tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::${asyncCmd}>`,
+          offsetInFn: 8,
+        });
+      }
       specs.push({
         symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${asyncCmd}`,
         stackBytes: stackOf(`ui:${asyncCmd}`, 2_048),
-        inlines: [{ name: `bibcode_desktop_lib::bridge::${asyncCmd}`, offsetInFn: 4 }],
+        inlines: cmdInlines,
         foldGroup: options.foldPairs?.get(asyncCmd),
       });
     }
@@ -1089,5 +1100,100 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/UI_IPC_STACK_EXCEEDED|closure\$17|300000|262144/);
+  });
+
+  it("separates UI resolver and spawn roles without over-summing unrelated generics, dropping shared spawn, or passing missing spawn evidence", async () => {
+    const dir = makeTempDir("ui-submission-roles-");
+
+    // (a) Two 150,000-byte unrelated generic spawn frames (and two 150,000-byte unrelated generic resolvers in a sibling case):
+    // at most one spawn frame runs on any single path, so 32,000 + 2,048 + 150,000 = 184,048 <= 262,144 MUST PASS
+    const unrelatedGenerics = buildCompliantFixture({
+      workDir: NodePath.join(dir, "unrelated-generics"),
+      arch: "x64",
+      noInlineSpawnCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      stackOverrides: new Map([["dispatcher", 32_000]]),
+      extraSpecs: [
+        {
+          symName: "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
+          stackBytes: 150_000,
+        },
+        {
+          symName: "bibcode_desktop_lib::box_desktop_command<alloc::string::String>",
+          stackBytes: 150_000,
+        },
+      ],
+    });
+    const unrelatedReport = await verifyWindowsStackBudget({
+      binary: unrelatedGenerics.binaryPath,
+      symbolsStore: unrelatedGenerics.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(unrelatedReport.uiIpc.totalBytes).toBe(184_048);
+
+    const unrelatedResolvers = buildCompliantFixture({
+      workDir: NodePath.join(dir, "unrelated-resolvers"),
+      arch: "x64",
+      stackOverrides: new Map([["dispatcher", 32_000]]),
+      extraSpecs: [
+        {
+          symName: "tauri::ipc::InvokeResolver::respond_async_serialized<alloc::string::String>",
+          stackBytes: 150_000,
+        },
+        {
+          symName: "tauri::ipc::InvokeResolver::respond_async_serialized<i64>",
+          stackBytes: 150_000,
+        },
+      ],
+    });
+    const unrelatedResolverReport = await verifyWindowsStackBudget({
+      binary: unrelatedResolvers.binaryPath,
+      symbolsStore: unrelatedResolvers.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(unrelatedResolverReport.uiIpc.totalBytes).toBe(184_048);
+
+    // (b) 130,000 dispatcher + 2,048 wrapper + 45,000 cmd-specific InvokeResolver + 100,000 shared spawn = 277,048 > 262,144 MUST FAIL
+    const sharedSpawnWithSpecificResolver = buildCompliantFixture({
+      workDir: NodePath.join(dir, "shared-spawn-specific-resolver"),
+      arch: "x64",
+      noInlineSpawnCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      stackOverrides: new Map([["dispatcher", 130_000]]),
+      extraSpecs: [
+        {
+          symName:
+            "tauri::ipc::InvokeResolver::respond_async_serialized<bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0>",
+          stackBytes: 45_000,
+        },
+        {
+          symName: "tauri::async_runtime::spawn<alloc::boxed::Box<dyn core::future::future::Future>>",
+          stackBytes: 100_000,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: sharedSpawnWithSpecificResolver.binaryPath,
+        symbolsStore: sharedSpawnWithSpecificResolver.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_IPC_STACK_EXCEEDED|277048|262144/);
+
+    // (c) Zero spawn/submission evidence for an async command MUST FAIL closed
+    const missingAsyncSpawn = buildCompliantFixture({
+      workDir: NodePath.join(dir, "missing-async-spawn"),
+      arch: "x64",
+      omitAsyncSpawn: true,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingAsyncSpawn.binaryPath,
+        symbolsStore: missingAsyncSpawn.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/MISSING_ASYNC_COMMAND_SPAWN|spawn/i);
   });
 });
