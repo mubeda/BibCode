@@ -381,6 +381,18 @@ function buildCompliantFixture(options: {
     text.writeUInt32LE(0xd65f03c0, 0); // ret for __chkstk
   }
 
+  const alignPage = (val: number): number => Math.ceil(val / 0x1000) * 0x1000;
+  const pdataCount = [...rvaToSpec.values()].filter((s) => !s.framelessLeaf).length;
+  const pdataByteLen = pdataCount * (options.arch === "x64" ? 12 : 8);
+  const pdataBaseRva = Math.max(
+    alignPage(SYNTHETIC_PE_TEXT_RVA + Math.max(text.length, 1)),
+    0x2000,
+  );
+  const xdataBaseRva = Math.max(
+    alignPage(pdataBaseRva + Math.max(pdataByteLen, 1)),
+    SYNTHETIC_PE_XDATA_RVA,
+  );
+
   const pdataList: Buffer[] = [];
   const xdataList: Buffer[] = [];
   let xdataCursor = 0;
@@ -390,7 +402,7 @@ function buildCompliantFixture(options: {
       continue;
     }
     const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
-    const xdataRva = SYNTHETIC_PE_XDATA_RVA + xdataCursor;
+    const xdataRva = xdataBaseRva + xdataCursor;
     const targetSym = spec.callTargetSym ?? spec.tailCallTargetSym;
     const targetRva = targetSym
       ? placed.find((p) => p.spec.symName === targetSym)?.rva
@@ -1390,5 +1402,30 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/MISSING_WORKER_POLL_PAIR|desktop_bridge_|startup_/);
+
+    // Even when all 40 async commands have specific raw::poll entries, missing startup_backend_task raw::poll must still fail
+    const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    const allCmdPollsNoStartup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "all-cmd-polls-no-startup"),
+      arch: "x64",
+      rawPollOverrideSymbol:
+        "tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::desktop_preview_create_tab::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+      extraSpecs: [
+        ...[...inventory.async]
+          .filter((cmd) => cmd !== "desktop_preview_create_tab")
+          .map((cmd) => ({
+            symName: `tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::${cmd}::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>`,
+            stackBytes: 16_384,
+          })),
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: allCmdPollsNoStartup.binaryPath,
+        symbolsStore: allCmdPollsNoStartup.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/startup_backend_task/);
   });
 });

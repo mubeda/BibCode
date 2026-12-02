@@ -1764,11 +1764,24 @@ export async function verifyWindowsStackBudget(
     worstBytes: 0,
   };
 
+  const pairedCommands = new Set<string>();
+  let pairedStartupBackend = false;
+  let pairedStartupUpdate = false;
+
   for (const pollEntry of workerPollFrames) {
     const pollCmds = findMatchingCommandNames(pollEntry.symbol, allCommands);
     const pollHasStartupBackend = containsAnchorName(pollEntry.symbol, "startup_backend_task");
     const pollHasStartupUpdate = containsAnchorName(pollEntry.symbol, "startup_update_checks_task");
     const isSpecificPoll = pollCmds.length > 0 || pollHasStartupBackend || pollHasStartupUpdate;
+    const isGenericPoll =
+      !isSpecificPoll &&
+      (!pollEntry.symbol.includes("<") ||
+        pollEntry.symbol.includes("Box<") ||
+        pollEntry.symbol.includes("dyn "));
+
+    if (!isSpecificPoll && !isGenericPoll) {
+      continue;
+    }
 
     for (const bodyEntry of bodyTargets) {
       if (isSpecificPoll) {
@@ -1782,6 +1795,17 @@ export async function verifyWindowsStackBudget(
           continue;
         }
       }
+      for (const cmd of inventory.async) {
+        if (symbolContainsCommandToken(bodyEntry.symbol, cmd)) {
+          pairedCommands.add(cmd);
+        }
+      }
+      if (containsAnchorName(bodyEntry.symbol, "startup_backend_task")) {
+        pairedStartupBackend = true;
+      }
+      if (containsAnchorName(bodyEntry.symbol, "startup_update_checks_task")) {
+        pairedStartupUpdate = true;
+      }
       const pairBytes =
         pollEntry.measurement.beginAddress === bodyEntry.measurement.beginAddress
           ? pollEntry.measurement.totalBytes
@@ -1794,6 +1818,36 @@ export async function verifyWindowsStackBudget(
         };
       }
     }
+  }
+
+  for (const cmd of inventory.async) {
+    if (!pairedCommands.has(cmd)) {
+      throw new WindowsStackBudgetError({
+        code: "MISSING_WORKER_POLL_PAIR",
+        arch: image.arch,
+        category: "worker-pair",
+        symbolName: cmd,
+        message: `Async desktop command ${cmd} has no compatible tokio::runtime::task::raw::poll frame (${image.arch})`,
+      });
+    }
+  }
+  if (!pairedStartupBackend) {
+    throw new WindowsStackBudgetError({
+      code: "MISSING_WORKER_POLL_PAIR",
+      arch: image.arch,
+      category: "worker-pair",
+      symbolName: "startup_backend_task",
+      message: `Startup worker startup_backend_task has no compatible tokio::runtime::task::raw::poll frame (${image.arch})`,
+    });
+  }
+  if (!pairedStartupUpdate) {
+    throw new WindowsStackBudgetError({
+      code: "MISSING_WORKER_POLL_PAIR",
+      arch: image.arch,
+      category: "worker-pair",
+      symbolName: "startup_update_checks_task",
+      message: `Startup worker startup_update_checks_task has no compatible tokio::runtime::task::raw::poll frame (${image.arch})`,
+    });
   }
 
   if (worstPair.worstBytes > WORKER_PAIR_STACK_BUDGET_BYTES) {
