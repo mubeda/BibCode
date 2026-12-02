@@ -684,6 +684,21 @@ describe("x64 PE stack decoding", () => {
     expect(() =>
       measurePeFunctionStackBytes(image, fnUnresolvedRaxRva, "fn_unresolved_rax", chkstkSet),
     ).toThrow(PeStackDecodeError);
+
+    // Empty chkstkRvas must still detect x64 call rel32; sub rsp, rax probes and fail closed on unresolved RAX
+    const m1NoSym = measurePeFunctionStackBytes(image, fn1Rva, "fn_llvm_probe_no_sym", new Set());
+    expect(m1NoSym.probedBytes).toBe(262_128);
+    expect(m1NoSym.totalBytes).toBe(262_144);
+    expect(m1NoSym.hasChkstkProbe).toBe(true);
+
+    const m2NoSym = measurePeFunctionStackBytes(image, fn2Rva, "fn_msvc_probe_no_sym", new Set());
+    expect(m2NoSym.probedBytes).toBe(8_192);
+    expect(m2NoSym.totalBytes).toBe(8_200);
+    expect(m2NoSym.hasChkstkProbe).toBe(true);
+
+    expect(() =>
+      measurePeFunctionStackBytes(image, fnUnresolvedRaxRva, "fn_unresolved_no_sym", new Set()),
+    ).toThrow(PeStackDecodeError);
   });
 });
 
@@ -1197,5 +1212,45 @@ describe("ARM64 PE stack decoding", () => {
     );
     expect(mBounded.totalBytes).toBe(64);
     expect(mBounded.hasChkstkProbe).toBe(false);
+
+    // Empty chkstkRvas must still detect ARM64 bl ...; sub sp, sp, x15, lsl #4 and fail closed on unresolvable x15
+    const mPostNoSym = measurePeFunctionStackBytes(
+      image,
+      fnPostPrologRva,
+      "arm64_post_prologue_no_sym",
+      new Set(),
+    );
+    expect(mPostNoSym.probedBytes).toBe(300_048);
+    expect(mPostNoSym.totalBytes).toBe(300_080);
+    expect(mPostNoSym.hasChkstkProbe).toBe(true);
+
+    expect(() =>
+      measurePeFunctionStackBytes(
+        image,
+        fnPostUnresolvedRva,
+        "arm64_post_prologue_unresolved_no_sym",
+        new Set(),
+      ),
+    ).toThrow(PeStackDecodeError);
+
+    // When chkstkRvas is non-empty, bl to an unrecognized helper followed by sub sp, sp, x15, lsl #4 fails closed
+    const wrongHelperSet = new Set([chkstkRva + 4]);
+    expect(() =>
+      measurePeFunctionStackBytes(image, fnPostPrologRva, "arm64_wrong_helper", wrongHelperSet),
+    ).toThrow(PeStackDecodeError);
+  });
+
+  it("rejects ARM64 sub sp, sp, x15, lsl #4 not preceded by a bl instruction", () => {
+    const fnRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.concat([ARM64_NOP, ARM64_SUB_SP_X15_LSL4, ARM64_RET]);
+    const xdata = packArm64Xdata({
+      functionLengthBytes: text.length,
+      opcodes: [0xe3, 0xe4],
+    });
+    const pdata = packArm64PdataXdata(fnRva, SYNTHETIC_PE_XDATA_RVA);
+    const image = parsePeImage(syntheticPeArm64({ text, pdata, xdata }));
+    expect(() =>
+      measurePeFunctionStackBytes(image, fnRva, "arm64_stray_sub_sp", new Set()),
+    ).toThrow(PeStackDecodeError);
   });
 });

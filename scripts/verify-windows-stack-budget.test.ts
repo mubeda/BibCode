@@ -46,6 +46,7 @@ interface SyntheticFnSpec {
   readonly stackBytes: number;
   readonly inlines?: readonly { readonly name: string; readonly offsetInFn?: number }[];
   readonly useChkstk?: boolean;
+  readonly probeOnlyChkstk?: boolean;
   readonly corruptArm64AllocZ?: boolean;
   /** Optional explicit shared RVA slot key so two symbols fold onto one physical .pdata RVA. */
   readonly foldGroup?: string | undefined;
@@ -139,6 +140,8 @@ function buildCompliantFixture(options: {
   readonly foldPairs?: ReadonlyMap<string, string>;
   readonly stackOverrides?: ReadonlyMap<string, number>;
   readonly chkstkFns?: ReadonlySet<string>;
+  readonly probeOnlyChkstkFns?: ReadonlySet<string>;
+  readonly omitPublicChkstk?: boolean;
   readonly corruptAllocZFn?: string;
   readonly includeStackCfi?: boolean;
 }): BuiltStackFixture {
@@ -256,10 +259,12 @@ function buildCompliantFixture(options: {
     }
     if (!options.omitWorkerCommands?.has(asyncCmd)) {
       const workerSym = `bibcode_desktop_lib::bridge::${asyncCmd}::async_fn$0`;
+      const isProbeOnly = options.probeOnlyChkstkFns?.has(asyncCmd) ?? false;
       specs.push({
         symName: workerSym,
         stackBytes: stackOf(`worker:${asyncCmd}`, 16_384),
-        useChkstk: options.chkstkFns?.has(asyncCmd) ?? false,
+        useChkstk: (options.chkstkFns?.has(asyncCmd) ?? false) || isProbeOnly,
+        probeOnlyChkstk: isProbeOnly,
         corruptArm64AllocZ: options.corruptAllocZFn === asyncCmd,
       });
     }
@@ -390,7 +395,7 @@ function buildCompliantFixture(options: {
       }
       const xdata = packArm64XdataAlloc({
         funcLenBytes: 32,
-        stackBytes: spec.stackBytes,
+        stackBytes: spec.probeOnlyChkstk ? 0 : spec.stackBytes,
         useChkstk: spec.useChkstk ?? false,
         corruptAllocZ: spec.corruptArm64AllocZ ?? false,
       });
@@ -439,7 +444,9 @@ function buildCompliantFixture(options: {
   for (const [name, id] of inlineIds) {
     lines.push(`INLINE_ORIGIN ${id} ${name}`);
   }
-  lines.push(`PUBLIC ${chkstkRva.toString(16)} 0 __chkstk`);
+  if (!options.omitPublicChkstk) {
+    lines.push(`PUBLIC ${chkstkRva.toString(16)} 0 __chkstk`);
+  }
   for (const item of placed) {
     lines.push(`FUNC ${item.rva.toString(16)} ${item.size.toString(16)} 0 ${item.spec.symName}`);
     for (const inl of item.spec.inlines ?? []) {
@@ -885,5 +892,22 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(WindowsStackBudgetError);
+
+    // Removing PUBLIC __chkstk from .sym must NOT disable probe detection on an over-budget ARM64 probe-only frame
+    const armNoChkstkSym = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-no-chkstk-sym"),
+      arch: "arm64",
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 300_000]]),
+      probeOnlyChkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+      omitPublicChkstk: true,
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: armNoChkstkSym.binaryPath,
+        symbolsStore: armNoChkstkSym.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/300000|262144/);
   });
 });
