@@ -16,6 +16,8 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useActiveEnvironmentId } from "../../state/entities";
 import { useEnvironments, usePrimaryEnvironment } from "../../state/environments";
 import {
+  consumePendingForcedProviderUsageRefresh,
+  markPendingForcedProviderUsageRefresh,
   resolveEffectiveUsageAccess,
   setFallbackUsageAccess,
   useFallbackUsageAccess,
@@ -144,11 +146,22 @@ export function StatusBarSettingsSection() {
     const previous = provider === "claude" ? claudeUsageAccess : codexUsageAccess;
     if (previous === next) return;
 
+    const shouldForceOnAllow =
+      previous !== "allow" && next === "allow" && settings.statusBarItems.includes(provider);
+    if (shouldForceOnAllow) {
+      markPendingForcedProviderUsageRefresh(selectedEnvironment.environmentId, provider);
+    }
+
     if (capabilityState === "server") {
       const result = await updateEnvironmentSettings({
         usageAccess: { [provider]: next },
       } as unknown as Partial<UnifiedSettings>);
-      if (isFailedCommandResult(result)) return;
+      if (isFailedCommandResult(result)) {
+        if (shouldForceOnAllow) {
+          consumePendingForcedProviderUsageRefresh(selectedEnvironment.environmentId, provider);
+        }
+        return;
+      }
     } else if (capabilityState === "fallback") {
       setFallbackUsageAccess(selectedEnvironment.environmentId, provider, next);
     } else {

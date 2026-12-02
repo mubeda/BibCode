@@ -19,7 +19,22 @@ const STORAGE_KEY_PREFIX = "bibcode:usage-access-fallback:v1:";
 const listenersByEnvironment = new Map<EnvironmentId, Set<() => void>>();
 const snapshotCache = new Map<EnvironmentId, ProviderUsageAccessSettings>();
 const memoryFallback = new Map<EnvironmentId, ProviderUsageAccessSettings>();
+const pendingForcedRefreshKeys = new Set<string>();
 let storageListenerAttached = false;
+
+export function markPendingForcedProviderUsageRefresh(
+  environmentId: EnvironmentId,
+  provider: UsageConsentProvider,
+): void {
+  pendingForcedRefreshKeys.add(`${environmentId}:${provider}`);
+}
+
+export function consumePendingForcedProviderUsageRefresh(
+  environmentId: EnvironmentId,
+  provider: UsageConsentProvider,
+): boolean {
+  return pendingForcedRefreshKeys.delete(`${environmentId}:${provider}`);
+}
 
 export function fallbackUsageAccessStorageKey(environmentId: EnvironmentId): string {
   return `${STORAGE_KEY_PREFIX}${environmentId}`;
@@ -209,5 +224,6 @@ export function resolveEffectiveUsageAccess(
 export function __resetProviderUsageFallbackConsentForTests(): void {
   snapshotCache.clear();
   memoryFallback.clear();
+  pendingForcedRefreshKeys.clear();
   syncStorageListener();
 }
