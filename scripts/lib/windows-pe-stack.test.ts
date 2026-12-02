@@ -10,6 +10,7 @@ import {
 import {
   PeStackDecodeError,
   decodeX64Instruction,
+  findCoveringPdataBeginAddress,
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
@@ -3406,18 +3407,74 @@ describe("ARM64 PE stack decoding", () => {
       expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
     }
 
-    expect(measurePeFunctionStackBytes(image, fnMovSpRva, "r8_mov_sp_x29", chkstkSet).totalBytes).toBe(
-      32,
-    );
-    expect(measurePeFunctionStackBytes(image, fnAdd16Rva, "r8_add_sp_x29_16", chkstkSet).totalBytes).toBe(
-      32,
-    );
-    expect(measurePeFunctionStackBytes(image, fnSubZeroRva, "r8_sub_sp_x29_0", chkstkSet).totalBytes).toBe(
-      32,
-    );
+    expect(
+      measurePeFunctionStackBytes(image, fnMovSpRva, "r8_mov_sp_x29", chkstkSet).totalBytes,
+    ).toBe(32);
+    expect(
+      measurePeFunctionStackBytes(image, fnAdd16Rva, "r8_add_sp_x29_16", chkstkSet).totalBytes,
+    ).toBe(32);
+    expect(
+      measurePeFunctionStackBytes(image, fnSubZeroRva, "r8_sub_sp_x29_0", chkstkSet).totalBytes,
+    ).toBe(32);
     expect(
       measurePeFunctionStackBytes(image, fnSubZeroLsl12Rva, "r8_sub_sp_x29_0_lsl12", chkstkSet)
         .totalBytes,
     ).toBe(32);
+  });
+
+  it("finds covering .pdata beginAddress without throwing for x64 and ARM64 packed/extended entries (R8 Codex #4)", () => {
+    const x64Image = parsePeImage(
+      syntheticPeX64({
+        text: Buffer.alloc(0x80, 0xc3),
+        pdata: Buffer.concat([
+          packX64PdataEntry(SYNTHETIC_PE_TEXT_RVA + 0x10, SYNTHETIC_PE_TEXT_RVA + 0x30, 0),
+          packX64PdataEntry(SYNTHETIC_PE_TEXT_RVA + 0x30, SYNTHETIC_PE_TEXT_RVA + 0x50, 0),
+        ]),
+      }),
+    );
+    expect(findCoveringPdataBeginAddress(x64Image, SYNTHETIC_PE_TEXT_RVA + 0x08)).toBeUndefined();
+    expect(findCoveringPdataBeginAddress(x64Image, SYNTHETIC_PE_TEXT_RVA + 0x10)).toBe(
+      SYNTHETIC_PE_TEXT_RVA + 0x10,
+    );
+    expect(findCoveringPdataBeginAddress(x64Image, SYNTHETIC_PE_TEXT_RVA + 0x34)).toBe(
+      SYNTHETIC_PE_TEXT_RVA + 0x30,
+    );
+    expect(findCoveringPdataBeginAddress(x64Image, SYNTHETIC_PE_TEXT_RVA + 0x50)).toBeUndefined();
+
+    const extXdata = packArm64Xdata({
+      functionLengthBytes: 0x20,
+      extendedHeader: true,
+      opcodes: [0xe4],
+    });
+    const badFlagBuf = Buffer.alloc(8);
+    badFlagBuf.writeUInt32LE((SYNTHETIC_PE_TEXT_RVA + 0x50) >>> 0, 0);
+    badFlagBuf.writeUInt32LE(3, 4); // invalid flag=3
+
+    const arm64Image = parsePeImage(
+      syntheticPeArm64({
+        text: Buffer.alloc(0x80, 0),
+        pdata: Buffer.concat([
+          packArm64PdataPacked({
+            beginAddress: SYNTHETIC_PE_TEXT_RVA + 0x10,
+            flag: 1,
+            functionLengthBytes: 0x10,
+            frameSizeBytes: 16,
+          }),
+          packArm64PdataXdata(SYNTHETIC_PE_TEXT_RVA + 0x20, SYNTHETIC_PE_XDATA_RVA),
+          badFlagBuf,
+          packArm64PdataXdata(SYNTHETIC_PE_TEXT_RVA + 0x70, SYNTHETIC_PE_XDATA_RVA + 0x200), // truncated xdata
+        ]),
+        xdata: extXdata,
+      }),
+    );
+    expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x14)).toBe(
+      SYNTHETIC_PE_TEXT_RVA + 0x10,
+    );
+    expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x28)).toBe(
+      SYNTHETIC_PE_TEXT_RVA + 0x20,
+    );
+    expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x40)).toBeUndefined();
+    expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x50)).toBeUndefined();
+    expect(findCoveringPdataBeginAddress(arm64Image, SYNTHETIC_PE_TEXT_RVA + 0x70)).toBeUndefined();
   });
 });

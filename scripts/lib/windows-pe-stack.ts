@@ -406,25 +406,62 @@ function readArm64EndAddress(
   return entry.beginAddress + funcLenBytes;
 }
 
-function findPdataEntryForRva(
-  image: ParsedPeImage,
-  functionRva: number,
-  symbolName: string,
-): { readonly entry: PePdataEntry; readonly endAddress: number } {
-  const entries = image.pdataEntries;
+function findCandidatePdataEntryIndex(entries: readonly PePdataEntry[], rva: number): number {
   let lo = 0;
   let hi = entries.length - 1;
   let candidateIndex = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
     const entry = entries[mid]!;
-    if (entry.beginAddress <= functionRva) {
+    if (entry.beginAddress <= rva) {
       candidateIndex = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
+  return candidateIndex;
+}
+
+export function findCoveringPdataBeginAddress(
+  image: ParsedPeImage,
+  rva: number,
+): number | undefined {
+  const candidateIndex = findCandidatePdataEntryIndex(image.pdataEntries, rva);
+  if (candidateIndex < 0) {
+    return undefined;
+  }
+  const entry = image.pdataEntries[candidateIndex]!;
+  let endAddress: number;
+  if (image.arch === "x64") {
+    endAddress = entry.endAddress ?? entry.beginAddress;
+  } else if (entry.endAddress !== undefined) {
+    endAddress = entry.endAddress;
+  } else {
+    const flag = entry.unwindInfo & 0x3;
+    if (flag !== 0) {
+      return undefined;
+    }
+    const xdataHeader = image.sliceRva(entry.unwindInfo, 4);
+    if (!xdataHeader) {
+      return undefined;
+    }
+    const funcLenBytes = (xdataHeader.readUInt32LE(0) & 0x3ffff) * 4;
+    endAddress = entry.beginAddress + funcLenBytes;
+  }
+  if (rva < entry.beginAddress || rva >= endAddress) {
+    return undefined;
+  }
+  return entry.beginAddress;
+}
+
+function findPdataEntryForRva(
+  image: ParsedPeImage,
+  functionRva: number,
+  symbolName: string,
+): { readonly entry: PePdataEntry; readonly endAddress: number } {
+  const entries = image.pdataEntries;
+  const candidateIndex = findCandidatePdataEntryIndex(entries, functionRva);
   if (candidateIndex < 0) {
     throw new PeStackDecodeError(
       "MISSING_PDATA_ENTRY",
@@ -2484,6 +2521,38 @@ function scanArm64ChkstkProbe(
   }
   reachableIndirectBranchOffsets.sort((a, b) => a - b);
 
+  if (reachableIndirectBranchOffsets.length > 0) {
+    const indirectBranchRva = beginAddress + reachableIndirectBranchOffsets[0]!;
+    let anyPostPrologX29Write = false;
+    let anyPostPrologFpRestore = false;
+    for (let off = effectivePrologLen; off + 4 <= funcBytes.length; off += 4) {
+      const insn = funcBytes.readUInt32LE(off);
+      if (arm64InsnWritesX29(insn)) {
+        anyPostPrologX29Write = true;
+      }
+      if (isArm64FpRelativeSpRestore(insn)) {
+        anyPostPrologFpRestore = true;
+      }
+      if (
+        !reachableFromProlog.has(off) &&
+        (postPrologProbes.has(off) || isArm64SubSpImm(insn) || isArm64UnmodeledSpWrite(insn))
+      ) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_CHKSTK_PROBE",
+          `ARM64 function ${symbolName} contains unresolved jump-table stack allocation or SP write at RVA 0x${(beginAddress + off).toString(16)} after indirect branch at RVA 0x${indirectBranchRva.toString(16)}`,
+          { symbolName, rva: beginAddress + off },
+        );
+      }
+    }
+    if (anyPostPrologX29Write && anyPostPrologFpRestore) {
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 function ${symbolName} contains x29 write and FP-relative SP restore alongside unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)}`,
+        { symbolName, rva: indirectBranchRva },
+      );
+    }
+  }
+
   if (
     postPrologProbes.size === 0 &&
     reachableBodySubSpImmCount === 0 &&
@@ -2659,7 +2728,7 @@ function isArm64AddSpImm(insn: number): boolean {
 
 function isArm64FpRelativeSpRestore(insn: number): boolean {
   const u = insn >>> 0;
-  return (u & 0xff8003ff) >>> 0 === 0x910003bf || (u & 0xff8003ff) >>> 0 === 0xd10003bf;
+  return (u & 0xff8003ff) >>> 0 === 0x910003bf || u === 0xd10003bf || u === 0xd14003bf;
 }
 
 function decodeArm64PostIndexSpRestoreBytes(insn: number): number | undefined {
