@@ -952,7 +952,7 @@ describe("ARM64 PE stack decoding", () => {
     ]);
     fnMissingMovzInsns.copy(text, fnMissingMovzRva - chkstkRva);
 
-    // fnOutsideProlog (0x180): 1-insn prolog (alloc_s 32), followed by bl __chkstk AFTER prolog -> ignored = 32
+    // fnOutsideProlog (0x180): 1-insn prolog (alloc_s 32), followed by bl __chkstk AFTER prolog inside function bounds -> 32 + 15_984 = 16_016
     const fnOutsideRva = chkstkRva + 0x180;
     const fnOutsideInsns = Buffer.concat([
       ARM64_NOP, // 1 prolog instruction
@@ -1034,8 +1034,10 @@ describe("ARM64 PE stack decoding", () => {
       "arm64_outside_prolog",
       chkstkSet,
     );
-    expect(mOutside.totalBytes).toBe(32);
-    expect(mOutside.hasChkstkProbe).toBe(false);
+    expect(mOutside.fixedAllocBytes).toBe(32);
+    expect(mOutside.probedBytes).toBe(15_984);
+    expect(mOutside.totalBytes).toBe(16_016);
+    expect(mOutside.hasChkstkProbe).toBe(true);
 
     expect(() =>
       measurePeFunctionStackBytes(image, fnMismatchRva, "arm64_mismatch", chkstkSet),
@@ -1046,5 +1048,154 @@ describe("ARM64 PE stack decoding", () => {
     expect(() =>
       measurePeFunctionStackBytes(image, fnMissingMovzRva, "arm64_missing_movz", chkstkSet),
     ).toThrow(PeStackDecodeError);
+  });
+
+  it("accounts ARM64 post-prologue __chkstk probes (300,048 B after save_fplr_x 32), adds to fixed alloc, fails closed on unresolvable x15, and stops at endAddress", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x200, 0);
+    ARM64_RET.copy(text, 0);
+
+    // fnPostProlog (0x20): save_fplr_x 32 + set_fp (prolog=8 bytes), then movz x15 #0x4941 (300_048 B); bl __chkstk; sub sp, sp, x15, lsl #4
+    const fnPostPrologRva = chkstkRva + 0x20;
+    const fnPostPrologInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // stp x29, x30, [sp, #-32]!
+      arm64Insn(0x910003fd), // mov x29, sp (.seh_endprologue at +8)
+      arm64MovzX15(0x4941), // 18_753 * 16 = 300_048 bytes
+      arm64Bl(fnPostPrologRva + 12, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnPostPrologInsns.copy(text, fnPostPrologRva - chkstkRva);
+
+    // fnFixedPlusPostProlog (0x60): save_fplr_x 32 + alloc_s 64 + set_fp (prolog=12 bytes), then post-prolog 300_048 probe -> 300_144
+    const fnFixedPostRva = chkstkRva + 0x60;
+    const fnFixedPostInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0xd10103ff), // sub sp, sp, #64
+      arm64Insn(0x910003fd),
+      arm64MovzX15(0x4941),
+      arm64Bl(fnFixedPostRva + 16, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnFixedPostInsns.copy(text, fnFixedPostRva - chkstkRva);
+
+    // fnPostUnresolved (0xa0): save_fplr_x 32, then mov x15, x0 + bl __chkstk; sub sp, sp, x15, lsl #4 -> FAIL closed
+    const fnPostUnresolvedRva = chkstkRva + 0xa0;
+    const fnPostUnresolvedInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd),
+      arm64Insn(0xaa0003ef), // mov x15, x0
+      arm64Bl(fnPostUnresolvedRva + 8, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnPostUnresolvedInsns.copy(text, fnPostUnresolvedRva - chkstkRva);
+
+    // fnBounded (0xe0) immediately followed by neighbor function (0xf0) with a probe -> fnBounded must NOT cross endAddress!
+    const fnBoundedRva = chkstkRva + 0xe0;
+    const fnBoundedInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // save_fplr_x 32
+      arm64Insn(0xd10083ff), // sub sp, sp, #32
+      ARM64_RET,
+      ARM64_NOP,
+    ]); // 16 bytes -> endAddress = 0xf0
+    fnBoundedInsns.copy(text, fnBoundedRva - chkstkRva);
+
+    const fnNeighborRva = chkstkRva + 0xf0;
+    const fnNeighborInsns = Buffer.concat([
+      arm64MovzX15(0x4941),
+      arm64Bl(fnNeighborRva + 4, chkstkRva),
+      ARM64_SUB_SP_X15_LSL4,
+      ARM64_RET,
+    ]);
+    fnNeighborInsns.copy(text, fnNeighborRva - chkstkRva);
+
+    const xPostProlog = packArm64Xdata({
+      functionLengthBytes: fnPostPrologInsns.length,
+      opcodes: [0x83, 0xe1, 0xe4], // save_fplr_x 32, set_fp, end
+    });
+    const xFixedPost = packArm64Xdata({
+      functionLengthBytes: fnFixedPostInsns.length,
+      opcodes: [0x83, 0x04, 0xe1, 0xe4], // save_fplr_x 32, alloc_s 64, set_fp, end
+    });
+    const xPostUnresolved = packArm64Xdata({
+      functionLengthBytes: fnPostUnresolvedInsns.length,
+      opcodes: [0x83, 0xe4], // save_fplr_x 32, end
+    });
+    const xBounded = packArm64Xdata({
+      functionLengthBytes: fnBoundedInsns.length,
+      opcodes: [0x83, 0x02, 0xe4], // save_fplr_x 32, alloc_s 32, end
+    });
+    const xNeighbor = packArm64Xdata({
+      functionLengthBytes: fnNeighborInsns.length,
+      opcodes: [0xe3, 0xe3, 0xe3, 0xe4],
+    });
+
+    const xBlocks = [xPostProlog, xFixedPost, xPostUnresolved, xBounded, xNeighbor];
+    const xOffsets: number[] = [];
+    let cursor = 0;
+    for (const block of xBlocks) {
+      xOffsets.push(SYNTHETIC_PE_XDATA_RVA + cursor);
+      cursor += block.length;
+    }
+
+    const pdata = Buffer.concat([
+      packArm64PdataXdata(fnPostPrologRva, xOffsets[0]!),
+      packArm64PdataXdata(fnFixedPostRva, xOffsets[1]!),
+      packArm64PdataXdata(fnPostUnresolvedRva, xOffsets[2]!),
+      packArm64PdataXdata(fnBoundedRva, xOffsets[3]!),
+      packArm64PdataXdata(fnNeighborRva, xOffsets[4]!),
+    ]);
+
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata,
+        xdata: Buffer.concat(xBlocks),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    const mPost = measurePeFunctionStackBytes(
+      image,
+      fnPostPrologRva,
+      "arm64_post_prologue_probe",
+      chkstkSet,
+    );
+    expect(mPost.prologueSaveBytes).toBe(32);
+    expect(mPost.fixedAllocBytes).toBe(0);
+    expect(mPost.probedBytes).toBe(300_048);
+    expect(mPost.totalBytes).toBe(300_080);
+    expect(mPost.hasChkstkProbe).toBe(true);
+
+    const mFixedPost = measurePeFunctionStackBytes(
+      image,
+      fnFixedPostRva,
+      "arm64_fixed_plus_post_prologue_probe",
+      chkstkSet,
+    );
+    expect(mFixedPost.prologueSaveBytes).toBe(32);
+    expect(mFixedPost.fixedAllocBytes).toBe(64);
+    expect(mFixedPost.probedBytes).toBe(300_048);
+    expect(mFixedPost.totalBytes).toBe(300_144);
+    expect(mFixedPost.hasChkstkProbe).toBe(true);
+
+    expect(() =>
+      measurePeFunctionStackBytes(
+        image,
+        fnPostUnresolvedRva,
+        "arm64_post_prologue_unresolved",
+        chkstkSet,
+      ),
+    ).toThrow(PeStackDecodeError);
+
+    const mBounded = measurePeFunctionStackBytes(
+      image,
+      fnBoundedRva,
+      "arm64_bounded_before_neighbor",
+      chkstkSet,
+    );
+    expect(mBounded.totalBytes).toBe(64);
+    expect(mBounded.hasChkstkProbe).toBe(false);
   });
 });
