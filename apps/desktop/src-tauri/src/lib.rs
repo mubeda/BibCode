@@ -846,6 +846,38 @@ fn find_fn_body(tokens: &[RustToken], mut idx: usize) -> (Option<&[RustToken]>, 
 }
 
 #[cfg(test)]
+fn is_tauri_command_async_attr(tokens: &[RustToken]) -> bool {
+    let slice = match tokens {
+        [RustToken::Punct(':'), RustToken::Punct(':'), rest @ ..] => rest,
+        _ => tokens,
+    };
+    let args = match slice {
+        [
+            RustToken::Ident(tauri_kw),
+            RustToken::Punct(':'),
+            RustToken::Punct(':'),
+            RustToken::Ident(command_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: args,
+            },
+            ..,
+        ] if tauri_kw == "tauri" && command_kw == "command" => args,
+        [
+            RustToken::Ident(command_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: args,
+            },
+            ..,
+        ] if command_kw == "command" => args,
+        _ => return false,
+    };
+    args.iter()
+        .any(|token| matches!(token, RustToken::Ident(word) if word == "async"))
+}
+
+#[cfg(test)]
 fn scan_unboxed_async_commands(
     tokens: &[RustToken],
     registered: &[&str],
@@ -853,7 +885,44 @@ fn scan_unboxed_async_commands(
     offenders: &mut Vec<String>,
 ) {
     let mut idx = 0_usize;
+    let mut pending_command_async = false;
     while idx < tokens.len() {
+        if matches!(tokens.get(idx), Some(RustToken::Punct('#')))
+            && let Some(RustToken::Group {
+                delimiter: '[',
+                tokens: attr,
+            }) = tokens.get(idx + 1)
+        {
+            if is_tauri_command_async_attr(attr) {
+                pending_command_async = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "pub") {
+            idx += if matches!(
+                tokens.get(idx + 1),
+                Some(RustToken::Group { delimiter: '(', .. })
+            ) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "unsafe" || word == "const")
+        {
+            idx += 1;
+            continue;
+        }
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "extern") {
+            idx += if matches!(tokens.get(idx + 1), Some(RustToken::Other)) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "mod")
             && matches!(tokens.get(idx + 1), Some(RustToken::Ident(_)))
             && let Some(RustToken::Group {
@@ -861,11 +930,13 @@ fn scan_unboxed_async_commands(
                 tokens: inner,
             }) = tokens.get(idx + 2)
         {
+            pending_command_async = false;
             scan_unboxed_async_commands(inner, registered, seen, offenders);
             idx += 3;
             continue;
         }
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "async") {
+            pending_command_async = false;
             let fn_offset = if matches!(tokens.get(idx + 1), Some(RustToken::Ident(word)) if word == "unsafe")
             {
                 2
@@ -891,13 +962,20 @@ fn scan_unboxed_async_commands(
         if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "fn")
             && let Some(RustToken::Ident(name)) = tokens.get(idx + 1)
         {
+            let command_async = std::mem::take(&mut pending_command_async);
             let (body, next_idx) = find_fn_body(tokens, idx + 2);
             if body.is_some() && registered.contains(&name.as_str()) {
                 seen.insert(name.clone());
+                if command_async {
+                    offenders.push(format!(
+                        "{name} (#[tauri::command(async)] must be a boxed async fn)"
+                    ));
+                }
             }
             idx = next_idx;
             continue;
         }
+        pending_command_async = false;
         idx += 1;
     }
 }
@@ -1301,6 +1379,54 @@ pub async fn desktop_preview_create_tab() -> Result<(), String> {
         assert_eq!(
             offenders,
             vec!["desktop_preview_tunnel_close (missing definition in scanned source)".to_string()]
+        );
+    }
+
+    #[test]
+    fn async_commands_box_their_bodies_rejects_tauri_command_async_fn_and_keeps_sync_ok() {
+        let fixture = r#"
+#[tauri::command(async)]
+fn sample() -> impl std::future::Future<Output = ()> {
+    async { std::future::ready(()).await }
+}
+
+#[command(async)]
+pub(crate) fn sample_short() {}
+
+#[tauri::command(rename_all = "camelCase", async)]
+pub unsafe fn sample_reordered() {}
+
+#[tauri::command]
+fn sync_sample() {}
+
+#[tauri::command(rename_all = "camelCase")]
+fn sync_renamed_sample() {}
+"#;
+        let offenders = find_unboxed_async_tauri_commands(
+            fixture,
+            &[
+                "sample",
+                "sample_short",
+                "sample_reordered",
+                "sync_sample",
+                "sync_renamed_sample",
+            ],
+        );
+        assert_eq!(offenders.len(), 3, "unexpected offenders: {offenders:?}");
+        assert!(
+            offenders[0].starts_with("sample "),
+            "expected sample offender, got: {:?}",
+            offenders
+        );
+        assert!(
+            offenders[1].starts_with("sample_short "),
+            "expected sample_short offender, got: {:?}",
+            offenders
+        );
+        assert!(
+            offenders[2].starts_with("sample_reordered "),
+            "expected sample_reordered offender, got: {:?}",
+            offenders
         );
     }
 
