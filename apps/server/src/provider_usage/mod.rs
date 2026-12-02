@@ -3667,4 +3667,173 @@ done"#,
         );
         assert_eq!(post_calls.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_codex_reset_rpc_keeps_redemption_lock_until_worker_unwinds() {
+        struct SlowUnwindGuard {
+            active: Arc<AtomicUsize>,
+            drop_finished: Arc<std::sync::atomic::AtomicBool>,
+            hold_drop: bool,
+        }
+
+        impl Drop for SlowUnwindGuard {
+            fn drop(&mut self) {
+                if self.hold_drop {
+                    std::thread::sleep(Duration::from_millis(40));
+                    self.drop_finished.store(true, Ordering::SeqCst);
+                }
+                self.active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let active = Arc::new(AtomicUsize::new(0));
+        let maximum_active = Arc::new(AtomicUsize::new(0));
+        let drop_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_drop_finished_seen_by_second =
+            Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+
+        let service = ProviderUsageService::new(
+            vec![test_fetcher(move || async move {
+                Ok(codex_snapshot_with_credits(now, 1))
+            })],
+            Arc::new(move || now),
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let active = active.clone();
+            let maximum_active = maximum_active.clone();
+            let drop_finished = drop_finished.clone();
+            let first_drop_finished_seen_by_second = first_drop_finished_seen_by_second.clone();
+            let entered_tx = entered_tx.clone();
+            move |request_id| {
+                let active = active.clone();
+                let maximum_active = maximum_active.clone();
+                let drop_finished = drop_finished.clone();
+                let first_drop_finished_seen_by_second = first_drop_finished_seen_by_second.clone();
+                let entered_tx = entered_tx.clone();
+                async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    maximum_active.fetch_max(current, Ordering::SeqCst);
+                    let _guard = SlowUnwindGuard {
+                        active: active.clone(),
+                        drop_finished: drop_finished.clone(),
+                        hold_drop: request_id == "req-cancel",
+                    };
+                    if request_id == "req-cancel" {
+                        if let Some(tx) = entered_tx.lock().expect("entered tx").take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                    } else {
+                        first_drop_finished_seen_by_second
+                            .store(drop_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    Ok(CodexRateLimitResetOutcome::Reset)
+                }
+            }
+        });
+
+        let first_rpc = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-cancel").await }
+        });
+        entered_rx.await.expect("first reset consumer entered");
+
+        first_rpc.abort();
+        let _ = first_rpc.await;
+
+        service
+            .consume_codex_rate_limit_reset("req-second")
+            .await
+            .expect("second reset completes after first finishes unwinding");
+
+        assert_eq!(maximum_active.load(Ordering::SeqCst), 1);
+        assert!(
+            first_drop_finished_seen_by_second.load(Ordering::SeqCst),
+            "second reset must not enter until aborted first worker finishes unwinding"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_codex_reset_while_cleanup_waits_for_state_lock_clears_abort_handle() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("timestamp");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (worker_done_tx, worker_done_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let worker_done_tx = Arc::new(std::sync::Mutex::new(Some(worker_done_tx)));
+
+        struct WorkerDoneSignal(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+        impl Drop for WorkerDoneSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.lock().expect("worker done tx").take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let service = ProviderUsageService::new(
+            vec![test_fetcher(move || async move {
+                Ok(codex_snapshot_with_credits(now, 1))
+            })],
+            Arc::new(move || now),
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            let worker_done_tx = worker_done_tx.clone();
+            move |_| {
+                let entered_tx = entered_tx.clone();
+                let release_rx = release_rx.clone();
+                let worker_done_tx = worker_done_tx.clone();
+                async move {
+                    let _done = WorkerDoneSignal(worker_done_tx);
+                    if let Some(tx) = entered_tx.lock().expect("entered tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().expect("release rx").take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    Ok(CodexRateLimitResetOutcome::Reset)
+                }
+            }
+        });
+
+        let reset_task = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-cleanup").await }
+        });
+        entered_rx.await.expect("reset consumer entered");
+
+        let state_guard = service.state.lock().await;
+        assert_eq!(state_guard.codex_reset_abort_handles.len(), 1);
+        let _ = release_tx.send(());
+        worker_done_rx.await.expect("reset worker completed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        reset_task.abort();
+        let _ = reset_task.await;
+        drop(state_guard);
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                if service
+                    .state
+                    .lock()
+                    .await
+                    .codex_reset_abort_handles
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("codex_reset_abort_handles must become empty after lock release");
+    }
 }
