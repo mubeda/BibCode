@@ -114,6 +114,11 @@ export interface TauriSymbolsPlan {
   readonly version: string;
   readonly dumpCommand: SpawnPlan;
   /**
+   * Fail-closed Windows PE/unwind stack-budget verifier invoked after dumping symbols and before
+   * bundling. Undefined on non-Windows platforms.
+   */
+  readonly verifyWindowsStackCommand: SpawnPlan | undefined;
+  /**
    * Writes a stripped copy to `output`, which then replaces `binary`. Cargo's `binary` is a hard
    * link to its cached `deps/` artifact, which stripping in place would strip too, so the next
    * build of unchanged sources would hand dump_syms a binary without symbols.
@@ -619,6 +624,24 @@ const planSymbols = Effect.fn("planTauriSymbols")(function* (
       ],
       cwd: repoRoot,
     },
+    verifyWindowsStackCommand:
+      platform === "win"
+        ? {
+            command: process.execPath,
+            args: [
+              path.join(repoRoot, "scripts", "verify-windows-stack-budget.ts"),
+              "--binary",
+              binary,
+              "--symbols-store",
+              path.join(release, "symbols"),
+              "--arch",
+              arch,
+              "--commands-dir",
+              path.join(repoRoot, "apps", "desktop", "src-tauri", "src"),
+            ],
+            cwd: repoRoot,
+          }
+        : undefined,
     // The shipped profile strips symbols as rustc does for executables: everything on Linux,
     // plain `strip` on macOS (`-x` is the level for dynamic libraries). Windows keeps the names
     // in the PDB, which is not shipped.
@@ -1702,6 +1725,16 @@ export const buildTauriDesktopArtifact = Effect.fn("buildTauriDesktopArtifact")(
     if (plan.symbols) {
       write(`[desktop-artifact] Dumping symbols into ${plan.symbols.archive}...\n`);
       yield* runSpawnPlan(plan.symbols.dumpCommand, env, "dump-symbols.ts");
+      if (plan.symbols.verifyWindowsStackCommand) {
+        write(
+          `[desktop-artifact] Verifying Windows PE stack budgets for ${plan.symbols.binary}...\n`,
+        );
+        yield* runSpawnPlan(
+          plan.symbols.verifyWindowsStackCommand,
+          env,
+          "verify-windows-stack-budget.ts",
+        );
+      }
       if (plan.symbols.strip) {
         yield* runSpawnPlan(plan.symbols.strip.command, env, "strip");
         yield* fs.rename(plan.symbols.strip.output, plan.symbols.binary);
