@@ -163,12 +163,15 @@ describe("providerUsageFallbackConsent", () => {
 
     // Unrevoked result preserves exact object identity.
     expect(filterRevokedProviderUsage(ENV_ID, baseResult)).toBe(baseResult);
-    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(false);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", { status: "ok", updatedAt: t1 })).toBe(false);
 
-    markUsageSnapshotRevoked(ENV_ID, "claude", t1, t1);
-    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(true);
-    expect(isRevokedUsageSnapshot(ENV_ID, "codex", t1, t1)).toBe(false);
-    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t2, t2)).toBe(false);
+    markUsageSnapshotRevoked(ENV_ID, "claude", t1);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", { status: "ok", updatedAt: t1 })).toBe(true);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", { status: "unavailable", updatedAt: t1 })).toBe(
+      false,
+    );
+    expect(isRevokedUsageSnapshot(ENV_ID, "codex", { status: "ok", updatedAt: t1 })).toBe(false);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", { status: "ok", updatedAt: t2 })).toBe(false);
 
     const filtered = filterRevokedProviderUsage(ENV_ID, baseResult);
     expect(filtered?.providers.map((entry) => entry.provider)).toEqual(["codex"]);
@@ -211,7 +214,7 @@ describe("providerUsageFallbackConsent", () => {
       root?.render(createElement(HookProbe));
     });
     expect(JSON.parse(container.textContent ?? "[]")).toEqual(["claude", "codex"]);
-    expect(isRevokedUsageSnapshot(ENV_ID, "claude", t1, t1)).toBe(false);
+    expect(isRevokedUsageSnapshot(ENV_ID, "claude", { status: "ok", updatedAt: t1 })).toBe(false);
   });
 
   it("keeps revoked watermark suppressed when older-server reread updates readAt with the same snapshot updatedAt until authoritative purge or newer updatedAt", async () => {

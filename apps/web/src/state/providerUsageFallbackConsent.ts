@@ -19,16 +19,11 @@ export const DEFAULT_FALLBACK_USAGE_ACCESS: ProviderUsageAccessSettings = {
 
 const STORAGE_KEY_PREFIX = "bibcode:usage-access-fallback:v1:";
 
-interface RevokedUsageWatermark {
-  readonly readAtMs: number;
-  readonly updatedAtMs: number | null;
-}
-
 const listenersByEnvironment = new Map<EnvironmentId, Set<() => void>>();
 const snapshotCache = new Map<EnvironmentId, ProviderUsageAccessSettings>();
 const memoryFallback = new Map<EnvironmentId, ProviderUsageAccessSettings>();
 const pendingForcedRefreshKeys = new Set<string>();
-const revokedUsageWatermarks = new Map<string, RevokedUsageWatermark>();
+const revokedUsageWatermarks = new Map<string, string>();
 const latestSeenUsageByEnvironment = new Map<EnvironmentId, ServerProviderUsageResult>();
 const watermarkListenersByEnvironment = new Map<EnvironmentId, Set<() => void>>();
 const watermarkVersionByEnvironment = new Map<EnvironmentId, number>();
@@ -53,68 +48,40 @@ function notifyWatermarkListeners(environmentId: EnvironmentId): void {
 export function markUsageSnapshotRevoked(
   environmentId: EnvironmentId,
   provider: UsageConsentProvider,
-  readAt: DateTime.Utc,
-  updatedAt?: DateTime.Utc | null,
+  updatedAt: DateTime.Utc,
 ): void {
   const key = providerConsentKey(environmentId, provider);
-  const readAtMs = DateTime.toEpochMillis(readAt);
-  const updatedAtMs =
-    updatedAt === undefined || updatedAt === null ? null : DateTime.toEpochMillis(updatedAt);
-  const existing = revokedUsageWatermarks.get(key);
-  if (
-    existing !== undefined &&
-    existing.readAtMs === readAtMs &&
-    existing.updatedAtMs === updatedAtMs
-  ) {
+  const watermark = DateTime.formatIso(updatedAt);
+  if (revokedUsageWatermarks.get(key) === watermark) {
     return;
   }
-  revokedUsageWatermarks.set(key, { readAtMs, updatedAtMs });
+  revokedUsageWatermarks.set(key, watermark);
   notifyWatermarkListeners(environmentId);
 }
 
 export function isRevokedUsageSnapshot(
   environmentId: EnvironmentId,
   provider: UsageConsentProvider,
-  readAt: DateTime.Utc,
-  updatedAt?: DateTime.Utc | null,
+  snapshot: Pick<ServerProviderUsageSnapshot, "status" | "updatedAt">,
 ): boolean {
+  if (snapshot.status !== "ok") return false;
   const watermark = revokedUsageWatermarks.get(providerConsentKey(environmentId, provider));
   if (watermark === undefined) return false;
-  if (DateTime.toEpochMillis(readAt) !== watermark.readAtMs) return false;
-  if (
-    watermark.updatedAtMs !== null &&
-    updatedAt !== undefined &&
-    updatedAt !== null &&
-    DateTime.toEpochMillis(updatedAt) !== watermark.updatedAtMs
-  ) {
-    return false;
-  }
-  return true;
+  return DateTime.formatIso(snapshot.updatedAt) === watermark;
 }
 
 function clearStaleRevokedWatermarks(
   environmentId: EnvironmentId,
   currentUsage: ServerProviderUsageResult | null,
 ): void {
+  if (currentUsage === null) return;
   let changed = false;
   for (const provider of ["claude", "codex"] as const) {
     const key = providerConsentKey(environmentId, provider);
     const watermark = revokedUsageWatermarks.get(key);
     if (watermark === undefined) continue;
-    if (currentUsage === null) {
-      revokedUsageWatermarks.delete(key);
-      changed = true;
-      continue;
-    }
     const snapshot = currentUsage.providers.find((entry) => entry.provider === provider);
-    if (
-      !isRevokedUsageSnapshot(
-        environmentId,
-        provider,
-        currentUsage.readAt,
-        snapshot?.updatedAt ?? null,
-      )
-    ) {
+    if (snapshot === undefined || !isRevokedUsageSnapshot(environmentId, provider, snapshot)) {
       revokedUsageWatermarks.delete(key);
       changed = true;
     }
@@ -136,7 +103,7 @@ export function filterRevokedProviderUsage(
     const snapshot = usage.providers[index]!;
     if (
       (snapshot.provider === "claude" || snapshot.provider === "codex") &&
-      isRevokedUsageSnapshot(environmentId, snapshot.provider, usage.readAt, snapshot.updatedAt)
+      isRevokedUsageSnapshot(environmentId, snapshot.provider, snapshot)
     ) {
       if (filtered === null) {
         filtered = usage.providers.slice(0, index);
@@ -307,12 +274,9 @@ export function setFallbackUsageAccess(
     const latestUsage = latestSeenUsageByEnvironment.get(environmentId) ?? null;
     if (latestUsage !== null) {
       const snapshot = latestUsage.providers.find((entry) => entry.provider === provider);
-      markUsageSnapshotRevoked(
-        environmentId,
-        provider,
-        latestUsage.readAt,
-        snapshot?.updatedAt ?? null,
-      );
+      if (snapshot !== undefined && snapshot.status === "ok") {
+        markUsageSnapshotRevoked(environmentId, provider, snapshot.updatedAt);
+      }
     }
   }
   notifyEnvironmentListeners(environmentId);
@@ -450,12 +414,9 @@ export function useInvalidateUsageOnConsentRevoke(
       if (latestUsage !== null) {
         for (const provider of revokedProviders) {
           const snapshot = latestUsage.providers.find((entry) => entry.provider === provider);
-          markUsageSnapshotRevoked(
-            environmentId,
-            provider,
-            latestUsage.readAt,
-            snapshot?.updatedAt ?? null,
-          );
+          if (snapshot !== undefined && snapshot.status === "ok") {
+            markUsageSnapshotRevoked(environmentId, provider, snapshot.updatedAt);
+          }
         }
       }
       invalidateRef.current?.();
