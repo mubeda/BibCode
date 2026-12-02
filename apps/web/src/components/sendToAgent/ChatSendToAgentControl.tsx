@@ -78,13 +78,13 @@ function LiveSendInputsReader(props: {
     serverEnvironment.providerUsage({ environmentId, input: {} }),
   );
   const rawUsage = usageQuery.data ?? null;
-  useInvalidateUsageOnConsentRevoke(
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
     environmentId,
     effectiveUsageAccess,
     usageQuery.revalidate,
     rawUsage,
   );
-  const usage = filterRevokedProviderUsage(environmentId, rawUsage);
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
   const source = useMemo(() => ({ ...props.base, messages }), [messages, props.base]);
   const hintFor = useCallback(
     (row: AgentRow) =>

@@ -184,8 +184,13 @@ describe("providerUsageFallbackConsent", () => {
 
     function HookProbe() {
       const access = useFallbackUsageAccess(ENV_ID);
-      useInvalidateUsageOnConsentRevoke(ENV_ID, access, invalidate, currentUsage);
-      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage);
+      const watermarkVersion = useInvalidateUsageOnConsentRevoke(
+        ENV_ID,
+        access,
+        invalidate,
+        currentUsage,
+      );
+      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage, watermarkVersion);
       return createElement("pre", null, JSON.stringify(visible?.providers.map((p) => p.provider)));
     }
 
@@ -259,8 +264,13 @@ describe("providerUsageFallbackConsent", () => {
 
     function HookProbe() {
       const access = useFallbackUsageAccess(ENV_ID);
-      useInvalidateUsageOnConsentRevoke(ENV_ID, access, invalidate, currentUsage);
-      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage);
+      const watermarkVersion = useInvalidateUsageOnConsentRevoke(
+        ENV_ID,
+        access,
+        invalidate,
+        currentUsage,
+      );
+      const visible = filterRevokedProviderUsage(ENV_ID, currentUsage, watermarkVersion);
       return createElement("pre", null, JSON.stringify(visible?.providers.map((p) => p.provider)));
     }
 

@@ -1231,18 +1231,17 @@ export function AppStatusBar() {
   }, [polledProviders]);
 
   const rawUsage = visibleProviderUsage(usage.data, usage.emission, resetUsage);
-  const displayedUsage = filterRevokedProviderUsage(environmentId, rawUsage);
-
   const effectiveUsageAccess = useMemo(
     () => ({ claude: claudeUsageAccess, codex: codexUsageAccess }),
     [claudeUsageAccess, codexUsageAccess],
   );
-  useInvalidateUsageOnConsentRevoke(
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
     environmentId,
     effectiveUsageAccess,
     revalidateUsageQuery,
     rawUsage,
   );
+  const displayedUsage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
 
   const scheduleConsentFocusRestore = useCallback(
     (

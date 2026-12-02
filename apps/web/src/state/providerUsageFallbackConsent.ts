@@ -94,8 +94,14 @@ function clearStaleRevokedWatermarks(
 export function filterRevokedProviderUsage(
   environmentId: EnvironmentId | null,
   usage: ServerProviderUsageResult | null,
+  watermarkVersion?: number,
 ): ServerProviderUsageResult | null {
-  if (environmentId === null || usage === null || usage.providers.length === 0) {
+  if (
+    (watermarkVersion !== undefined && watermarkVersion < 0) ||
+    environmentId === null ||
+    usage === null ||
+    usage.providers.length === 0
+  ) {
     return usage;
   }
   let filtered: ServerProviderUsageSnapshot[] | null = null;
@@ -360,8 +366,8 @@ export function useInvalidateUsageOnConsentRevoke(
   access: ProviderUsageAccessSettings,
   invalidate: (() => void) | undefined,
   currentUsage: ServerProviderUsageResult | null = null,
-): void {
-  useRevokedUsageWatermarkVersion(environmentId);
+): number {
+  const watermarkVersion = useRevokedUsageWatermarkVersion(environmentId);
   const previousRef = useRef<{
     readonly environmentId: EnvironmentId;
     readonly claude: ProviderUsageAccess;
@@ -422,6 +428,8 @@ export function useInvalidateUsageOnConsentRevoke(
       invalidateRef.current?.();
     }
   }, [environmentId, nextClaude, nextCodex]);
+
+  return watermarkVersion;
 }
 
 export function __resetProviderUsageFallbackConsentForTests(): void {

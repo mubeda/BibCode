@@ -189,13 +189,13 @@ function LiveTerminalInputsReader(props: {
     serverEnvironment.providerUsage({ environmentId, input: {} }),
   );
   const rawUsage = usageQuery.data ?? null;
-  useInvalidateUsageOnConsentRevoke(
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
     environmentId,
     effectiveUsageAccess,
     usageQuery.revalidate,
     rawUsage,
   );
-  const usage = filterRevokedProviderUsage(environmentId, rawUsage);
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
   const hintFor = useCallback(
     (row: AgentRow) =>
       resolveOutOfTokensHint({ row, usage, effectiveUsageAccess, now: new Date() }),
