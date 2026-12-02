@@ -5,7 +5,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -231,7 +234,8 @@ type FetchFuture =
 type ConsumeCodexResetFuture = Pin<
     Box<dyn Future<Output = Result<CodexRateLimitResetOutcome, ProviderUsageCommandError>> + Send>,
 >;
-type ConsumeCodexReset = Arc<dyn Fn(String) -> ConsumeCodexResetFuture + Send + Sync>;
+type ConsumeCodexReset =
+    Arc<dyn Fn(String, codex_backend::CodexAccessGate) -> ConsumeCodexResetFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ProviderUsageFetcher {
@@ -273,6 +277,7 @@ pub struct ProviderUsageService {
     fetchers: Arc<BTreeMap<ProviderUsageProvider, ProviderUsageFetcher>>,
     now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     state: Arc<Mutex<ProviderUsageState>>,
+    codex_access_epoch: Arc<AtomicU64>,
     consume_codex_reset: ConsumeCodexReset,
     codex_reset_lock: Arc<Mutex<()>>,
 }
@@ -347,6 +352,7 @@ impl ProviderUsageService {
                 usage_access: initial_consent,
                 ..ProviderUsageState::default()
             })),
+            codex_access_epoch: Arc::new(AtomicU64::new(0)),
             consume_codex_reset: production_codex_rate_limit_reset_consumer(),
             codex_reset_lock: Arc::new(Mutex::new(())),
         }
@@ -354,12 +360,18 @@ impl ProviderUsageService {
 
     pub async fn on_usage_access_changed(&self, next: crate::server_settings::UsageAccessSettings) {
         let mut state = self.state.lock().await;
+        let previous_codex_access = state.usage_access.codex;
         state.usage_access = next;
         for (provider, access) in [
             (ProviderUsageProvider::Claude, next.claude),
             (ProviderUsageProvider::Codex, next.codex),
         ] {
             if access != crate::server_settings::ProviderUsageAccess::Allow {
+                if provider == ProviderUsageProvider::Codex
+                    && previous_codex_access == crate::server_settings::ProviderUsageAccess::Allow
+                {
+                    self.codex_access_epoch.fetch_add(1, Ordering::Release);
+                }
                 state.snapshots.remove(&provider);
                 state.provider_refresh_generations.remove(&provider);
                 if let Some(handles) = state.provider_worker_abort_handles.remove(&provider) {
@@ -385,7 +397,7 @@ impl ProviderUsageService {
             + Send
             + 'static,
     {
-        self.consume_codex_reset = Arc::new(move |request_id| Box::pin(consume(request_id)));
+        self.consume_codex_reset = Arc::new(move |request_id, _gate| Box::pin(consume(request_id)));
         self
     }
 
@@ -484,12 +496,20 @@ impl ProviderUsageService {
                     "Codex usage access is not allowed.",
                 ));
             }
+            let codex_access_gate = codex_backend::CodexAccessGate::new(
+                Arc::clone(&self.codex_access_epoch),
+                self.codex_access_epoch.load(Ordering::Acquire),
+            );
             state.next_codex_reset_id = state.next_codex_reset_id.saturating_add(1);
             let reset_id = state.next_codex_reset_id;
             let consume_codex_reset = self.consume_codex_reset.clone();
             let owned_request_id = request_id.to_owned();
             let worker = tokio::spawn(async move {
-                let result = consume_codex_reset(owned_request_id).await;
+                let result = codex_backend::scope_codex_access_gate(
+                    codex_access_gate.clone(),
+                    consume_codex_reset(owned_request_id, codex_access_gate),
+                )
+                .await;
                 (result, redemption_guard)
             });
             let abort_handle = worker.abort_handle();
@@ -628,16 +648,33 @@ impl ProviderUsageService {
             state
                 .refresh_started_at_ms
                 .insert(refresh_generation, now_ms);
+            let codex_access_gate = allowed.contains(&ProviderUsageProvider::Codex).then(|| {
+                codex_backend::CodexAccessGate::new(
+                    Arc::clone(&self.codex_access_epoch),
+                    self.codex_access_epoch.load(Ordering::Acquire),
+                )
+            });
             let mut workers = Vec::with_capacity(allowed.len());
             for &provider in &allowed {
                 state
                     .provider_refresh_generations
                     .insert(provider, refresh_generation);
                 let service = self.clone();
+                let worker_gate = (provider == ProviderUsageProvider::Codex)
+                    .then(|| codex_access_gate.clone())
+                    .flatten();
                 let worker = tokio::spawn(async move {
-                    service
-                        .fetch_single_provider_snapshot(provider, read_at)
+                    if let Some(gate) = worker_gate {
+                        codex_backend::scope_codex_access_gate(
+                            gate,
+                            service.fetch_single_provider_snapshot(provider, read_at),
+                        )
                         .await
+                    } else {
+                        service
+                            .fetch_single_provider_snapshot(provider, read_at)
+                            .await
+                    }
                 });
                 state
                     .provider_worker_abort_handles
@@ -771,19 +808,25 @@ impl ProviderUsageService {
 }
 
 fn production_codex_rate_limit_reset_consumer() -> ConsumeCodexReset {
-    Arc::new(|request_id| {
+    Arc::new(|request_id, gate| {
         Box::pin(async move {
+            if !gate.is_allowed() {
+                return Err(ProviderUsageCommandError::usage_access_denied(
+                    "Codex usage access is not allowed.",
+                ));
+            }
             let codex_home = std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
                 .ok_or_else(|| {
                     ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
                 })?;
-            codex_backend::consume_codex_rate_limit_reset_credit(
+            codex_backend::consume_codex_rate_limit_reset_credit_with_gate(
                 &codex_home,
                 &codex_backend::CodexBackendEndpoints::production(),
                 USAGE_TIMEOUT,
                 &request_id,
+                Some(gate),
             )
             .await
         })
@@ -1074,6 +1117,12 @@ fn decode_claude_keychain_credentials(success: bool, bytes: Vec<u8>) -> Option<S
 }
 
 async fn fetch_codex_usage() -> Result<ProviderUsageSnapshot, ProviderUsageFetchError> {
+    let gate = codex_backend::current_codex_access_gate();
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageFetchError::new(
+            "Codex usage access is not allowed.",
+        ));
+    }
     let now = OffsetDateTime::now_utc();
     let codex_home = match std::env::var_os("CODEX_HOME") {
         Some(home) => Some(PathBuf::from(home)),
@@ -1090,10 +1139,11 @@ async fn fetch_codex_usage() -> Result<ProviderUsageSnapshot, ProviderUsageFetch
         ));
     }
     let codex_home = codex_home.expect("Codex home exists when auth.json is present");
-    match codex_backend::fetch_codex_backend_usage(
+    match codex_backend::fetch_codex_backend_usage_with_gate(
         &codex_home,
         &codex_backend::CodexBackendEndpoints::production(),
         USAGE_TIMEOUT,
+        gate.clone(),
     )
     .await
     {
@@ -1116,6 +1166,11 @@ async fn fetch_codex_usage() -> Result<ProviderUsageSnapshot, ProviderUsageFetch
             });
         }
         codex_backend::CodexBackendFetch::Fallback(_) => {}
+    }
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageFetchError::new(
+            "Codex usage access is not allowed.",
+        ));
     }
     fetch_codex_usage_via_app_server(now).await
 }

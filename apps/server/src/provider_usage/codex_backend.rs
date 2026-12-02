@@ -100,6 +100,43 @@ struct CodexBackendAuth {
     account_id: Option<String>,
 }
 
+tokio::task_local! {
+    static CODEX_ACCESS_GATE: CodexAccessGate;
+}
+
+#[derive(Clone)]
+pub(super) struct CodexAccessGate {
+    epoch: Arc<AtomicU64>,
+    expected_epoch: u64,
+}
+
+impl CodexAccessGate {
+    pub(super) fn new(epoch: Arc<AtomicU64>, expected_epoch: u64) -> Self {
+        Self {
+            epoch,
+            expected_epoch,
+        }
+    }
+
+    pub(super) fn is_allowed(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected_epoch
+    }
+}
+
+pub(super) fn scope_codex_access_gate<F>(
+    gate: CodexAccessGate,
+    future: F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    CODEX_ACCESS_GATE.scope(gate, future)
+}
+
+pub(super) fn current_codex_access_gate() -> Option<CodexAccessGate> {
+    CODEX_ACCESS_GATE.try_with(Clone::clone).ok()
+}
+
 #[derive(Clone)]
 struct AuthReadPermit {
     registry: Arc<AuthReadRegistry>,
@@ -115,7 +152,7 @@ impl AuthReadPermit {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reads.get(&self.path) {
-            Some(current) if current.id == self.id && current.waiters > 0 => true,
+            Some(current) if current.id == self.id && current.has_allowed_waiter() => true,
             Some(current) if current.id == self.id => {
                 reads.remove(&self.path);
                 false
@@ -138,12 +175,22 @@ enum AuthReadOutcome {
 struct ActiveAuthRead {
     id: u64,
     sender: tokio::sync::watch::Sender<Option<AuthReadOutcome>>,
-    waiters: usize,
+    waiters: Vec<(u64, Option<CodexAccessGate>)>,
+    next_waiter_id: u64,
     started: bool,
+}
+
+impl ActiveAuthRead {
+    fn has_allowed_waiter(&self) -> bool {
+        self.waiters
+            .iter()
+            .any(|(_, gate)| gate.as_ref().is_none_or(CodexAccessGate::is_allowed))
+    }
 }
 
 struct SharedAuthRead {
     id: u64,
+    waiter_id: u64,
     path: PathBuf,
     registry: Arc<AuthReadRegistry>,
     receiver: tokio::sync::watch::Receiver<Option<AuthReadOutcome>>,
@@ -159,8 +206,10 @@ impl Drop for SharedAuthRead {
         if let Some(active) = reads.get_mut(&self.path)
             && active.id == self.id
         {
-            active.waiters = active.waiters.saturating_sub(1);
-            if active.waiters == 0 && !active.started {
+            active
+                .waiters
+                .retain(|(waiter_id, _)| *waiter_id != self.waiter_id);
+            if active.waiters.is_empty() && !active.started {
                 reads.remove(&self.path);
             }
         }
@@ -198,7 +247,7 @@ impl AuthReadOwner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reads.get_mut(&self.path) {
-            Some(current) if current.id == self.id && current.waiters > 0 => {
+            Some(current) if current.id == self.id && current.has_allowed_waiter() => {
                 current.started = true;
                 true
             }
@@ -283,28 +332,67 @@ struct BackendConsumeRateLimitResetCreditResponse {
     code: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) async fn consume_codex_rate_limit_reset_credit(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     request_id: &str,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
-    consume_codex_rate_limit_reset_credit_with_auth_reader(
+    consume_codex_rate_limit_reset_credit_with_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+pub(super) async fn consume_codex_rate_limit_reset_credit_with_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    gate: Option<CodexAccessGate>,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
         codex_home,
         endpoints,
         timeout,
         request_id,
         production_auth_reader(),
+        gate,
     )
     .await
 }
 
+#[cfg(test)]
 async fn consume_codex_rate_limit_reset_credit_with_auth_reader(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     request_id: &str,
     auth_reader: AuthReader,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        auth_reader,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
     match tokio::time::timeout(
         timeout,
@@ -314,6 +402,7 @@ async fn consume_codex_rate_limit_reset_credit_with_auth_reader(
             timeout,
             request_id,
             auth_reader,
+            gate,
         ),
     )
     .await
@@ -331,12 +420,27 @@ async fn consume_codex_rate_limit_reset_credit_operation(
     timeout: Duration,
     request_id: &str,
     auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
-    let auth = read_auth_with_reader(codex_home, auth_reader)
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageCommandError::usage_access_denied(
+            "Codex usage access is not allowed.",
+        ));
+    }
+    let auth = read_auth_with_reader_with_gate(codex_home, auth_reader, gate.clone())
         .await
         .ok_or_else(|| {
-            ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
+            if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+                ProviderUsageCommandError::usage_access_denied("Codex usage access is not allowed.")
+            } else {
+                ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
+            }
         })?;
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageCommandError::usage_access_denied(
+            "Codex usage access is not allowed.",
+        ));
+    }
     let client = Client::builder()
         .timeout(timeout)
         .build()
@@ -369,29 +473,59 @@ async fn consume_codex_rate_limit_reset_credit_operation(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn fetch_codex_backend_usage(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
 ) -> CodexBackendFetch {
-    fetch_codex_backend_usage_with_auth_reader(
+    fetch_codex_backend_usage_with_gate(codex_home, endpoints, timeout, current_codex_access_gate())
+        .await
+}
+
+pub(super) async fn fetch_codex_backend_usage_with_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    gate: Option<CodexAccessGate>,
+) -> CodexBackendFetch {
+    fetch_codex_backend_usage_with_auth_reader_and_gate(
         codex_home,
         endpoints,
         timeout,
         production_auth_reader(),
+        gate,
     )
     .await
 }
 
+#[cfg(test)]
 async fn fetch_codex_backend_usage_with_auth_reader(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     auth_reader: AuthReader,
 ) -> CodexBackendFetch {
+    fetch_codex_backend_usage_with_auth_reader_and_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        auth_reader,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn fetch_codex_backend_usage_with_auth_reader_and_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
+) -> CodexBackendFetch {
     match tokio::time::timeout(
         timeout,
-        fetch_codex_backend_usage_operation(codex_home, endpoints, timeout, auth_reader),
+        fetch_codex_backend_usage_operation(codex_home, endpoints, timeout, auth_reader, gate),
     )
     .await
     {
@@ -408,16 +542,35 @@ async fn fetch_codex_backend_usage_operation(
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> CodexBackendFetch {
-    let auth = match read_auth_with_reader(codex_home, auth_reader).await {
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return fallback(
+            CodexBackendFallbackKind::Authorization,
+            "Codex usage access is not allowed.",
+        );
+    }
+    let auth = match read_auth_with_reader_with_gate(codex_home, auth_reader, gate.clone()).await {
         Some(auth) => auth,
         None => {
+            if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+                return fallback(
+                    CodexBackendFallbackKind::Authorization,
+                    "Codex usage access is not allowed.",
+                );
+            }
             return fallback(
                 CodexBackendFallbackKind::Credentials,
                 "Codex backend credentials are unavailable.",
             );
         }
     };
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return fallback(
+            CodexBackendFallbackKind::Authorization,
+            "Codex usage access is not allowed.",
+        );
+    }
     let client = match Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(_) => {
@@ -504,7 +657,7 @@ fn fallback(kind: CodexBackendFallbackKind, message: &'static str) -> CodexBacke
 
 #[cfg(test)]
 async fn read_auth(codex_home: &Path) -> Option<CodexBackendAuth> {
-    read_auth_with_reader(codex_home, production_auth_reader()).await
+    read_auth_with_reader_with_gate(codex_home, production_auth_reader(), None).await
 }
 
 fn read_auth_bytes_blocking(
@@ -538,27 +691,52 @@ fn production_auth_reader() -> AuthReader {
         .clone()
 }
 
-async fn read_auth_with_reader(
+async fn read_auth_with_reader_with_gate(
     codex_home: &Path,
     auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> Option<CodexBackendAuth> {
-    read_auth_with_reader_in_registry(
+    read_auth_with_reader_in_registry_and_gate(
         codex_home,
         auth_reader,
         AUTH_READ_REGISTRY
             .get_or_init(|| Arc::new(AuthReadRegistry::default()))
             .clone(),
+        gate,
     )
     .await
 }
 
+#[cfg(test)]
 async fn read_auth_with_reader_in_registry(
     codex_home: &Path,
     auth_reader: AuthReader,
     registry: Arc<AuthReadRegistry>,
 ) -> Option<CodexBackendAuth> {
-    let mut read =
-        shared_auth_read_with_registry(codex_home.join("auth.json"), auth_reader, registry);
+    read_auth_with_reader_in_registry_and_gate(
+        codex_home,
+        auth_reader,
+        registry,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn read_auth_with_reader_in_registry_and_gate(
+    codex_home: &Path,
+    auth_reader: AuthReader,
+    registry: Arc<AuthReadRegistry>,
+    gate: Option<CodexAccessGate>,
+) -> Option<CodexBackendAuth> {
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return None;
+    }
+    let mut read = shared_auth_read_with_registry_and_gate(
+        codex_home.join("auth.json"),
+        auth_reader,
+        registry,
+        gate,
+    );
     let bytes = loop {
         match read.receiver.borrow().clone() {
             Some(AuthReadOutcome::Bytes(bytes)) => break bytes,
@@ -579,19 +757,37 @@ async fn read_auth_with_reader_in_registry(
     })
 }
 
+#[cfg(test)]
 fn shared_auth_read_with_registry(
     path: PathBuf,
     auth_reader: AuthReader,
     registry: Arc<AuthReadRegistry>,
+) -> SharedAuthRead {
+    shared_auth_read_with_registry_and_gate(
+        path,
+        auth_reader,
+        registry,
+        current_codex_access_gate(),
+    )
+}
+
+fn shared_auth_read_with_registry_and_gate(
+    path: PathBuf,
+    auth_reader: AuthReader,
+    registry: Arc<AuthReadRegistry>,
+    gate: Option<CodexAccessGate>,
 ) -> SharedAuthRead {
     let mut reads = registry
         .reads
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(existing) = reads.get_mut(&path) {
-        existing.waiters = existing.waiters.saturating_add(1);
+        let waiter_id = existing.next_waiter_id;
+        existing.next_waiter_id = existing.next_waiter_id.saturating_add(1);
+        existing.waiters.push((waiter_id, gate));
         return SharedAuthRead {
             id: existing.id,
+            waiter_id,
             path,
             registry: Arc::clone(&registry),
             receiver: existing.sender.subscribe(),
@@ -599,13 +795,15 @@ fn shared_auth_read_with_registry(
     }
 
     let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+    let waiter_id = 1;
     let (sender, receiver) = tokio::sync::watch::channel(None);
     reads.insert(
         path.clone(),
         ActiveAuthRead {
             id,
             sender: sender.clone(),
-            waiters: 1,
+            waiters: vec![(waiter_id, gate)],
+            next_waiter_id: waiter_id + 1,
             started: false,
         },
     );
@@ -624,6 +822,7 @@ fn shared_auth_read_with_registry(
     };
     let shared = SharedAuthRead {
         id,
+        waiter_id,
         path: path.clone(),
         registry,
         receiver,
