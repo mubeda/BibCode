@@ -599,9 +599,18 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
             </Button>
           </div>
         ) : diff?._tag === "large-text" && largeDiffAllowed ? (
-          <p className="p-3 text-xs text-muted-foreground" role="status">
-            Loading full diff…
-          </p>
+          diffQuery.isPending ? (
+            <p className="p-3 text-xs text-muted-foreground" role="status">
+              Loading full diff…
+            </p>
+          ) : diffQuery.error !== null ? (
+            <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+          ) : (
+            <p className="p-3 text-xs text-muted-foreground">
+              This server does not support loading large diffs on demand. Open the file in your
+              editor to inspect it.
+            </p>
+          )
         ) : diffClassification === "unrenderable" ? (
           <p className="p-3 text-xs text-muted-foreground">This diff cannot be rendered safely.</p>
         ) : diff?._tag === "image" ? (

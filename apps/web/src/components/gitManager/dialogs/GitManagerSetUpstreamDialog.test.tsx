@@ -278,4 +278,53 @@ describe("GitManagerSetUpstreamDialog", () => {
     expect(button("Confirm and publish").className).not.toContain("bg-primary");
     expect(button("Confirm and publish").className).toContain("bg-foreground");
   });
+
+  it("keeps primary action and active tab buttons free of secondary and ghost hover overrides", async () => {
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={localBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={vi.fn().mockResolvedValue(undefined)}
+          onPublishBranch={vi.fn().mockResolvedValue(undefined)}
+        />,
+      ),
+    );
+    const linkTab = button("Link existing");
+    const linkSubmit = button("Set upstream");
+    for (const activeBtn of [linkTab, linkSubmit]) {
+      expect(activeBtn.className).toContain("bg-foreground");
+      expect(activeBtn.className).toContain("text-background");
+      expect(activeBtn.className).toContain("[:hover,[data-pressed]]:bg-foreground/90");
+      expect(activeBtn.className).toContain("[:hover,[data-pressed]]:text-background");
+      expect(activeBtn.className).toContain("[:active,[data-pressed]]:bg-foreground/80");
+      expect(activeBtn.className).not.toContain("bg-accent");
+      expect(activeBtn.className).not.toContain("data-pressed:bg-accent");
+      expect(activeBtn.className).not.toContain("[:hover,[data-pressed]]:bg-accent");
+      expect(activeBtn.className).not.toContain("bg-secondary");
+      expect(activeBtn.className).not.toContain("[:hover,[data-pressed]]:bg-secondary/90");
+      expect(activeBtn.className).not.toContain("[:active,[data-pressed]]:bg-secondary/80");
+    }
+
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+    const publishTab = button("Publish to remote");
+    const publishBtn = button("Publish");
+    for (const activeBtn of [publishTab, publishBtn]) {
+      expect(activeBtn.className).toContain("bg-foreground");
+      expect(activeBtn.className).toContain("text-background");
+      expect(activeBtn.className).toContain("[:hover,[data-pressed]]:bg-foreground/90");
+      expect(activeBtn.className).toContain("[:active,[data-pressed]]:bg-foreground/80");
+      expect(activeBtn.className).not.toContain("bg-accent");
+      expect(activeBtn.className).not.toContain("bg-secondary");
+    }
+  });
 });

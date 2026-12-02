@@ -224,27 +224,6 @@ export function CreateWorktreeDialog({
     [applySuggestedName, clearBranchSelection, mode],
   );
 
-  const handleBranchSelect = useCallback(
-    (ref: RefLike) => {
-      selectBranchRef(ref);
-      const automaticNameApplied = applySuggestedName(suggestWorktreeNameFromRef(ref));
-      setReuseSelectedBranch(canReuseBranch(ref) && automaticNameApplied);
-    },
-    [applySuggestedName, selectBranchRef],
-  );
-
-  // A picked row fills the field with its name, so the exact-match path hides the list and the
-  // field shows the choice, as a combo box does; editing the field clears it again.
-  const handleBranchRowPick = useCallback(
-    (ref: RefLike) => {
-      setSourceText(ref.name);
-      handleBranchSelect(ref);
-      // The picked row goes away with the list, so focus stays on the field.
-      sourceInputRef.current?.focus();
-    },
-    [handleBranchSelect],
-  );
-
   const handleProjectChange = useCallback(
     (nextProjectRef: ScopedProjectRef) => {
       if (sameProjectRef(projectRef, nextProjectRef)) return;
@@ -344,14 +323,43 @@ export function CreateWorktreeDialog({
   const serverRefs: ReadonlyArray<RefLike> = refsQuery.data?.refs ?? [];
   const refs = useMemo<ReadonlyArray<RefLike>>(() => {
     if (seededBranchRef === null) return serverRefs;
-    const alreadyPresent = serverRefs.some((candidate) =>
-      candidate.fullName !== undefined && seededBranchRef.fullName !== undefined
-        ? candidate.fullName === seededBranchRef.fullName
-        : (candidate.isRemote === true) === (seededBranchRef.isRemote === true) &&
-          candidate.name === seededBranchRef.name,
-    );
-    return alreadyPresent ? serverRefs : [seededBranchRef, ...serverRefs];
+    const seededKey = refIdentityKey(seededBranchRef);
+    let matched = false;
+    const merged = serverRefs.map((candidate) => {
+      if (refIdentityKey(candidate) !== seededKey) return candidate;
+      matched = true;
+      return seededBranchRef.fullName !== undefined && candidate.fullName === undefined
+        ? {
+            ...candidate,
+            fullName: seededBranchRef.fullName,
+            ...(candidate.remoteName === undefined && seededBranchRef.remoteName !== undefined
+              ? { remoteName: seededBranchRef.remoteName }
+              : {}),
+          }
+        : candidate;
+    });
+    return matched ? merged : [seededBranchRef, ...serverRefs];
   }, [seededBranchRef, serverRefs]);
+  const handleBranchSelect = useCallback(
+    (ref: RefLike) => {
+      selectBranchRef(ref);
+      const automaticNameApplied = applySuggestedName(suggestWorktreeNameFromRef(ref, refs));
+      setReuseSelectedBranch(canReuseBranch(ref) && automaticNameApplied);
+    },
+    [applySuggestedName, refs, selectBranchRef],
+  );
+
+  // A picked row fills the field with its name, so the exact-match path hides the list and the
+  // field shows the choice, as a combo box does; editing the field clears it again.
+  const handleBranchRowPick = useCallback(
+    (ref: RefLike) => {
+      setSourceText(ref.name);
+      handleBranchSelect(ref);
+      // The picked row goes away with the list, so focus stays on the field.
+      sourceInputRef.current?.focus();
+    },
+    [handleBranchSelect],
+  );
   const selectedBranchRef = useMemo(
     () => refs.find((ref) => refIdentityKey(ref) === branchRefKey) ?? null,
     [branchRefKey, refs],
@@ -375,6 +383,17 @@ export function CreateWorktreeDialog({
     branchRefKey !== refIdentityKey(exactBranchRef)
   ) {
     handleBranchSelect(exactBranchRef);
+  }
+  if (
+    open &&
+    selectedBranchRef !== null &&
+    selectedBranchRef.isRemote === true &&
+    name.text === name.automatic
+  ) {
+    const collisionSafeSuggestion = suggestWorktreeNameFromRef(selectedBranchRef, refs);
+    if (collisionSafeSuggestion !== name.automatic) {
+      setName({ text: collisionSafeSuggestion, automatic: collisionSafeSuggestion });
+    }
   }
   const handleReuseSelectedBranchChange = useCallback(
     (nextReuse: boolean) => {

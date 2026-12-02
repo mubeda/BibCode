@@ -280,4 +280,46 @@ describe("GitManagerDiffPane", () => {
         .gutterDisabled,
     ).toBe("true");
   });
+
+  it("renders a settled unavailable message instead of loading forever when an older server keeps returning large-text", async () => {
+    h.diff = {
+      _tag: "large-text",
+      generation: 1,
+      source: { _tag: "working-tree", path: "src/huge.ts", staged: false },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+    };
+    const renderPane = () =>
+      root?.render(
+        <GitManagerDiffPane
+          availableAreas={["unstaged"]}
+          mutationBusy={false}
+          openFileDisabledReason="Configure an editor in Settings."
+          partialStagingDisabledReason={null}
+          path="src/huge.ts"
+          projectRef={projectRef}
+          scope={scope}
+          onOpenFile={vi.fn()}
+        />,
+      );
+    await act(async () => renderPane());
+
+    const showBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes("Show diff anyway"),
+    );
+    expect(showBtn).toBeDefined();
+
+    h.diffPending = true;
+    await act(async () => {
+      showBtn?.click();
+    });
+    expect(container.textContent).toContain("Loading full diff…");
+
+    h.diffPending = false;
+    await act(async () => renderPane());
+    expect(container.textContent).not.toContain("Loading full diff…");
+    expect(container.textContent).toContain(
+      "This server does not support loading large diffs on demand. Open the file in your editor to inspect it.",
+    );
+  });
 });

@@ -486,4 +486,67 @@ describe("GitManagerBranchCompareView", () => {
       },
     });
   });
+
+  it("renders a settled unavailable message when an older server keeps returning large-text after Show diff anyway", async () => {
+    const baseTipSha = "1".repeat(40);
+    const headTipSha = "2".repeat(40);
+    h.compareResult = {
+      status: "ok",
+      baseTipSha,
+      headTipSha,
+      mergeBaseSha: "1".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("aaa1111", "Large compare diff")],
+      behindCommits: [],
+      files: [{ path: "src/large.ts", status: "modified", insertions: 1000, deletions: 0 }],
+    };
+    h.diffResult = {
+      _tag: "large-text",
+      generation: 7,
+      source: {
+        _tag: "range",
+        baseRef: baseTipSha,
+        headRef: headTipSha,
+        path: "src/large.ts",
+      },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+    };
+
+    const renderCompare = () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          baseBranchRef="refs/heads/main"
+          branchCompareDisabledReason={null}
+          openFileDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="origin/topic"
+          targetBranchRef="refs/remotes/origin/topic"
+          onClose={vi.fn()}
+          onOpenCheckoutFile={vi.fn()}
+        />,
+      );
+    await act(async () => renderCompare());
+
+    const showBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes("Show diff anyway"),
+    );
+    expect(showBtn).toBeDefined();
+
+    h.diffPending = true;
+    await act(async () => showBtn?.click());
+    expect(container.textContent).toContain("Loading full diff for src/large.ts...");
+
+    h.diffPending = false;
+    await act(async () => renderCompare());
+    expect(container.textContent).not.toContain("Loading full diff for src/large.ts...");
+    expect(container.textContent).toContain(
+      "This server does not support loading large diffs on demand. Open the file in your editor to inspect it.",
+    );
+  });
 });

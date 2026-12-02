@@ -425,9 +425,16 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
                 </Button>
               </div>
             ) : diffTag === "large-text" && largeDiffAllowed ? (
-              <div className="p-4 text-xs text-muted-foreground" role="status">
-                Loading full diff for {effectiveSelectedPath}...
-              </div>
+              diffQuery.isPending ? (
+                <div className="p-4 text-xs text-muted-foreground" role="status">
+                  Loading full diff for {effectiveSelectedPath}...
+                </div>
+              ) : (
+                <p className="p-4 text-xs text-muted-foreground">
+                  This server does not support loading large diffs on demand. Open the file in your
+                  editor to inspect it.
+                </p>
+              )
             ) : diff?._tag === "image" ? (
               <div className="p-4 text-xs text-muted-foreground">
                 Image file change ({diff.after.mimeType ?? diff.before.mimeType ?? "image"},{" "}

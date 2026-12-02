@@ -1321,4 +1321,328 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     await act(async () => checkoutOpenBtn?.click());
     expect(openCheckoutFile).not.toHaveBeenCalled();
   });
+
+  it("sends upstreamRemoteBranch on branch-menu Push across custom fetch refspecs", async () => {
+    setPanelWidth(1200);
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: "review-local",
+      detachedSha: null,
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("review-local", {
+          current: true,
+          upstream: "origin/review",
+          upstreamRemote: "origin",
+          upstreamRemoteBranch: "published",
+          ahead: 1,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+      remoteBranches: [makeRef("origin/review")],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: null,
+      conflictedPaths: [],
+    };
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const branchTrigger = container.querySelector<HTMLButtonElement>(
+      'ul[aria-label="Local branches"] button[aria-label="Branch actions for review-local"]',
+    );
+    expect(branchTrigger).not.toBeNull();
+    await act(async () => branchTrigger?.click());
+
+    const pushItem = document.body.querySelector<HTMLElement>('[data-branch-menu-action="push"]');
+    expect(pushItem).not.toBeNull();
+    await act(async () => pushItem?.click());
+
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "push",
+          remote: "origin",
+          localBranch: "review-local",
+          remoteBranch: "published",
+        }),
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it("invalidates an open rebase confirmation when an external checkout changes branch or tip", async () => {
+    setPanelWidth(1200);
+    const mainTipSha = "1".repeat(40);
+    const otherTipSha = "2".repeat(40);
+    const remoteTopicSha = "3".repeat(40);
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: "main",
+      detachedSha: null,
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: mainTipSha,
+          upstream: "origin/main",
+          ahead: 1,
+          worktreePath: "/opaque/main",
+        }),
+        makeRef("other", { tipSha: otherTipSha }),
+      ],
+      remoteBranches: [
+        makeRef("origin/main", { isDefault: true, tipSha: mainTipSha }),
+        makeRef("origin/topic", { tipSha: remoteTopicSha }),
+      ],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: null,
+      conflictedPaths: [],
+    };
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const remoteToggle = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.getAttribute("aria-expanded") !== null && btn.textContent?.includes("Remote"),
+    );
+    expect(remoteToggle).toBeDefined();
+    await act(async () => remoteToggle?.click());
+    const trigger = container.querySelector<HTMLButtonElement>(
+      'ul[aria-label="Remote branches"] button[aria-label="Branch actions for origin/topic"]',
+    );
+    expect(trigger).not.toBeNull();
+    await act(async () => trigger?.click());
+    const rebaseItem = document.body.querySelector<HTMLElement>(
+      '[data-branch-menu-action="rebase"]',
+    );
+    expect(rebaseItem).not.toBeNull();
+    await act(async () => rebaseItem?.click());
+
+    const dialog = () => document.body.querySelector('[data-slot="dialog-popup"]');
+    const confirmBtn = () =>
+      [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+        (btn) => btn.textContent?.trim() === "Rewrite History",
+      );
+    expect(dialog()).not.toBeNull();
+    expect(confirmBtn()?.disabled).toBe(false);
+
+    // Simulate external checkout switching from main -> other while warning dialog is open
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 2,
+      headRef: "other",
+      localBranches: [
+        makeRef("main", {
+          current: false,
+          isDefault: true,
+          tipSha: mainTipSha,
+          upstream: "origin/main",
+        }),
+        makeRef("other", {
+          current: true,
+          tipSha: otherTipSha,
+          upstream: "origin/other",
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+
+    expect(confirmBtn()?.disabled).toBe(true);
+    expect(dialog()?.textContent).toContain("Checked-out branch changed from main");
+    await act(async () => confirmBtn()?.click());
+    expect(h.runOperation).not.toHaveBeenCalled();
+  });
+
+  it("switches History scope to branch on Show history and never falls back to a local branch when the remote vanishes", async () => {
+    setPanelWidth(1200);
+    const mainTipSha = "1".repeat(40);
+    const localTopicSha = "2".repeat(40);
+    const remoteTopicSha = "3".repeat(40);
+    useGitManagerStore.getState().setActiveTab(projectRef, "history");
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: "main",
+      detachedSha: null,
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: mainTipSha,
+          worktreePath: "/opaque/main",
+        }),
+        makeRef("topic", { tipSha: localTopicSha }),
+      ],
+      remoteBranches: [makeRef("origin/topic", { tipSha: remoteTopicSha })],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: null,
+      conflictedPaths: [],
+    };
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const headScopeBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "HEAD",
+    );
+    expect(headScopeBtn).toBeDefined();
+    await act(async () => headScopeBtn?.click());
+    expect(headScopeBtn?.getAttribute("aria-pressed")).toBe("true");
+
+    const remoteToggle = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.getAttribute("aria-expanded") !== null && btn.textContent?.includes("Remote"),
+    );
+    expect(remoteToggle).toBeDefined();
+    await act(async () => remoteToggle?.click());
+    const remoteTrigger = container.querySelector<HTMLButtonElement>(
+      'ul[aria-label="Remote branches"] button[aria-label="Branch actions for origin/topic"]',
+    );
+    expect(remoteTrigger).not.toBeNull();
+    await act(async () => remoteTrigger?.click());
+    const showHistoryItem = document.body.querySelector<HTMLElement>(
+      '[data-branch-menu-action="show-history"]',
+    );
+    expect(showHistoryItem).not.toBeNull();
+    h.commitCalls = [];
+    await act(async () => showHistoryItem?.click());
+
+    const branchScopeBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "This branch",
+    );
+    expect(branchScopeBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(h.commitCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          historyScope: "branch",
+          pinnedTips: [remoteTopicSha],
+        }),
+      }),
+    );
+
+    // Refresh refs with origin/topic gone while local topic remains -> must not query localTopicSha
+    h.commitCalls = [];
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 2,
+      remoteBranches: [],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    expect(h.commitCalls).toEqual([]);
+    expect(container.textContent).toContain("Branch origin/topic is no longer available.");
+  });
+
+  it("refreshes the open Set upstream dialog when an in-progress merge arrives", async () => {
+    setPanelWidth(1200);
+    useGitManagerStore.getState().setActiveTab(projectRef, "history");
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: "main",
+      detachedSha: null,
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          upstream: "origin/main",
+          worktreePath: "/opaque/main",
+        }),
+        makeRef("feature", { upstream: null, blocked: [] }),
+      ],
+      remoteBranches: [makeRef("origin/main", { isDefault: true })],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: null,
+      conflictedPaths: [],
+    };
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const featureTrigger = container.querySelector<HTMLButtonElement>(
+      'ul[aria-label="Local branches"] button[aria-label="Branch actions for feature"]',
+    );
+    expect(featureTrigger).not.toBeNull();
+    await act(async () => featureTrigger?.click());
+    const setUpstreamItem = document.body.querySelector<HTMLElement>(
+      '[data-branch-menu-action="set-upstream"]',
+    );
+    expect(setUpstreamItem).not.toBeNull();
+    await act(async () => setUpstreamItem?.click());
+
+    const dialog = () => document.body.querySelector('[data-slot="dialog-popup"]');
+    const setUpstreamBtn = () =>
+      [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+        (btn) => btn.textContent?.trim() === "Set upstream",
+      );
+    expect(dialog()).not.toBeNull();
+    expect(setUpstreamBtn()?.disabled).toBe(false);
+
+    // Introduce in-progress merge on refs refresh while dialog remains open
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 2,
+      inProgressOperation: { kind: "merge", current: null, total: null },
+      conflictedPaths: ["src/conflict.ts"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          upstream: "origin/main",
+          worktreePath: "/opaque/main",
+          blocked: [
+            {
+              operation: "set-upstream",
+              code: "merge-in-progress",
+              message: "Finish or abort the in-progress merge first.",
+            },
+          ],
+        }),
+        makeRef("feature", {
+          upstream: null,
+          blocked: [
+            {
+              operation: "set-upstream",
+              code: "merge-in-progress",
+              message: "Finish or abort the in-progress merge first.",
+            },
+            {
+              operation: "publish-branch",
+              code: "merge-in-progress",
+              message: "Finish or abort the in-progress merge first.",
+            },
+          ],
+        }),
+      ],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+
+    expect(dialog()).not.toBeNull();
+    expect(setUpstreamBtn()?.disabled).toBe(true);
+    expect(dialog()?.textContent).toContain("Finish or abort the in-progress merge first.");
+  });
 });

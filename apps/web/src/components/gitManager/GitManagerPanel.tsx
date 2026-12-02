@@ -100,6 +100,7 @@ import {
   type GitManagerBranchRefTarget,
   GitManagerHistoryView,
   type GitManagerHistoryAction,
+  type GitManagerHistoryScope,
 } from "./history/GitManagerHistoryView";
 import { GitManagerPullRequestPanel } from "./provider/GitManagerPullRequestPanel";
 import { resolveStatusChangeRequestPresentation } from "./provider/GitManagerPullRequestPanel.logic";
@@ -171,6 +172,43 @@ function createMultiCommitState(
     operationStartedExternally: false,
     abortRequested: false,
   };
+}
+
+interface PendingRebaseTarget {
+  readonly base: string | null;
+  readonly targetBranch: string | null;
+  readonly targetTipSha: string | null;
+  readonly checkoutCwd: string;
+}
+
+interface SetUpstreamTarget {
+  readonly name: string;
+  readonly fullName?: string | undefined;
+  readonly checkoutCwd: string;
+  readonly fallbackBranch: GitManagerRefEntry;
+}
+
+function resolveStaleRebaseConfirmationReason(
+  target: PendingRebaseTarget | null,
+  live: {
+    readonly cwd: string;
+    readonly currentBranchName: string | null;
+    readonly liveHeadSha: string | null;
+  },
+): string | null {
+  if (target === null) return null;
+  if (live.cwd !== target.checkoutCwd) {
+    return "Active worktree changed while the rebase confirmation was open. Cancel and restart rebase from the current worktree.";
+  }
+  if (live.currentBranchName !== target.targetBranch) {
+    return target.targetBranch !== null
+      ? `Checked-out branch changed from ${target.targetBranch} while the rebase confirmation was open. Cancel and restart rebase if you still intend to rewrite ${target.targetBranch}.`
+      : "Checked-out branch changed while the rebase confirmation was open. Cancel and restart rebase.";
+  }
+  if (live.liveHeadSha !== target.targetTipSha) {
+    return "Branch tip changed while the rebase confirmation was open. Cancel and review the latest commits before rebasing.";
+  }
+  return null;
 }
 
 export interface GitManagerPanelProps {
@@ -385,8 +423,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     null,
   );
   const [compareRefreshEpoch, setCompareRefreshEpoch] = useState(0);
+  const [historyScope, setHistoryScope] = useState<GitManagerHistoryScope>("branch");
   const [worktreeDialogBranchRef, setWorktreeDialogBranchRef] = useState<RefLike | null>(null);
-  const [setUpstreamBranch, setSetUpstreamBranch] = useState<GitManagerRefEntry | null>(null);
+  const [setUpstreamTarget, setSetUpstreamTarget] = useState<SetUpstreamTarget | null>(null);
   const [mergeRequestOpen, setMergeRequestOpen] = useState(false);
   const [mergeRequestSourceBranch, setMergeRequestSourceBranch] = useState<string | null>(null);
 
@@ -514,6 +553,30 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const localBranches = snapshot?.localBranches ?? EMPTY_REFS;
   const currentBranch = localBranches.find((branch) => branch.current) ?? null;
   const currentBranchName = currentBranch?.name ?? null;
+  const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
+  const rebaseBlockedReason =
+    currentBranch?.blocked.find((reason) => reason.operation === "rebase") ?? null;
+  const liveSetUpstreamBranch = useMemo(() => {
+    if (setUpstreamTarget === null) return null;
+    return (
+      localBranches.find(
+        (branch) =>
+          (setUpstreamTarget.fullName !== undefined &&
+            branch.fullName === setUpstreamTarget.fullName) ||
+          branch.name === setUpstreamTarget.name,
+      ) ?? null
+    );
+  }, [localBranches, setUpstreamTarget]);
+  const setUpstreamBranch =
+    setUpstreamTarget === null ? null : (liveSetUpstreamBranch ?? setUpstreamTarget.fallbackBranch);
+  const setUpstreamUnavailableReason =
+    setUpstreamTarget === null
+      ? null
+      : cwd !== setUpstreamTarget.checkoutCwd
+        ? "Active worktree changed while the upstream dialog was open. Close and reopen the dialog from the current worktree."
+        : snapshot !== null && liveSetUpstreamBranch === null
+          ? `Branch ${setUpstreamTarget.name} is no longer available.`
+          : null;
   const stashes = stashesQuery.data ?? EMPTY_STASHES;
   const repositoryBlockedReasons = useMemo(
     () => localBranches.flatMap((branch) => branch.blocked),
@@ -579,6 +642,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const [historyActionMessage, setHistoryActionMessage] = useState<string | null>(null);
   const [pendingRewriteRequest, setPendingRewriteRequest] =
     useState<GitManagerOperationRequest | null>(null);
+  const [pendingRebaseTarget, setPendingRebaseTarget] = useState<PendingRebaseTarget | null>(null);
   const revalidateRepositoryReads = useCallback(() => {
     revalidateRefs();
     if (stashTabActive) revalidateStashes();
@@ -631,9 +695,13 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         };
   const presentedMultiCommitStateRef = useRef(presentedMultiCommitState);
   const pendingRewriteRequestRef = useRef(pendingRewriteRequest);
+  const pendingRebaseTargetRef = useRef(pendingRebaseTarget);
+  const liveRebaseContextRef = useRef({ cwd, currentBranchName, liveHeadSha });
   useLayoutEffect(() => {
     presentedMultiCommitStateRef.current = presentedMultiCommitState;
     pendingRewriteRequestRef.current = pendingRewriteRequest;
+    pendingRebaseTargetRef.current = pendingRebaseTarget;
+    liveRebaseContextRef.current = { cwd, currentBranchName, liveHeadSha };
   });
   const observeMultiCommitEvent = useCallback((event: GitManagerOperationEvent) => {
     setMultiCommitState((current) => {
@@ -646,6 +714,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     (state: GitManagerMultiCommitState, input: GitManagerOperationRequest) => {
       setHistoryActionMessage(null);
       setPendingRewriteRequest(null);
+      setPendingRebaseTarget(null);
       setMultiCommitState(state);
       void executeOperation(input, observeMultiCommitEvent);
     },
@@ -775,34 +844,62 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       return;
     }
     setPendingRewriteRequest(null);
+    setPendingRebaseTarget({
+      base: null,
+      targetBranch: currentBranchName,
+      targetTipSha: liveHeadSha,
+      checkoutCwd: cwd,
+    });
     setMultiCommitState({
       ...createMultiCommitState("rebase", "choose-branch", []),
       commitsArePushed: currentBranch?.upstream !== null && currentBranch?.upstream !== undefined,
     });
-  }, [currentBranch?.upstream, rewriteDisabledReason]);
+  }, [currentBranch?.upstream, currentBranchName, cwd, liveHeadSha, rewriteDisabledReason]);
   const cancelMultiCommitOperation = useCallback(() => {
     cancelOperation();
     setPendingRewriteRequest(null);
+    setPendingRebaseTarget(null);
     setMultiCommitState((current) =>
       current === null ? null : advanceMultiCommitOperation(current, { _tag: "cancelled" }),
     );
   }, [cancelOperation]);
   const runRebase = useCallback(
-    (state: GitManagerMultiCommitState) => {
+    (state: GitManagerMultiCommitState, targetSnapshot?: PendingRebaseTarget | null) => {
       if (rewriteDisabledReason !== null) {
         setHistoryActionMessage(rewriteDisabledReason);
         return;
       }
-      if (state.selectedBranch === null || currentBranchName === null) return;
+      const captured = targetSnapshot ?? null;
+      const staleReason =
+        captured !== null
+          ? resolveStaleRebaseConfirmationReason(captured, liveRebaseContextRef.current)
+          : null;
+      if (staleReason !== null) {
+        setHistoryActionMessage(staleReason);
+        return;
+      }
+      const targetBranch = captured?.targetBranch ?? currentBranchName;
+      const targetTipSha = captured !== null ? captured.targetTipSha : liveHeadSha;
+      const targetCwd = captured?.checkoutCwd ?? cwd;
+      if (state.selectedBranch === null || targetBranch === null) return;
       runMultiCommitOperation(state, {
         _tag: "rebase",
-        cwd,
+        cwd: targetCwd,
         projectId,
         base: state.selectedBranch,
-        target: currentBranchName,
+        target: targetBranch,
+        expectedBranch: targetBranch,
+        ...(targetTipSha !== null ? { expectedHeadSha: targetTipSha } : {}),
       });
     },
-    [currentBranchName, cwd, projectId, rewriteDisabledReason, runMultiCommitOperation],
+    [
+      currentBranchName,
+      cwd,
+      liveHeadSha,
+      projectId,
+      rewriteDisabledReason,
+      runMultiCommitOperation,
+    ],
   );
   const advanceMultiCommit = useCallback(
     (event: GitManagerMultiCommitEvent) => {
@@ -810,6 +907,36 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       if (current === null) return;
       switch (event._tag) {
         case "branch-chosen": {
+          if (current.kind === "rebase") {
+            const staleReason =
+              rewriteDisabledReason ??
+              resolveStaleRebaseConfirmationReason(
+                pendingRebaseTargetRef.current,
+                liveRebaseContextRef.current,
+              ) ??
+              rebaseBlockedReason?.message ??
+              null;
+            if (staleReason !== null) return;
+            const liveContext = liveRebaseContextRef.current;
+            const chosenTarget: PendingRebaseTarget = {
+              base: event.branch,
+              targetBranch:
+                pendingRebaseTargetRef.current?.targetBranch ?? liveContext.currentBranchName,
+              targetTipSha:
+                pendingRebaseTargetRef.current !== null
+                  ? pendingRebaseTargetRef.current.targetTipSha
+                  : liveContext.liveHeadSha,
+              checkoutCwd: pendingRebaseTargetRef.current?.checkoutCwd ?? liveContext.cwd,
+            };
+            const next = advanceMultiCommitOperation(current, event);
+            if (next.step === "show-progress") {
+              runRebase(next, chosenTarget);
+            } else {
+              setPendingRebaseTarget(chosenTarget);
+              setMultiCommitState(next);
+            }
+            return;
+          }
           const next = advanceMultiCommitOperation(current, event);
           setMultiCommitState(next);
           if (next.step === "show-progress") runRebase(next);
@@ -817,11 +944,23 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         }
         case "force-push-confirmed": {
           const next = advanceMultiCommitOperation(current, event);
-          setMultiCommitState(next);
           const pendingRequest = pendingRewriteRequestRef.current;
           if (pendingRequest === null) {
+            if (current.kind === "rebase") {
+              const captured = pendingRebaseTargetRef.current;
+              const staleReason =
+                rewriteDisabledReason ??
+                resolveStaleRebaseConfirmationReason(captured, liveRebaseContextRef.current) ??
+                rebaseBlockedReason?.message ??
+                null;
+              if (staleReason !== null) return;
+              runRebase(next, captured);
+              return;
+            }
+            setMultiCommitState(next);
             runRebase(next);
           } else {
+            setMultiCommitState(next);
             runMultiCommitOperation(next, pendingRequest);
           }
           return;
@@ -862,7 +1001,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           setMultiCommitState(advanceMultiCommitOperation(current, event));
       }
     },
-    [cwd, executeOperation, projectId, runMultiCommitOperation, runRebase],
+    [
+      cwd,
+      executeOperation,
+      projectId,
+      rebaseBlockedReason?.message,
+      rewriteDisabledReason,
+      runMultiCommitOperation,
+      runRebase,
+    ],
   );
   const confirmMultiCommitAbort = useCallback(() => {
     const current = presentedMultiCommitStateRef.current;
@@ -1082,7 +1229,6 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     if (compareTargetBranch !== null) setCompareRefreshEpoch((current) => current + 1);
   }, [compareTargetBranch, refreshRefs, refreshStatus, stashTabActive, stashesQuery]);
   const liveBranch = snapshot?.headRef ?? currentBranchName;
-  const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
   const performUndoCommit = useCallback(
     async (expected?: {
       readonly cwd: string;
@@ -1329,8 +1475,6 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           (localBranches.every((branch) => branch.current)
             ? "No other local branch to merge into."
             : null)));
-  const rebaseBlockedReason =
-    currentBranch?.blocked.find((reason) => reason.operation === "rebase") ?? null;
   const rebaseDisabledReason =
     rewriteDisabledReason ??
     (refsQuery.isPending || snapshot === null
@@ -1407,7 +1551,27 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const inProgressBlockedReason =
     repositoryBlockedReasons.find(
       (reason) => reason.code === "merge-in-progress" || reason.code === "operation-in-flight",
-    )?.message ?? null;
+    )?.message ??
+    (inProgressOperation !== null
+      ? `Finish or abort the in-progress ${inProgressOperation.kind} before running branch operations.`
+      : null);
+  const rebaseWarningOpen =
+    presentedMultiCommitState?.kind === "rebase" &&
+    (presentedMultiCommitState.step === "choose-branch" ||
+      presentedMultiCommitState.step === "warn-force-push");
+  const rebaseConfirmationInvalidReason = rebaseWarningOpen
+    ? resolveStaleRebaseConfirmationReason(pendingRebaseTarget, {
+        cwd,
+        currentBranchName,
+        liveHeadSha,
+      })
+    : null;
+  const multiCommitDisabledReason = rebaseWarningOpen
+    ? (rewriteDisabledReason ??
+      rebaseConfirmationInvalidReason ??
+      rebaseBlockedReason?.message ??
+      null)
+    : rewriteDisabledReason;
   const mergeBlockedReason =
     currentBranch?.blocked.find((reason) => reason.operation === GUARD_MERGE)?.message ??
     repositoryBlockedReasons.find((reason) => reason.operation === GUARD_MERGE)?.message ??
@@ -1487,6 +1651,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           const baseRef = isRemote
             ? (branch.fullName ?? `refs/remotes/${branch.name}`)
             : branch.name;
+          const targetSnapshot: PendingRebaseTarget = {
+            base: baseRef,
+            targetBranch: currentBranchName,
+            targetTipSha: liveHeadSha,
+            checkoutCwd: cwd,
+          };
           const next = advanceMultiCommitOperation(
             {
               ...createMultiCommitState("rebase", "choose-branch", []),
@@ -1499,9 +1669,10 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
             },
           );
           if (next.step === "show-progress") {
-            runRebase(next);
+            runRebase(next, targetSnapshot);
           } else {
             setPendingRewriteRequest(null);
+            setPendingRebaseTarget(targetSnapshot);
             setMultiCommitState(next);
           }
           return;
@@ -1530,6 +1701,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         }
         case "show-history":
           setCompareTargetBranch(null);
+          setHistoryScope("branch");
           setHistorySelectedBranch({
             name: branch.name,
             fullName: branch.fullName ?? `refs/${isRemote ? "remotes" : "heads"}/${branch.name}`,
@@ -1557,7 +1729,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           const upstreamRemote =
             branch.upstream !== null ? resolveUpstreamRemote(branch, remotes) : null;
           if (upstreamRemote === null) {
-            setSetUpstreamBranch(branch);
+            setSetUpstreamTarget({
+              name: branch.name,
+              fullName: branch.fullName,
+              checkoutCwd: cwd,
+              fallbackBranch: branch,
+            });
             return;
           }
           void executeOperation({
@@ -1571,7 +1748,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           return;
         }
         case "set-upstream":
-          setSetUpstreamBranch(branch);
+          setSetUpstreamTarget({
+            name: branch.name,
+            fullName: branch.fullName,
+            checkoutCwd: cwd,
+            fallbackBranch: branch,
+          });
           return;
         case "rename":
           setHistoryBranchDialog({ kind: "rename", branch });
@@ -1619,6 +1801,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       cwd,
       executeOperation,
       handleSelectSidebarBranch,
+      liveHeadSha,
       onTabChange,
       openDeleteLocalBranchDialog,
       openDeleteRemoteBranchDialog,
@@ -1636,6 +1819,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   );
   const handleSetUpstreamLink = useCallback(
     async (branchName: string, upstreamRef: string) => {
+      if (inProgressBlockedReason !== null || setUpstreamUnavailableReason !== null) return;
       const succeeded = await executeOperation({
         _tag: "set-upstream",
         cwd,
@@ -1643,9 +1827,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         branch: branchName,
         upstream: upstreamRef,
       });
-      if (succeeded) setSetUpstreamBranch(null);
+      if (succeeded) setSetUpstreamTarget(null);
     },
-    [cwd, executeOperation, projectId],
+    [cwd, executeOperation, inProgressBlockedReason, projectId, setUpstreamUnavailableReason],
   );
   const handleSetUpstreamPublish = useCallback(
     async (input: {
@@ -1653,6 +1837,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       readonly localBranch: string;
       readonly remoteBranch: string;
     }) => {
+      if (inProgressBlockedReason !== null || setUpstreamUnavailableReason !== null) return;
       const succeeded = await executeOperation({
         _tag: "publish-branch",
         cwd,
@@ -1661,9 +1846,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         localBranch: input.localBranch,
         remoteBranch: input.remoteBranch,
       });
-      if (succeeded) setSetUpstreamBranch(null);
+      if (succeeded) setSetUpstreamTarget(null);
     },
-    [cwd, executeOperation, projectId],
+    [cwd, executeOperation, inProgressBlockedReason, projectId, setUpstreamUnavailableReason],
   );
   const handleSelectedWorktreeChangeFromSurface = useCallback(
     (nextCwd: string) => {
@@ -1854,6 +2039,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 commitSearchDisabledReason={commitSearchDisabledReason}
                 compareRefreshEpoch={compareRefreshEpoch}
                 compareTargetBranch={compareTargetBranch}
+                historyScope={historyScope}
                 openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
                 refsSnapshot={snapshot}
                 repositoryGeneration={snapshot?.generation ?? null}
@@ -1866,6 +2052,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 tagDisabledReason={tagDisabledReason}
                 onAction={handleHistoryAction}
                 onCloseCompare={() => setCompareTargetBranch(null)}
+                onHistoryScopeChange={setHistoryScope}
                 onOpenCheckoutFile={onOpenCheckoutFile}
                 onRefreshRefs={refreshRefs}
               />
@@ -2043,7 +2230,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       </div>
       {presentedMultiCommitState === null ? null : (
         <GitManagerMultiCommitOperationDialog
-          disabledReason={rewriteDisabledReason}
+          disabledReason={multiCommitDisabledReason}
           state={presentedMultiCommitState}
           onAdvance={advanceMultiCommit}
           onCancel={cancelMultiCommitOperation}
@@ -2117,15 +2304,19 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         <GitManagerSetUpstreamDialog
           open
           branch={setUpstreamBranch}
-          branchSyncDisabledReason={branchSyncDisabledReason}
+          branchSyncDisabledReason={
+            branchSyncDisabledReason ?? inProgressBlockedReason ?? setUpstreamUnavailableReason
+          }
           busy={operationRunning}
           errorMessage={historyOperationError}
           remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
           remotes={remotes}
-          setUpstreamDisabledReason={setUpstreamDisabledReason}
+          setUpstreamDisabledReason={
+            setUpstreamDisabledReason ?? inProgressBlockedReason ?? setUpstreamUnavailableReason
+          }
           signInPrompt={signInPrompt}
           onClose={() => {
-            if (!operationRunning) setSetUpstreamBranch(null);
+            if (!operationRunning) setSetUpstreamTarget(null);
           }}
           onLinkRemote={handleSetUpstreamLink}
           onPublishBranch={handleSetUpstreamPublish}

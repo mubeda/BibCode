@@ -339,9 +339,18 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
                 </button>
               </div>
             ) : diffTag === "large-text" && largeDiffAllowed ? (
-              <p className="p-3 text-xs text-muted-foreground" role="status">
-                Loading full stash diff…
-              </p>
+              diffQuery.isPending ? (
+                <p className="p-3 text-xs text-muted-foreground" role="status">
+                  Loading full stash diff…
+                </p>
+              ) : diffQuery.error !== null ? (
+                <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  This server does not support loading large diffs on demand. Open the file in your
+                  editor to inspect it.
+                </p>
+              )
             ) : diff?._tag === "image" ? (
               <p className="p-3 text-xs text-muted-foreground">
                 Image stash diffs are not available yet.

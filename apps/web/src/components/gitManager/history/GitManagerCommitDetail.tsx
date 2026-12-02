@@ -435,9 +435,18 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
                 </button>
               </div>
             ) : diffTag === "large-text" && largeDiffAllowed ? (
-              <p role="status" className="p-3 text-xs text-muted-foreground">
-                Loading full diff…
-              </p>
+              diffQuery.isPending ? (
+                <p role="status" className="p-3 text-xs text-muted-foreground">
+                  Loading full diff…
+                </p>
+              ) : diffQuery.error !== null ? (
+                <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  This server does not support loading large diffs on demand. Open the file in your
+                  editor to inspect it.
+                </p>
+              )
             ) : diffClassification === "image" && diff?._tag === "image" ? (
               <GitManagerStoredImageDiff
                 after={buildImageDataUri(diff.after)}

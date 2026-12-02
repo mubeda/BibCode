@@ -652,4 +652,60 @@ describe("GitManagerBranchContextMenu", () => {
     const pushItem = document.querySelector<HTMLElement>('[data-branch-menu-action="push"]');
     expect(pushItem?.getAttribute("aria-disabled")).not.toBe("true");
   });
+
+  it("allows rebasing onto a base branch checked out in another worktree while keeping current-branch rebase guards", () => {
+    act(() =>
+      root?.render(
+        <GitManagerBranchContextMenu
+          branch={{
+            name: "main",
+            fullName: "refs/heads/main",
+            tipSha: "1".repeat(40),
+            upstream: null,
+            upstreamRemote: null,
+            ahead: 0,
+            behind: 0,
+            current: false,
+            isDefault: true,
+            worktreePath: "/repo/main-wt",
+            blocked: [
+              {
+                operation: "rebase",
+                code: "worktree-checked-out",
+                message: "Branch main is checked out in /repo/main-wt.",
+              },
+            ],
+            lastCommitAt: null,
+          }}
+          context={{
+            currentBranchName: "feature/clean",
+            defaultBranchName: "main",
+            remotes: ["origin"],
+            branchSyncDisabledReason: null,
+            stashMergeDisabledReason: null,
+            rewriteDisabledReason: null,
+            setUpstreamDisabledReason: null,
+            branchCompareDisabledReason: null,
+            pullRequestsDisabledReason: null,
+            codeReviewDisabledReason: null,
+            reviewLauncher: null,
+            inProgressBlockedReason: null,
+            mergeBlockedReason: null,
+            rebaseBlockedReason: null,
+            branchCreateBlockedReason: null,
+          }}
+          isRemote={false}
+          open
+          selectedWorktreeCwd="/repo/feature"
+          onAction={vi.fn()}
+          onOpenChange={vi.fn()}
+        >
+          <button type="button">Trigger</button>
+        </GitManagerBranchContextMenu>,
+      ),
+    );
+    const rebaseItem = document.querySelector<HTMLElement>('[data-branch-menu-action="rebase"]');
+    expect(rebaseItem).not.toBeNull();
+    expect(rebaseItem?.getAttribute("aria-disabled")).not.toBe("true");
+  });
 });

@@ -75,9 +75,14 @@ export interface RefLike {
   readonly worktreePath?: string | null | undefined;
 }
 
+/** Canonical full ref name (`refs/heads/...` or `refs/remotes/...`) when `fullName` is absent. */
+export function canonicalRefFullName(ref: RefLike): string {
+  return ref.fullName ?? `refs/${ref.isRemote === true ? "remotes" : "heads"}/${ref.name}`;
+}
+
 /** Stable identity key distinguishing local vs remote refs even when short names collide. */
 export function refIdentityKey(ref: RefLike): string {
-  return ref.fullName ?? `${ref.isRemote === true ? "remote" : "local"}:${ref.name}`;
+  return canonicalRefFullName(ref);
 }
 
 /** Orca parity: only a free local branch can be checked out as-is. */
@@ -120,13 +125,22 @@ export function suggestNextAvailableBranchName(name: string, refs: ReadonlyArray
   return `${name}-${suffix}`;
 }
 
-export function suggestWorktreeNameFromRef(ref: RefLike): string {
+export function suggestWorktreeNameFromRef(ref: RefLike, refs?: ReadonlyArray<RefLike>): string {
   if (ref.isRemote !== true) return ref.name;
+  let stripped: string;
   if (ref.remoteName && ref.name.startsWith(`${ref.remoteName}/`)) {
-    return ref.name.slice(ref.remoteName.length + 1);
+    stripped = ref.name.slice(ref.remoteName.length + 1);
+  } else {
+    const separator = ref.name.indexOf("/");
+    stripped = separator === -1 ? ref.name : ref.name.slice(separator + 1);
   }
-  const separator = ref.name.indexOf("/");
-  return separator === -1 ? ref.name : ref.name.slice(separator + 1);
+  if (
+    refs !== undefined &&
+    refs.some((candidate) => candidate.isRemote !== true && candidate.name === stripped)
+  ) {
+    return suggestNextAvailableBranchName(stripped, refs);
+  }
+  return stripped;
 }
 
 /** True when `query` exactly matches a known ref name (case-sensitive, git refs are). */

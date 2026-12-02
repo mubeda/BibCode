@@ -40,6 +40,7 @@ import { createCommitLookup, spliceCommitGeneration, mergeCommitDecorations } fr
 import { GitManagerBranchCompareView } from "./GitManagerBranchCompareView";
 import { GitManagerCommitDetail } from "./GitManagerCommitDetail";
 import { GitManagerCommitList, type GitManagerHistoryScope } from "./GitManagerCommitList";
+export type { GitManagerHistoryScope } from "./GitManagerCommitList";
 import { Button } from "../../ui/button";
 import { RetryButton } from "../../ui/retry-button";
 import { LoadingState, RefreshRegion } from "../../ui/loading-state";
@@ -99,23 +100,60 @@ function findMatchingBranchEntry(
   refsSnapshot: GitManagerRefsSnapshot,
   target: GitManagerBranchRefTarget,
 ): { readonly branch: GitManagerRefEntry; readonly isRemote: boolean } | null {
+  const expectedRemote =
+    target.isRemote !== undefined
+      ? target.isRemote
+      : target.fullName?.startsWith("refs/remotes/")
+        ? true
+        : target.fullName?.startsWith("refs/heads/")
+          ? false
+          : target.name.startsWith("refs/remotes/")
+            ? true
+            : target.name.startsWith("refs/heads/")
+              ? false
+              : undefined;
+
   if (target.fullName) {
-    const localByFull = refsSnapshot.localBranches.find(
-      (branch) => branch.fullName === target.fullName,
-    );
-    if (localByFull) return { branch: localByFull, isRemote: false };
-    const remoteByFull = refsSnapshot.remoteBranches.find(
-      (branch) => branch.fullName === target.fullName,
-    );
-    if (remoteByFull) return { branch: remoteByFull, isRemote: true };
+    if (expectedRemote !== true) {
+      const localByFull = refsSnapshot.localBranches.find(
+        (branch) => branch.fullName === target.fullName,
+      );
+      if (localByFull) return { branch: localByFull, isRemote: false };
+    }
+    if (expectedRemote !== false) {
+      const remoteByFull = refsSnapshot.remoteBranches.find(
+        (branch) => branch.fullName === target.fullName,
+      );
+      if (remoteByFull) return { branch: remoteByFull, isRemote: true };
+    }
   }
-  if (target.isRemote === true) {
-    const remote = refsSnapshot.remoteBranches.find((branch) => branch.name === target.name);
-    if (remote) return { branch: remote, isRemote: true };
+  if (expectedRemote === true) {
+    const remoteShortName = target.name.startsWith("refs/remotes/")
+      ? target.name.slice("refs/remotes/".length)
+      : target.name;
+    const remote =
+      refsSnapshot.remoteBranches.find(
+        (branch) =>
+          branch.name === target.name ||
+          branch.name === remoteShortName ||
+          (target.fullName !== undefined && branch.fullName === target.fullName) ||
+          branch.fullName === target.name,
+      ) ?? null;
+    return remote !== null ? { branch: remote, isRemote: true } : null;
   }
-  if (target.isRemote === false) {
-    const local = refsSnapshot.localBranches.find((branch) => branch.name === target.name);
-    if (local) return { branch: local, isRemote: false };
+  if (expectedRemote === false) {
+    const localShortName = target.name.startsWith("refs/heads/")
+      ? target.name.slice("refs/heads/".length)
+      : target.name;
+    const local =
+      refsSnapshot.localBranches.find(
+        (branch) =>
+          branch.name === target.name ||
+          branch.name === localShortName ||
+          (target.fullName !== undefined && branch.fullName === target.fullName) ||
+          branch.fullName === target.name,
+      ) ?? null;
+    return local !== null ? { branch: local, isRemote: false } : null;
   }
   const byFull =
     refsSnapshot.localBranches.find((branch) => branch.fullName === target.name) ?? null;
@@ -145,6 +183,8 @@ interface GitManagerHistoryViewProps {
   readonly commitSearchDisabledReason?: string | null | undefined;
   readonly refsSnapshot?: GitManagerRefsSnapshot | null | undefined;
   readonly selectedBranchName?: string | GitManagerBranchRefTarget | null | undefined;
+  readonly historyScope?: GitManagerHistoryScope | undefined;
+  readonly onHistoryScopeChange?: ((scope: GitManagerHistoryScope) => void) | undefined;
   readonly compareTargetBranch?: string | GitManagerBranchRefTarget | null | undefined;
   readonly branchCompareDisabledReason?: string | null | undefined;
   readonly compareRefreshEpoch?: number | undefined;
@@ -230,6 +270,19 @@ function resolveHistoryScopeTips(
   const normalizedTarget = normalizeBranchTarget(selectedBranchName);
   const matchedTarget =
     normalizedTarget !== null ? findMatchingBranchEntry(refsSnapshot, normalizedTarget) : null;
+  if (normalizedTarget !== null && matchedTarget === null) {
+    const missingIdentity =
+      normalizedTarget.fullName ??
+      `${normalizedTarget.isRemote === true ? "remote" : normalizedTarget.isRemote === false ? "local" : "branch"}:${normalizedTarget.name}`;
+    return {
+      kind: "empty",
+      pinnedTips: EMPTY_TIPS,
+      includesNonHead: false,
+      headOid: null,
+      branchName: normalizedTarget.name,
+      branchIdentity: `missing:${missingIdentity}`,
+    };
+  }
   const targetBranch = matchedTarget?.branch ?? currentBranch;
   const targetIsRemote = matchedTarget?.isRemote ?? false;
   if (targetBranch === null) {
@@ -434,6 +487,8 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   commitSearchDisabledReason = null,
   refsSnapshot,
   selectedBranchName = null,
+  historyScope: controlledHistoryScope,
+  onHistoryScopeChange,
   compareTargetBranch = null,
   branchCompareDisabledReason = null,
   compareRefreshEpoch,
@@ -453,7 +508,16 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const viewId = useId();
   const searchInputId = useId();
   const searchDisabledHintId = useId();
-  const [historyScope, setHistoryScope] = useState<GitManagerHistoryScope>("branch");
+  const [uncontrolledHistoryScope, setUncontrolledHistoryScope] =
+    useState<GitManagerHistoryScope>("branch");
+  const historyScope = controlledHistoryScope ?? uncontrolledHistoryScope;
+  const updateHistoryScope = useCallback(
+    (nextScope: GitManagerHistoryScope) => {
+      setUncontrolledHistoryScope(nextScope);
+      onHistoryScopeChange?.(nextScope);
+    },
+    [onHistoryScopeChange],
+  );
   const [draftQuery, setDraftQuery] = useState("");
   const [committedQuery, setCommittedQuery] = useState("");
   const [searchCursor, setSearchCursor] = useState<string | null>(null);
@@ -557,7 +621,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         : resolvedScope.kind === "all"
           ? "all"
           : resolvedScope.kind === "empty"
-            ? `unborn:${resolvedScope.branchName ?? ""}`
+            ? resolvedScope.branchIdentity?.startsWith("missing:")
+              ? resolvedScope.branchIdentity
+              : `unborn:${resolvedScope.branchName ?? ""}`
             : resolvedScope.branchIdentity !== null
               ? `branch:${resolvedScope.branchIdentity}`
               : `detached:${initialDetachedAnchor ?? ""}`;
@@ -581,7 +647,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       : resolvedScope.kind === "all"
         ? "all"
         : resolvedScope.kind === "empty"
-          ? `unborn:${resolvedScope.branchName ?? ""}`
+          ? resolvedScope.branchIdentity?.startsWith("missing:")
+            ? resolvedScope.branchIdentity
+            : `unborn:${resolvedScope.branchName ?? ""}`
           : resolvedScope.branchIdentity !== null
             ? `branch:${resolvedScope.branchIdentity}`
             : `detached:${nextDetachedAnchor ?? ""}`;
@@ -594,7 +662,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       : null;
   const scopeDragDisabledReason =
     resolvedScope.kind === "empty"
-      ? "History rewriting is disabled because this branch has no commits yet."
+      ? resolvedScope.branchIdentity?.startsWith("missing:")
+        ? `History rewriting is disabled because branch ${resolvedScope.branchName ?? ""} is no longer available.`
+        : "History rewriting is disabled because this branch has no commits yet."
       : nonHeadDragDisabledReason;
   const effectiveDragRewriteDisabledReason =
     rewriteDisabledReason ??
@@ -1570,7 +1640,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
                       : "text-muted-foreground hover:text-foreground",
                   )}
                   type="button"
-                  onClick={() => setHistoryScope(option.value)}
+                  onClick={() => updateHistoryScope(option.value)}
                 >
                   {option.label}
                 </button>
@@ -1712,7 +1782,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         <RefreshRegion refreshing={rereading} status={REFRESH_STATUS}>
           <p className="p-4 text-sm text-muted-foreground">
             {resolvedScope.kind === "empty"
-              ? "This branch has no commits yet."
+              ? resolvedScope.branchIdentity?.startsWith("missing:")
+                ? `Branch ${resolvedScope.branchName ?? ""} is no longer available.`
+                : "This branch has no commits yet."
               : "This repository has no commits yet."}
           </p>
         </RefreshRegion>

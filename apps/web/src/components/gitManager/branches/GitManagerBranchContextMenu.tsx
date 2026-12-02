@@ -81,6 +81,18 @@ function blockedPushMessage(branch: GitManagerRefEntry): string | null {
   );
 }
 
+/**
+ * Rebase rewrites the current branch onto the selected base, so an occupied-worktree guard on the
+ * selected base branch does not prevent rebasing onto it.
+ */
+function blockedRebaseMessage(branch: GitManagerRefEntry): string | null {
+  return (
+    branch.blocked.find(
+      (entry) => entry.operation === GUARD_REBASE && entry.code !== "worktree-checked-out",
+    )?.message ?? null
+  );
+}
+
 function reviewWithAiDisabledReason(
   branch: GitManagerRefEntry,
   isRemote: boolean,
@@ -140,7 +152,7 @@ export function buildBranchMenuItems({
       : context.currentBranchName === null
         ? "Check out a branch before rebasing."
         : (context.rebaseBlockedReason ??
-          blockedMessage(branch, GUARD_REBASE) ??
+          blockedRebaseMessage(branch) ??
           context.inProgressBlockedReason ??
           context.rewriteDisabledReason);
 

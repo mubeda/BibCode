@@ -3025,4 +3025,130 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(h.retrySearch).toHaveBeenCalledOnce();
     expect(h.searchInputs.at(-1)?.input.cursor).toBe("cursor-page-2");
   });
+
+  it("switches to branch scope for Show history and never falls back to a colliding local branch when the selected remote vanishes", async () => {
+    const mainCommit = commit(10);
+    const localTopicCommit = commit(20);
+    const remoteTopicCommit = commit(21);
+    const initialRefs = makeRefs({
+      localBranches: [
+        {
+          name: "main",
+          fullName: "refs/heads/main",
+          tipSha: mainCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+        {
+          name: "topic",
+          fullName: "refs/heads/topic",
+          tipSha: localTopicCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: false,
+          isDefault: false,
+          worktreePath: null,
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+      ],
+      remoteBranches: [
+        {
+          name: "origin/topic",
+          fullName: "refs/remotes/origin/topic",
+          tipSha: remoteTopicCommit.sha,
+          upstream: null,
+          upstreamRemote: null,
+          ahead: 0,
+          behind: 0,
+          current: false,
+          isDefault: false,
+          worktreePath: null,
+          blocked: [],
+          lastCommitAt: 1_700_000_000_000,
+        },
+      ],
+    });
+
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [mainCommit.sha],
+      commits: [mainCommit],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+
+    let currentScope: "branch" | "all" | "head" = "head";
+    const renderScopeView = (
+      refsSnapshot: GitManagerRefsSnapshot,
+      historyScope: "branch" | "all" | "head",
+      selectedBranchName: { name: string; fullName: string; isRemote: boolean } | null,
+    ) =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          historyScope={historyScope}
+          refsSnapshot={refsSnapshot}
+          repositoryGeneration={refsSnapshot.generation}
+          selectedBranchName={selectedBranchName}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+          onHistoryScopeChange={(next) => {
+            currentScope = next;
+          }}
+        />,
+      );
+
+    await act(async () => renderScopeView(initialRefs, currentScope, null));
+    expect(h.firstPageInputs.at(-1)?.input.historyScope).toBe("head");
+
+    h.firstPageInputs.length = 0;
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [remoteTopicCommit.sha],
+      commits: [remoteTopicCommit],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    currentScope = "branch";
+    const remoteTarget = {
+      name: "origin/topic",
+      fullName: "refs/remotes/origin/topic",
+      isRemote: true,
+    };
+    await act(async () => renderScopeView(initialRefs, currentScope, remoteTarget));
+
+    expect(h.firstPageInputs.at(-1)?.input.historyScope).toBe("branch");
+    expect(h.firstPageInputs.at(-1)?.input.pinnedTips).toEqual([remoteTopicCommit.sha]);
+
+    // Refresh refs with origin/topic gone while local topic remains -> must NOT query localTopicCommit.sha
+    h.firstPageInputs.length = 0;
+    const refsWithoutRemote = {
+      ...initialRefs,
+      generation: 2,
+      remoteBranches: [],
+    };
+    await act(async () => renderScopeView(refsWithoutRemote, currentScope, remoteTarget));
+
+    expect(h.firstPageInputs).toEqual([]);
+    expect(container.textContent).toContain("Branch origin/topic is no longer available.");
+  });
 });

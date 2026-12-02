@@ -15,6 +15,8 @@ import { useGitManagerStore } from "../../../gitManagerStore";
 
 const h = vi.hoisted(() => ({
   diff: null as GitManagerDiff | null,
+  diffError: null as string | null,
+  diffPending: false,
   parser: vi.fn((patch: string | undefined) =>
     patch
       ? {
@@ -52,8 +54,8 @@ vi.mock("../../../state/query", () => ({
   useEnvironmentQuery: () => ({
     data: h.diff,
     emission: { _tag: "Success" },
-    error: null,
-    isPending: false,
+    error: h.diffError,
+    isPending: h.diffPending,
     refresh: vi.fn(),
   }),
 }));
@@ -119,6 +121,8 @@ beforeEach(() => {
     longestLineLength: 20,
     patch: "diff --git a/src/stash.ts b/src/stash.ts",
   };
+  h.diffError = null;
+  h.diffPending = false;
   h.parser.mockClear();
   h.codeViewProps.length = 0;
   container = document.createElement("div");
@@ -257,6 +261,49 @@ describe("GitManagerStashDiff", () => {
     expect(h.parser).toHaveBeenCalledWith(
       "diff --git a/src/stash.ts b/src/stash.ts",
       "git-manager-stash",
+    );
+  });
+
+  it("renders a settled unavailable message when an older server keeps returning large-text after Show diff anyway", async () => {
+    h.diff = {
+      _tag: "large-text",
+      generation: 4,
+      source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+    };
+    const renderDiff = () =>
+      root?.render(
+        <GitManagerStashDiff
+          entries={[entry]}
+          openFileDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          selectedPath="src/stash.ts"
+          selectedStashSha={entry.sha}
+          stacked={false}
+          stashesPending={false}
+          onOpenCheckoutFile={vi.fn()}
+          onRefreshStashes={vi.fn()}
+          onSelectPath={vi.fn()}
+        />,
+      );
+    await act(async () => renderDiff());
+
+    const showBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes("Show diff anyway"),
+    );
+    expect(showBtn).toBeDefined();
+
+    h.diffPending = true;
+    await act(async () => showBtn?.click());
+    expect(container.textContent).toContain("Loading full stash diff…");
+
+    h.diffPending = false;
+    await act(async () => renderDiff());
+    expect(container.textContent).not.toContain("Loading full stash diff…");
+    expect(container.textContent).toContain(
+      "This server does not support loading large diffs on demand. Open the file in your editor to inspect it.",
     );
   });
 });

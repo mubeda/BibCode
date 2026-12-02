@@ -16,7 +16,7 @@ import { GUARD_PUBLISH_BRANCH, GUARD_PUSH, GUARD_SET_UPSTREAM } from "../gitMana
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
 
 const ACCESSIBLE_PRIMARY_BUTTON_CLASS =
-  "border-foreground bg-foreground text-background hover:bg-foreground/90 hover:text-background [&_svg:not([class*='text-'])]:text-background";
+  "border-foreground bg-foreground text-background [:hover,[data-pressed]]:bg-foreground/90 [:hover,[data-pressed]]:text-background [:active,[data-pressed]]:bg-foreground/80 [&_svg:not([class*='text-'])]:text-background";
 
 export interface GitManagerSetUpstreamDialogProps {
   readonly open: boolean;
@@ -161,7 +161,7 @@ export function GitManagerSetUpstreamDialog({
             className={mode === "link" ? ACCESSIBLE_PRIMARY_BUTTON_CLASS : undefined}
             size="sm"
             type="button"
-            variant={mode === "link" ? "ghost" : "outline"}
+            variant={mode === "link" ? "secondary" : "outline"}
             onClick={() => {
               setMode("link");
               setConfirmedDestination(null);
@@ -174,7 +174,7 @@ export function GitManagerSetUpstreamDialog({
             className={mode === "publish" ? ACCESSIBLE_PRIMARY_BUTTON_CLASS : undefined}
             size="sm"
             type="button"
-            variant={mode === "publish" ? "ghost" : "outline"}
+            variant={mode === "publish" ? "secondary" : "outline"}
             onClick={() => setMode("publish")}
           >
             Publish to remote
@@ -291,7 +291,7 @@ export function GitManagerSetUpstreamDialog({
               disabledReason={linkDisabledReason}
               size="sm"
               type="button"
-              variant="ghost"
+              variant="secondary"
               onClick={() => void handleLinkSubmit()}
             >
               {busy ? "Setting upstream..." : "Set upstream"}
@@ -314,7 +314,7 @@ export function GitManagerSetUpstreamDialog({
               }
               size="sm"
               type="button"
-              variant="ghost"
+              variant="secondary"
               onClick={() => void handlePublishSubmit()}
             >
               {busy ? "Publishing..." : "Confirm and publish"}

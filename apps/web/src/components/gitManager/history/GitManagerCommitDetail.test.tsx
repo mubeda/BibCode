@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const h = vi.hoisted(() => ({
   diff: null as GitManagerDiff | null,
+  diffError: null as string | null,
+  diffPending: false,
   parser: vi.fn(() => ({ kind: "raw" as const, text: "parsed", reason: "test" })),
 }));
 
@@ -32,8 +34,8 @@ vi.mock("../../../state/query", () => ({
   useEnvironmentQuery: () => ({
     data: h.diff,
     emission: { _tag: "Success" },
-    error: null,
-    isPending: false,
+    error: h.diffError,
+    isPending: h.diffPending,
     refresh: () => undefined,
   }),
 }));
@@ -88,6 +90,8 @@ beforeEach(() => {
     longestLineLength: 10,
     patch: "diff --git a/src/large.ts b/src/large.ts",
   };
+  h.diffError = null;
+  h.diffPending = false;
   h.parser.mockClear();
   container = document.createElement("div");
   document.body.append(container);
@@ -288,5 +292,43 @@ describe("GitManagerCommitDetail", () => {
     };
     await act(async () => renderDetail());
     expect(h.parser).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders a settled unavailable message when an older server keeps returning large-text after Show diff anyway", async () => {
+    h.diff = {
+      _tag: "large-text",
+      generation: 9,
+      source: { _tag: "commit", sha: commit.sha, path: "src/large.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+    };
+    const renderDetail = () =>
+      root?.render(
+        <GitManagerCommitDetail
+          environmentId={"env-a" as EnvironmentId}
+          cwd="/repo/wt"
+          commit={commit}
+          openFileDisabledReason={null}
+          selectedFilePath="src/large.ts"
+          onSelectFile={() => undefined}
+        />,
+      );
+    await act(async () => renderDetail());
+
+    const showBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes("Show diff anyway"),
+    );
+    expect(showBtn).toBeDefined();
+
+    h.diffPending = true;
+    await act(async () => showBtn?.click());
+    expect(container.textContent).toContain("Loading full diff…");
+
+    h.diffPending = false;
+    await act(async () => renderDetail());
+    expect(container.textContent).not.toContain("Loading full diff…");
+    expect(container.textContent).toContain(
+      "This server does not support loading large diffs on demand. Open the file in your editor to inspect it.",
+    );
   });
 });

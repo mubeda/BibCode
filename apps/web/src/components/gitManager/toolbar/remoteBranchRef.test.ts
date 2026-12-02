@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   remoteDeleteBlockedReason,
+  resolveRemoteBranchName,
   resolveUpstreamRemote,
   splitRemoteBranchRef,
 } from "./remoteBranchRef";
@@ -98,5 +99,24 @@ describe("resolveUpstreamRemote", () => {
         ["origin", "origin/fork"],
       ),
     ).toBe("origin/fork");
+  });
+
+  it("prefers explicit upstreamRemoteBranch over stripping the tracking ref name", () => {
+    const branch = {
+      ...remoteRef("review-local"),
+      upstream: "origin/review",
+      upstreamRemote: "origin",
+      upstreamRemoteBranch: "published",
+    };
+    expect(resolveRemoteBranchName(branch, "origin")).toBe("published");
+    expect(
+      resolveRemoteBranchName(
+        { ...branch, upstreamRemoteBranch: "refs/heads/release/cut" },
+        "origin",
+      ),
+    ).toBe("release/cut");
+    expect(resolveRemoteBranchName({ ...branch, upstreamRemoteBranch: null }, "origin")).toBe(
+      "review",
+    );
   });
 });
