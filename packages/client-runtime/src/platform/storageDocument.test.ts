@@ -578,4 +578,94 @@ describe("ConnectionCatalogDocument", () => {
     );
     expect(acceptedMismatch.replaced).toBe(false);
   });
+
+  it("replaceConnectionInCatalog atomically commits and rolls back nextAcceptedIdentity while refusing mismatches", () => {
+    const targetKey = `bearer:${BEARER_TARGET.connectionId}`;
+    const initial = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: new BearerConnectionProfile({
+          ...BEARER_PROFILE,
+          hostKey: null,
+          expiresAt: null,
+        }),
+        credential: new BearerConnectionCredential({ token: "old-token" }),
+      }),
+    );
+
+    // Refuses when nextAcceptedIdentity.expectedStorageInstanceId disagrees with catalog.
+    const mismatched = replaceConnectionInCatalog(
+      {
+        ...initial,
+        acceptedStorageIdentities: [{ targetKey, storageInstanceId: "store-winner" }],
+      },
+      {
+        environmentId: ENVIRONMENT_ID,
+        expectedConnectionId: BEARER_TARGET.connectionId,
+        expectedHostKey: null,
+        nextAcceptedIdentity: {
+          targetKey,
+          expectedStorageInstanceId: null,
+          storageInstanceId: "store-loser",
+        },
+        httpBaseUrl: "https://loser.example.test",
+        wsBaseUrl: "wss://loser.example.test",
+        hostKey: "pk-loser",
+        expiresAt: null,
+        credential: new BearerConnectionCredential({ token: "loser-cred" }),
+      } as unknown as Parameters<typeof replaceConnectionInCatalog>[1],
+    );
+    expect(mismatched.replaced).toBe(false);
+    expect(mismatched.document.acceptedStorageIdentities).toEqual([
+      { targetKey, storageInstanceId: "store-winner" },
+    ]);
+    expect(mismatched.document.credentials[0]?.credential.token).toBe("old-token");
+
+    // Commits profile, credential, and acceptedStorageIdentities in one atomic document update.
+    const committed = replaceConnectionInCatalog(initial, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: null,
+      nextAcceptedIdentity: {
+        targetKey,
+        expectedStorageInstanceId: null,
+        storageInstanceId: "store-committed",
+      },
+      httpBaseUrl: "https://committed.example.test",
+      wsBaseUrl: "wss://committed.example.test",
+      hostKey: "pk-committed",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({
+        token: "committed-cred",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      }),
+    } as unknown as Parameters<typeof replaceConnectionInCatalog>[1]);
+    expect(committed.replaced).toBe(true);
+    expect(committed.document.acceptedStorageIdentities).toEqual([
+      { targetKey, storageInstanceId: "store-committed" },
+    ]);
+    expect(committed.document.credentials[0]?.credential.token).toBe("committed-cred");
+
+    // Atomic rollback restores null acceptedStorageIdentity (removes key) alongside previous entry.
+    const rolledBack = replaceConnectionInCatalog(committed.document, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: "pk-committed",
+      expectedCredentialToken: "committed-cred",
+      nextAcceptedIdentity: {
+        targetKey,
+        expectedStorageInstanceId: "store-committed",
+        storageInstanceId: null,
+      },
+      httpBaseUrl: BEARER_PROFILE.httpBaseUrl,
+      wsBaseUrl: BEARER_PROFILE.wsBaseUrl,
+      hostKey: null,
+      expiresAt: null,
+      credential: new BearerConnectionCredential({ token: "old-token" }),
+    } as unknown as Parameters<typeof replaceConnectionInCatalog>[1]);
+    expect(rolledBack.replaced).toBe(true);
+    expect(rolledBack.document.acceptedStorageIdentities).toEqual([]);
+    expect(rolledBack.document.credentials[0]?.credential.token).toBe("old-token");
+  });
 });

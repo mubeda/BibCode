@@ -16,7 +16,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import type { RpcClientError } from "effect/rpc/RpcClientError";
+import { RpcClientDefect, RpcClientError } from "effect/rpc/RpcClientError";
 import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSupport";
 
 import * as Persistence from "../platform/persistence.ts";
@@ -572,10 +572,13 @@ describe("ConnectionDriver sliding renewal", () => {
       readonly fallback: string;
     };
     readonly ready?: Effect.Effect<void>;
+    readonly sharedCredentialsMap?: Map<string, ConnectionCredential>;
   }) {
-    const credentialsMap = new Map<string, ConnectionCredential>([
-      [bearerTarget.connectionId, options.initialCredential],
-    ]);
+    const credentialsMap =
+      options.sharedCredentialsMap ??
+      new Map<string, ConnectionCredential>([
+        [bearerTarget.connectionId, options.initialCredential],
+      ]);
     const profilesMap = new Map<string, ConnectionProfile>([
       [
         bearerTarget.connectionId,
@@ -1421,6 +1424,278 @@ describe("ConnectionDriver sliding renewal", () => {
           ),
         );
         expect(failLease.renewalFailed).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "does not let a fallback-recovery tab failing confirm erase stagedBearerToken staged by another tab",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+
+        for (const failureReason of ["invalid-replacement", "store-error"] as const) {
+          const sharedCredentialsMap = new Map<string, ConnectionCredential>([
+            [
+              bearerTarget.connectionId,
+              new BearerConnectionCredential({
+                token: "active-1",
+                expiresAt: expiringSoon,
+              }),
+            ],
+          ]);
+          const tabAConfirmStarted = yield* Deferred.make<void>();
+          const releaseTabAConfirm = yield* Deferred.make<void>();
+
+          const tabA = yield* makeBearerHarness({
+            sharedCredentialsMap,
+            initialCredential: new BearerConnectionCredential({
+              token: "active-1",
+              expiresAt: expiringSoon,
+            }),
+            authReplyExpiresAt: expiringSoon,
+            sessionRenewalCapability: true,
+            onRenewSession: () =>
+              Effect.succeed({
+                replacementSessionId: "sess-shared",
+                credential: "staged-shared",
+                expiresAt: DateTime.makeUnsafe(renewedExpiry),
+              }),
+            onConfirmSessionRenewal: () =>
+              Deferred.succeed(tabAConfirmStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseTabAConfirm)),
+                Effect.as({}),
+              ),
+          });
+          const tabB = yield* makeBearerHarness({
+            sharedCredentialsMap,
+            initialCredential: new BearerConnectionCredential({
+              token: "active-1",
+              expiresAt: expiringSoon,
+            }),
+            authReplyExpiresAt: expiringSoon,
+            sessionRenewalCapability: true,
+            authenticatedSlot: "fallback",
+            fallbackPreparedCredential: { staged: "staged-shared", fallback: "active-1" },
+            onRenewSession: () =>
+              Effect.succeed({
+                replacementSessionId: "sess-shared",
+                credential: "staged-shared",
+                expiresAt: DateTime.makeUnsafe(renewedExpiry),
+              }),
+            onConfirmSessionRenewal: () =>
+              Effect.fail(
+                new AuthSessionRenewalError({
+                  reason: failureReason,
+                  message: `Confirm rejected (${failureReason}).`,
+                }),
+              ),
+          });
+
+          const tabAFiber = yield* Effect.scoped(
+            tabA.driver
+              .connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void)
+              .pipe(Effect.flip),
+          ).pipe(Effect.forkChild);
+
+          yield* Deferred.await(tabAConfirmStarted);
+
+          const tabBLease = yield* Effect.scoped(
+            tabB.driver.connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void),
+          );
+          expect(tabBLease.renewalFailed).toBe(true);
+          expect(sharedCredentialsMap.get(bearerTarget.connectionId)).toEqual(
+            new BearerConnectionCredential({
+              token: "active-1",
+              expiresAt: expiringSoon,
+              stagedBearerToken: "staged-shared",
+              stagedExpiresAt: renewedExpiry,
+            }),
+          );
+
+          yield* Deferred.succeed(releaseTabAConfirm, undefined);
+          const tabAErr = yield* Fiber.join(tabAFiber);
+          expect(tabAErr._tag).toBe("ConnectionTransientError");
+          if (tabAErr._tag === "ConnectionTransientError") {
+            expect(tabAErr.immediateReconnect).toBe(true);
+          }
+          expect(sharedCredentialsMap.get(bearerTarget.connectionId)).toEqual(
+            new BearerConnectionCredential({
+              token: "active-1",
+              expiresAt: expiringSoon,
+              stagedBearerToken: "staged-shared",
+              stagedExpiresAt: renewedExpiry,
+            }),
+          );
+        }
+      }),
+  );
+
+  it.effect(
+    "preserves stagedBearerToken on initial store-error confirm while clearing on initial ineligible confirm",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+
+        const storeErrorHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-store",
+              credential: "staged-store",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "store-error",
+                message: "Transient store write failure.",
+              }),
+            ),
+        });
+
+        const storeErrorLease = yield* Effect.scoped(
+          storeErrorHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect(storeErrorLease.renewalFailed).toBe(true);
+        expect(storeErrorHarness.credentialsMap.get(bearerTarget.connectionId)).toEqual(
+          new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+            stagedBearerToken: "staged-store",
+            stagedExpiresAt: renewedExpiry,
+          }),
+        );
+
+        const ineligibleHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-ineligible",
+              credential: "staged-ineligible",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "ineligible",
+                message: "Session ineligible for renewal.",
+              }),
+            ),
+        });
+
+        const ineligibleLease = yield* Effect.scoped(
+          ineligibleHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect(ineligibleLease.renewalFailed).toBe(true);
+        expect(ineligibleHarness.credentialsMap.get(bearerTarget.connectionId)).toEqual(
+          new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "returns ConnectionTransientError without immediateReconnect when fallback-recovery confirm hits RpcClientError",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+
+        const fallbackRpcHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+            stagedBearerToken: "staged-pending",
+            stagedExpiresAt: renewedExpiry,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          authenticatedSlot: "fallback",
+          fallbackPreparedCredential: { staged: "staged-pending", fallback: "active-1" },
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-pending",
+              credential: "staged-pending",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new RpcClientError({
+                reason: new RpcClientDefect({
+                  message: "Socket dropped during fallback confirm.",
+                  cause: undefined,
+                }),
+              }),
+            ),
+        });
+
+        const fallbackErr = yield* Effect.scoped(
+          fallbackRpcHarness.driver
+            .connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void)
+            .pipe(Effect.flip),
+        );
+        expect(fallbackErr._tag).toBe("ConnectionTransientError");
+        if (fallbackErr._tag === "ConnectionTransientError") {
+          expect(fallbackErr.immediateReconnect).toBeUndefined();
+        }
+
+        // Initial normal renewal confirm hitting RpcClientError still requests immediateReconnect.
+        const initialRpcHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-initial",
+              credential: "staged-initial",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new RpcClientError({
+                reason: new RpcClientDefect({
+                  message: "Socket closed immediately after confirm.",
+                  cause: undefined,
+                }),
+              }),
+            ),
+        });
+
+        const initialErr = yield* Effect.scoped(
+          initialRpcHarness.driver
+            .connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void)
+            .pipe(Effect.flip),
+        );
+        expect(initialErr._tag).toBe("ConnectionTransientError");
+        if (initialErr._tag === "ConnectionTransientError") {
+          expect(initialErr.immediateReconnect).toBe(true);
+        }
       }),
   );
 });

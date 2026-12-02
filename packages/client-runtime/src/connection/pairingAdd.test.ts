@@ -1927,6 +1927,12 @@ describe("rePairSavedBearerServer", () => {
         catalogRef: Ref.Ref<ConnectionCatalogDocument>,
         registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
       ) => Effect.Effect<void>;
+      readonly beforeRelabel?: () => Effect.Effect<void>;
+      readonly onConfirmPairing?: (prepared: PreparedConnection) => Effect.Effect<void>;
+      readonly onReplaceConnectionResult?: (
+        result: Persistence.ConnectionReplacementResult,
+        doc: ConnectionCatalogDocument,
+      ) => void;
       readonly onDriverConnect?: (entry: ConnectionCatalogEntry) => void;
     }) {
       let activeRegistry: EnvironmentRegistry.EnvironmentRegistry["Service"] | undefined;
@@ -1939,10 +1945,14 @@ describe("rePairSavedBearerServer", () => {
         replaceConnection: (replacement) =>
           Ref.modify(options.catalogRef, (doc) => {
             const res = replaceConnectionInCatalog(doc, replacement);
-            return [
-              { replaced: res.replaced, current: res.current, previous: res.previous },
-              res.replaced ? res.document : doc,
-            ] as const;
+            const nextDoc = res.replaced ? res.document : doc;
+            const out: Persistence.ConnectionReplacementResult = {
+              replaced: res.replaced,
+              current: res.current,
+              previous: res.previous,
+            };
+            options.onReplaceConnectionResult?.(out, nextDoc);
+            return [out, nextDoc] as const;
           }),
         removeIfMatching: (registration) =>
           Ref.modify(options.catalogRef, (doc) => {
@@ -1955,12 +1965,16 @@ describe("rePairSavedBearerServer", () => {
         remove: (target) =>
           Ref.update(options.catalogRef, (doc) => removeConnectionFromCatalog(doc, target)),
         relabel: (environmentId, label) =>
-          Ref.modify(options.catalogRef, (doc) => {
-            const res = relabelConnectionInCatalog(doc, environmentId, label);
-            return res === null
-              ? ([Option.none(), doc] as const)
-              : ([Option.some(res.target), res.document] as const);
-          }),
+          (options.beforeRelabel?.() ?? Effect.void).pipe(
+            Effect.andThen(
+              Ref.modify(options.catalogRef, (doc) => {
+                const res = relabelConnectionInCatalog(doc, environmentId, label);
+                return res === null
+                  ? ([Option.none(), doc] as const)
+                  : ([Option.some(res.target), res.document] as const);
+              }),
+            ),
+          ),
       });
       const identityStore = Persistence.AcceptedStorageIdentityStore.of({
         get: (targetKey) =>
@@ -2227,7 +2241,8 @@ describe("rePairSavedBearerServer", () => {
             const desc = options.descriptorByUrl(prepared.httpBaseUrl);
             return {
               client: {
-                [WS_METHODS.authConfirmPairing]: () => Effect.succeed({}),
+                [WS_METHODS.authConfirmPairing]: () =>
+                  (options.onConfirmPairing?.(prepared) ?? Effect.void).pipe(Effect.as({})),
               } as unknown as RpcSession.RpcSession["client"],
               connected: Effect.void,
               ready: Effect.void,
@@ -2493,6 +2508,231 @@ describe("rePairSavedBearerServer", () => {
               expiresAt: "2026-12-30T00:00:00.000Z",
             }),
           );
+        }),
+      ),
+  );
+
+  it.effect(
+    "losing tab replaceBearerConnection sees winning tab committed storageInstanceId atomically with zero supervisor race",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
+          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+          const storageA = "storage-host-a";
+          const storageB = "storage-host-b";
+          const legacyProfile = new BearerConnectionProfile({
+            ...savedProfile,
+            hostKey: null,
+          });
+          const sharedCatalog = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [legacyProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: savedCredential }],
+          });
+          const bPaused = yield* Deferred.make<void>();
+          const releaseB = yield* Deferred.make<void>();
+          const aReplaced = yield* Deferred.make<void>();
+          const releaseAIdentity = yield* Deferred.make<void>();
+          const releaseAConfirm = yield* Deferred.make<void>();
+
+          let tabBLosingSnapshot: {
+            readonly replaced: boolean;
+            readonly currentHostKey: string | null;
+            readonly acceptedIdentities: ConnectionCatalogDocument["acceptedStorageIdentities"];
+          } | null = null;
+          const tabBDriverConnects: Array<{
+            readonly hostKey: string | null;
+            readonly acceptedIdentities: ConnectionCatalogDocument["acceptedStorageIdentities"];
+          }> = [];
+
+          const tabA = yield* makeCatalogRegistryRuntime({
+            catalogRef: sharedCatalog,
+            descriptorByUrl: (url) =>
+              descriptor({ storageInstanceId: url.includes("host-a") ? storageA : storageB }),
+            sessionReplyByUrl: () =>
+              Effect.succeed({ storageInstanceId: storageA, credential: "cred-a" }),
+            beforeIdentityTransition: () =>
+              Deferred.succeed(aReplaced, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseAIdentity)),
+              ),
+            onConfirmPairing: () =>
+              Deferred.succeed(aReplaced, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseAConfirm)),
+              ),
+          });
+          const tabB = yield* makeCatalogRegistryRuntime({
+            catalogRef: sharedCatalog,
+            descriptorByUrl: (url) =>
+              descriptor({ storageInstanceId: url.includes("host-a") ? storageA : storageB }),
+            sessionReplyByUrl: () =>
+              Deferred.succeed(bPaused, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseB)),
+                Effect.as({ storageInstanceId: storageB, credential: "cred-b" }),
+              ),
+            onReplaceConnectionResult: (result, doc) => {
+              if (!result.replaced) {
+                tabBLosingSnapshot = {
+                  replaced: result.replaced,
+                  currentHostKey:
+                    result.current !== null &&
+                    Option.isSome(result.current.profile) &&
+                    result.current.profile.value._tag === "BearerConnectionProfile"
+                      ? result.current.profile.value.hostKey
+                      : null,
+                  acceptedIdentities: doc.acceptedStorageIdentities,
+                };
+              }
+            },
+            onDriverConnect: (entry) => {
+              const doc = Ref.getUnsafe(sharedCatalog);
+              tabBDriverConnects.push({
+                hostKey:
+                  Option.isSome(entry.profile) &&
+                  entry.profile.value._tag === "BearerConnectionProfile"
+                    ? entry.profile.value.hostKey
+                    : null,
+                acceptedIdentities: doc.acceptedStorageIdentities,
+              });
+            },
+          });
+
+          const fiberB = yield* tabB
+            .runRePair(
+              savedEnvId,
+              validPayload({
+                endpoint: "http://host-b.example.test:3773",
+                hostKey: hostKeyB,
+                storageInstanceId: storageB,
+              }),
+              { confirmIdentityChange: true },
+            )
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(bPaused);
+
+          // Tab A commits replacement and pauses right after replaceBearerConnection
+          // (either before standalone identities.transition or inside authConfirmPairing).
+          const fiberA = yield* tabA
+            .runRePair(
+              savedEnvId,
+              validPayload({
+                endpoint: "http://host-a.example.test:3773",
+                hostKey: hostKeyA,
+                storageInstanceId: storageA,
+              }),
+              { confirmIdentityChange: true },
+            )
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(aReplaced);
+
+          // Release Tab B immediately after Tab A's replaceBearerConnection:
+          // Tab B's losing replaceBearerConnection sees Tab A's committed entry AND must
+          // already see Tab A's committed storageA atomically!
+          yield* Deferred.succeed(releaseB, undefined);
+          const resultB = yield* Fiber.join(fiberB);
+          yield* Deferred.succeed(releaseAIdentity, undefined);
+          yield* Deferred.succeed(releaseAConfirm, undefined);
+          const resultA = yield* Fiber.join(fiberA);
+
+          expect(Result.isFailure(resultB)).toBe(true);
+          expect(tabBLosingSnapshot).toEqual({
+            replaced: false,
+            currentHostKey: hostKeyA,
+            acceptedIdentities: [
+              { targetKey: storageIdentityTargetKey(savedTarget), storageInstanceId: storageA },
+            ],
+          });
+          // If Tab B's supervisor ran on the winning entry, storageA was already present (never uncommitted/hostKeyB).
+          expect(tabBDriverConnects.every((c) => c.hostKey !== hostKeyB)).toBe(true);
+          expect(
+            tabBDriverConnects
+              .filter((c) => c.hostKey === hostKeyA)
+              .every((c) =>
+                c.acceptedIdentities.some(
+                  (id) =>
+                    id.targetKey === storageIdentityTargetKey(savedTarget) &&
+                    id.storageInstanceId === storageA,
+                ),
+              ),
+          ).toBe(true);
+
+          expect(resultA).toEqual(Result.succeed(savedEnvId));
+        }),
+      ),
+  );
+
+  it.effect(
+    "interrupting rePairSavedBearerServer right after authConfirmPairing resolves before retryNow acquires lease lock leaves environment desired",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const legacyProfile = new BearerConnectionProfile({
+            ...savedProfile,
+            hostKey: null,
+          });
+          const catalogRef = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [legacyProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: savedCredential }],
+          });
+          const confirmPaused = yield* Deferred.make<void>();
+          const releaseConfirm = yield* Deferred.make<void>();
+          const relabelHoldingLock = yield* Deferred.make<void>();
+          const releaseRelabel = yield* Deferred.make<void>();
+
+          const runtime = yield* makeCatalogRegistryRuntime({
+            catalogRef,
+            descriptorByUrl: () => descriptor({ storageInstanceId: STORAGE_IDENTITY }),
+            sessionReplyByUrl: () =>
+              Effect.succeed({
+                storageInstanceId: STORAGE_IDENTITY,
+                credential: "minted-interrupt-cred",
+              }),
+            onConfirmPairing: () =>
+              Deferred.succeed(confirmPaused, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseConfirm)),
+              ),
+            beforeRelabel: () =>
+              Deferred.succeed(relabelHoldingLock, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseRelabel)),
+              ),
+          });
+
+          yield* runtime.registry.start;
+          for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
+
+          const rePairFiber = yield* runtime
+            .runRePair(savedEnvId, validPayload(), { confirmIdentityChange: true })
+            .pipe(Effect.forkChild);
+
+          yield* Deferred.await(confirmPaused);
+
+          // Hold the environment lease lock via rename before authConfirmPairing resolves,
+          // so registry.retryNow blocks waiting on withLeaseLock right after markAuthorityOwned().
+          const renameFiber = yield* runtime.registry
+            .rename(savedEnvId, "Renamed During RePair")
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(relabelHoldingLock);
+
+          // Resolve authConfirmPairing, let rePairFiber advance past markAuthorityOwned() into
+          // retryNow (waiting on withLeaseLock), then interrupt rePairFiber before releasing lock.
+          yield* Deferred.succeed(releaseConfirm, undefined);
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+
+          const interrupting = yield* Effect.forkChild(Fiber.interrupt(rePairFiber));
+          for (let i = 0; i < 5; i += 1) yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseRelabel, undefined);
+
+          yield* Fiber.join(renameFiber);
+          yield* Fiber.await(rePairFiber);
+          yield* Fiber.await(interrupting);
+
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+          const finalState = yield* runtime.registry.state(savedEnvId);
+          expect(finalState.desired).toBe(true);
+          expect(finalState.phase).toBe("connected");
         }),
       ),
   );

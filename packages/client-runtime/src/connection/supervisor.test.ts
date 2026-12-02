@@ -1941,4 +1941,193 @@ describe("EnvironmentSupervisor", () => {
         expect(yield* Ref.get(publishedSubSessions)).toHaveLength(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect(
+    "enters configuring immediately on auth so a 16 s post-auth credential CAS does not hit the 15 s establishment timeout",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const healthyExpiry = DateTime.formatIso(
+          DateTime.makeUnsafe(nowMs + 30 * 24 * 60 * 60 * 1_000),
+        );
+        const bearerTarget = new BearerConnectionTarget({
+          environmentId: EnvironmentId.make("remote-cas"),
+          label: "Remote CAS",
+          connectionId: "bearer:remote-cas",
+          serverEnvironmentId: EnvironmentId.make("local"),
+        });
+        const credentials = new Map<string, ConnectionCredential>([
+          [
+            bearerTarget.connectionId,
+            new BearerConnectionCredential({ token: "active-1", expiresAt: null }),
+          ],
+        ]);
+        const profiles = new Map<string, ConnectionProfile>([
+          [
+            bearerTarget.connectionId,
+            new BearerConnectionProfile({
+              connectionId: bearerTarget.connectionId,
+              environmentId: bearerTarget.environmentId,
+              label: bearerTarget.label,
+              httpBaseUrl: "https://remote.example.test",
+              wsBaseUrl: "wss://remote.example.test",
+              hostKey: "pk-1",
+              expiresAt: null,
+            }),
+          ],
+        ]);
+        const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
+          get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
+          put: (connectionId, credential) =>
+            Effect.sync(() => void credentials.set(connectionId, credential)),
+          remove: (connectionId) => Effect.sync(() => void credentials.delete(connectionId)),
+          putIfSaved: (connectionId, credential) =>
+            Effect.sync(() => {
+              credentials.set(connectionId, credential);
+              return true;
+            }),
+          compareAndSwapCredential: (connectionId, predicate, next) =>
+            Effect.sleep("16 seconds").pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  const current = credentials.get(connectionId);
+                  if (current === undefined || !predicate(current)) return false;
+                  credentials.set(connectionId, typeof next === "function" ? next(current) : next);
+                  return true;
+                }),
+              ),
+            ),
+        });
+        const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
+          get: (connectionId) => Effect.succeed(Option.fromNullishOr(profiles.get(connectionId))),
+          put: (profile) => Effect.sync(() => void profiles.set(profile.connectionId, profile)),
+          remove: (connectionId) => Effect.sync(() => void profiles.delete(connectionId)),
+          compareAndSwapExpiresAt: () => Effect.succeed(true),
+        });
+        const identities = Persistence.AcceptedStorageIdentityStore.of({
+          get: () => Effect.succeed(Option.some("store-a")),
+          accept: () => Effect.void,
+          rollbackAcceptance: () => Effect.succeed(false),
+          transition: (_key, decide) => Effect.succeed(decide("store-a").result),
+        });
+        const resolver = ConnectionResolver.ConnectionResolver.of({
+          prepare: () =>
+            Effect.succeed({
+              environmentId: bearerTarget.environmentId,
+              label: bearerTarget.label,
+              descriptor: {
+                environmentId: EnvironmentId.make("local"),
+                label: bearerTarget.label,
+                platform: { os: "linux", arch: "x64" },
+                serverVersion: "0.0.0-test",
+                storageInstanceId: "store-a",
+                bootId: null,
+                remoteUpdateSupport: null,
+                remoteProtocolVersion: 1,
+                minCompatibleRemoteProtocol: 1,
+                capabilities: makeTestExecutionEnvironmentCapabilities({
+                  repositoryIdentity: true,
+                  sessionRenewal: true,
+                }),
+              },
+              httpBaseUrl: "https://remote.example.test",
+              socketUrl: "wss://remote.example.test/ws-e2ee",
+              httpAuthorization: null,
+              e2ee: {
+                hostKey: "pk-1",
+                auth: { kind: "bearer", credential: "active-1" },
+              },
+              target: bearerTarget,
+            } satisfies PreparedConnection),
+        });
+        const sessions = RpcSession.RpcSessionFactory.of({
+          connect: (connection) =>
+            Effect.succeed({
+              client: {} as WsRpcProtocolClient,
+              connected: Effect.void,
+              ready: Effect.void,
+              initialConfig: Effect.succeed({
+                environment: connection.descriptor,
+              } as ServerConfig),
+              probe: Effect.void,
+              closed: Effect.never,
+              e2eeAuthenticated: Effect.succeed({
+                type: "e2ee_authenticated",
+                expiresAt: healthyExpiry,
+              }),
+              authenticatedSlot: Effect.succeed("primary"),
+            } satisfies RpcSession.EstablishingRpcSession),
+        });
+        const driver = yield* ConnectionDriver.make.pipe(
+          Effect.provideService(ConnectionResolver.ConnectionResolver, resolver),
+          Effect.provideService(RpcSession.RpcSessionFactory, sessions),
+          Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
+          Effect.provideService(
+            ConnectionCredentialStore.ConnectionCredentialStore,
+            credentialStore,
+          ),
+          Effect.provideService(ConnectionProfileStore.ConnectionProfileStore, profileStore),
+        );
+        const networkStatus = yield* SubscriptionRef.make<NetworkStatus>("online");
+        const selection = yield* SubscriptionRef.make<EnvironmentId | null>(null);
+        const dependencies = Layer.mergeAll(
+          Layer.succeed(
+            Connectivity.Connectivity,
+            Connectivity.Connectivity.of({
+              status: SubscriptionRef.get(networkStatus),
+              changes: SubscriptionRef.changes(networkStatus),
+            }),
+          ),
+          Layer.succeed(
+            ConnectionWakeups.ConnectionWakeups,
+            ConnectionWakeups.ConnectionWakeups.of({
+              focusVisibility: Stream.empty,
+              changes: Stream.empty,
+            }),
+          ),
+          Layer.succeed(ConnectionDriver.ConnectionDriver, driver),
+          Layer.succeed(Random.Random, {
+            nextDoubleUnsafe: () => 0.5,
+            nextIntUnsafe: () => 0,
+          }),
+          Layer.succeed(
+            EnvironmentSelection,
+            EnvironmentSelection.of({
+              current: SubscriptionRef.get(selection),
+              changes: SubscriptionRef.changes(selection),
+            }),
+          ),
+        );
+
+        const supervisor = yield* EnvironmentSupervisor.make(
+          { target: bearerTarget, profile: Option.none() },
+          {
+            targetRef: yield* Ref.make<ConnectionTarget>(bearerTarget),
+            initiallyDesired: true,
+          },
+        ).pipe(Effect.provide(dependencies));
+
+        for (let i = 0; i < 20; i += 1) yield* Effect.yieldNow;
+        // Advance 15.5s (past the 15s establishment timeout while the 16s CAS is still held).
+        yield* TestClock.adjust("15500 millis");
+        const duringSlowCas = yield* SubscriptionRef.get(supervisor.state);
+        expect(duringSlowCas).toMatchObject({
+          phase: "connecting",
+          stage: "configuring",
+          attempt: 1,
+        });
+
+        // Complete the remaining 500ms of the 16s CAS and verify attempt 1 connects cleanly.
+        yield* TestClock.adjust("500 millis");
+        const connected = yield* eventuallyState(
+          supervisor.state,
+          (state) => state.phase === "connected",
+        );
+        expect(connected).toMatchObject({
+          phase: "connected",
+          attempt: 1,
+          generation: 1,
+        });
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
 });
