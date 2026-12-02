@@ -1278,8 +1278,13 @@ export async function connectBoundedCdpPage(
     readonly stepTimeoutMs?: number;
     readonly overallTimeoutMs?: number;
     readonly WebSocketImpl?: typeof WebSocket;
+    readonly signal?: AbortSignal;
   } = {},
 ): Promise<BoundedCdpDriver> {
+  if (options.signal?.aborted) {
+    const reason = options.signal.reason;
+    throw reason instanceof Error ? reason : new WindowsReleaseSmokeError("CDP connect aborted.");
+  }
   const stepTimeoutMs = options.stepTimeoutMs ?? 15_000;
   const overallTimeoutMs = options.overallTimeoutMs ?? 90_000;
   const overallDeadline = Date.now() + overallTimeoutMs;
@@ -1312,12 +1317,27 @@ export async function connectBoundedCdpPage(
     globalThis.WebSocket = originalGlobalWebSocket;
   }
 
-  const page = await runWithBoundedDeadline(
-    "connect",
-    connectTimeout,
-    closeCapturedSocket,
-    () => connectPromise,
-  );
+  options.signal?.addEventListener("abort", closeCapturedSocket, { once: true });
+  let page: CdpPage;
+  try {
+    const boundedConnect = runWithBoundedDeadline(
+      "connect",
+      connectTimeout,
+      closeCapturedSocket,
+      () => connectPromise,
+    );
+    page = options.signal
+      ? await raceWithAbort(boundedConnect, options.signal)
+      : await boundedConnect;
+  } catch (error) {
+    closeCapturedSocket();
+    if (options.signal?.aborted && options.signal.reason instanceof SmokeInterruptedError) {
+      throw options.signal.reason;
+    }
+    throw error;
+  } finally {
+    options.signal?.removeEventListener("abort", closeCapturedSocket);
+  }
 
   let closed = false;
   const closeAll = () => {
@@ -1752,21 +1772,14 @@ export async function launchIsolatedShippedDesktop(
   const cdpPort = await reserveFreeLoopbackPort(input.cdpPort);
   const baseEnv: Record<string, string | undefined> = { ...(options.baseEnv ?? process.env) };
   delete baseEnv.BIBCODE_PORT;
-  const existingWslEnv = (baseEnv.WSLENV ?? "")
+  const preservedWslEnv = (baseEnv.WSLENV ?? "")
     .split(":")
     .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  const hasTranslatedBibcodeHome = existingWslEnv.some((entry) => {
-    if (!entry.startsWith("BIBCODE_HOME/")) return false;
-    const flagSet = new Set(entry.slice("BIBCODE_HOME/".length));
-    return (flagSet.has("p") || flagSet.has("l")) && (!flagSet.has("w") || flagSet.has("u"));
-  });
-  const withoutBareOrBadBibcodeHome = existingWslEnv.filter(
-    (entry) => entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
-  );
-  const childWslEnv = hasTranslatedBibcodeHome
-    ? existingWslEnv.join(":")
-    : [...withoutBareOrBadBibcodeHome, "BIBCODE_HOME/p"].join(":");
+    .filter(
+      (entry) =>
+        entry.length > 0 && entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
+    );
+  const childWslEnv = [...preservedWslEnv, "BIBCODE_HOME/p"].join(":");
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     BIBCODE_HOME: input.bibcodeHome,
@@ -1907,23 +1920,45 @@ export async function launchIsolatedShippedDesktop(
         ? reason
         : new WindowsReleaseSmokeError("Smoke run interrupted during desktop CDP discovery.");
     }
-    driver = await connectCdp(target.webSocketDebuggerUrl, {
+    const connectPromise = connectCdp(target.webSocketDebuggerUrl, {
       stepTimeoutMs: Math.min(15_000, input.timeoutMs),
       overallTimeoutMs: input.timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
     });
+    driver = options.signal
+      ? await raceWithAbort(connectPromise, options.signal)
+      : await connectPromise;
   } catch (error) {
     driver?.close();
+    const effectiveError =
+      options.signal?.aborted && options.signal.reason instanceof SmokeInterruptedError
+        ? options.signal.reason
+        : error;
+    if (effectiveError instanceof SmokeInterruptedError && exitedAtMs === null) {
+      try {
+        killProcessTree(pid);
+      } catch {
+        // Termination errors are reported through dispose().
+      }
+    }
     if (!options.onSpawned) {
       try {
         await dispose();
       } catch (disposeError) {
+        if (effectiveError instanceof SmokeInterruptedError) {
+          throw new SmokeInterruptedError(
+            effectiveError.signal,
+            `${formatErrorMessage(effectiveError)} (cleanup dispose failed: ${formatErrorMessage(disposeError)})`,
+            { cause: effectiveError },
+          );
+        }
         throw new WindowsReleaseSmokeError(
-          `${formatErrorMessage(error)} (cleanup dispose failed: ${formatErrorMessage(disposeError)})`,
-          { cause: error },
+          `${formatErrorMessage(effectiveError)} (cleanup dispose failed: ${formatErrorMessage(disposeError)})`,
+          { cause: effectiveError },
         );
       }
     }
-    throw error;
+    throw effectiveError;
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
   }
