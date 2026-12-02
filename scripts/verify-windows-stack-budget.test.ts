@@ -1067,4 +1067,27 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       ),
     ).toBe("core::future::future::Future::poll");
   });
+
+  it("measures unmapped numbered dispatcher child closures (run::closure$3::closure$17) into ui-ipc and fails closed when over budget", async () => {
+    const dir = makeTempDir("unmapped-child-");
+
+    const hugeUnmappedChild = buildCompliantFixture({
+      workDir: NodePath.join(dir, "huge-child"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$3::closure$17",
+          stackBytes: 300_000,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: hugeUnmappedChild.binaryPath,
+        symbolsStore: hugeUnmappedChild.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_IPC_STACK_EXCEEDED|closure\$17|300000|262144/);
+  });
 });
