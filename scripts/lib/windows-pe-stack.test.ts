@@ -778,6 +778,59 @@ describe("x64 PE stack decoding", () => {
       }
     }
   });
+
+  it("decodes x64 prologues at instruction boundaries so immediate bytes 48 29 c4 are not misread as sub rsp, rax, and rejects invalid opcodes", () => {
+    const fnMovEdxRva = SYNTHETIC_PE_TEXT_RVA;
+    // ba 48 29 c4 00 48 83 ec 28 -> mov edx, 0x00c42948 (5B); sub rsp, 40 (4B); ret (1B)
+    const fnMovEdxCode = Buffer.from([
+      0xba, 0x48, 0x29, 0xc4, 0x00, 0x48, 0x83, 0xec, 0x28, 0xc3,
+    ]);
+
+    const fnBadOpRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
+    // 0x06 (PUSH ES) is invalid in 64-bit mode
+    const fnBadOpCode = Buffer.from([0x06, 0x48, 0x83, 0xec, 0x28, 0xc3]);
+
+    const text = Buffer.alloc(0x40, 0x90);
+    fnMovEdxCode.copy(text, 0);
+    fnBadOpCode.copy(text, 0x20);
+
+    const uiMovEdx = packX64UnwindInfo({
+      sizeOfProlog: 9,
+      codes: [unwindSlot(9, 2, 4)], // alloc_small (4+1)*8 = 40 bytes
+    });
+    const uiBadOp = packX64UnwindInfo({
+      sizeOfProlog: 5,
+      codes: [unwindSlot(5, 2, 4)],
+    });
+
+    const pdata = Buffer.concat([
+      packX64PdataEntry(fnMovEdxRva, fnMovEdxRva + 16, SYNTHETIC_PE_XDATA_RVA),
+      packX64PdataEntry(fnBadOpRva, fnBadOpRva + 16, SYNTHETIC_PE_XDATA_RVA + uiMovEdx.length),
+    ]);
+
+    const image = parsePeImage(
+      syntheticPeX64({
+        text,
+        pdata,
+        xdata: Buffer.concat([uiMovEdx, uiBadOp]),
+      }),
+    );
+
+    const measured = measurePeFunctionStackBytes(image, fnMovEdxRva, "mov_edx_prolog", new Set());
+    expect(measured.fixedAllocBytes).toBe(40);
+    expect(measured.totalBytes).toBe(40);
+    expect(measured.hasChkstkProbe).toBe(false);
+
+    expect(() =>
+      measurePeFunctionStackBytes(image, fnBadOpRva, "invalid_prolog_opcode", new Set()),
+    ).toThrow(PeStackDecodeError);
+    try {
+      measurePeFunctionStackBytes(image, fnBadOpRva, "invalid_prolog_opcode", new Set());
+    } catch (error) {
+      expect(error).toBeInstanceOf(PeStackDecodeError);
+      expect((error as PeStackDecodeError).code).toBe("UNSUPPORTED_X64_PROLOG_OPCODE");
+    }
+  });
 });
 
 describe("ARM64 PE stack decoding", () => {
@@ -1521,5 +1574,222 @@ describe("ARM64 PE stack decoding", () => {
     );
     expect(unrestored.probedBytes).toBe(300_000);
     expect(unrestored.totalBytes).toBe(300_032);
+  });
+
+  it("computes CFG-path-accurate ARM64 post-prologue peak across branched epilogues and skip-restore paths", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x200, 0);
+    ARM64_RET.copy(text, 0);
+
+    const ARM64_MOV_SP_X29 = arm64Insn(0x910003bf);
+    const ARM64_LDP_FP_LR_POST32 = arm64Insn(0xa8c27bfd); // ldp x29, x30, [sp], #32
+    const arm64CbzX0 = (offsetInsns: number): Buffer =>
+      arm64Insn((0xb4000000 | ((offsetInsns & 0x7ffff) << 5)) >>> 0);
+
+    // (a) Early-return epilogue between two 150,000 B probes (Claude #2 repro):
+    // stp x29,x30,[sp,#-32]!; mov x29,sp; probe 150000; cbz x0, Lcont (+16); mov sp,x29; ldp x29,x30,[sp],#32; ret; Lcont: probe 150000; ret
+    const fnEarlyReturnRva = chkstkRva + 0x20;
+    const fnEarlyReturnInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // +0: stp x29, x30, [sp, #-32]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64MovzX15(9375), // +8
+      arm64Bl(fnEarlyReturnRva + 12, chkstkRva), // +12
+      ARM64_SUB_SP_X15_LSL4, // +16 (probe 150,000)
+      arm64CbzX0(4), // +20: cbz x0, +16 (-> +36 Lcont)
+      ARM64_MOV_SP_X29, // +24: resets early-return path only
+      ARM64_LDP_FP_LR_POST32, // +28
+      ARM64_RET, // +32
+      arm64MovzX15(9375), // +36 (Lcont)
+      arm64Bl(fnEarlyReturnRva + 40, chkstkRva), // +40
+      ARM64_SUB_SP_X15_LSL4, // +44 (probe 150,000 while first probe is still live!)
+      ARM64_RET, // +48
+    ]);
+    fnEarlyReturnInsns.copy(text, fnEarlyReturnRva - chkstkRva);
+
+    // (b) Conditional branch skipping mov sp, x29 restore before second 150,000 B probe (Codex #2 repro):
+    // stp; mov; probe 150000; cbz x0, probe2 (+8); mov sp, x29; probe2: probe 150000; ret
+    const fnSkipRestoreRva = chkstkRva + 0x80;
+    const fnSkipRestoreInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64MovzX15(9375), // +8
+      arm64Bl(fnSkipRestoreRva + 12, chkstkRva), // +12
+      ARM64_SUB_SP_X15_LSL4, // +16 (probe 150,000)
+      arm64CbzX0(2), // +20: cbz x0, +8 (-> +28 probe2)
+      ARM64_MOV_SP_X29, // +24: bypassed when x0 == 0
+      arm64MovzX15(9375), // +28 (probe2)
+      arm64Bl(fnSkipRestoreRva + 32, chkstkRva), // +32
+      ARM64_SUB_SP_X15_LSL4, // +36 (probe 150,000 -> live 300,000!)
+      ARM64_RET, // +40
+    ]);
+    fnSkipRestoreInsns.copy(text, fnSkipRestoreRva - chkstkRva);
+
+    // (c) Indirect branch (br x8) with post-prologue probes conservatively sums all probes (never undercounts)
+    const fnBrFallbackRva = chkstkRva + 0xe0;
+    const fnBrFallbackInsns = Buffer.concat([
+      arm64Insn(0xa9be7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64MovzX15(9375), // +8
+      arm64Bl(fnBrFallbackRva + 12, chkstkRva), // +12
+      ARM64_SUB_SP_X15_LSL4, // +16
+      ARM64_MOV_SP_X29, // +20
+      arm64Insn(0xd61f0100), // +24: br x8
+      arm64MovzX15(9375), // +28
+      arm64Bl(fnBrFallbackRva + 32, chkstkRva), // +32
+      ARM64_SUB_SP_X15_LSL4, // +36
+      ARM64_RET, // +40
+    ]);
+    fnBrFallbackInsns.copy(text, fnBrFallbackRva - chkstkRva);
+
+    const makeXdata = (len: number): Buffer =>
+      packArm64Xdata({ functionLengthBytes: len, opcodes: [0x83, 0xe1, 0xe4] });
+
+    const xBlocks = [
+      makeXdata(fnEarlyReturnInsns.length),
+      makeXdata(fnSkipRestoreInsns.length),
+      makeXdata(fnBrFallbackInsns.length),
+    ];
+    const xOffsets: number[] = [];
+    let cursor = 0;
+    for (const block of xBlocks) {
+      xOffsets.push(SYNTHETIC_PE_XDATA_RVA + cursor);
+      cursor += block.length;
+    }
+
+    const pdata = Buffer.concat([
+      packArm64PdataXdata(fnEarlyReturnRva, xOffsets[0]!),
+      packArm64PdataXdata(fnSkipRestoreRva, xOffsets[1]!),
+      packArm64PdataXdata(fnBrFallbackRva, xOffsets[2]!),
+    ]);
+
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata,
+        xdata: Buffer.concat(xBlocks),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    const earlyReturn = measurePeFunctionStackBytes(
+      image,
+      fnEarlyReturnRva,
+      "arm64_early_return_epilogue",
+      chkstkSet,
+    );
+    expect(earlyReturn.probedBytes).toBe(300_000);
+    expect(earlyReturn.totalBytes).toBe(300_032);
+
+    const skipRestore = measurePeFunctionStackBytes(
+      image,
+      fnSkipRestoreRva,
+      "arm64_skip_restore_branch",
+      chkstkSet,
+    );
+    expect(skipRestore.probedBytes).toBe(300_000);
+    expect(skipRestore.totalBytes).toBe(300_032);
+
+    const brFallback = measurePeFunctionStackBytes(
+      image,
+      fnBrFallbackRva,
+      "arm64_indirect_br_conservative",
+      chkstkSet,
+    );
+    expect(brFallback.probedBytes).toBe(300_000);
+    expect(brFallback.totalBytes).toBe(300_032);
+  });
+
+  it("derives canonical ARM64 packed .pdata prologue boundaries (Flag 1 & Flag 2) for post-prologue probe loops and additions", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x160, 0);
+    ARM64_RET.copy(text, 0);
+
+    // (a) Codex #3 repro: Flag=1, frameSizeBytes=4096 (sub sp, sp, #4096 = 4B prolog),
+    // followed by 4,096-byte probe + backward branch b.ne to movz without restoring SP -> UNBOUNDED_LOOP_CHKSTK_PROBE
+    const fnPackedLoopRva = chkstkRva + 0x20;
+    const fnPackedLoopInsns = Buffer.concat([
+      arm64Insn(0xd14007ff), // +0: sub sp, sp, #1, lsl #12 (4096 B canonical prolog)
+      arm64MovzX15(256), // +4: 256 * 16 = 4096 B
+      arm64Bl(fnPackedLoopRva + 8, chkstkRva), // +8
+      ARM64_SUB_SP_X15_LSL4, // +12
+      arm64Insn(0x54ffffa1), // +16: b.ne -12 (-> +4)
+      ARM64_RET, // +20
+    ]);
+    fnPackedLoopInsns.copy(text, fnPackedLoopRva - chkstkRva);
+
+    // (b) Flag=2 packed fragment (prologByteLength = 0) with non-looping 4,096-byte probe adds to fixed frame (48 + 4096 = 4144)
+    const fnPackedFragAddRva = chkstkRva + 0x60;
+    const fnPackedFragAddInsns = Buffer.concat([
+      arm64MovzX15(256), // +0: 4096 B
+      arm64Bl(fnPackedFragAddRva + 4, chkstkRva), // +4
+      ARM64_SUB_SP_X15_LSL4, // +8
+      ARM64_RET, // +12
+    ]);
+    fnPackedFragAddInsns.copy(text, fnPackedFragAddRva - chkstkRva);
+
+    // (c) Flag=2 packed fragment with backward-branch loop over probe -> UNBOUNDED_LOOP_CHKSTK_PROBE
+    const fnPackedFragLoopRva = chkstkRva + 0xa0;
+    const fnPackedFragLoopInsns = Buffer.concat([
+      arm64MovzX15(256), // +0
+      arm64Bl(fnPackedFragLoopRva + 4, chkstkRva), // +4
+      ARM64_SUB_SP_X15_LSL4, // +8
+      arm64Insn(0x54ffffa1), // +12: b.ne -12 (-> +0)
+      ARM64_RET, // +16
+    ]);
+    fnPackedFragLoopInsns.copy(text, fnPackedFragLoopRva - chkstkRva);
+
+    const pdata = Buffer.concat([
+      packArm64PdataPacked({
+        beginAddress: fnPackedLoopRva,
+        flag: 1,
+        functionLengthBytes: fnPackedLoopInsns.length,
+        frameSizeBytes: 4096,
+      }),
+      packArm64PdataPacked({
+        beginAddress: fnPackedFragAddRva,
+        flag: 2,
+        functionLengthBytes: fnPackedFragAddInsns.length,
+        cr: 1,
+        frameSizeBytes: 48,
+      }),
+      packArm64PdataPacked({
+        beginAddress: fnPackedFragLoopRva,
+        flag: 2,
+        functionLengthBytes: fnPackedFragLoopInsns.length,
+        cr: 1,
+        frameSizeBytes: 48,
+      }),
+    ]);
+
+    const image = parsePeImage(syntheticPeArm64({ text, pdata }));
+    const chkstkSet = new Set([chkstkRva]);
+
+    expect(() =>
+      measurePeFunctionStackBytes(image, fnPackedLoopRva, "packed_flag1_loop", chkstkSet),
+    ).toThrow(PeStackDecodeError);
+    try {
+      measurePeFunctionStackBytes(image, fnPackedLoopRva, "packed_flag1_loop", chkstkSet);
+    } catch (error) {
+      expect(error).toBeInstanceOf(PeStackDecodeError);
+      expect((error as PeStackDecodeError).code).toBe("UNBOUNDED_LOOP_CHKSTK_PROBE");
+    }
+
+    const fragAdd = measurePeFunctionStackBytes(
+      image,
+      fnPackedFragAddRva,
+      "packed_flag2_post_probe",
+      chkstkSet,
+    );
+    expect(fragAdd.fixedAllocBytes).toBe(48);
+    expect(fragAdd.probedBytes).toBe(4096);
+    expect(fragAdd.totalBytes).toBe(4144);
+
+    try {
+      measurePeFunctionStackBytes(image, fnPackedFragLoopRva, "packed_flag2_loop", chkstkSet);
+      expect.unreachable("expected UNBOUNDED_LOOP_CHKSTK_PROBE");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PeStackDecodeError);
+      expect((error as PeStackDecodeError).code).toBe("UNBOUNDED_LOOP_CHKSTK_PROBE");
+    }
   });
 });

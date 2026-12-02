@@ -13,7 +13,7 @@ import {
   syntheticPeArm64,
   syntheticPeX64,
 } from "./lib/binary-fixtures.ts";
-import { parsePeImage } from "./lib/windows-pe-stack.ts";
+import { parsePeImage, PeStackDecodeError } from "./lib/windows-pe-stack.ts";
 import {
   WindowsStackBudgetError,
   extractDesktopCommandInventory,
@@ -2204,5 +2204,499 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       hasDirectCall: false,
       hasTailCall: false,
     });
+  });
+
+  it("decodes 0x0f multi-byte NOP / SSE2 / Jcc / MOVZX / VEX before call rel32 and throws PeStackDecodeError on invalid x64 opcodes", async () => {
+    // (a) 0f 1f 00 (nop dword [rax]); e8 <to 0x2000>; c3 at RVA 0x1000 -> next IP after e8 is 0x1008 -> rel32 = 0x0ff8
+    const multiNopCall = Buffer.from([0x0f, 0x1f, 0x00, 0xe8, 0xf8, 0x0f, 0x00, 0x00, 0xc3]);
+    // (b) 0f 57 c0 (xorps xmm0, xmm0); e8 <to 0x2000>; c3 at RVA 0x1020 -> next IP = 0x1028 -> rel32 = 0x0fd8
+    const xorpsCall = Buffer.from([0x0f, 0x57, 0xc0, 0xe8, 0xd8, 0x0f, 0x00, 0x00, 0xc3]);
+    // (c) 0f 84 00 00 00 00 (je +0); 0f b6 c0 (movzx eax, al); c5 f8 77 (vzeroupper); e8 <to 0x2000>; c3 at RVA 0x1040 -> next IP = 0x1051 -> rel32 = 0x0faf
+    const jccMovzxVexCall = Buffer.from([
+      0x0f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x0f, 0xb6, 0xc0, 0xc5, 0xf8, 0x77, 0xe8, 0xaf, 0x0f,
+      0x00, 0x00, 0xc3,
+    ]);
+    // (d) 0x06 invalid opcode in 64-bit mode before e8 at RVA 0x1080 -> MUST throw PeStackDecodeError
+    const invalidOpCode = Buffer.from([0x06, 0xe8, 0x7a, 0x0f, 0x00, 0x00, 0xc3]);
+
+    const text = Buffer.alloc(0x100, 0x90);
+    multiNopCall.copy(text, 0);
+    xorpsCall.copy(text, 0x20);
+    jccMovzxVexCall.copy(text, 0x40);
+    invalidOpCode.copy(text, 0x80);
+
+    const image = parsePeImage(syntheticPeX64({ text }));
+    expect(inspectFunctionCallsToRvas(image, 0x1000, 0x1009, new Set([0x2000]))).toEqual({
+      hasDirectCall: true,
+      hasTailCall: false,
+    });
+    expect(inspectFunctionCallsToRvas(image, 0x1020, 0x1029, new Set([0x2000]))).toEqual({
+      hasDirectCall: true,
+      hasTailCall: false,
+    });
+    expect(inspectFunctionCallsToRvas(image, 0x1040, 0x1052, new Set([0x2000]))).toEqual({
+      hasDirectCall: true,
+      hasTailCall: false,
+    });
+    expect(() => inspectFunctionCallsToRvas(image, 0x1080, 0x1087, new Set([0x2000]))).toThrow(
+      PeStackDecodeError,
+    );
+
+    // 140 KB outer setup closure with xorps xmm0, xmm0 (0f 57 c0) before calling 130 KB setup_desktop_app fails UI_STARTUP_STACK_EXCEEDED at 270,000
+    const xorpsDir = makeTempDir("xorps-startup-");
+    const xorpsSetup = buildCompliantFixture({
+      workDir: xorpsDir,
+      arch: "x64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          callTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    // Patch run::closure$1 bytes to prefix `0f 57 c0` (xorps xmm0, xmm0) after its 7-byte prologue before e8 call
+    const rawPe = NodeFS.readFileSync(xorpsSetup.binaryPath);
+    const parsedXorps = parsePeImage(rawPe);
+    const symXorps = await indexSymFunctionsStream(xorpsSetup.symPath);
+    const closureFn = symXorps.funcs.find((f) => f.name === "bibcode_desktop_lib::run::closure$1")!;
+    const setupFn = symXorps.funcs.find((f) => f.name === "bibcode_desktop_lib::setup_desktop_app")!;
+    const closureFileOff = parsedXorps.rvaToFileOffset(closureFn.rva)!;
+    // Write: 48 81 ec <140000> (7B) | 0f 57 c0 (3B) | e8 <setup> (5B) | 48 81 c4 <140000> (7B) | c3 (1B)
+    rawPe.writeUInt8(0x48, closureFileOff);
+    rawPe.writeUInt8(0x81, closureFileOff + 1);
+    rawPe.writeUInt8(0xec, closureFileOff + 2);
+    rawPe.writeUInt32LE(140_000, closureFileOff + 3);
+    rawPe.writeUInt8(0x0f, closureFileOff + 7);
+    rawPe.writeUInt8(0x57, closureFileOff + 8);
+    rawPe.writeUInt8(0xc0, closureFileOff + 9);
+    rawPe.writeUInt8(0xe8, closureFileOff + 10);
+    rawPe.writeInt32LE((setupFn.rva - (closureFn.rva + 15)) | 0, closureFileOff + 11);
+    rawPe.writeUInt8(0x48, closureFileOff + 15);
+    rawPe.writeUInt8(0x81, closureFileOff + 16);
+    rawPe.writeUInt8(0xc4, closureFileOff + 17);
+    rawPe.writeUInt32LE(140_000, closureFileOff + 18);
+    rawPe.writeUInt8(0xc3, closureFileOff + 22);
+    NodeFS.writeFileSync(xorpsSetup.binaryPath, rawPe);
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: xorpsSetup.binaryPath,
+        symbolsStore: xorpsSetup.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_STARTUP_STACK_EXCEEDED", measuredBytes: 270_000 });
+  });
+
+  it("rejects non-frameless missing-.pdata functions (300 KB worker with __chkstk) while accepting true frameless leaves", async () => {
+    const dir = makeTempDir("verified-frameless-leaf-");
+
+    // Codex #4 repro: 300,000 B non-required worker with __chkstk and zeroed .pdata MUST fail with MISSING_PDATA_ENTRY
+    const nonLeafNoPdata = buildCompliantFixture({
+      workDir: NodePath.join(dir, "non-leaf-no-pdata"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "bibcode_server::runtime::other_task::async_fn$0",
+          stackBytes: 300_000,
+          useChkstk: true,
+        },
+      ],
+      zeroPdataSymbols: new Set(["bibcode_server::runtime::other_task::async_fn$0"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: nonLeafNoPdata.binaryPath,
+        symbolsStore: nonLeafNoPdata.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_PDATA_ENTRY" });
+
+    // True frameless leaf on ARM64 without .pdata passes cleanly
+    const armLeaf = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64-frameless-leaf"),
+      arch: "arm64",
+      framelessLeafCommands: new Set(["desktop_bridge_get_linux_software_rendering"]),
+    });
+    const armLeafReport = await verifyWindowsStackBudget({
+      binary: armLeaf.binaryPath,
+      symbolsStore: armLeaf.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(armLeafReport.syncCommandsCovered).toBe(32);
+  });
+
+  it("accounts directly-called out-of-line shared spawn frames in uiStartup", async () => {
+    const dir = makeTempDir("startup-shared-spawn-");
+
+    // Codex #5 repro: 150 KB setup_desktop_app (startup tasks inlined) directly calling 130 KB shared spawn -> FAIL at 280,000
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      stackOverrides: new Map([["setup_desktop_app", 150_000]]),
+      extraSpecs: [
+        {
+          symName:
+            "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+          stackBytes: 130_000,
+        },
+      ],
+      // setup_desktop_app calls the shared spawn via callTargetSym override below
+      omitAnchors: new Set(["setup_desktop_app"]),
+    });
+    // Actually keep setup_desktop_app inlines AND callTargetSym via extraSpecs:
+    const fixtureWithCall = buildCompliantFixture({
+      workDir: NodePath.join(dir, "with-call"),
+      arch: "x64",
+      omitAnchors: new Set(["setup_desktop_app"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::setup_desktop_app",
+          stackBytes: 150_000,
+          inlines: [
+            { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+            { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+          ],
+          callTargetSym:
+            "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+        },
+        {
+          symName:
+            "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+          stackBytes: 130_000,
+        },
+      ],
+    });
+    void fixture;
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixtureWithCall.binaryPath,
+        symbolsStore: fixtureWithCall.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_STARTUP_STACK_EXCEEDED", measuredBytes: 280_000 });
+  });
+
+  it("globally maximizes UI IPC (resolver, boxing, spawn) across overlapping role candidates", async () => {
+    const dir = makeTempDir("global-ui-ipc-max-");
+
+    // Codex #6 repro: 8,192 dispatcher + 2,048 wrapper + 125,000 resolver A + 130,000 resolver B containing inline spawn
+    // Greedy sequential selection picks B (130,000) for resolver and collapses spawn -> 140,240; global max picks A + B = 265,240 > 262,144!
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      noInlineSpawnCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      stackOverrides: new Map([["dispatcher", 8_192]]),
+      extraSpecs: [
+        {
+          symName: "tauri::ipc::InvokeResolver::respond_async_serialized<example::CmdA>",
+          stackBytes: 125_000,
+        },
+        {
+          symName: "tauri::ipc::InvokeResolver::respond_async_serialized<example::CmdB>",
+          stackBytes: 130_000,
+          inlines: [
+            {
+              name: "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+              offsetInFn: 4,
+            },
+          ],
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_IPC_STACK_EXCEEDED", measuredBytes: 265_240 });
+  });
+
+  it("ignores worker-side inline tauri::async_runtime::spawn when checking UI async command spawn coverage", async () => {
+    const dir = makeTempDir("worker-inline-spawn-");
+
+    // Codex #7 repro: noInlineSpawnCommands for desktop_bridge_apply_server_exposure + worker async_block$1 with unqualified inline spawn -> FAIL MISSING_ASYNC_COMMAND_SPAWN
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      noInlineSpawnCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_block$1",
+          stackBytes: 16_384,
+          inlines: [{ name: "tauri::async_runtime::spawn", offsetInFn: 4 }],
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_ASYNC_COMMAND_SPAWN",
+      symbolName: "desktop_bridge_apply_server_exposure",
+    });
+  });
+
+  it("classifies raw::poll<F, S> structurally by unwrapping Pin/Box on F without falling through to nested Output generics", async () => {
+    const dir = makeTempDir("poll-future-classification-");
+
+    // Codex #8 repro 1: Ready<Pin<Box<dyn Future<Output = ()>>>> is a concrete Ready future, NOT erased dyn Future -> MISSING_WORKER_POLL_PAIR
+    const readyWrappedDyn = buildCompliantFixture({
+      workDir: NodePath.join(dir, "ready-wrapped-dyn"),
+      arch: "x64",
+      rawPollOverrideSymbol:
+        "tokio::runtime::task::raw::poll<core::future::ready::Ready<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future<Output = ()>>>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: readyWrappedDyn.binaryPath,
+        symbolsStore: readyWrappedDyn.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_WORKER_POLL_PAIR" });
+
+    // Codex #8 repro 2: Per-command specific polls where one command wraps its concrete future in Pin<Box<cmd::async_fn$0>> -> PASS
+    const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
+    const pinBoxConcrete = buildCompliantFixture({
+      workDir: NodePath.join(dir, "pin-box-concrete"),
+      arch: "x64",
+      rawPollOverrideSymbol:
+        "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<bibcode_desktop_lib::bridge::desktop_preview_create_tab::async_fn$0>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<bibcode_desktop_lib::startup_backend_task::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 16_384,
+        },
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<bibcode_desktop_lib::startup_update_checks_task::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+          stackBytes: 16_384,
+        },
+        ...[...inventory.async]
+          .filter((cmd) => cmd !== "desktop_preview_create_tab")
+          .map((cmd) => ({
+            symName: `tokio::runtime::task::raw::poll<bibcode_desktop_lib::bridge::${cmd}::async_fn$0, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>`,
+            stackBytes: 16_384,
+          })),
+      ],
+    });
+    const report = await verifyWindowsStackBudget({
+      binary: pinBoxConcrete.binaryPath,
+      symbolsStore: pinBoxConcrete.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.asyncCommandsCovered).toBe(40);
+  });
+
+  it("enforces strict executing-path UI command wrapper ownership instead of generic type arguments", async () => {
+    const dir = makeTempDir("strict-ui-ownership-");
+
+    // Codex #9 half 1: omit UI record for desktop_bridge_get_bridge_metadata and add example::inspect<...cmd...> -> MUST FAIL MISSING_SYNC_COMMAND_UI
+    const missingUiViaGeneric = buildCompliantFixture({
+      workDir: NodePath.join(dir, "missing-ui"),
+      arch: "x64",
+      omitUiCommands: new Set(["desktop_bridge_get_bridge_metadata"]),
+      extraSpecs: [
+        {
+          symName:
+            "example::inspect<bibcode_desktop_lib::bridge::desktop_bridge_get_bridge_metadata>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingUiViaGeneric.binaryPath,
+        symbolsStore: missingUiViaGeneric.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_SYNC_COMMAND_UI",
+      symbolName: "desktop_bridge_get_bridge_metadata",
+    });
+
+    // Codex #9 half 2: real 140 KB wrapper + unrelated 120 KB example::inspect<...cmd...> -> PASS without adding 120 KB
+    const doesNotAddGeneric = buildCompliantFixture({
+      workDir: NodePath.join(dir, "no-inflate"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["dispatcher", 8_192],
+        ["ui:desktop_bridge_get_bridge_metadata", 140_000],
+      ]),
+      extraSpecs: [
+        {
+          symName:
+            "example::inspect<bibcode_desktop_lib::bridge::desktop_bridge_get_bridge_metadata>",
+          stackBytes: 120_000,
+        },
+      ],
+    });
+    const report = await verifyWindowsStackBudget({
+      binary: doesNotAddGeneric.binaryPath,
+      symbolsStore: doesNotAddGeneric.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiIpc.totalBytes).toBe(148_192);
+  });
+
+  it("requires exact :: path boundaries so spawn_blocking never satisfies tauri::async_runtime::spawn", async () => {
+    const dir = makeTempDir("exact-spawn-path-");
+
+    // Codex #10 repro: omitAsyncSpawn + spawn_blocking<example::Job> -> MUST FAIL MISSING_ASYNC_COMMAND_SPAWN
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAsyncSpawn: true,
+      extraSpecs: [
+        {
+          symName: "tauri::async_runtime::spawn_blocking<example::Job>",
+          stackBytes: 16_384,
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_ASYNC_COMMAND_SPAWN" });
+  });
+
+  it("distinguishes direct vs tail-call exit block_on frames (max for tail jump, sum for direct call)", async () => {
+    const dir = makeTempDir("exit-block-on-tail-vs-direct-");
+
+    // Codex #11 repro (tail): 140 KB handle_desktop_run_event tail-jumping to 125 KB unqualified block_on calling 2,048 B prepare_desktop_runtime_for_exit -> PASS at 140,000
+    const tailExit = buildCompliantFixture({
+      workDir: NodePath.join(dir, "tail-exit"),
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 140_000,
+          tailCallTargetSym: "tauri::async_runtime::block_on",
+        },
+        {
+          symName: "tauri::async_runtime::block_on",
+          stackBytes: 125_000,
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+      ],
+    });
+    const tailReport = await verifyWindowsStackBudget({
+      binary: tailExit.binaryPath,
+      symbolsStore: tailExit.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(tailReport.uiExit.totalBytes).toBe(140_000);
+
+    // Direct call of the same sizes -> FAIL at 140,000 + 125,000 + 2,048 = 267,048
+    const directExit = buildCompliantFixture({
+      workDir: NodePath.join(dir, "direct-exit"),
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 140_000,
+          callTargetSym: "tauri::async_runtime::block_on",
+        },
+        {
+          symName: "tauri::async_runtime::block_on",
+          stackBytes: 125_000,
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: directExit.binaryPath,
+        symbolsStore: directExit.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_EXIT_STACK_EXCEEDED", measuredBytes: 267_048 });
+  });
+
+  it("emits reachable executable prologues and epilogues before tail jumps in x64 and ARM64 synthetic PE fixtures", async () => {
+    const dir = makeTempDir("reachable-fixture-prolog-epilog-");
+
+    // Codex #13 repro: tail-calling outer closure must NOT start with 0xc3 (x64) or 0x00000000 (ARM64)
+    const x64Fixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "x64"),
+      arch: "x64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          tailCallTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    const x64Pe = parsePeImage(NodeFS.readFileSync(x64Fixture.binaryPath));
+    const x64Sym = await indexSymFunctionsStream(x64Fixture.symPath);
+    const x64Closure = x64Sym.funcs.find((f) => f.name === "bibcode_desktop_lib::run::closure$1")!;
+    const x64Bytes = x64Pe.sliceRva(x64Closure.rva, x64Closure.size)!;
+    expect(x64Bytes[0]).not.toBe(0xc3);
+    // sub rsp, 140_000 (48 81 ec ...) + add rsp, 140_000 (48 81 c4 ...) + jmp rel32 (e9 ...)
+    expect(x64Bytes.subarray(0, 3)).toEqual(Buffer.from([0x48, 0x81, 0xec]));
+    expect(x64Bytes.readUInt32LE(3)).toBe(140_000);
+    expect(x64Bytes.subarray(7, 10)).toEqual(Buffer.from([0x48, 0x81, 0xc4]));
+    expect(x64Bytes.readUInt32LE(10)).toBe(140_000);
+    expect(x64Bytes[14]).toBe(0xe9);
+
+    const arm64Fixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "arm64"),
+      arch: "arm64",
+      stackOverrides: new Map([["setup_desktop_app", 130_000]]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$1",
+          stackBytes: 140_000,
+          tailCallTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+        },
+      ],
+    });
+    const armPe = parsePeImage(NodeFS.readFileSync(arm64Fixture.binaryPath));
+    const armSym = await indexSymFunctionsStream(arm64Fixture.symPath);
+    const armClosure = armSym.funcs.find((f) => f.name === "bibcode_desktop_lib::run::closure$1")!;
+    const armBytes = armPe.sliceRva(armClosure.rva, armClosure.size)!;
+    expect(armBytes.readUInt32LE(0)).not.toBe(0x00000000);
+    // Prologue: sub sp, sp, #... followed by epilogue add sp, sp, #... followed by b imm26
+    expect((armBytes.readUInt32LE(0) & 0xff0003ff) >>> 0).toBe(0xd10003ff);
+    // Locate the tail `b` instruction and verify the preceding instructions restore sp via `add sp, sp, #...`
+    let bOffset = -1;
+    for (let off = 0; off <= armBytes.length - 4; off += 4) {
+      if ((armBytes.readUInt32LE(off) & 0xfc000000) >>> 0 === 0x14000000) {
+        bOffset = off;
+        break;
+      }
+    }
+    expect(bOffset).toBeGreaterThanOrEqual(8);
+    expect((armBytes.readUInt32LE(bOffset - 4) & 0xff0003ff) >>> 0).toBe(0x910003ff);
   });
 });
