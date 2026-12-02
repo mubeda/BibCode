@@ -7095,4 +7095,187 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     expect(invCfgAttrCfg.sync).toEqual(baseInventory.sync);
     expect(invCfgAttrCfg.async).toEqual(baseInventory.async);
   });
+
+  it("[R2 | claude #1, codex #1] rejects Box<hyper::...> and Pin<Box<hyper::...>> Cell anchors while accepting erased dyn Future only with BiBCode worker/command evidence", async () => {
+    const dir = makeTempDir("r2-cell-first-arg-");
+
+    for (const [label, cellSym] of [
+      [
+        "boxed-hyper",
+        "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<alloc::boxed::Box<hyper::ExampleTask>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle> > >",
+      ],
+      [
+        "pin-boxed-hyper",
+        "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<core::pin::Pin<alloc::boxed::Box<hyper::ExampleTask>>, alloc::sync::Arc<tokio::runtime::scheduler::multi_thread::handle::Handle> > >",
+      ],
+      [
+        "second-arg-bibcode",
+        "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<hyper::ExampleTask, alloc::sync::Arc<bibcode_desktop_lib::Runtime> > >",
+      ],
+    ] as const) {
+      const fixture = buildCompliantFixture({
+        workDir: NodePath.join(dir, label),
+        arch: "x64",
+        omitDefaultWorkerAnchors: true,
+        extraSpecs: [
+          {
+            symName:
+              "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+            stackBytes: 16_384,
+          },
+          {
+            symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+            stackBytes: 8_192,
+          },
+          {
+            symName: cellSym,
+            stackBytes: 8_192,
+          },
+        ],
+      });
+      await expect(
+        verifyWindowsStackBudget({
+          binary: fixture.binaryPath,
+          symbolsStore: fixture.symbolsStore,
+          arch: "x64",
+          commandsDir: REAL_COMMANDS_DIR,
+        }),
+      ).rejects.toMatchObject({
+        code: "MISSING_TOKIO_DROP_CELL",
+        category: "worker-single",
+      });
+    }
+
+    const erasedDynFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "erased-dyn-cell"),
+      arch: "x64",
+      omitDefaultWorkerAnchors: true,
+      extraSpecs: [
+        {
+          symName:
+            "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle>>",
+          stackBytes: 16_384,
+        },
+        {
+          symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "core::ptr::drop_glue<tokio::runtime::task::core::Cell<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle> > >",
+          stackBytes: 8_192,
+        },
+      ],
+    });
+    const erasedReport = await verifyWindowsStackBudget({
+      binary: erasedDynFixture.binaryPath,
+      symbolsStore: erasedDynFixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(erasedReport.asyncCommandsCovered).toBe(40);
+  });
+
+  it("[R2 | codex #2] resolves active #[path]/#[cfg_attr(..., path = ...)] external mods and fails closed on unknown or missing mod paths", () => {
+    const dir = makeTempDir("r2-mod-path-attr-");
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "lib.rs"),
+      [
+        '#[cfg_attr(windows, path = "windows_bridge.rs")]',
+        "mod bridge;",
+        "#[tauri::command]",
+        "pub fn desktop_root_sync() {}",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![desktop_root_sync, bridge::cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "windows_bridge.rs"),
+      ["#[tauri::command]", "pub async fn cmd() {}"].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dir, "bridge.rs"),
+      ["#[tauri::command]", "pub fn cmd() {}"].join("\n"),
+      "utf8",
+    );
+    const inv = extractDesktopCommandInventory(dir);
+    expect(inv.async.has("cmd")).toBe(true);
+    expect(inv.sync.has("cmd")).toBe(false);
+    expect(inv.sync.has("desktop_root_sync")).toBe(true);
+
+    const dirUnknown = makeTempDir("r2-mod-path-unknown-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirUnknown, "lib.rs"),
+      [
+        '#[cfg_attr(custom_target_flag, path = "windows_bridge.rs")]',
+        "mod bridge;",
+        "#[tauri::command]",
+        "pub fn desktop_root_sync() {}",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![desktop_root_sync, bridge::cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirUnknown, "windows_bridge.rs"),
+      ["#[tauri::command]", "pub async fn cmd() {}"].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirUnknown, "bridge.rs"),
+      ["#[tauri::command]", "pub fn cmd() {}"].join("\n"),
+      "utf8",
+    );
+    expect(() => extractDesktopCommandInventory(dirUnknown)).toThrowError(
+      expect.objectContaining({ code: "COMMAND_INVENTORY_PARSE_ERROR" }),
+    );
+
+    const dirMissing = makeTempDir("r2-mod-path-missing-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirMissing, "lib.rs"),
+      [
+        '#[cfg_attr(windows, path = "missing_windows_bridge.rs")]',
+        "mod bridge;",
+        "#[tauri::command]",
+        "pub fn desktop_root_sync() {}",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![desktop_root_sync, bridge::cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(dirMissing, "bridge.rs"),
+      ["#[tauri::command]", "pub fn cmd() {}"].join("\n"),
+      "utf8",
+    );
+    expect(() => extractDesktopCommandInventory(dirMissing)).toThrowError(
+      expect.objectContaining({ code: "COMMAND_INVENTORY_PARSE_ERROR" }),
+    );
+
+    const dirInlinePath = makeTempDir("r2-mod-path-inline-");
+    NodeFS.writeFileSync(
+      NodePath.join(dirInlinePath, "lib.rs"),
+      [
+        '#[path = "windows_bridge.rs"]',
+        "mod bridge {",
+        "    #[tauri::command]",
+        "    pub async fn cmd() {}",
+        "}",
+        "#[tauri::command]",
+        "pub fn desktop_root_sync() {}",
+        "pub fn run() {",
+        "    let _ = tauri::generate_handler![desktop_root_sync, bridge::cmd];",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(() => extractDesktopCommandInventory(dirInlinePath)).toThrowError(
+      expect.objectContaining({ code: "COMMAND_INVENTORY_PARSE_ERROR" }),
+    );
+  });
 });

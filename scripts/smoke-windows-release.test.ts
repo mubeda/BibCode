@@ -14999,4 +14999,100 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(ok.jsonOut).toBe(String.raw`D:\RealLocal\Temp\smoke-report.json`);
     });
   });
+
+  describe("R2 review findings (codex #7)", () => {
+    it("[R2 | codex #7] writes --json-out atomically even when the target basename is 215+ characters", async () => {
+      const workDir = makeTempDir("r2-long-exe-");
+      const outDir = makeTempDir("r2-");
+      const exePath = NodePath.join(workDir, "bibcode-desktop.exe");
+      const longBaseName = `${"r".repeat(215)}.json`;
+      expect(longBaseName.length).toBe(220);
+      const longJsonOutPath = NodePath.join(outDir, longBaseName);
+      NodeFS.writeFileSync(exePath, "LONG-BASENAME-BINARY", "utf8");
+      const sha = NodeCrypto.createHash("sha256").update("LONG-BASENAME-BINARY").digest("hex");
+
+      const driver: BoundedCdpDriver = {
+        page: {} as never,
+        send: vi.fn(async <T = unknown>() => ({}) as T) as BoundedCdpDriver["send"],
+        click: vi.fn(async () => undefined),
+        typeCharacter: vi.fn(async () => undefined),
+        pressKey: vi.fn(async () => undefined),
+        close: vi.fn(),
+        waitFor: vi.fn(async () => Date.now()),
+        evaluate: vi.fn(async <T = unknown>(expr: string): Promise<T> => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("submitManualSsh")) {
+            return {
+              errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+              dialogClosed: false,
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) {
+            return { settled: true, hostCount: 0 } as T;
+          }
+          if (expr.includes("inspectWslSettings")) {
+            return {
+              settled: true,
+              available: true,
+              selectedValue: "Off",
+              statusText: "WSL backend",
+            } as T;
+          }
+          return true as T;
+        }) as BoundedCdpDriver["evaluate"],
+      };
+
+      const report = await runWindowsReleaseSmoke(
+        {
+          executable: exePath,
+          expectedSha256: sha,
+          bibcodeHomeParent: makeTempDir("r2-long-home-"),
+          jsonOut: longJsonOutPath,
+          allowElevatedFirewall: false,
+          allowLiveWsl: false,
+          timeoutMs: 10_000,
+        },
+        {
+          platform: "win32",
+          pathStyle: HOST_PATH_STYLE,
+          lockDir: makeTempDir("r2-long-lock-"),
+          accountKey: "r2-long-user",
+          assertNoRunning: () => undefined,
+          snapshotDeepLink: () => () => undefined,
+          powerShell: () => ({ status: 0, stdout: "[]", stderr: "" }),
+          launchDesktop: async () => ({
+            pid: 9931,
+            cdpPort: 9932,
+            startedAtMs: 1_000,
+            target: {
+              id: "main",
+              type: "page",
+              title: "BiBCode",
+              url: "http://tauri.localhost/",
+              webSocketDebuggerUrl: "ws://127.0.0.1:9932/devtools/page/main",
+            },
+            driver,
+            getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+            waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+            shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+            dispose: async () => undefined,
+          }),
+          queryEvent1000: async () => [],
+        },
+      );
+
+      expect(report.passed).toBe(true);
+      const written = JSON.parse(NodeFS.readFileSync(longJsonOutPath, "utf8")) as {
+        passed: boolean;
+      };
+      expect(written.passed).toBe(true);
+      expect(NodeFS.readdirSync(outDir)).toEqual([longBaseName]);
+    });
+  });
 });
