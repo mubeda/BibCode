@@ -7,6 +7,7 @@ import {
   type EditorId,
   type EnvironmentId,
   type GitManagerKeptInStaging,
+  type GitManagerRefsSnapshot,
   type GitManagerUndoCommitResult,
   type ScopedProjectRef,
   type VcsStatusResult,
@@ -75,6 +76,15 @@ import {
 } from "./changesList.logic";
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
 
+export interface GitManagerSharedRefsQuery {
+  readonly data: GitManagerRefsSnapshot | null;
+  readonly error: string | null;
+  readonly isPending: boolean;
+  readonly emission: AsyncResult.AsyncResult<GitManagerRefsSnapshot, unknown>;
+  readonly refresh: () => void;
+  readonly revalidate: () => void;
+}
+
 export interface GitManagerChangesViewProps {
   readonly scope: { readonly environmentId: EnvironmentId; readonly cwd: string };
   readonly projectRef: ScopedProjectRef;
@@ -83,6 +93,10 @@ export interface GitManagerChangesViewProps {
   readonly refsRecovering: boolean;
   readonly retrying: boolean;
   readonly onRetry: () => void;
+  /** Shared `getRefs` state owned by `GitManagerPanel` to avoid duplicate subscriptions. */
+  readonly sharedRefs?: GitManagerSharedRefsQuery;
+  /** Shared header-aware undo handler owned by `GitManagerPanel`. */
+  readonly onUndoCommit?: () => Promise<GitManagerUndoCommitResult | null>;
 }
 
 type ChangeContextAction =
@@ -239,6 +253,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   refsRecovering,
   retrying,
   onRetry,
+  sharedRefs,
+  onUndoCommit,
 }: GitManagerChangesViewProps) {
   const { environmentId, cwd } = scope;
   const { projectId } = projectRef;
@@ -275,7 +291,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const addRecoveryNotice = useGitDiscardRecoveryStore((state) => state.addNotice);
   const dismissRecoveryNotices = useGitDiscardRecoveryStore((state) => state.dismissNotices);
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
-  const readsAvailable = typeof gitManagerEnvironment.getRefs === "function";
+  const readsAvailable =
+    sharedRefs !== undefined || typeof gitManagerEnvironment.getRefs === "function";
   const project = useProject(stableProjectRef);
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
 
@@ -284,9 +301,10 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     [cwd, environmentId, readsAvailable],
   );
   const refsAtom = useMemo(() => {
+    if (sharedRefs !== undefined) return null;
     const getRefs = gitManagerEnvironment.getRefs;
     return typeof getRefs === "function" ? getRefs({ environmentId, input: { cwd } }) : null;
-  }, [cwd, environmentId]);
+  }, [cwd, environmentId, sharedRefs]);
   const latestCommitAtom = useMemo(() => {
     const getCommits = gitManagerEnvironment.getCommits;
     return typeof getCommits === "function"
@@ -294,7 +312,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       : null;
   }, [cwd, environmentId]);
   const statusQuery = useEnvironmentQuery(statusAtom);
-  const refsQuery = useEnvironmentQuery(refsAtom);
+  const ownRefsQuery = useEnvironmentQuery(refsAtom);
+  const refsQuery = sharedRefs ?? ownRefsQuery;
   const latestCommitQuery = useEnvironmentQuery(latestCommitAtom);
   // Finished mutations revalidate without clearing a transport cut-off.
   const revalidateRefs = refsQuery.revalidate;
@@ -565,6 +584,13 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     () =>
       runWhileBusy(setMutationBusy, async (): Promise<GitManagerUndoCommitResult | null> => {
         setMutationError(null);
+        if (onUndoCommit !== undefined) {
+          const restored = await onUndoCommit();
+          if (restored === null) return null;
+          revalidateRefs();
+          revalidateLatestCommit();
+          return restored;
+        }
         const result = await undoCommit({ environmentId, input: { cwd } });
         if (result._tag === "Failure") {
           setMutationError(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
@@ -574,7 +600,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         revalidateLatestCommit();
         return result.value;
       }),
-    [cwd, environmentId, revalidateLatestCommit, revalidateRefs, undoCommit],
+    [cwd, environmentId, onUndoCommit, revalidateLatestCommit, revalidateRefs, undoCommit],
   );
   const requestDiscardAll = useCallback(() => {
     if (allChangedPaths.length > 0) {

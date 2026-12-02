@@ -84,6 +84,29 @@ describe("sourceControlDraftKey", () => {
   });
 });
 
+describe("checkout-keyed co-authors and undo draft restoration", () => {
+  it("persists co-authors per checkout and restores summary, description, and co-authors together", () => {
+    const cwdKey = sourceControlDraftKey({ environmentId: "env-a", cwd: "/repo" });
+    const store = useSourceControlPanelStore.getState();
+
+    store.restoreCwdUndoDraft(cwdKey, "Undo title\n\nUndo body", [
+      { name: "Grace Hopper", email: "grace@example.test" },
+    ]);
+
+    expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toMatchObject({
+      message: "Undo title\n\nUndo body",
+      coAuthors: [{ name: "Grace Hopper", email: "grace@example.test" }],
+    });
+    expect(saved(cwdKey)).toMatchObject({
+      message: "Undo title\n\nUndo body",
+      coAuthors: [{ name: "Grace Hopper", email: "grace@example.test" }],
+    });
+
+    useSourceControlPanelStore.getState().clearCwdDraft(cwdKey, "Undo title\n\nUndo body");
+    expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toBeUndefined();
+  });
+});
+
 describe("source control store loading", () => {
   it("loads when the browser denies storage access", async () => {
     const denied = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {

@@ -2,6 +2,7 @@ import type { EnvironmentId, GitManagerRefEntry } from "@bibcode/contracts";
 import {
   ChevronRightIcon,
   CloudUploadIcon,
+  PlusIcon,
   RefreshCwIcon,
   TagIcon,
   Trash2Icon,
@@ -44,6 +45,8 @@ export interface GitManagerTagsViewProps {
   /** A reread runs while the last snapshot stays on screen. */
   readonly refsRefreshing?: boolean;
   readonly onRetryRefs?: () => void;
+  readonly onCreateTag?: () => void;
+  readonly createTagDisabledReason?: string | null;
 }
 
 const ROW_CLASS =
@@ -113,7 +116,7 @@ function LocalTagRows({
   if (rows.length === 0) {
     return (
       <p className="px-2 py-1.5 text-xs text-muted-foreground">
-        No local tags. Create one from a commit in History.
+        No local tags. Create one here or from a commit in Graph.
       </p>
     );
   }
@@ -284,6 +287,8 @@ export const GitManagerTagsView = memo(function GitManagerTagsView({
   refsLoaded = true,
   refsRefreshing = false,
   onRetryRefs,
+  onCreateTag,
+  createTagDisabledReason = null,
 }: GitManagerTagsViewProps) {
   const collapsed = useMemo(() => new Set(collapsedSections), [collapsedSections]);
   if (refsPending) {
@@ -323,7 +328,26 @@ export const GitManagerTagsView = memo(function GitManagerTagsView({
       aria-label="Tags"
       className="flex min-h-0 flex-1 flex-col gap-2 overflow-auto"
       data-testid="git-manager-tags"
+      data-text-surface="background"
     >
+      {onCreateTag === undefined ? null : (
+        <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            {tags.length} {tags.length === 1 ? "local tag" : "local tags"}
+          </span>
+          <GitManagerDisabledReasonButton
+            aria-label="Create tag"
+            disabledReason={createTagDisabledReason ?? tagDisabledReason}
+            enabledTitle="Create a tag at the current commit"
+            size="xs"
+            variant="outline"
+            onClick={onCreateTag}
+          >
+            <PlusIcon aria-hidden="true" className="size-3.5" />
+            Create tag…
+          </GitManagerDisabledReasonButton>
+        </div>
+      )}
       {refsAlert}
       {/* The refs read lists the local tags and the remotes; each remote's tags are its own read. */}
       <RefreshRegion

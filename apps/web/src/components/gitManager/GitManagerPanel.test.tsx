@@ -203,11 +203,79 @@ vi.mock("../ui/tabs", () => ({
 vi.mock("./GitManagerToolbar", () => ({
   GitManagerToolbar: (props: Record<string, unknown>) => {
     h.toolbarProps.push(props);
+    const branchSnapshot = (
+      props.sharedRefs as { data?: GitManagerRefsSnapshot | null } | undefined
+    )?.data;
+    const currentBranch = branchSnapshot?.localBranches.find((b) => b.current)?.name ?? null;
+    const mergeMainLabel = `Merge ${currentBranch ?? "branch"} into…`;
+    const renderAction = (
+      label: string,
+      onClick: unknown,
+      disabledReason: unknown,
+      enabledTitle: string,
+      ariaLabel?: string,
+    ) => {
+      const reason = typeof disabledReason === "string" ? disabledReason : null;
+      const descId = reason === null ? undefined : `mock-toolbar-${label.replace(/\W+/g, "-")}`;
+      return (
+        <>
+          <span title={reason ?? undefined}>
+            <button
+              aria-describedby={descId}
+              aria-label={ariaLabel}
+              disabled={reason !== null}
+              title={reason === null ? enabledTitle : undefined}
+              type="button"
+              onClick={onClick as (() => void) | undefined}
+            >
+              {label}
+            </button>
+          </span>
+          {reason === null ? null : (
+            <span className="sr-only" id={descId}>
+              {reason}
+            </span>
+          )}
+        </>
+      );
+    };
     return (
       <div data-testid="git-manager-toolbar">
         {props.branchSyncDisabledReason as React.ReactNode}
         {props.stashMergeDisabledReason as React.ReactNode}
         {props.tagDisabledReason as React.ReactNode}
+        {renderAction(
+          (props.providerToggleLabel as string | undefined) ?? "Show pull requests",
+          props.onToggleProviderPane,
+          props.pullRequestsDisabledReason ?? null,
+          "Toggle pull requests",
+          props.providerToggleAriaLabel as string | undefined,
+        )}
+        {renderAction(
+          "New branch",
+          props.onNewBranch,
+          props.newBranchDisabledReason ?? null,
+          `Create a branch from ${currentBranch ?? "the current HEAD"}`,
+        )}
+        {renderAction(
+          mergeMainLabel,
+          props.onMergeCurrentIntoBranch,
+          props.mergeCurrentIntoDisabledReason ?? null,
+          `Merge ${currentBranch} into another local branch`,
+          `Merge ${currentBranch ?? "selected branch"} into another branch`,
+        )}
+        {renderAction(
+          "Merge…",
+          props.onOpenMergeDialog,
+          props.mergeDisabledReason ?? null,
+          "Merge one branch into another",
+        )}
+        {renderAction(
+          "Rebase…",
+          props.onOpenRebaseDialog,
+          props.rebaseDisabledReason ?? null,
+          "Rebase the current branch onto another branch",
+        )}
       </div>
     );
   },
@@ -500,8 +568,8 @@ describe("GitManagerPanel", () => {
       );
     const markup = renderPanel();
 
-    expect(markup).toContain("Changes");
-    expect(markup).toContain("History");
+    expect(markup).toContain("Commit");
+    expect(markup).toContain("Graph");
     expect(markup).toContain("Tags");
     expect(h.catalogAtom).toHaveBeenCalledTimes(1);
     expect(h.signalAtom).toHaveBeenCalledWith(
@@ -543,8 +611,8 @@ describe("GitManagerPanel", () => {
     const markup = renderPanel();
 
     expect(markup).toContain(reason);
-    expect(markup).toContain("Changes");
-    expect(markup).toContain("History");
+    expect(markup).toContain("Commit");
+    expect(markup).toContain("Graph");
     expect(markup).not.toContain("Git Manager Unavailable");
     expect(h.refsAtom).toHaveBeenCalled();
   });
@@ -560,8 +628,8 @@ describe("GitManagerPanel", () => {
       expect(markup).toContain(
         "This environment does not support Git Manager live updates. Use Refresh to load new repository data.",
       );
-      expect(markup).toContain("Changes");
-      expect(markup).toContain("History");
+      expect(markup).toContain("Commit");
+      expect(markup).toContain("Graph");
       expect(h.signalAtom).not.toHaveBeenCalled();
       expect(h.refsAtom).toHaveBeenCalled();
       expect(setIntervalSpy).not.toHaveBeenCalled();
@@ -794,7 +862,7 @@ describe("GitManagerPanel", () => {
     }
   });
 
-  it("reads stashes only while the Stashes pane is open, then on each signal change", async () => {
+  it("reads stashes only while the Stash tab is active, then on each signal change", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const stash = (index: number): GitManagerStashEntry => ({
       index,
@@ -809,14 +877,11 @@ describe("GitManagerPanel", () => {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
-    const stashButton = () =>
-      container.querySelector<HTMLButtonElement>('[aria-label="Toggle repository stashes"]');
     const flushEffects = () =>
       act(async () => {
         for (const effect of h.effects.splice(0)) effect();
       });
-    const bumpSignal = async (generation: number) => {
-      h.signalGeneration = generation;
+    const renderPanelState = async () => {
       await act(async () =>
         root.render(
           <GitManagerPanel
@@ -826,37 +891,34 @@ describe("GitManagerPanel", () => {
       );
       await flushEffects();
     };
+    const bumpSignal = async (generation: number) => {
+      h.signalGeneration = generation;
+      await renderPanelState();
+    };
 
     try {
-      await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
-      await flushEffects();
-      // A closed pane reads no stashes and shows no count, even across a signal change.
-      expect(useGitManagerStore.getState().selectViewState(projectRef).stashPaneOpen).toBe(false);
-      expect(stashButton()?.textContent).toBe("Stashes");
+      await renderPanelState();
+      // An inactive Stash tab reads no stashes even across a signal change.
+      expect(useGitManagerStore.getState().selectViewState(projectRef).activeTab).toBe("history");
       h.refreshed.length = 0;
       await bumpSignal(2);
       expect(h.refreshed).toEqual(["refs"]);
       expect(h.stashesAtom).not.toHaveBeenCalled();
 
-      // Opening the pane mounts the stash query, which reads the current list;
-      // no extra refresh follows. (The React mock runs every effect on each
-      // render, so the unguarded refs refresh repeats here; the stash guard
-      // compares generations and still holds.)
+      // Selecting the Stash tab mounts the stash query once without an extra refresh.
       h.refreshed.length = 0;
-      await act(async () => stashButton()?.click());
-      await flushEffects();
+      await act(async () => useGitManagerStore.getState().setActiveTab(projectRef, "stash"));
+      await renderPanelState();
       expect(h.stashesAtom).toHaveBeenCalledWith(
         expect.objectContaining({ input: { cwd: "/opaque/main" } }),
       );
       expect(h.refreshed).not.toContain("stashes");
-      expect(stashButton()?.textContent).toBe("Stashes (2)");
 
-      // An external `git stash push` bumps the signal while the pane is open.
+      // An external `git stash push` bumps the signal while the Stash tab is active.
       h.refreshed.length = 0;
       h.stashes = [stash(3), stash(1), stash(2)];
       await bumpSignal(3);
       expect(h.refreshed).toEqual(expect.arrayContaining(["refs", "stashes"]));
-      expect(stashButton()?.textContent).toBe("Stashes (3)");
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -869,7 +931,7 @@ describe("GitManagerPanel", () => {
     h.effects.length = 0;
     h.stashes = [];
     h.signalGeneration = null;
-    useGitManagerStore.getState().setStashPaneOpen(projectRef, true);
+    useGitManagerStore.getState().setActiveTab(projectRef, "stash");
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -907,12 +969,14 @@ describe("GitManagerPanel", () => {
     }
   });
 
-  it("shows no Stashes count while the pane is closed or stashes are unavailable", () => {
+  it("reads no stashes while the Stash tab is inactive or stash operations are unavailable", () => {
     h.stashes = [];
-    expect(renderPanel()).toContain(">Stashes</button>");
+    expect(renderPanel()).not.toContain("WIP ");
     expect(h.stashesAtom).not.toHaveBeenCalled();
+    useGitManagerStore.getState().setActiveTab(projectRef, "stash");
     h.serverConfig = config(true, { gitManagerStashMergeOperations: false });
-    expect(renderPanel()).not.toContain("Stashes (");
+    expect(renderPanel()).toContain(GIT_MANAGER_STASH_MERGE_DISABLED_REASON);
+    expect(h.stashesAtom).not.toHaveBeenCalled();
   });
 
   it("mounts the conflict list for an externally conflicted history operation", async () => {

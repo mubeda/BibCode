@@ -42,7 +42,6 @@ export interface GitManagerViewState {
   readonly multiCommitSelection: ReadonlyArray<string>;
   readonly selectedFilePath: string | null;
   readonly selectedStashSha: string | null;
-  readonly stashPaneOpen: boolean;
   /** Tags tab sections the user collapsed: `local` or `remote:<name>`. */
   readonly collapsedTagSections: ReadonlyArray<string>;
   readonly imageDiffMode: GitManagerImageDiffMode;
@@ -78,7 +77,6 @@ export const DEFAULT_GIT_MANAGER_VIEW_STATE: GitManagerViewState = Object.freeze
   multiCommitSelection: Object.freeze([]),
   selectedFilePath: null,
   selectedStashSha: null,
-  stashPaneOpen: false,
   collapsedTagSections: Object.freeze([]),
   imageDiffMode: "two-up",
   providerPaneOpen: false,
@@ -104,7 +102,6 @@ interface GitManagerStoreState {
   readonly setMultiCommitSelection: (ref: ScopedProjectRef, shas: ReadonlyArray<string>) => void;
   readonly setSelectedFile: (ref: ScopedProjectRef, path: string | null) => void;
   readonly setSelectedStash: (ref: ScopedProjectRef, sha: string | null) => void;
-  readonly setStashPaneOpen: (ref: ScopedProjectRef, open: boolean) => void;
   readonly setTagSectionCollapsed: (
     ref: ScopedProjectRef,
     section: string,
@@ -259,7 +256,6 @@ function sanitizeViewState(value: unknown): PersistedGitManagerViewState | null 
     multiCommitSelection: nonEmptyUniqueStringArray(candidate.multiCommitSelection),
     selectedFilePath: nullableString(candidate.selectedFilePath),
     selectedStashSha: nullableString(candidate.selectedStashSha),
-    stashPaneOpen: candidate.stashPaneOpen === true,
     collapsedTagSections: nonEmptyUniqueStringArray(candidate.collapsedTagSections),
     imageDiffMode:
       candidate.imageDiffMode === "swipe" ||
@@ -379,10 +375,6 @@ export const useGitManagerStore = create<GitManagerStoreState>()(
       setSelectedStash: (ref, sha) =>
         set((state) =>
           updateProject(state, ref, (current) => ({ ...current, selectedStashSha: sha })),
-        ),
-      setStashPaneOpen: (ref, open) =>
-        set((state) =>
-          updateProject(state, ref, (current) => ({ ...current, stashPaneOpen: open })),
         ),
       setTagSectionCollapsed: (ref, section, collapsed) =>
         set((state) =>

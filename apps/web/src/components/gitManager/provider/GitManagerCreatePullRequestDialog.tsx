@@ -2,6 +2,7 @@ import type {
   EnvironmentId,
   GitActionProgressEvent,
   GitManagerCommitEntry,
+  GitManagerRefsSnapshot,
   GitRunStackedActionInput,
   GitRunStackedActionResult,
   SourceControlProviderKind,
@@ -114,6 +115,8 @@ export interface GitManagerCreatePullRequestDialogProps {
    * status that has not named the host yet; the server validates it when creating.
    */
   readonly providerHint?: CreatePullRequestProviderHint | null;
+  /** Shared refs snapshot from `GitManagerPanel` so opening inside Git Manager avoids a second `getRefs` read. */
+  readonly sharedRefsSnapshot?: GitManagerRefsSnapshot | null | undefined;
 }
 
 /**
@@ -139,6 +142,7 @@ function CreatePullRequestReviewDialog({
   onDone,
   providerHint = null,
   commitInput,
+  sharedRefsSnapshot,
 }: GitManagerCreatePullRequestDialogProps) {
   const { environmentId, cwd } = scope;
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
@@ -162,12 +166,13 @@ function CreatePullRequestReviewDialog({
   const status: VcsStatusResult | null = statusQuery.data ?? null;
   const snapshotAtom = useMemo(
     () =>
-      capabilityBlockedReason === null
+      sharedRefsSnapshot === undefined && capabilityBlockedReason === null
         ? gitManagerEnvironment.getRefs({ environmentId, input: { cwd } })
         : null,
-    [capabilityBlockedReason, cwd, environmentId],
+    [capabilityBlockedReason, cwd, environmentId, sharedRefsSnapshot],
   );
-  const snapshot = useEnvironmentQuery(snapshotAtom).data;
+  const queriedSnapshot = useEnvironmentQuery(snapshotAtom).data;
+  const snapshot = sharedRefsSnapshot !== undefined ? sharedRefsSnapshot : queriedSnapshot;
   const targetIsDefault = baseBranch !== null && baseBranch === snapshot?.defaultBranch;
   const criticalTarget =
     targetIsDefault || baseBranch === "main" || baseBranch === "master" ? baseBranch : null;

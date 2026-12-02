@@ -5,7 +5,7 @@ import {
   GitPullRequestArrowIcon,
   LoaderCircleIcon,
 } from "lucide-react";
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useId, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
@@ -76,17 +76,23 @@ export interface GitManagerSyncButtonProps {
   readonly onOperation: (kind: SyncOperationKind, options: SyncOperationOptions) => void;
 }
 
-function SyncIcon({ kind }: { readonly kind: SyncStateKind }) {
-  if (kind === "running") {
-    return <LoaderCircleIcon aria-hidden="true" className="animate-spin" />;
+function SyncIcon({
+  kind,
+  running,
+}: {
+  readonly kind: SyncOperationKind;
+  readonly running: boolean;
+}) {
+  if (running) {
+    return <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />;
   }
-  if (kind === "push" || kind === "publish-branch" || kind === "force-push") {
-    return <CloudUploadIcon aria-hidden="true" />;
+  if (isPushOperation(kind)) {
+    return <CloudUploadIcon aria-hidden="true" className="size-3.5 shrink-0" />;
   }
   if (kind === "pull") {
-    return <GitPullRequestArrowIcon aria-hidden="true" />;
+    return <GitPullRequestArrowIcon aria-hidden="true" className="size-3.5 shrink-0" />;
   }
-  return <CloudDownloadIcon aria-hidden="true" />;
+  return <CloudDownloadIcon aria-hidden="true" className="size-3.5 shrink-0" />;
 }
 
 export const GitManagerSyncButton = memo(function GitManagerSyncButton({
@@ -99,74 +105,198 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
 }: GitManagerSyncButtonProps) {
   const [pendingPush, setPendingPush] = useState<PushOperationKind | null>(null);
   const [pushTags, setPushTags] = useState(false);
-  const disabledReason = capabilityDisabledReason ?? blockedReason?.message ?? state.disabledReason;
-  const disabled = disabledReason !== null;
-  const descriptionId = disabled ? "git-manager-sync-disabled-reason" : undefined;
-  const activate = useCallback(() => {
-    if (disabled) return;
-    if (
-      state.kind === "running" ||
-      state.kind === "no-remote" ||
-      state.kind === "detached" ||
-      state.kind === "unavailable"
-    ) {
-      return;
-    }
-    if (isPushOperation(state.kind)) {
-      // Every push kind confirms in one dialog so the tags choice is always
-      // offered; force push keeps its destructive wording there.
-      setPendingPush(state.kind);
-      return;
-    }
-    onOperation(state.kind, DEFAULT_SYNC_OPERATION_OPTIONS);
-  }, [disabled, onOperation, state.kind]);
+  const [activeOperation, setActiveOperation] = useState<SyncOperationKind | null>(null);
+  const unavailableId = useId();
+  const fetchId = useId();
+  const pullId = useId();
+  const pushId = useId();
+
+  const sharedDisabledReason =
+    capabilityDisabledReason ??
+    blockedReason?.message ??
+    (state.kind === "unavailable" || state.kind === "running" || state.kind === "no-remote"
+      ? state.disabledReason
+      : null);
+
+  const fetchKind: SyncOperationKind = state.kind === "fetch-unborn" ? "fetch-unborn" : "fetch";
+  const fetchDisabledReason = sharedDisabledReason;
+
+  const pullDisabledReason =
+    sharedDisabledReason ??
+    (state.kind === "detached" || state.kind === "fetch-unborn"
+      ? state.disabledReason
+      : state.kind === "publish-branch"
+        ? `Publish this branch before pulling from ${remote}.`
+        : null);
+
+  const pushKind: PushOperationKind =
+    state.kind === "publish-branch"
+      ? "publish-branch"
+      : state.kind === "force-push"
+        ? "force-push"
+        : "push";
+  const pushDisabledReason =
+    sharedDisabledReason ??
+    (state.kind === "detached" || state.kind === "fetch-unborn" ? state.disabledReason : null);
+
+  const triggerFetch = useCallback(() => {
+    if (fetchDisabledReason !== null) return;
+    setActiveOperation(fetchKind);
+    onOperation(fetchKind, DEFAULT_SYNC_OPERATION_OPTIONS);
+  }, [fetchDisabledReason, fetchKind, onOperation]);
+
+  const triggerPull = useCallback(() => {
+    if (pullDisabledReason !== null) return;
+    setActiveOperation("pull");
+    onOperation("pull", DEFAULT_SYNC_OPERATION_OPTIONS);
+  }, [onOperation, pullDisabledReason]);
+
+  const triggerPush = useCallback(() => {
+    if (pushDisabledReason !== null) return;
+    // Every push kind confirms in one dialog so the tags choice is always
+    // offered; force push keeps its destructive wording there.
+    setPendingPush(pushKind);
+  }, [pushDisabledReason, pushKind]);
+
   const closePushDialog = useCallback((open: boolean) => {
     if (!open) setPendingPush(null);
   }, []);
   const confirm = useCallback(() => {
     if (pendingPush === null) return;
     setPendingPush(null);
+    setActiveOperation(pendingPush);
     onOperation(pendingPush, { pushTags });
   }, [onOperation, pendingPush, pushTags]);
+
   const pushCopy =
     pendingPush === null
       ? null
       : pushDialogCopy(pendingPush, currentBranchName ?? "the current branch", remote);
+  const runningOp = state.kind === "running" ? (activeOperation ?? "fetch") : null;
+
+  if (state.kind === "unavailable") {
+    const unavailableReason =
+      capabilityDisabledReason ?? blockedReason?.message ?? state.disabledReason;
+    return (
+      <>
+        <button
+          aria-describedby={unavailableReason ? unavailableId : undefined}
+          className="inline-flex min-w-0 items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs font-medium outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
+          disabled
+          title={unavailableReason ?? undefined}
+          type="button"
+        >
+          <CloudDownloadIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span>{state.label}</span>
+        </button>
+        {unavailableReason ? (
+          <span className="sr-only" id={unavailableId}>
+            {unavailableReason}
+          </span>
+        ) : null}
+      </>
+    );
+  }
+
+  const pushLabel =
+    pushKind === "publish-branch" ? "Publish" : pushKind === "force-push" ? "Force push" : "Push";
+  const pushSrSuffix = pushKind === "publish-branch" ? ` branch to ${remote}` : ` ${remote}`;
 
   return (
     <>
-      <button
-        aria-describedby={descriptionId}
-        className="inline-flex min-w-0 flex-1 items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
-        disabled={disabled}
-        title={disabledReason ?? undefined}
-        type="button"
-        onClick={activate}
+      <div
+        aria-label="Remote sync"
+        className="inline-flex shrink-0 items-center gap-1"
+        role="group"
       >
-        <SyncIcon kind={state.kind} />
-        <span className="truncate">{state.label}</span>
-        {state.ahead > 0 ? (
-          <span
-            aria-label={`${state.ahead} ahead`}
-            className="rounded bg-muted px-1 font-mono text-xs"
-          >
-            ↑{state.ahead}
+        <button
+          aria-describedby={fetchDisabledReason ? fetchId : undefined}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs font-medium outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
+          disabled={fetchDisabledReason !== null}
+          title={fetchDisabledReason ?? `Fetch ${remote}`}
+          type="button"
+          onClick={triggerFetch}
+        >
+          <SyncIcon
+            kind={fetchKind}
+            running={runningOp === "fetch" || runningOp === "fetch-unborn"}
+          />
+          <span>Fetch</span>
+          <span className="sr-only"> {remote}</span>
+        </button>
+        {fetchDisabledReason ? (
+          <span className="sr-only" id={fetchId}>
+            {fetchDisabledReason}
           </span>
         ) : null}
-        {state.behind > 0 ? (
-          <span
-            aria-label={`${state.behind} behind`}
-            className="rounded bg-muted px-1 font-mono text-xs"
-          >
-            ↓{state.behind}
+
+        <button
+          aria-describedby={pullDisabledReason ? pullId : undefined}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs font-medium outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
+          disabled={pullDisabledReason !== null}
+          title={pullDisabledReason ?? `Pull ${remote}`}
+          type="button"
+          onClick={triggerPull}
+        >
+          <SyncIcon kind="pull" running={runningOp === "pull"} />
+          <span>Pull</span>
+          <span className="sr-only"> {remote}</span>
+          {state.behind > 0 ? (
+            <span
+              aria-label={`${state.behind} behind`}
+              className="rounded bg-muted px-1 font-mono text-xs"
+            >
+              ↓{state.behind}
+            </span>
+          ) : null}
+        </button>
+        {pullDisabledReason ? (
+          <span className="sr-only" id={pullId}>
+            {pullDisabledReason}
           </span>
         ) : null}
-      </button>
-      {disabledReason === null ? null : (
-        <span className="sr-only" id={descriptionId}>
-          {disabledReason}
-        </span>
-      )}
+
+        <button
+          aria-describedby={pushDisabledReason ? pushId : undefined}
+          className={
+            pushKind === "force-push" && pushDisabledReason === null
+              ? "inline-flex items-center gap-1.5 rounded-md border border-destructive/40 px-2 py-1 text-xs font-medium text-destructive outline-none hover:bg-destructive/10 focus-visible:ring-2 disabled:opacity-60"
+              : "inline-flex items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs font-medium outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
+          }
+          disabled={pushDisabledReason !== null}
+          title={
+            pushDisabledReason ??
+            (pushKind === "force-push"
+              ? `Force push ${remote} with lease`
+              : `${pushLabel}${pushSrSuffix}`)
+          }
+          type="button"
+          onClick={triggerPush}
+        >
+          <SyncIcon
+            kind={pushKind}
+            running={
+              runningOp === "push" || runningOp === "publish-branch" || runningOp === "force-push"
+            }
+          />
+          <span className="truncate">{pushLabel}</span>
+          <span className="sr-only">{pushSrSuffix}</span>
+          {state.ahead > 0 ? (
+            <span
+              aria-label={`${state.ahead} ahead`}
+              className="rounded bg-muted px-1 font-mono text-xs"
+            >
+              ↑{state.ahead}
+            </span>
+          ) : null}
+        </button>
+        {pushDisabledReason ? (
+          <span className="sr-only" id={pushId}>
+            {pushDisabledReason}
+          </span>
+        ) : null}
+      </div>
+
       <Dialog open={pendingPush !== null} onOpenChange={closePushDialog}>
         <DialogPopup>
           <DialogHeader>

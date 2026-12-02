@@ -89,11 +89,10 @@ describe("gitManagerStore", () => {
     );
   });
 
-  it("persists stash selection by sha and the stash pane state", async () => {
+  it("persists stash selection by sha and collapsed tag sections", async () => {
     const project = ref("env-a", "p1");
     const store = useGitManagerStore.getState();
     store.setSelectedStash(project, "stable-stash-sha");
-    store.setStashPaneOpen(project, true);
     store.setTagSectionCollapsed(project, "remote:origin", true);
     store.setTagSectionCollapsed(project, "local", true);
     store.setTagSectionCollapsed(project, "local", false);
@@ -101,12 +100,11 @@ describe("gitManagerStore", () => {
     const serialized = persisted.get(GIT_MANAGER_STORAGE_KEY);
     const parsed = JSON.parse(serialized!) as {
       state: {
-        byProjectKey: Record<string, { selectedStashSha: string | null; stashPaneOpen: boolean }>;
+        byProjectKey: Record<string, { selectedStashSha: string | null }>;
       };
     };
     expect(parsed.state.byProjectKey[projectKey(project)]).toMatchObject({
       selectedStashSha: "stable-stash-sha",
-      stashPaneOpen: true,
     });
     useGitManagerStore.setState({ byProjectKey: {} });
     persisted.set(GIT_MANAGER_STORAGE_KEY, serialized!);
@@ -114,7 +112,6 @@ describe("gitManagerStore", () => {
 
     expect(useGitManagerStore.getState().selectViewState(project)).toMatchObject({
       selectedStashSha: "stable-stash-sha",
-      stashPaneOpen: true,
       collapsedTagSections: ["remote:origin"],
       selectedWorktreeCwd: null,
     });
@@ -322,10 +319,11 @@ describe("gitManagerStore", () => {
     );
 
     await useGitManagerStore.persist.rehydrate();
-    expect(useGitManagerStore.getState().selectViewState(project)).toMatchObject({
+    const restored = useGitManagerStore.getState().selectViewState(project);
+    expect(restored).toMatchObject({
       activeTab: "history",
-      stashPaneOpen: true,
       selectedStashSha: "abc",
     });
+    expect(restored).not.toHaveProperty("stashPaneOpen");
   });
 });

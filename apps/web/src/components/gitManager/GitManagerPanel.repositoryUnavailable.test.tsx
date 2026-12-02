@@ -261,13 +261,16 @@ function isInactive(button: HTMLButtonElement): boolean {
   return button.getAttribute("aria-disabled") === "true";
 }
 
-async function selectTab(name: "Changes" | "History" | "Tags"): Promise<void> {
-  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-    (element) => element.textContent?.trim() === name,
+async function selectTab(name: "Changes" | "History" | "Tags" | "Stash"): Promise<void> {
+  const uiLabel = name === "Changes" ? "Commit" : name === "History" ? "Graph" : name;
+  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) =>
+    element.textContent?.trim().startsWith(uiLabel),
   );
   expect(tab).toBeDefined();
   await act(async () => tab!.click());
-  expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(name);
+  expect(
+    container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim(),
+  ).toMatch(new RegExp(`^${uiLabel}(\\d+)?$`));
 }
 
 async function openManager(): Promise<void> {
@@ -429,18 +432,18 @@ describe("GitManagerPanel repository unavailable", () => {
       expect(button("Choose branch").textContent).toBe("No branch");
       expect(container.textContent).not.toContain("Detached HEAD");
       expect(container.textContent).not.toContain("Loading repository state…");
-      for (const label of [
-        "Choose branch",
-        "Tags…",
-        "Sync unavailable",
-        "Stashes",
-        "Merge…",
-        "Rebase…",
-      ]) {
+      for (const label of ["Choose branch", "Sync unavailable", "Undo", "Create branch"]) {
         expectDisabled(label, message);
       }
       expect(button("Worktree").disabled).toBe(false);
-      expect(button("Show pull requests").disabled).toBe(false);
+      await act(async () => button("More Git actions").click());
+      const menuItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+      const showPrItem = menuItems.find((item) => item.textContent?.includes("Show pull requests"));
+      const mergeItem = menuItems.find((item) => item.textContent?.trim() === "Merge…");
+      const rebaseItem = menuItems.find((item) => item.textContent?.trim() === "Rebase…");
+      expect(showPrItem?.getAttribute("aria-disabled")).not.toBe("true");
+      expect(mergeItem?.getAttribute("aria-disabled")).toBe("true");
+      expect(rebaseItem?.getAttribute("aria-disabled")).toBe("true");
     },
   );
 
@@ -514,10 +517,14 @@ describe("GitManagerPanel repository unavailable", () => {
       expect(refs.revalidate).toHaveBeenCalledOnce();
       expect(refs.refresh).not.toHaveBeenCalled();
       expect(container.querySelector('[role="alert"]')).toBeNull();
-      expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(tab);
+      const uiLabel = tab === "Changes" ? "Commit" : tab === "History" ? "Graph" : tab;
+      expect(
+        container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim(),
+      ).toMatch(new RegExp(`^${uiLabel}(\\d+)?$`));
       expect(button("Choose branch").textContent).toBe("main");
       expect(button("Choose branch").disabled).toBe(false);
-      expect(button("Tags…").disabled).toBe(false);
+      expect(button("Undo").disabled).toBe(false);
+      expect(button("Create branch").disabled).toBe(false);
       expect(
         container.querySelector(
           tab === "History" ? '[data-testid="history-view"]' : `section[aria-label="${tab}"]`,
@@ -558,7 +565,7 @@ describe("GitManagerPanel repository unavailable", () => {
     h.query("status", MAIN).isPending = true;
     h.query("refs", MAIN).data = null;
     await openManager();
-    expect(container.textContent).toContain("Loading repository state…");
+    expect(container.textContent).toContain("Loading repository state.");
     expect(container.textContent).not.toContain("Sync unavailable");
   });
 
@@ -576,16 +583,14 @@ describe("GitManagerPanel repository unavailable", () => {
     h.query("stashes", MAIN).data = [];
     await signal(1);
     await openManager();
-    await act(async () => button("Stashes").click());
+    await selectTab("Stash");
     expect(container.querySelector('[data-testid="stash-list"]')).not.toBeNull();
     const stashes = h.query("stashes", MAIN);
     expect(stashes.mounts()).toBe(1);
     await publish("status", MAIN, { data: unavailable("unreadable") });
     expect(container.querySelector('[data-testid="stash-list"]')).toBeNull();
     expect(stashes.subscribers()).toBe(0);
-    expect(
-      container.querySelector('[aria-label="Repository stash browser"]')?.textContent,
-    ).toContain(UNREADABLE_MESSAGE);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(UNREADABLE_MESSAGE);
     const refs = h.query("refs", MAIN);
     refs.revalidate.mockClear();
     stashes.revalidate.mockClear();
@@ -648,7 +653,7 @@ describe("GitManagerPanel repository unavailable", () => {
     await signal(1);
     expect(mainStashes.mounts()).toBe(0);
     expect(mainStashes.revalidate).not.toHaveBeenCalled();
-    await act(async () => button("Toggle repository stashes").click());
+    await selectTab("Stash");
     expect(mainStashes.mounts()).toBe(1);
     expect(mainStashes.revalidate).not.toHaveBeenCalled();
     await signal(2);
@@ -667,11 +672,11 @@ describe("GitManagerPanel repository unavailable", () => {
     expect(featureStashes.revalidate).not.toHaveBeenCalled();
     await signal(10, FEATURE);
     expect(featureStashes.revalidate).toHaveBeenCalledOnce();
-    await act(async () => button("Toggle repository stashes").click());
+    await selectTab("History");
     await signal(11, FEATURE);
     expect(featureStashes.subscribers()).toBe(0);
     expect(featureStashes.revalidate).toHaveBeenCalledOnce();
-    await act(async () => button("Toggle repository stashes").click());
+    await selectTab("Stash");
     expect(featureStashes.mounts()).toBe(2);
     expect(featureStashes.revalidate).toHaveBeenCalledOnce();
   });

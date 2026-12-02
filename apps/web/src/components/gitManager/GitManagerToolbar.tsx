@@ -1,25 +1,30 @@
-import { RegistryContext } from "@effect/atom-react";
 import { projectKey } from "@bibcode/client-runtime/state/entities";
 import type {
   GitManagerBlockedReason,
-  GitManagerOperationEvent,
   GitManagerOperationRequest,
   GitManagerRefEntry,
   GitManagerRefsSnapshot,
   ScopedProjectRef,
   VcsWorktreeDescriptor,
 } from "@bibcode/contracts";
-import * as Cause from "effect/Cause";
-import { CloudIcon, FolderGit2Icon, FolderIcon, MonitorIcon, TagIcon } from "lucide-react";
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArchiveIcon,
+  BarChart3Icon,
+  CloudIcon,
+  FolderGit2Icon,
+  GitBranchPlusIcon,
+  GitMergeIcon,
+  GitPullRequestIcon,
+  MonitorIcon,
+  MoreHorizontalIcon,
+  PanelLeftIcon,
+  RefreshCwIcon,
+  Undo2Icon,
+} from "lucide-react";
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { DEFAULT_GIT_MANAGER_VIEW_STATE, useGitManagerStore } from "../../gitManagerStore";
-import {
-  gitManagerEnvironment,
-  runGitManagerOperation,
-  type GitManagerOperationHandle,
-} from "../../state/gitManager";
-import { useProject } from "../../state/entities";
+import { gitManagerEnvironment } from "../../state/gitManager";
 import { useEnvironment, usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentQuery } from "../../state/query";
 import {
@@ -39,19 +44,21 @@ import {
   type SyncOperationOptions,
 } from "./toolbar/GitManagerSyncButton";
 import { resolveSyncState, type SyncState } from "./toolbar/syncButton.logic";
-import { GitManagerTagDialog } from "./tags/GitManagerTagDialog";
 import type { RepositoryUnavailable } from "./gitManagerRepositoryAvailability";
-import { useGitManagerSignIn } from "./useGitManagerSignIn";
 import {
-  Menu,
-  MenuItem,
-  MenuPopup,
-  MenuSeparator,
-  MenuSub,
-  MenuSubPopup,
-  MenuSubTrigger,
-  MenuTrigger,
-} from "../ui/menu";
+  useGitManagerOperationRunner,
+  type GitManagerOperationRunner,
+} from "./useGitManagerOperationRunner";
+import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import {
   Select,
   SelectGroup,
@@ -73,49 +80,6 @@ interface BranchCheckoutTarget {
   readonly isRemote: boolean;
 }
 
-type GitManagerTagAction = "create" | "delete" | "push";
-
-interface TagDialogState {
-  readonly open: boolean;
-  readonly action: GitManagerTagAction;
-  readonly tag: string | null;
-}
-
-interface TagActionMenuItemProps {
-  readonly action: "delete" | "push";
-  readonly entry: GitManagerRefEntry;
-  readonly disabledReason: string | null;
-  readonly onSelect: (action: "delete" | "push", tag: string) => void;
-}
-
-const TagActionMenuItem = memo(function TagActionMenuItem({
-  action,
-  entry,
-  disabledReason,
-  onSelect,
-}: TagActionMenuItemProps) {
-  const select = useCallback(() => onSelect(action, entry.name), [action, entry.name, onSelect]);
-  const verb = action === "delete" ? "Delete" : "Push";
-  return (
-    <MenuItem
-      aria-label={`${verb} tag ${entry.name}`}
-      disabled={disabledReason !== null}
-      title={disabledReason ?? `${verb} tag ${entry.name}`}
-      variant={action === "delete" ? "destructive" : "default"}
-      onClick={select}
-    >
-      <span className="flex min-w-0 flex-col">
-        <span className="truncate font-mono" translate="no">
-          {entry.name}
-        </span>
-        {disabledReason === null ? null : (
-          <span className="text-xs text-muted-foreground">{disabledReason}</span>
-        )}
-      </span>
-    </MenuItem>
-  );
-});
-
 /**
  * Leave my changes already stashed the work when the switch fails, so the
  * error says where it went before why the branch stayed put.
@@ -133,11 +97,10 @@ function leaveChangesSwitchFailure(
 }
 
 const EMPTY_BRANCHES: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
-const EMPTY_TAG_NAMES: ReadonlyArray<string> = Object.freeze([]);
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
 
 /** The only branch dialog requests that reach a remote, and so can need a sign-in. */
-function isBranchDialogRequest(tag: GitManagerOperationRequest["_tag"] | null): boolean {
+function isBranchDialogRequest(tag: string | null): boolean {
   return tag === "branch-delete" || tag === "remote-branch-delete";
 }
 const LOADING_SYNC_STATE: SyncState = Object.freeze({
@@ -185,6 +148,12 @@ function guardedOperation(kind: SyncState["kind"]): string | null {
   }
 }
 
+export interface GitManagerSharedRefs {
+  readonly data: GitManagerRefsSnapshot | null;
+  readonly isPending: boolean;
+  readonly revalidate: () => void;
+}
+
 export interface GitManagerToolbarProps {
   readonly projectRef: ScopedProjectRef;
   readonly mainCheckoutCwd: string;
@@ -197,6 +166,26 @@ export interface GitManagerToolbarProps {
   readonly stashMergeDisabledReason: string | null;
   readonly tagDisabledReason: string | null;
   readonly onSelectedWorktreeChange: (cwd: string) => void;
+  readonly sharedRefs?: GitManagerSharedRefs;
+  readonly operationRunner?: GitManagerOperationRunner;
+  readonly branchesSidebarOpen?: boolean;
+  readonly onToggleBranchesSidebar?: () => void;
+  readonly onOpenStashTab?: () => void;
+  readonly onRefresh?: () => void;
+  readonly onUndoCommit?: () => Promise<boolean>;
+  readonly undoDisabledReason?: string | null;
+  readonly providerToggleLabel?: string;
+  readonly providerToggleAriaLabel?: string;
+  readonly pullRequestsDisabledReason?: string | null;
+  readonly newBranchDisabledReason?: string | null;
+  readonly onNewBranch?: () => void;
+  readonly onToggleProviderPane?: () => void;
+  readonly onMergeCurrentIntoBranch?: () => void;
+  readonly mergeCurrentIntoDisabledReason?: string | null;
+  readonly onOpenMergeDialog?: () => void;
+  readonly mergeDisabledReason?: string | null;
+  readonly onOpenRebaseDialog?: () => void;
+  readonly rebaseDisabledReason?: string | null;
 }
 
 export const GitManagerToolbar = memo(function GitManagerToolbar({
@@ -209,17 +198,34 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   repositoryUnavailable,
   branchSyncDisabledReason,
   stashMergeDisabledReason,
-  tagDisabledReason,
   onSelectedWorktreeChange,
+  sharedRefs,
+  operationRunner: externalRunner,
+  branchesSidebarOpen,
+  onToggleBranchesSidebar,
+  onOpenStashTab,
+  onRefresh,
+  onUndoCommit,
+  undoDisabledReason,
+  providerToggleLabel,
+  providerToggleAriaLabel,
+  pullRequestsDisabledReason,
+  newBranchDisabledReason: newBranchDisabledReasonProp,
+  onNewBranch,
+  onToggleProviderPane,
+  onMergeCurrentIntoBranch,
+  mergeCurrentIntoDisabledReason,
+  onOpenMergeDialog,
+  mergeDisabledReason,
+  onOpenRebaseDialog,
+  rebaseDisabledReason,
 }: GitManagerToolbarProps) {
-  const registry = useContext(RegistryContext);
   const { environmentId, projectId } = projectRef;
   const stableProjectRef = useMemo(
     () => ({ environmentId, projectId }) as ScopedProjectRef,
     [environmentId, projectId],
   );
   const storeKey = projectKey(stableProjectRef);
-  const project = useProject(stableProjectRef);
   const environment = useEnvironment(environmentId);
   const environmentIsLocal = usePrimaryEnvironmentId() === environmentId;
   const worktreeOptions = useMemo<ReadonlyArray<WorktreeOption>>(() => {
@@ -246,26 +252,30 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
 
   const refsAtom = useMemo(
     () =>
-      gitManagerEnvironment.getRefs({
-        environmentId,
-        input: { cwd: selectedWorktreeCwd },
-      }),
-    [environmentId, selectedWorktreeCwd],
+      sharedRefs !== undefined
+        ? null
+        : gitManagerEnvironment.getRefs({
+            environmentId,
+            input: { cwd: selectedWorktreeCwd },
+          }),
+    [environmentId, selectedWorktreeCwd, sharedRefs],
   );
   const refsQuery = useEnvironmentQuery(refsAtom);
   // Finished operations revalidate without clearing a transport cut-off.
-  const revalidateRefs = refsQuery.revalidate;
+  const revalidateRefs = sharedRefs !== undefined ? sharedRefs.revalidate : refsQuery.revalidate;
 
   const snapshot: GitManagerRefsSnapshot | null =
-    repositoryUnavailable === null ? refsQuery.data : null;
+    repositoryUnavailable === null
+      ? sharedRefs !== undefined
+        ? sharedRefs.data
+        : refsQuery.data
+      : null;
   const localBranches = snapshot?.localBranches ?? EMPTY_BRANCHES;
   const currentBranch = useMemo(
     () => localBranches.find((branch) => branch.current) ?? null,
     [localBranches],
   );
   const currentBranchName = snapshot?.headRef ?? currentBranch?.name ?? null;
-  const existingTags = snapshot?.tags.map((tag) => tag.name) ?? EMPTY_TAG_NAMES;
-  const tagTargetSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
   const remote = remoteForBranch(currentBranch, snapshot?.remotes ?? []);
   // No commit behind HEAD: an unborn branch, or a HEAD naming no valid ref (an
   // interrupted clone's placeholder), which has no branch name to show either.
@@ -279,7 +289,57 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const ahead = currentBranch?.ahead ?? 0;
   const behind = currentBranch?.behind ?? 0;
   const hasUpstream = currentBranch?.upstream !== null && currentBranch?.upstream !== undefined;
-  const [isOperationRunning, setIsOperationRunning] = useState(false);
+
+  const undoReasonId = useId();
+  const [branchDialogState, setBranchDialogState] = useState<{
+    readonly dialog: GitManagerBranchDialog;
+    readonly baselineEvent: unknown;
+  } | null>(null);
+  const [switchTarget, setSwitchTarget] = useState<BranchCheckoutTarget | null>(null);
+  const [undoDialogOpen, setUndoDialogOpen] = useState(false);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const undoBusyRef = useRef(false);
+  const latestOperationEventRef = useRef<unknown>(null);
+
+  const setBranchDialog = useCallback((dialog: GitManagerBranchDialog | null) => {
+    setBranchDialogState(
+      dialog === null ? null : { dialog, baselineEvent: latestOperationEventRef.current },
+    );
+  }, []);
+
+  const localRunner = useGitManagerOperationRunner({
+    environmentId,
+    onOperationSettled: revalidateRefs,
+    onSignInResumed: (request, succeeded) => {
+      if (succeeded && isBranchDialogRequest(request._tag)) {
+        setBranchDialog(null);
+      }
+    },
+  });
+  const runner = externalRunner ?? localRunner;
+  const {
+    operationEvent,
+    operationError,
+    operationRunning: isOperationRunning,
+    signIn,
+    lastFailureCode,
+    offeredResumeTag,
+    setOperationError,
+    executeOperation,
+    cancelOperation,
+  } = runner;
+  useLayoutEffect(() => {
+    latestOperationEventRef.current = operationEvent;
+  }, [operationEvent]);
+
+  const branchDialog =
+    branchDialogState === null ||
+    (operationEvent !== branchDialogState.baselineEvent &&
+      operationEvent?._tag === "finished" &&
+      isBranchDialogRequest(operationEvent.operation))
+      ? null
+      : branchDialogState.dialog;
+
   const syncState = useMemo(
     () =>
       snapshot === null && repositoryUnavailable === null
@@ -325,111 +385,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     [selectedRecentRef],
   );
 
-  const [branchDialog, setBranchDialog] = useState<GitManagerBranchDialog | null>(null);
-  const [tagDialog, setTagDialog] = useState<TagDialogState>({
-    open: false,
-    action: "create",
-    tag: null,
-  });
-  const [switchTarget, setSwitchTarget] = useState<BranchCheckoutTarget | null>(null);
-  const [operationEvent, setOperationEvent] = useState<GitManagerOperationEvent | null>(null);
-  const [operationError, setOperationError] = useState<string | null>(null);
-  const activeOperationRef = useRef<GitManagerOperationHandle | null>(null);
-  /** Failure code of the most recent operation, read right after it settles. */
-  const lastFailureCodeRef = useRef<string | null>(null);
-  useEffect(
-    () => () => {
-      activeOperationRef.current?.cancel();
-    },
-    [],
-  );
-
-  const executeOperationRef = useRef<
-    ((input: GitManagerOperationRequest) => Promise<boolean>) | null
-  >(null);
-  // The request tag of the newest sign-in offer, which tells a dialog's own offer from a sync one.
-  const offeredResumeTagRef = useRef<GitManagerOperationRequest["_tag"] | null>(null);
-  const { flow: signIn, present: presentOperationEvent } = useGitManagerSignIn(environmentId, {
-    // A resumed delete that succeeds closes the dialog that sent it. The server decides what
-    // resumes: the whole delete while its local branch stays, else the remote delete only.
-    resume: async (request) => {
-      const execute = executeOperationRef.current;
-      if (execute !== null && (await execute(request)) && isBranchDialogRequest(request._tag)) {
-        setBranchDialog(null);
-      }
-    },
-    onEnded: (failure) => {
-      setOperationEvent(failure);
-      setOperationError(failure.message);
-    },
-  });
-  const executeOperation = useCallback(
-    async (input: GitManagerOperationRequest): Promise<boolean> => {
-      lastFailureCodeRef.current = null;
-      if (activeOperationRef.current !== null) return false;
-      setOperationError(null);
-      setIsOperationRunning(true);
-      setOperationEvent({ _tag: "started", operation: input._tag });
-      // Git's own refusal (a protected branch, a rejected push) arrives on stderr before the
-      // failure summary; the dialog shows both.
-      let stderr = "";
-      const handle = runGitManagerOperation(registry, { environmentId, input }, (received) => {
-        if (received._tag === "output" && received.stream === "stderr") stderr += received.text;
-        if (received._tag === "failed" && received.signIn !== undefined) {
-          offeredResumeTagRef.current = received.signIn.resume._tag;
-        }
-        const event = presentOperationEvent(received);
-        setOperationEvent(event);
-        if (event._tag === "failed") {
-          lastFailureCodeRef.current = event.code;
-          const gitError = stderr.trim();
-          setOperationError(
-            event.blocked?.message ??
-              (gitError === "" ? event.message : `${event.message}\n${gitError}`),
-          );
-        }
-      });
-      activeOperationRef.current = handle;
-      const result = await handle.result;
-      if (activeOperationRef.current === handle) activeOperationRef.current = null;
-      setIsOperationRunning(false);
-      revalidateRefs();
-      if (result._tag === "Failure") {
-        if (Cause.hasInterruptsOnly(result.cause)) return false;
-        const error = Cause.squash(result.cause);
-        const message = error instanceof Error ? error.message : "The Git operation failed.";
-        setOperationError(message);
-        setOperationEvent({
-          _tag: "failed",
-          operation: input._tag,
-          code: "transport-error",
-          message,
-          blocked: null,
-        });
-        return false;
-      }
-      return result.value._tag === "finished";
-    },
-    [environmentId, presentOperationEvent, revalidateRefs, registry],
-  );
-  useEffect(() => {
-    executeOperationRef.current = executeOperation;
-  }, [executeOperation]);
-  const cancelOperation = useCallback(() => {
-    const active = activeOperationRef.current;
-    if (active === null) return;
-    active.cancel();
-    activeOperationRef.current = null;
-    setIsOperationRunning(false);
-    setOperationEvent({
-      _tag: "failed",
-      operation: "cancelled",
-      code: "cancelled",
-      message: "The Git operation was cancelled.",
-      blocked: null,
-    });
-  }, []);
-
   const checkoutBranch = useCallback(
     async ({ branch, isRemote }: BranchCheckoutTarget, strategy: "stash" | "bring" | null) => {
       if (branchSyncDisabledReason !== null) {
@@ -467,7 +422,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
           isRemote ? branch.name.slice(branch.name.indexOf("/") + 1) : branch.name,
         );
       } else if (strategy === "stash") {
-        const failureCode = lastFailureCodeRef.current;
+        const failureCode = lastFailureCode();
         setOperationError((failure) =>
           leaveChangesSwitchFailure(stashMessage, failureCode, failure),
         );
@@ -477,8 +432,10 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     [
       branchSyncDisabledReason,
       executeOperation,
+      lastFailureCode,
       projectId,
       selectedWorktreeCwd,
+      setOperationError,
       setSelectedRef,
       stableProjectRef,
       stashMergeDisabledReason,
@@ -494,17 +451,20 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
       }
       void checkoutBranch(target, null);
     },
-    [checkoutBranch, snapshot?.isDirty],
+    [checkoutBranch, setOperationError, snapshot?.isDirty],
   );
-  const createBranch = useCallback(() => setBranchDialog(newBranchDialog(snapshot)), [snapshot]);
+  const createBranch = useCallback(
+    () => setBranchDialog(newBranchDialog(snapshot)),
+    [setBranchDialog, snapshot],
+  );
   const renameBranch = useCallback(
     (branch: GitManagerRefEntry) => setBranchDialog({ kind: "rename", branch }),
-    [],
+    [setBranchDialog],
   );
   const deleteBranch = useCallback(
     (branch: GitManagerRefEntry) =>
       setBranchDialog({ kind: "delete", branch, existsUpstream: branch.upstream !== null }),
-    [],
+    [setBranchDialog],
   );
   const remotes = snapshot?.remotes ?? EMPTY_REMOTES;
   const deleteRemoteBranch = useCallback(
@@ -519,7 +479,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         remoteBranch: split.branch,
       });
     },
-    [remotes],
+    [remotes, setBranchDialog, setOperationError],
   );
   const mergeIntoCurrent = useCallback(
     (branch: GitManagerRefEntry) => {
@@ -535,7 +495,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         noVerify: false,
       });
     },
-    [executeOperation, projectId, selectedWorktreeCwd, stashMergeDisabledReason],
+    [executeOperation, projectId, selectedWorktreeCwd, setOperationError, stashMergeDisabledReason],
   );
   const signInPhase = signIn.state?.phase ?? null;
   const signInPending = signInPhase !== null;
@@ -544,12 +504,19 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     if (isOperationRunning) return;
     // A sign-in offered for the dialog's request ends with it, so nothing resumes unconfirmed.
     // Only a branch delete raises one from a dialog; a sync sign-in stays the toolbar's.
-    if (isBranchDialogRequest(offeredResumeTagRef.current)) {
+    if (isBranchDialogRequest(offeredResumeTag())) {
       if (signInPhase === "waiting") cancelSignIn();
       else if (signInPhase === "approval") declineSignIn();
     }
     setBranchDialog(null);
-  }, [cancelSignIn, declineSignIn, isOperationRunning, signInPhase]);
+  }, [
+    cancelSignIn,
+    declineSignIn,
+    isOperationRunning,
+    offeredResumeTag,
+    setBranchDialog,
+    signInPhase,
+  ]);
   const submitBranchDialog = useCallback(
     async (submission: GitManagerBranchDialogSubmission) => {
       if (branchSyncDisabledReason !== null) {
@@ -601,7 +568,15 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
       }
       if (await executeOperation(request)) setBranchDialog(null);
     },
-    [branchSyncDisabledReason, executeOperation, projectId, selectedWorktreeCwd, signInPending],
+    [
+      branchSyncDisabledReason,
+      executeOperation,
+      projectId,
+      selectedWorktreeCwd,
+      setBranchDialog,
+      setOperationError,
+      signInPending,
+    ],
   );
   const resolveSwitchWithChanges = useCallback(
     async ({ strategy }: { readonly strategy: "stash" | "bring" }) => {
@@ -614,16 +589,29 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const changeSwitchDialogOpen = useCallback((open: boolean) => {
     if (!open) setSwitchTarget(null);
   }, []);
-  const openCreateTagDialog = useCallback(
-    () => setTagDialog({ open: true, action: "create", tag: null }),
-    [],
-  );
-  const openExistingTagDialog = useCallback((action: "delete" | "push", tag: string) => {
-    setTagDialog({ open: true, action, tag });
-  }, []);
-  const changeTagDialogOpen = useCallback((open: boolean) => {
-    setTagDialog((current) => ({ ...current, open }));
-  }, []);
+  const handleRefresh = useCallback(() => {
+    if (onRefresh !== undefined) {
+      onRefresh();
+    } else {
+      revalidateRefs();
+    }
+  }, [onRefresh, revalidateRefs]);
+  const openUndoDialog = useCallback(() => {
+    if (undoDisabledReason !== null && undoDisabledReason !== undefined) return;
+    setUndoDialogOpen(true);
+  }, [undoDisabledReason]);
+  const confirmUndoCommit = useCallback(async () => {
+    if (undoBusyRef.current || onUndoCommit === undefined) return;
+    undoBusyRef.current = true;
+    setUndoBusy(true);
+    try {
+      const restored = await onUndoCommit();
+      if (restored) setUndoDialogOpen(false);
+    } finally {
+      undoBusyRef.current = false;
+      setUndoBusy(false);
+    }
+  }, [onUndoCommit]);
   const runSyncOperation = useCallback(
     (kind: SyncOperationKind, options: SyncOperationOptions) => {
       if (branchSyncDisabledReason !== null) {
@@ -661,18 +649,9 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
       projectId,
       remote,
       selectedWorktreeCwd,
+      setOperationError,
     ],
   );
-  const tagScope = useMemo(
-    () => ({ environmentId, cwd: selectedWorktreeCwd }),
-    [environmentId, selectedWorktreeCwd],
-  );
-  const tagMenuDisabledReason =
-    tagDisabledReason ?? (refsQuery.isPending || snapshot === null ? "Loading tags." : null);
-  const createTagDisabledReason =
-    tagMenuDisabledReason ??
-    (tagTargetSha === null ? "Create a commit before creating a tag." : null);
-  const tagRemote = snapshot?.remotes.includes(remote) === true ? remote : null;
   // A modal branch dialog covers the toolbar, so the prompt for its request shows inside it.
   const signInPrompt =
     signIn.state === null ? null : (
@@ -685,44 +664,57 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
       />
     );
 
+  const effectiveUndoDisabledReason =
+    repositoryUnavailable !== null
+      ? branchSyncDisabledReason
+      : onUndoCommit === undefined
+        ? "Undo is unavailable in this view."
+        : (undoDisabledReason ?? null);
+  const refreshDisabledReason = repositoryUnavailable !== null ? branchSyncDisabledReason : null;
+  const repoOverviewDisabledReason = "Repo Overview arrives in Phase 5.";
+  const newBranchDisabledReason = newBranchDisabledReasonProp ?? branchSyncDisabledReason;
+  const effectiveMergeCurrentDisabledReason =
+    mergeCurrentIntoDisabledReason ?? stashMergeDisabledReason;
+  const effectiveMergeDisabledReason = mergeDisabledReason ?? stashMergeDisabledReason;
+  const effectiveRebaseDisabledReason = rebaseDisabledReason ?? stashMergeDisabledReason;
+  const effectivePullRequestsDisabledReason =
+    pullRequestsDisabledReason ??
+    (onToggleProviderPane === undefined
+      ? "Pull request visibility is owned by the Git Manager panel."
+      : null);
+
   return (
     <div className="min-w-0 shrink-0">
       <header
-        className="flex h-[var(--workspace-topbar-height)] min-w-0 shrink-0 items-stretch border-b border-panel-separator bg-card/20"
+        className="flex min-h-[var(--workspace-topbar-height)] min-w-0 shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-panel-separator bg-card/20 px-2 py-1"
         data-environment-id={environmentId}
         data-project-id={projectId}
       >
-        <div className="flex min-w-0 flex-1 items-center border-r border-panel-separator px-2 py-1.5">
-          {project === null ? null : (
-            // The manager is a project-scoped surface with no other project cue
-            // on screen; name the project and the environment it runs on ahead
-            // of the worktree selector.
-            <span className="mr-1.5 flex min-w-0 max-w-[55%] shrink items-center gap-1">
-              <span
-                className="flex min-w-0 shrink items-center gap-1.5 rounded-md bg-accent/60 px-2 py-1 text-xs font-medium text-foreground"
-                data-testid="git-manager-project"
-                title={mainCheckoutCwd}
-              >
-                <FolderIcon
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                />
-                <span className="truncate">{project.title}</span>
-              </span>
-              {environment === null ? null : (
-                <span
-                  className="flex min-w-0 shrink items-center gap-1.5 rounded-md bg-accent/40 px-2 py-1 text-xs text-muted-foreground"
-                  data-testid="git-manager-environment"
-                  title={environment.displayUrl ?? undefined}
-                >
-                  {environmentIsLocal ? (
-                    <MonitorIcon aria-hidden="true" className="size-3.5 shrink-0" />
-                  ) : (
-                    <CloudIcon aria-hidden="true" className="size-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">{environment.label}</span>
-                </span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          {onToggleBranchesSidebar === undefined ? null : (
+            <Button
+              aria-label={branchesSidebarOpen ? "Hide Branches sidebar" : "Show Branches sidebar"}
+              aria-pressed={branchesSidebarOpen}
+              size="xs"
+              title={branchesSidebarOpen ? "Hide Branches sidebar" : "Show Branches sidebar"}
+              variant="ghost"
+              onClick={onToggleBranchesSidebar}
+            >
+              <PanelLeftIcon aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
+          {environment === null ? null : (
+            <span
+              className="flex min-w-0 shrink items-center gap-1.5 rounded-md bg-accent/40 px-2 py-1 text-xs text-muted-foreground"
+              data-testid="git-manager-environment"
+              title={environment.displayUrl ?? undefined}
+            >
+              {environmentIsLocal ? (
+                <MonitorIcon aria-hidden="true" className="size-3.5 shrink-0" />
+              ) : (
+                <CloudIcon aria-hidden="true" className="size-3.5 shrink-0" />
               )}
+              <span className="truncate">{environment.label}</span>
             </span>
           )}
           <Select
@@ -734,7 +726,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
             <SelectTrigger
               aria-describedby={worktreeStatus === null ? undefined : "git-manager-worktree-status"}
               aria-label="Worktree"
-              className="min-w-0 flex-1 border-0 bg-transparent shadow-none focus-visible:ring-2"
+              className="min-w-0 max-w-44 border-0 bg-transparent shadow-none focus-visible:ring-2"
               size="sm"
               variant="ghost"
             >
@@ -760,136 +752,33 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               {worktreeStatus}
             </span>
           )}
+          <div className="min-w-0">
+            <GitManagerBranchDropdown
+              branchDisabledReason={branchSyncDisabledReason}
+              currentBranchName={currentBranchName}
+              mergeDisabledReason={stashMergeDisabledReason}
+              noBranchLabel={noBranchLabel}
+              triggerDisabledReason={
+                repositoryUnavailable === null ? null : branchSyncDisabledReason
+              }
+              projectRef={stableProjectRef}
+              recentNames={recentNames}
+              refs={localBranches}
+              remoteRefs={snapshot?.remoteBranches ?? EMPTY_BRANCHES}
+              selectedWorktreeCwd={selectedWorktreeCwd}
+              onCreateBranch={createBranch}
+              remotes={remotes}
+              onDeleteBranch={deleteBranch}
+              onDeleteRemoteBranch={deleteRemoteBranch}
+              onMergeInto={mergeIntoCurrent}
+              onRenameBranch={renameBranch}
+              onSelectBranch={selectBranch}
+              onSwitchWorktree={onSelectedWorktreeChange}
+            />
+          </div>
         </div>
 
-        <div className="flex min-w-0 flex-1 items-center border-r border-panel-separator px-2 py-1.5">
-          <GitManagerBranchDropdown
-            branchDisabledReason={branchSyncDisabledReason}
-            currentBranchName={currentBranchName}
-            mergeDisabledReason={stashMergeDisabledReason}
-            noBranchLabel={noBranchLabel}
-            triggerDisabledReason={repositoryUnavailable === null ? null : branchSyncDisabledReason}
-            projectRef={stableProjectRef}
-            recentNames={recentNames}
-            refs={localBranches}
-            remoteRefs={snapshot?.remoteBranches ?? EMPTY_BRANCHES}
-            selectedWorktreeCwd={selectedWorktreeCwd}
-            onCreateBranch={createBranch}
-            remotes={remotes}
-            onDeleteBranch={deleteBranch}
-            onDeleteRemoteBranch={deleteRemoteBranch}
-            onMergeInto={mergeIntoCurrent}
-            onRenameBranch={renameBranch}
-            onSelectBranch={selectBranch}
-            onSwitchWorktree={onSelectedWorktreeChange}
-          />
-          <Menu>
-            {/* The disabled trigger has pointer-events-none, so its reason sits on a wrapper. */}
-            <span className="inline-flex" title={tagMenuDisabledReason ?? undefined}>
-              <MenuTrigger
-                aria-describedby={
-                  tagMenuDisabledReason === null ? undefined : "git-manager-tag-trigger-reason"
-                }
-                className="inline-flex min-h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
-                disabled={tagMenuDisabledReason !== null}
-                title={tagMenuDisabledReason === null ? "Create, delete, or push a tag" : undefined}
-              >
-                <TagIcon aria-hidden="true" className="size-3.5" />
-                Tags…
-              </MenuTrigger>
-            </span>
-            <MenuPopup align="start" side="bottom" className="min-w-52">
-              <MenuItem
-                aria-label="Create tag"
-                disabled={createTagDisabledReason !== null}
-                title={createTagDisabledReason ?? "Create a tag at the current commit"}
-                onClick={openCreateTagDialog}
-              >
-                <span className="flex min-w-0 flex-col">
-                  <span>Create Tag…</span>
-                  {createTagDisabledReason === null ? null : (
-                    <span className="text-xs text-muted-foreground">{createTagDisabledReason}</span>
-                  )}
-                </span>
-              </MenuItem>
-              <MenuSeparator />
-              {snapshot !== null && snapshot.tags.length > 0 ? (
-                <MenuSub>
-                  <MenuSubTrigger>Delete Tag</MenuSubTrigger>
-                  <MenuSubPopup className="min-w-52">
-                    {snapshot.tags.map((entry) => (
-                      <TagActionMenuItem
-                        action="delete"
-                        disabledReason={
-                          tagDisabledReason ??
-                          entry.blocked.find((reason) => reason.operation === "tag-delete")
-                            ?.message ??
-                          null
-                        }
-                        entry={entry}
-                        key={entry.name}
-                        onSelect={openExistingTagDialog}
-                      />
-                    ))}
-                  </MenuSubPopup>
-                </MenuSub>
-              ) : (
-                <MenuItem disabled title="Create a local tag before deleting one">
-                  <span className="flex flex-col">
-                    <span>Delete Tag</span>
-                    <span className="text-xs text-muted-foreground">No local tags.</span>
-                  </span>
-                </MenuItem>
-              )}
-              {snapshot !== null && snapshot.tags.length > 0 && tagRemote !== null ? (
-                <MenuSub>
-                  <MenuSubTrigger>Push Tag</MenuSubTrigger>
-                  <MenuSubPopup className="min-w-52">
-                    {snapshot.tags.map((entry) => (
-                      <TagActionMenuItem
-                        action="push"
-                        disabledReason={
-                          tagDisabledReason ??
-                          entry.blocked.find((reason) => reason.operation === "tag-push")
-                            ?.message ??
-                          null
-                        }
-                        entry={entry}
-                        key={entry.name}
-                        onSelect={openExistingTagDialog}
-                      />
-                    ))}
-                  </MenuSubPopup>
-                </MenuSub>
-              ) : (
-                <MenuItem
-                  disabled
-                  title={
-                    snapshot !== null && snapshot.tags.length === 0
-                      ? "Create a local tag before pushing one"
-                      : "Add a remote before pushing a tag"
-                  }
-                >
-                  <span className="flex flex-col">
-                    <span>Push Tag</span>
-                    <span className="text-xs text-muted-foreground">
-                      {snapshot !== null && snapshot.tags.length === 0
-                        ? "No local tags."
-                        : "No remote is configured."}
-                    </span>
-                  </span>
-                </MenuItem>
-              )}
-            </MenuPopup>
-          </Menu>
-          {tagMenuDisabledReason === null ? null : (
-            <span className="sr-only" id="git-manager-tag-trigger-reason">
-              {tagMenuDisabledReason}
-            </span>
-          )}
-        </div>
-
-        <div className="flex min-w-0 flex-1 items-center px-2 py-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
           <GitManagerSyncButton
             blockedReason={syncBlockedReason}
             currentBranchName={currentBranchName}
@@ -898,14 +787,123 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
             state={syncState}
             onOperation={runSyncOperation}
           />
+          <Button
+            aria-label="Stash"
+            disabled={onOpenStashTab === undefined}
+            size="xs"
+            title="Open Stash tab"
+            variant="ghost"
+            onClick={onOpenStashTab}
+          >
+            <ArchiveIcon aria-hidden="true" className="size-3.5" />
+            <span>Stash</span>
+          </Button>
+          <Button
+            aria-label="Refresh repository"
+            disabled={refreshDisabledReason !== null}
+            size="xs"
+            title={refreshDisabledReason ?? "Refresh repository"}
+            variant="ghost"
+            onClick={handleRefresh}
+          >
+            <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+          </Button>
+          <span className="inline-flex" title={effectiveUndoDisabledReason ?? undefined}>
+            <Button
+              aria-describedby={effectiveUndoDisabledReason === null ? undefined : undoReasonId}
+              aria-label="Undo"
+              disabled={effectiveUndoDisabledReason !== null}
+              size="xs"
+              title={
+                effectiveUndoDisabledReason === null
+                  ? "Undo latest commit into staged changes and commit draft"
+                  : undefined
+              }
+              variant="ghost"
+              onClick={openUndoDialog}
+            >
+              <Undo2Icon aria-hidden="true" className="size-3.5" />
+              <span>Undo</span>
+            </Button>
+          </span>
+          {effectiveUndoDisabledReason === null ? null : (
+            <span className="sr-only" id={undoReasonId}>
+              {effectiveUndoDisabledReason}
+            </span>
+          )}
+          <span className="inline-flex" title={repoOverviewDisabledReason}>
+            <Button aria-label="Repo Overview" disabled size="xs" variant="ghost">
+              <BarChart3Icon aria-hidden="true" className="size-3.5" />
+              <span className="sr-only">Repo Overview</span>
+            </Button>
+          </span>
+          <Menu>
+            <MenuTrigger
+              aria-label="More Git actions"
+              className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+              title="More Git actions"
+            >
+              <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
+              <span className="sr-only">More Git actions</span>
+            </MenuTrigger>
+            <MenuPopup align="end" side="bottom" className="min-w-52">
+              <MenuItem
+                aria-label={providerToggleAriaLabel}
+                disabled={effectivePullRequestsDisabledReason !== null}
+                title={effectivePullRequestsDisabledReason ?? undefined}
+                onClick={onToggleProviderPane}
+              >
+                <GitPullRequestIcon aria-hidden="true" className="size-3.5" />
+                <span>{providerToggleLabel ?? "Show pull requests"}</span>
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                disabled={newBranchDisabledReason !== null}
+                title={newBranchDisabledReason ?? undefined}
+                onClick={onNewBranch ?? createBranch}
+              >
+                <GitBranchPlusIcon aria-hidden="true" className="size-3.5" />
+                <span>New branch</span>
+              </MenuItem>
+              <MenuItem
+                disabled={
+                  onMergeCurrentIntoBranch === undefined ||
+                  effectiveMergeCurrentDisabledReason !== null
+                }
+                title={effectiveMergeCurrentDisabledReason ?? undefined}
+                onClick={onMergeCurrentIntoBranch}
+              >
+                <GitMergeIcon aria-hidden="true" className="size-3.5" />
+                <span>Merge {currentBranchName ?? "current branch"} into…</span>
+              </MenuItem>
+              <MenuItem
+                disabled={onOpenMergeDialog === undefined || effectiveMergeDisabledReason !== null}
+                title={effectiveMergeDisabledReason ?? undefined}
+                onClick={onOpenMergeDialog}
+              >
+                <span>Merge…</span>
+              </MenuItem>
+              <MenuItem
+                disabled={
+                  onOpenRebaseDialog === undefined || effectiveRebaseDisabledReason !== null
+                }
+                title={effectiveRebaseDisabledReason ?? undefined}
+                onClick={onOpenRebaseDialog}
+              >
+                <span>Rebase…</span>
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
         </div>
       </header>
 
-      {signInPrompt !== null && branchDialog === null ? (
-        signInPrompt
-      ) : (
-        <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
-      )}
+      {externalRunner === undefined ? (
+        signInPrompt !== null && branchDialog === null ? (
+          signInPrompt
+        ) : (
+          <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
+        )
+      ) : null}
       <GitManagerBranchDialogs
         busy={isOperationRunning}
         dialog={branchDialog}
@@ -919,19 +917,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         onClose={closeBranchDialog}
         onSubmit={submitBranchDialog}
       />
-      <GitManagerTagDialog
-        action={tagDialog.action}
-        disabledReason={tagDisabledReason}
-        existingTags={existingTags}
-        open={tagDialog.open}
-        projectRef={stableProjectRef}
-        remote={tagRemote}
-        scope={tagScope}
-        tag={tagDialog.tag}
-        targetSha={tagTargetSha}
-        onFinished={revalidateRefs}
-        onOpenChange={changeTagDialogOpen}
-      />
       <GitManagerSwitchWithChangesDialog
         branchDisabledReason={branchSyncDisabledReason}
         branchName={switchTarget?.branch.name ?? "branch"}
@@ -942,6 +927,34 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         onOpenChange={changeSwitchDialogOpen}
         onResolve={resolveSwitchWithChanges}
       />
+      <Dialog open={undoDialogOpen} onOpenChange={setUndoDialogOpen}>
+        <DialogPopup>
+          <DialogHeader>
+            <DialogTitle>Undo Latest Commit?</DialogTitle>
+            <DialogDescription>
+              This moves the latest commit&apos;s changes back into the working tree and restores
+              its message and co-authors into your commit draft. No files are deleted.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              autoFocus
+              disabled={undoBusy}
+              variant="outline"
+              onClick={() => setUndoDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              disabled={undoBusy}
+              variant="destructive"
+              onClick={() => void confirmUndoCommit()}
+            >
+              {undoBusy ? "Undoing…" : "Undo Commit"}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
     </div>
   );
 });

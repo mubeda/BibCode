@@ -250,4 +250,22 @@ describe("GitManagerTagsView", () => {
     expect(container.textContent).toContain("No remote configured");
     expect(container.querySelector('[aria-label="Push tag v2"]')).toBeNull();
   });
+
+  it("renders a Create tag action in Tags view and forwards clicks or disabled reason", async () => {
+    const onCreateTag = vi.fn();
+    await renderView({ onCreateTag, createTagDisabledReason: null });
+    const createButton = container.querySelector<HTMLButtonElement>('[aria-label="Create tag"]');
+    expect(createButton).not.toBeNull();
+    expect(createButton?.textContent).toContain("Create tag");
+    await act(async () => createButton?.click());
+    expect(onCreateTag).toHaveBeenCalledOnce();
+
+    await renderView({
+      onCreateTag,
+      createTagDisabledReason: "Create a commit before creating a tag.",
+    });
+    const disabledBtn = container.querySelector<HTMLButtonElement>('[aria-label="Create tag"]');
+    expect(disabledBtn?.disabled).toBe(true);
+    expect(disabledBtn?.parentElement?.title).toBe("Create a commit before creating a tag.");
+  });
 });

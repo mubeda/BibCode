@@ -225,12 +225,15 @@ function expectReads(main: number, feature = 0): void {
 }
 
 async function selectTab(name: "Changes" | "History"): Promise<void> {
-  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-    (element) => element.textContent?.trim() === name,
+  const uiLabel = name === "Changes" ? "Commit" : "Graph";
+  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) =>
+    element.textContent?.trim().startsWith(uiLabel),
   );
   expect(tab).toBeDefined();
   await act(async () => tab!.click());
-  expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(name);
+  expect(
+    container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim(),
+  ).toMatch(new RegExp(`^${uiLabel}(\\d+)?$`));
   expect(container.querySelector('section[aria-label="Changes"]') !== null).toBe(
     name === "Changes",
   );
@@ -238,9 +241,8 @@ async function selectTab(name: "Changes" | "History"): Promise<void> {
 
 async function openManagerOn(name: "Changes" | "History"): Promise<void> {
   await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
-  expect(container.querySelector('[data-testid="git-manager-project"]')?.textContent).toBe(
-    "Repository",
-  );
+  expect(container.querySelector('[data-testid="git-manager-environment"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="git-manager-project"]')).toBeNull();
   await selectTab(name);
 }
 

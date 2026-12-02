@@ -38,6 +38,7 @@ const h = vi.hoisted(() => ({
   signalAtom: vi.fn(() => ({ kind: "signal" })),
   refsAtom: vi.fn(() => ({ kind: "refs" })),
   stashesAtom: vi.fn(() => ({ kind: "stashes" })),
+  remoteTagsAtom: vi.fn(() => ({ kind: "remote-tags" })),
   diffAtom: vi.fn(() => ({ kind: "diff" })),
   listPullRequests: vi.fn(() => ({ kind: "provider" })),
   refresh: vi.fn(),
@@ -92,6 +93,7 @@ vi.mock("../../state/gitManager", () => ({
     signalWithDegradedFocusRefresh: h.signalAtom,
     getRefs: h.refsAtom,
     getStashes: h.stashesAtom,
+    getRemoteTags: h.remoteTagsAtom,
     getDiff: h.diffAtom,
     listPullRequests: h.listPullRequests,
     commit: { label: "test:commit" },
@@ -255,7 +257,17 @@ describe("Git Manager zero-telemetry runtime", () => {
   it("renders the panel without issuing a request or constructing an Image", async () => {
     await render(<GitManagerPanel projectRef={projectRef} />);
 
-    expect(container.textContent).toContain("Changes");
+    expect(container.textContent).toContain("Graph");
+    expect(container.textContent).toContain("Commit");
+    expect(h.stashesAtom).not.toHaveBeenCalled();
+    expect(h.remoteTagsAtom).not.toHaveBeenCalled();
+    expect(h.listPullRequests).not.toHaveBeenCalled();
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "changes");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.stashesAtom).not.toHaveBeenCalled();
+    expect(h.remoteTagsAtom).not.toHaveBeenCalled();
+    expect(h.listPullRequests).not.toHaveBeenCalled();
     expectNoDirectNetwork();
   });
 

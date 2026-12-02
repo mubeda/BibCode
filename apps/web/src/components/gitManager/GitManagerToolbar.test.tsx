@@ -509,12 +509,11 @@ describe("GitManagerToolbar", () => {
     expect(h.itemProps.map((props) => props.value)).toEqual(["/opaque/main", "/opaque/feature"]);
   });
 
-  it("names the project it manages ahead of the worktree selector", () => {
+  it("keeps the environment badge ahead of the worktree selector without a project chip", () => {
     const markup = renderToolbar();
 
-    expect(markup).toContain('data-testid="git-manager-project"');
-    expect(markup).toContain("sample-docker");
-    expect(markup).toContain('title="/opaque/main"');
+    expect(markup).not.toContain('data-testid="git-manager-project"');
+    expect(markup).not.toContain("sample-docker");
     expect(markup).toContain('data-testid="git-manager-environment"');
     expect(markup).toContain("ai-server");
     expect(markup).toContain('title="http://ai-server:3773"');
@@ -534,15 +533,18 @@ describe("GitManagerToolbar", () => {
     const markup = renderToolbar();
 
     expect(markup).toContain('aria-label="Choose branch"');
-    expect(markup).toContain("Loading repository state…");
+    expect(markup).toContain("Loading repository state.");
     expect(markup).toContain('title="Loading repository state."');
-    expect(markup).toContain('title="Loading tags."');
-    expect(markup).toContain('aria-describedby="git-manager-tag-trigger-reason"');
+    expect(markup).toContain('title="Repo Overview arrives in Phase 5."');
   });
 
-  it("opens create, delete, and push tag dialogs from the toolbar", async () => {
+  it("exposes overflow menu actions and Undo dialog from the redesigned header", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     h.snapshot = refsSnapshot([ref("release/v1")]);
+    const onOpenMergeDialog = vi.fn();
+    const onOpenRebaseDialog = vi.fn();
+    const onToggleProviderPane = vi.fn();
+    const onUndoCommit = vi.fn(async () => true);
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRoot(container);
@@ -561,41 +563,42 @@ describe("GitManagerToolbar", () => {
             branchSyncDisabledReason={null}
             stashMergeDisabledReason={null}
             tagDisabledReason={null}
+            onOpenMergeDialog={onOpenMergeDialog}
+            onOpenRebaseDialog={onOpenRebaseDialog}
             onSelectedWorktreeChange={() => undefined}
+            onToggleProviderPane={onToggleProviderPane}
+            onUndoCommit={onUndoCommit}
           />,
         ),
       );
-      const clickAction = async (label: string) => {
+      const clickButton = async (label: string) => {
         const action = container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
         expect(action).not.toBeNull();
         await act(async () => action?.click());
       };
 
-      await clickAction("Create tag");
-      expect(container.querySelector('[role="dialog"]')?.textContent).toBe("create tag dialog");
-      expect(h.tagDialogProps.at(-1)).toMatchObject({
-        action: "create",
-        existingTags: ["release/v1"],
-        targetSha: "a".repeat(40),
-      });
+      await clickButton("More Git actions");
+      const menuButtons = [...container.querySelectorAll<HTMLButtonElement>("button")];
+      await act(async () =>
+        menuButtons.find((btn) => btn.textContent?.includes("Show pull requests"))?.click(),
+      );
+      await act(async () =>
+        menuButtons.find((btn) => btn.textContent?.trim() === "Merge…")?.click(),
+      );
+      await act(async () =>
+        menuButtons.find((btn) => btn.textContent?.trim() === "Rebase…")?.click(),
+      );
+      expect(onToggleProviderPane).toHaveBeenCalledOnce();
+      expect(onOpenMergeDialog).toHaveBeenCalledOnce();
+      expect(onOpenRebaseDialog).toHaveBeenCalledOnce();
 
-      const closeCreate = h.tagDialogProps.at(-1)?.onOpenChange;
-      expect(closeCreate).toBeTypeOf("function");
-      await act(async () => (closeCreate as (open: boolean) => void)(false));
-      await clickAction("Delete tag release/v1");
-      expect(container.querySelector('[role="dialog"]')?.textContent).toBe("delete tag dialog");
-      expect(h.tagDialogProps.at(-1)).toMatchObject({ action: "delete", tag: "release/v1" });
-
-      const closeDelete = h.tagDialogProps.at(-1)?.onOpenChange;
-      expect(closeDelete).toBeTypeOf("function");
-      await act(async () => (closeDelete as (open: boolean) => void)(false));
-      await clickAction("Push tag release/v1");
-      expect(container.querySelector('[role="dialog"]')?.textContent).toBe("push tag dialog");
-      expect(h.tagDialogProps.at(-1)).toMatchObject({
-        action: "push",
-        remote: "origin",
-        tag: "release/v1",
-      });
+      await clickButton("Undo");
+      expect(document.body.textContent).toContain("Undo Latest Commit?");
+      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
+        (btn) => btn.textContent?.trim() === "Undo Commit",
+      );
+      await act(async () => confirmBtn?.click());
+      expect(onUndoCommit).toHaveBeenCalledOnce();
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -717,7 +720,7 @@ describe("GitManagerToolbar", () => {
     expect(markup).not.toContain('aria-label="1 ahead"');
   });
 
-  it("disables branch sync operations with their reason while tag and worktree controls remain", () => {
+  it("disables branch sync operations with their reason while overflow and worktree controls remain", () => {
     const reason = "This environment does not support Git Manager branch and sync operations.";
     h.snapshot = refsSnapshot([ref("release/v1")]);
 
@@ -727,31 +730,31 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain(reason);
     expect(markup).toContain('aria-label="Choose branch"');
     expect(markup).toContain('aria-label="Worktree"');
-    expect(markup).toContain("Tags…");
+    expect(markup).toContain('aria-label="More Git actions"');
   });
 
-  it("disables tag operations with their reason while branch sync remains available", () => {
+  it("keeps branch sync available when only tag operations are disabled", () => {
     const reason = "This environment does not support Git Manager tag operations.";
     h.snapshot = refsSnapshot([ref("release/v1")]);
 
     const markup = renderToolbar({ tagDisabledReason: reason });
 
-    expect(markup).toContain(`title="${reason}"`);
-    expect(markup).toContain(reason);
     expect(markup).toContain('aria-label="Choose branch"');
     expect(markup).toContain("Fetch origin");
+    expect(markup).not.toMatch(/text-\[\d+px\]/);
   });
 
-  it("renders tag menu reasons at the smallest app text size", () => {
-    const reason = "This environment does not support Git Manager tag operations.";
+  it("renders toolbar environment and action labels at or above the smallest app text size", () => {
     h.snapshot = refsSnapshot([ref("release/v1")]);
-    const disabled = renderToolbar({ tagDisabledReason: reason });
+    const loaded = renderToolbar();
     h.snapshot = refsSnapshot();
     const empty = renderToolbar();
 
-    for (const markup of [disabled, empty]) expect(markup).not.toMatch(/text-\[\d+px\]/);
-    expect(disabled).toContain(`<span class="text-xs text-muted-foreground">${reason}</span>`);
-    expect(empty).toContain('<span class="text-xs text-muted-foreground">No local tags.</span>');
+    for (const markup of [loaded, empty]) {
+      expect(markup).not.toMatch(/text-\[\d+px\]/);
+      expect(markup).toContain('data-testid="git-manager-environment"');
+      expect(markup).toContain("text-xs");
+    }
   });
 
   describe("remote branch delete (#397)", () => {

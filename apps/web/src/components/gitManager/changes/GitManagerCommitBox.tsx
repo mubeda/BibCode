@@ -20,7 +20,7 @@ import { Input } from "~/components/ui/input";
 import { SourceControlDraftConflict } from "~/components/SourceControlDraftConflict";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Textarea } from "~/components/ui/textarea";
-import { useSourceControlDraft } from "~/sourceControlDraft";
+import { formatCommitDraftMessage, useSourceControlDraft } from "~/sourceControlDraft";
 
 import {
   buildCommitMessage,
@@ -67,10 +67,6 @@ function splitDraftMessage(message: string): { summary: string; description: str
   };
 }
 
-function draftMessage(summary: string, description: string): string {
-  return description.length > 0 ? `${summary}\n\n${description}` : summary;
-}
-
 function parseCoAuthor(value: string): GitManagerCoAuthor | null {
   const match = /^(.+?)\s*<([^<>]+)>$/.exec(value.trim());
   if (match === null) return null;
@@ -90,8 +86,14 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   workingTreeDirty = false,
   onUndo,
 }: GitManagerCommitBoxProps) {
-  const { message, setMessage, clear: clearDraft } = useSourceControlDraft(scope);
-  const [coAuthors, setCoAuthors] = useState<ReadonlyArray<GitManagerCoAuthor>>([]);
+  const {
+    message,
+    setMessage,
+    coAuthors,
+    setCoAuthors,
+    restoreUndo,
+    clear: clearDraft,
+  } = useSourceControlDraft(scope);
   const [coAuthorInput, setCoAuthorInput] = useState("");
   const [coAuthorError, setCoAuthorError] = useState<string | null>(null);
   const [noVerify, setNoVerify] = useState(false);
@@ -115,13 +117,13 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
 
   const handleSummaryChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
-      setMessage(draftMessage(event.target.value, description));
+      setMessage(formatCommitDraftMessage(event.target.value, description));
     },
     [description, setMessage],
   );
   const handleDescriptionChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
-      setMessage(draftMessage(summary, event.target.value));
+      setMessage(formatCommitDraftMessage(summary, event.target.value));
     },
     [setMessage, summary],
   );
@@ -135,18 +137,21 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
       setCoAuthorError("Enter a co-author as Name <email>.");
       return;
     }
-    setCoAuthors((current) => {
-      const duplicate = current.some(
-        (candidate) => candidate.email.toLowerCase() === coAuthor.email.toLowerCase(),
-      );
-      return duplicate ? current : [...current, coAuthor];
-    });
+    const duplicate = coAuthors.some(
+      (candidate) => candidate.email.toLowerCase() === coAuthor.email.toLowerCase(),
+    );
+    if (!duplicate) {
+      setCoAuthors([...coAuthors, coAuthor]);
+    }
     setCoAuthorInput("");
     setCoAuthorError(null);
-  }, [coAuthorInput]);
-  const removeCoAuthor = useCallback((email: string) => {
-    setCoAuthors((current) => current.filter((coAuthor) => coAuthor.email !== email));
-  }, []);
+  }, [coAuthorInput, coAuthors, setCoAuthors]);
+  const removeCoAuthor = useCallback(
+    (email: string) => {
+      setCoAuthors(coAuthors.filter((coAuthor) => coAuthor.email !== email));
+    },
+    [coAuthors, setCoAuthors],
+  );
   const toggleAmend = useCallback(() => setIsAmending((current) => !current), []);
   const submit = useCallback(async () => {
     if (!enabled || submittingRef.current) return;
@@ -190,6 +195,7 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     noVerify,
     onCommit,
     placeholderSummary,
+    setCoAuthors,
     signoff,
     summary,
   ]);
@@ -212,9 +218,11 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     if (onUndo === undefined) return;
     const restored = await onUndo();
     if (restored === null) return;
-    setMessage(draftMessage(restored.summary, restored.description));
-    setCoAuthors(restored.coAuthors);
-  }, [onUndo, setMessage]);
+    restoreUndo(
+      formatCommitDraftMessage(restored.summary, restored.description),
+      restored.coAuthors,
+    );
+  }, [onUndo, restoreUndo]);
 
   return (
     <>
