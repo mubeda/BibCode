@@ -339,6 +339,7 @@ export const make = Effect.gen(function* () {
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(RpcSession.RpcSessionFactory, sessions),
         Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
+        Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),
       ),
     registerSsh: (input) =>
       registerSshConnection(input).pipe(

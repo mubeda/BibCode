@@ -32,6 +32,7 @@ import {
   BearerConnectionRegistration,
 } from "./catalog.ts";
 import { computeCompatVerdict } from "./compat.ts";
+import * as ConnectionCredentialStore from "./credentialStore.ts";
 import { mapRemoteEnvironmentError } from "./errors.ts";
 import {
   BearerConnectionTarget,
@@ -621,6 +622,21 @@ export const rePairSavedBearerServer = Effect.fn(
   }
   const existingTarget = existingEntry.target;
   const existingProfile = existingEntry.profile.value;
+  const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+  const existingCredentialOption = yield* credentials.get(existingTarget.connectionId).pipe(
+    Effect.mapError(
+      (error) =>
+        new PairingAddError({
+          reason: "local-persistence-failed",
+          detail: error.detail,
+        }),
+    ),
+  );
+  const expectedCredentialToken =
+    Option.isSome(existingCredentialOption) &&
+    existingCredentialOption.value._tag === "BearerConnectionCredential"
+      ? existingCredentialOption.value.token
+      : undefined;
 
   const { payload, httpBaseUrl } = yield* parsePairingCodeAndEndpoint(
     pairingCode,
@@ -785,6 +801,7 @@ export const rePairSavedBearerServer = Effect.fn(
                   environmentId: targetEnvironmentId,
                   expectedConnectionId: existingTarget.connectionId,
                   expectedHostKey: previousHostKey,
+                  ...(expectedCredentialToken !== undefined ? { expectedCredentialToken } : {}),
                   expectedAcceptedIdentity: {
                     targetKey,
                     storageInstanceId: previousAccepted,

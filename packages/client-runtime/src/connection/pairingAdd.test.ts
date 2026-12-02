@@ -534,11 +534,30 @@ const makeHarness = Effect.fn("TestPairingAdd.makeHarness")(function* (
       Response.json(options.descriptorForUrl ? options.descriptorForUrl(url) : currentDescriptor),
     );
   }) satisfies typeof fetch;
+  const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
+    get: (connectionId) => Effect.succeed(Option.fromNullishOr(savedCredentials.get(connectionId))),
+    put: (connectionId, credential) =>
+      Effect.sync(() => {
+        if (credential._tag === "BearerConnectionCredential") {
+          savedCredentials.set(connectionId, credential);
+        }
+      }),
+    remove: (connectionId) => Effect.sync(() => void savedCredentials.delete(connectionId)),
+    putIfSaved: (connectionId, credential) =>
+      Effect.sync(() => {
+        if (credential._tag === "BearerConnectionCredential") {
+          savedCredentials.set(connectionId, credential);
+        }
+        return true;
+      }),
+    compareAndSwapCredential: () => Effect.succeed(false),
+  });
   const layer = Layer.mergeAll(
     remoteHttpClientLayer(fetchFn),
     Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registry),
     Layer.succeed(Persistence.AcceptedStorageIdentityStore, identities),
     Layer.succeed(RpcSession.RpcSessionFactory, sessions),
+    Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, credentialStore),
   );
 
   return {
@@ -1937,7 +1956,7 @@ describe("rePairSavedBearerServer", () => {
       readonly onConfirmPairing?: (
         prepared: PreparedConnection,
         registry: EnvironmentRegistry.EnvironmentRegistry["Service"],
-      ) => Effect.Effect<void>;
+      ) => Effect.Effect<void, EnvironmentAuthorizationError>;
       readonly onReplaceConnectionResult?: (
         result: Persistence.ConnectionReplacementResult,
         doc: ConnectionCatalogDocument,
@@ -2295,6 +2314,10 @@ describe("rePairSavedBearerServer", () => {
           Effect.provideService(RpcSession.RpcSessionFactory, sessions),
           Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
           Effect.provideService(Persistence.AcceptedStorageIdentityStore, identityStore),
+          Effect.provideService(
+            ConnectionCredentialStore.ConnectionCredentialStore,
+            credentialStore,
+          ),
         );
       return { registry, runRePair };
     },
@@ -2780,7 +2803,10 @@ describe("rePairSavedBearerServer", () => {
             profiles: [savedProfile],
             credentials: [{ connectionId: savedTarget.connectionId, credential: origCredential }],
             acceptedStorageIdentities: [
-              { targetKey: storageIdentityTargetKey(savedTarget), storageInstanceId: STORAGE_IDENTITY },
+              {
+                targetKey: storageIdentityTargetKey(savedTarget),
+                storageInstanceId: STORAGE_IDENTITY,
+              },
             ],
           });
           const attempt1InConfirm = yield* Deferred.make<void>();
@@ -2808,8 +2834,7 @@ describe("rePairSavedBearerServer", () => {
                   }),
                 );
               },
-              onConfirmPairing: (prepared) =>
-                options.onAttemptConfirm(prepared) as Effect.Effect<void>,
+              onConfirmPairing: (prepared) => options.onAttemptConfirm(prepared),
             });
 
           const tab1 = yield* makeAttemptRuntime({
@@ -2852,11 +2877,15 @@ describe("rePairSavedBearerServer", () => {
             token: "BCDFGHJKMNP2",
           });
 
-          const fiber2 = yield* tab2.runRePair(savedEnvId, code2).pipe(Effect.result, Effect.forkChild);
+          const fiber2 = yield* tab2
+            .runRePair(savedEnvId, code2)
+            .pipe(Effect.result, Effect.forkChild);
           yield* Deferred.await(attempt2Paused);
 
           // Attempt 1 writes cred-1 and pauses in confirmation holding the slot.
-          const fiber1 = yield* tab1.runRePair(savedEnvId, code1).pipe(Effect.result, Effect.forkChild);
+          const fiber1 = yield* tab1
+            .runRePair(savedEnvId, code1)
+            .pipe(Effect.result, Effect.forkChild);
           yield* Deferred.await(attempt1InConfirm);
 
           // Release Attempt 2 while Attempt 1 holds the slot; Attempt 2 must fail cleanly at the
@@ -2881,7 +2910,8 @@ describe("rePairSavedBearerServer", () => {
 
           const finalDoc = yield* Ref.get(sharedCatalog);
           expect(
-            finalDoc.credentials.find((c) => c.connectionId === savedTarget.connectionId)?.credential,
+            finalDoc.credentials.find((c) => c.connectionId === savedTarget.connectionId)
+              ?.credential,
           ).toEqual(origCredential);
         }),
       ),
