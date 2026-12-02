@@ -35,7 +35,18 @@ vi.mock("./ProfilerRecordingSegment", () => ({ ProfilerRecordingSegment: () => n
 vi.mock("./McpAgentIndicator", () => ({ McpAgentIndicator: () => null }));
 
 vi.mock("../../state/environments", () => ({
-  useEnvironment: () => null,
+  useEnvironment: (environmentId: EnvironmentId | null) =>
+    environmentId === null
+      ? null
+      : {
+          environmentId,
+          label: environmentId,
+          connection: { phase: "connected", error: null, traceId: null },
+          serverConfig: {
+            environment: { capabilities: { usageAccess: true } },
+            settings: { usageAccess: { claude: "allow", codex: "allow" } },
+          },
+        },
   usePrimaryEnvironment: () =>
     harness.primaryEnvironmentId === null ? null : { environmentId: harness.primaryEnvironmentId },
   usePrimaryLocalEnvironmentForSelected: () =>
@@ -60,6 +71,7 @@ vi.mock("../../state/server", () => ({
     },
     refreshProviderUsage: { label: "refresh-provider-usage" },
     consumeCodexRateLimitReset: { label: "consume-codex-rate-limit-reset" },
+    updateSettings: { label: "update-settings" },
   },
 }));
 
@@ -68,10 +80,15 @@ vi.mock("../../state/terminalSessions", () => ({
 }));
 
 vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: (command: { label: string }) =>
-    command.label === "consume-codex-rate-limit-reset"
-      ? harness.consumeCodexRateLimitReset
-      : harness.refreshProviderUsage,
+  useAtomCommand: (command: { label: string }) => {
+    if (command.label === "consume-codex-rate-limit-reset") {
+      return harness.consumeCodexRateLimitReset;
+    }
+    if (command.label === "update-settings") {
+      return vi.fn(async () => ({ _tag: "Success" }));
+    }
+    return harness.refreshProviderUsage;
+  },
 }));
 
 vi.mock("../../hooks/useSettings", () => ({
