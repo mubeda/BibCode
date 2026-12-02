@@ -45,7 +45,14 @@ export type PowerShellRunner = (
 
 export type RegRunner = (args: ReadonlyArray<string>) => CommandExecResult;
 
+export type SpawnSyncRunner = (
+  command: string,
+  args: ReadonlyArray<string>,
+  options: NodeChildProcess.SpawnSyncOptions,
+) => NodeChildProcess.SpawnSyncReturns<string | Buffer>;
+
 const DEFAULT_TIMEOUT_MS = 90_000;
+const DEFAULT_HOST_COMMAND_TIMEOUT_MS = 15_000;
 const DEEP_LINK_REGISTRY_KEY = String.raw`HKCU\Software\Classes\bibcode`;
 
 const INSTALLED_EXECUTABLE_PATTERNS: ReadonlyArray<RegExp> = [
@@ -61,11 +68,12 @@ const DEFAULT_PROFILE_PATTERNS: ReadonlyArray<RegExp> = [
   /^[a-z]:\\users\\[^\\]+\\appdata\\roaming\\bibcode(\\|$)/i,
 ];
 
+function stripWin32LongPrefix(value: string): string {
+  return value.trim().replace(/^\\\\\?\\/, "");
+}
+
 function isWindowsDriveAbsolute(value: string): boolean {
-  const cleaned = value
-    .trim()
-    .replace(/^\\\\\?\\/, "")
-    .replaceAll("/", "\\");
+  const cleaned = stripWin32LongPrefix(value).replaceAll("/", "\\");
   return /^[a-z]:\\/i.test(cleaned);
 }
 
@@ -75,37 +83,105 @@ function isSameOrDescendantPath(candidateNormalized: string, rootNormalized: str
   );
 }
 
+function isSameOrDescendantPosixPath(candidatePath: string, rootPath: string): boolean {
+  const cleanCandidate = candidatePath.replace(/\/+$/u, "") || "/";
+  const cleanRoot = rootPath.replace(/\/+$/u, "") || "/";
+  return cleanCandidate === cleanRoot || cleanCandidate.startsWith(`${cleanRoot}/`);
+}
+
+function runBoundedSyncCommand(
+  command: string,
+  args: ReadonlyArray<string>,
+  options: {
+    readonly timeoutMs?: number;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly encoding?: "utf8";
+    readonly stdio?: NodeChildProcess.StdioOptions;
+    readonly spawnSync?: SpawnSyncRunner;
+    readonly allowEnoentAsFailure?: boolean;
+  } = {},
+): {
+  readonly status: number;
+  readonly stdout: string | Buffer;
+  readonly stderr: string | Buffer;
+} {
+  const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_HOST_COMMAND_TIMEOUT_MS);
+  const spawnSyncFn =
+    options.spawnSync ??
+    ((cmd, argv, opts) =>
+      NodeChildProcess.spawnSync(cmd, [...argv], opts) as NodeChildProcess.SpawnSyncReturns<
+        string | Buffer
+      >);
+  const result = spawnSyncFn(command, args, {
+    ...(options.encoding ? { encoding: options.encoding } : {}),
+    ...(options.env ? { env: options.env } : {}),
+    stdio: options.stdio ?? ["ignore", "pipe", "pipe"],
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+  });
+  const errCode = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (errCode === "ETIMEDOUT" || result.signal !== null) {
+    throw new WindowsReleaseSmokeError(
+      `Host command ${command} ${args.join(" ")} timed out after ${String(timeoutMs)} ms (signal=${String(result.signal ?? "none")}).`,
+    );
+  }
+  if (result.error) {
+    if (options.allowEnoentAsFailure && errCode === "ENOENT") {
+      return {
+        status: 1,
+        stdout: options.encoding === "utf8" ? "" : Buffer.alloc(0),
+        stderr:
+          options.encoding === "utf8"
+            ? result.error.message
+            : Buffer.from(result.error.message, "utf8"),
+      };
+    }
+    throw new WindowsReleaseSmokeError(
+      `Host command ${command} ${args.join(" ")} failed: ${result.error.message}`,
+    );
+  }
+  return {
+    status: result.status ?? 1,
+    stdout: result.stdout ?? (options.encoding === "utf8" ? "" : Buffer.alloc(0)),
+    stderr: result.stderr ?? (options.encoding === "utf8" ? "" : Buffer.alloc(0)),
+  };
+}
+
 export function runWindowsPowerShell(
   script: string,
   env: Readonly<Record<string, string>> = {},
+  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
 ): CommandExecResult {
-  const result = NodeChildProcess.spawnSync(
+  const result = runBoundedSyncCommand(
     "powershell.exe",
     ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
     {
       encoding: "utf8",
       env: { ...process.env, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
     },
   );
-  if (result.error) throw result.error;
   return {
-    status: result.status ?? 1,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : result.stdout.toString("utf8"),
+    stderr: typeof result.stderr === "string" ? result.stderr : result.stderr.toString("utf8"),
   };
 }
 
-export function runWindowsReg(args: ReadonlyArray<string>): CommandExecResult {
-  const result = NodeChildProcess.spawnSync("reg.exe", [...args], {
+export function runWindowsReg(
+  args: ReadonlyArray<string>,
+  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
+): CommandExecResult {
+  const result = runBoundedSyncCommand("reg.exe", args, {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
   });
-  if (result.error) throw result.error;
   return {
-    status: result.status ?? 1,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : result.stdout.toString("utf8"),
+    stderr: typeof result.stderr === "string" ? result.stderr : result.stderr.toString("utf8"),
   };
 }
 
@@ -325,6 +401,259 @@ export interface IsolatedSmokePaths {
   cleanup(): void;
 }
 
+export type SmokePathStyle = "win32" | "posix";
+
+export interface SmokePathFs {
+  readonly existsSync: (path: string) => boolean;
+  readonly mkdirSync: (path: string, options: { readonly recursive: boolean }) => void;
+  readonly rmSync: (
+    path: string,
+    options: {
+      readonly recursive?: boolean;
+      readonly force?: boolean;
+      readonly maxRetries?: number;
+      readonly retryDelay?: number;
+    },
+  ) => void;
+  readonly realpathSync?: (path: string) => string;
+}
+
+const DEFAULT_SMOKE_PATH_FS: SmokePathFs = {
+  existsSync: (target) => NodeFS.existsSync(target),
+  mkdirSync: (target, opts) => {
+    NodeFS.mkdirSync(target, opts);
+  },
+  rmSync: (target, opts) => {
+    NodeFS.rmSync(target, opts);
+  },
+  realpathSync: (target) => NodeFS.realpathSync.native(target),
+};
+
+function canonicalizeExistingPath(
+  resolvedPath: string,
+  fsOps: SmokePathFs,
+  pathStyle: SmokePathStyle,
+): string {
+  const pathImpl = pathStyle === "win32" ? NodePath.win32 : NodePath.posix;
+  const segments: string[] = [];
+  let current = resolvedPath;
+  for (;;) {
+    if (fsOps.existsSync(current)) {
+      let real = current;
+      if (fsOps.realpathSync) {
+        try {
+          real = fsOps.realpathSync(current);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException | undefined)?.code;
+          if (code === "ENOENT") {
+            const parent = pathImpl.dirname(current);
+            if (parent === current) return resolvedPath;
+            segments.unshift(pathImpl.basename(current));
+            current = parent;
+            continue;
+          }
+          throw new WindowsReleaseSmokeError(
+            `Failed to canonicalize path ${current}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+      const cleaned =
+        pathStyle === "win32" ? stripWin32LongPrefix(real).replaceAll("/", "\\") : real;
+      return segments.length === 0
+        ? pathImpl.resolve(cleaned)
+        : pathImpl.resolve(cleaned, ...segments);
+    }
+    const parent = pathImpl.dirname(current);
+    if (parent === current) {
+      return resolvedPath;
+    }
+    segments.unshift(pathImpl.basename(current));
+    current = parent;
+  }
+}
+
+export interface ValidatedSmokePaths {
+  readonly executable: string;
+  readonly parentDir: string;
+  readonly runRoot: string;
+  readonly bibcodeHome: string;
+  readonly webview2UserDataDir: string;
+  readonly registrySnapshotPath: string;
+}
+
+export function validateWindowsSmokePaths(
+  input: {
+    readonly executable: string;
+    readonly bibcodeHomeParent?: string;
+    readonly runId?: string;
+  },
+  options: {
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly homedir?: string;
+    readonly fs?: SmokePathFs;
+    readonly pathStyle?: SmokePathStyle;
+  } = {},
+): ValidatedSmokePaths {
+  const env = options.env ?? process.env;
+  const fsOps = options.fs ?? DEFAULT_SMOKE_PATH_FS;
+  const pathStyle: SmokePathStyle = options.pathStyle ?? "win32";
+  const executableRaw = input.executable.trim();
+  const parentDirRaw = input.bibcodeHomeParent?.trim() || NodeOS.tmpdir();
+  const runId = input.runId ?? `${Date.now()}-${NodeCrypto.randomUUID().slice(0, 8)}`;
+
+  if (pathStyle === "posix") {
+    if (!NodePath.posix.isAbsolute(executableRaw)) {
+      throw new WindowsReleaseSmokeError(
+        `--executable must be an absolute path, received ${executableRaw}.`,
+      );
+    }
+    if (!executableRaw.toLowerCase().endsWith(".exe")) {
+      throw new WindowsReleaseSmokeError(
+        `--executable must name an .exe file, received ${executableRaw}.`,
+      );
+    }
+    if (!NodePath.posix.isAbsolute(parentDirRaw)) {
+      throw new WindowsReleaseSmokeError(
+        `--bibcode-home must be an absolute path, received ${parentDirRaw}.`,
+      );
+    }
+    const resolvedExe = NodePath.posix.resolve(executableRaw);
+    const canonicalExe = canonicalizeExistingPath(resolvedExe, fsOps, "posix");
+    const resolvedParent = NodePath.posix.resolve(parentDirRaw);
+    const canonicalParent = canonicalizeExistingPath(resolvedParent, fsOps, "posix");
+    const homedirRaw = options.homedir ?? env.HOME ?? NodeOS.homedir();
+    const resolvedHomedir = NodePath.posix.resolve(homedirRaw);
+    const forbiddenPosix = NodePath.posix.join(resolvedHomedir, ".bibcode");
+    for (const candidate of [resolvedParent, canonicalParent]) {
+      if (isSameOrDescendantPosixPath(candidate, forbiddenPosix)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing default BiBCode profile root ${parentDirRaw} for --bibcode-home.`,
+        );
+      }
+    }
+    const runRoot = NodePath.posix.join(canonicalParent, `bibcode-smoke-${runId}`);
+    return {
+      executable: canonicalExe,
+      parentDir: canonicalParent,
+      runRoot,
+      bibcodeHome: NodePath.posix.join(runRoot, "bibcode-home"),
+      webview2UserDataDir: NodePath.posix.join(runRoot, "webview2-user-data"),
+      registrySnapshotPath: NodePath.posix.join(runRoot, "bibcode-deeplink-snapshot.reg"),
+    };
+  }
+
+  if (!isWindowsDriveAbsolute(executableRaw)) {
+    throw new WindowsReleaseSmokeError(
+      `--executable must be an absolute Windows path, received ${executableRaw}.`,
+    );
+  }
+  if (!executableRaw.toLowerCase().endsWith(".exe")) {
+    throw new WindowsReleaseSmokeError(
+      `--executable must name an .exe file, received ${executableRaw}.`,
+    );
+  }
+  const resolvedExe = NodePath.win32.resolve(
+    stripWin32LongPrefix(executableRaw).replaceAll("/", "\\"),
+  );
+  const canonicalExe = canonicalizeExistingPath(resolvedExe, fsOps, "win32");
+  const exeCandidates = [
+    normalizeWindowsProgramPath(resolvedExe),
+    normalizeWindowsProgramPath(canonicalExe),
+  ];
+
+  for (const normalizedExe of exeCandidates) {
+    for (const pattern of INSTALLED_EXECUTABLE_PATTERNS) {
+      if (pattern.test(normalizedExe)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing installed executable location ${executableRaw}. Smoke runs only against isolated non-installed release binaries.`,
+        );
+      }
+    }
+  }
+  const localAppDataRaw = env.LOCALAPPDATA?.trim();
+  const resolveWin32IfAbsolute = (raw: string): string => {
+    if (!isWindowsDriveAbsolute(raw)) return raw;
+    const resolved = NodePath.win32.resolve(stripWin32LongPrefix(raw).replaceAll("/", "\\"));
+    return canonicalizeExistingPath(resolved, fsOps, "win32");
+  };
+  if (localAppDataRaw) {
+    const resolvedLocalAppData = resolveWin32IfAbsolute(localAppDataRaw);
+    const installedLocalAppData = normalizeWindowsProgramPath(
+      NodePath.win32.join(resolvedLocalAppData, "BiBCode"),
+    );
+    const installedPrograms = normalizeWindowsProgramPath(
+      NodePath.win32.join(resolvedLocalAppData, "Programs"),
+    );
+    for (const normalizedExe of exeCandidates) {
+      if (isSameOrDescendantPath(normalizedExe, installedLocalAppData)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing installed executable under %LOCALAPPDATA%\\BiBCode: ${executableRaw}.`,
+        );
+      }
+      if (isSameOrDescendantPath(normalizedExe, installedPrograms)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing installed executable under %LOCALAPPDATA%\\Programs: ${executableRaw}.`,
+        );
+      }
+    }
+  }
+
+  if (!isWindowsDriveAbsolute(parentDirRaw)) {
+    throw new WindowsReleaseSmokeError(
+      `--bibcode-home must be an absolute Windows path, received ${parentDirRaw}.`,
+    );
+  }
+  const resolvedParent = NodePath.win32.resolve(
+    stripWin32LongPrefix(parentDirRaw).replaceAll("/", "\\"),
+  );
+  const canonicalParent = canonicalizeExistingPath(resolvedParent, fsOps, "win32");
+  const parentCandidates = [
+    normalizeWindowsProgramPath(resolvedParent),
+    normalizeWindowsProgramPath(canonicalParent),
+  ];
+
+  for (const normalizedParent of parentCandidates) {
+    for (const pattern of DEFAULT_PROFILE_PATTERNS) {
+      if (pattern.test(normalizedParent)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing default user profile directory ${parentDirRaw} for --bibcode-home.`,
+        );
+      }
+    }
+  }
+
+  const homedirRaw = options.homedir ?? env.USERPROFILE ?? NodeOS.homedir();
+  const resolvedHomedir = resolveWin32IfAbsolute(homedirRaw);
+  const appDataRaw = env.APPDATA?.trim();
+  const forbiddenProfileRoots = [
+    NodePath.win32.join(resolvedHomedir, ".bibcode"),
+    ...(localAppDataRaw
+      ? [NodePath.win32.join(resolveWin32IfAbsolute(localAppDataRaw), "BiBCode")]
+      : []),
+    ...(appDataRaw ? [NodePath.win32.join(resolveWin32IfAbsolute(appDataRaw), "BiBCode")] : []),
+  ].map(normalizeWindowsProgramPath);
+
+  for (const normalizedParent of parentCandidates) {
+    for (const forbidden of forbiddenProfileRoots) {
+      if (isSameOrDescendantPath(normalizedParent, forbidden)) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing default BiBCode profile root ${parentDirRaw} for --bibcode-home.`,
+        );
+      }
+    }
+  }
+
+  const runRoot = NodePath.win32.join(canonicalParent, `bibcode-smoke-${runId}`);
+  return {
+    executable: canonicalExe,
+    parentDir: canonicalParent,
+    runRoot,
+    bibcodeHome: NodePath.win32.join(runRoot, "bibcode-home"),
+    webview2UserDataDir: NodePath.win32.join(runRoot, "webview2-user-data"),
+    registrySnapshotPath: NodePath.win32.join(runRoot, "bibcode-deeplink-snapshot.reg"),
+  };
+}
+
 export function assertSafeIsolatedSmokePaths(
   input: {
     readonly executable: string;
@@ -334,103 +663,33 @@ export function assertSafeIsolatedSmokePaths(
   options: {
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly homedir?: string;
+    readonly fs?: SmokePathFs;
+    readonly pathStyle?: SmokePathStyle;
   } = {},
 ): IsolatedSmokePaths {
-  const env = options.env ?? process.env;
-  const executable = input.executable.trim();
-  if (!isWindowsDriveAbsolute(executable)) {
-    throw new WindowsReleaseSmokeError(
-      `--executable must be an absolute Windows path, received ${executable}.`,
-    );
-  }
-  if (!executable.toLowerCase().endsWith(".exe")) {
-    throw new WindowsReleaseSmokeError(
-      `--executable must name an .exe file, received ${executable}.`,
-    );
-  }
-  const normalizedExe = normalizeWindowsProgramPath(executable);
-  for (const pattern of INSTALLED_EXECUTABLE_PATTERNS) {
-    if (pattern.test(normalizedExe)) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing installed executable location ${executable}. Smoke runs only against isolated non-installed release binaries.`,
-      );
-    }
-  }
-  const localAppData = env.LOCALAPPDATA?.trim();
-  if (localAppData) {
-    const installedLocalAppData = normalizeWindowsProgramPath(
-      NodePath.win32.join(localAppData, "BiBCode"),
-    );
-    if (isSameOrDescendantPath(normalizedExe, installedLocalAppData)) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing installed executable under %LOCALAPPDATA%\\BiBCode: ${executable}.`,
-      );
-    }
-    const installedPrograms = normalizeWindowsProgramPath(
-      NodePath.win32.join(localAppData, "Programs"),
-    );
-    if (isSameOrDescendantPath(normalizedExe, installedPrograms)) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing installed executable under %LOCALAPPDATA%\\Programs: ${executable}.`,
-      );
-    }
-  }
+  const fsOps = options.fs ?? DEFAULT_SMOKE_PATH_FS;
+  const validated = validateWindowsSmokePaths(input, options);
 
-  const parentDirRaw = input.bibcodeHomeParent?.trim() || NodeOS.tmpdir();
-  if (!isWindowsDriveAbsolute(parentDirRaw)) {
+  if (fsOps.existsSync(validated.runRoot)) {
     throw new WindowsReleaseSmokeError(
-      `--bibcode-home must be an absolute Windows path, received ${parentDirRaw}.`,
+      `Isolated smoke directory ${validated.runRoot} already exists; refusing to reuse prior run state.`,
     );
   }
-  const normalizedParent = normalizeWindowsProgramPath(parentDirRaw);
-  for (const pattern of DEFAULT_PROFILE_PATTERNS) {
-    if (pattern.test(normalizedParent)) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing default user profile directory ${parentDirRaw} for --bibcode-home.`,
-      );
-    }
-  }
-  const homedir = options.homedir ?? env.USERPROFILE ?? NodeOS.homedir();
-  const forbiddenProfileRoots = [
-    NodePath.win32.join(homedir, ".bibcode"),
-    ...(localAppData ? [NodePath.win32.join(localAppData, "BiBCode")] : []),
-    ...(env.APPDATA?.trim() ? [NodePath.win32.join(env.APPDATA.trim(), "BiBCode")] : []),
-  ].map(normalizeWindowsProgramPath);
-  for (const forbidden of forbiddenProfileRoots) {
-    if (isSameOrDescendantPath(normalizedParent, forbidden)) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing default BiBCode profile root ${parentDirRaw} for --bibcode-home.`,
-      );
-    }
-  }
-
-  const resolvedParent = NodePath.win32.resolve(parentDirRaw);
-  const runId = input.runId ?? `${Date.now()}-${NodeCrypto.randomUUID().slice(0, 8)}`;
-  const runRoot = NodePath.win32.join(resolvedParent, `bibcode-smoke-${runId}`);
-  const bibcodeHome = NodePath.win32.join(runRoot, "bibcode-home");
-  const webview2UserDataDir = NodePath.win32.join(runRoot, "webview2-user-data");
-  const registrySnapshotPath = NodePath.win32.join(runRoot, "bibcode-deeplink-snapshot.reg");
-
-  if (NodeFS.existsSync(runRoot)) {
-    throw new WindowsReleaseSmokeError(
-      `Isolated smoke directory ${runRoot} already exists; refusing to reuse prior run state.`,
-    );
-  }
-  NodeFS.mkdirSync(bibcodeHome, { recursive: true });
-  NodeFS.mkdirSync(webview2UserDataDir, { recursive: true });
+  fsOps.mkdirSync(validated.bibcodeHome, { recursive: true });
+  fsOps.mkdirSync(validated.webview2UserDataDir, { recursive: true });
 
   let cleaned = false;
   return {
-    executable: NodePath.win32.resolve(executable),
-    parentDir: resolvedParent,
-    runRoot,
-    bibcodeHome,
-    webview2UserDataDir,
-    registrySnapshotPath,
+    ...validated,
     cleanup() {
       if (cleaned) return;
       cleaned = true;
-      NodeFS.rmSync(runRoot, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+      fsOps.rmSync(validated.runRoot, {
+        recursive: true,
+        force: true,
+        maxRetries: 20,
+        retryDelay: 100,
+      });
     },
   };
 }
@@ -471,9 +730,13 @@ export function verifyExecutableSha256(
   return { sha256: actual, verifiedAgainstExpected: false };
 }
 
+const DEFAULT_DESKTOP_PROCESS_NAMES: ReadonlyArray<string> = ["bibcode-desktop.exe", "BiBCode.exe"];
+
 const RUNNING_DESKTOP_QUERY_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  "$rows = @(Get-CimInstance Win32_Process -Filter \"Name='bibcode-desktop.exe'\" | ForEach-Object {",
+  "$names = @($env:BIBCODE_DESKTOP_PROCESS_NAMES -split '\\|' | Where-Object { $_ })",
+  '$filter = ($names | ForEach-Object { "Name=\'" + ($_.Replace("\\", "\\\\").Replace("\'", "\\\'")) + "\'" }) -join \' OR \'',
+  "$rows = @(Get-CimInstance Win32_Process -Filter $filter | ForEach-Object {",
   "  [pscustomobject]@{",
   "    ProcessId = [int]$_.ProcessId",
   "    Name = [string]$_.Name",
@@ -484,13 +747,35 @@ const RUNNING_DESKTOP_QUERY_SCRIPT = [
 ].join("\n");
 
 export function assertNoRunningDesktopInstance(
-  options: { readonly powerShell?: PowerShellRunner } = {},
+  options: {
+    readonly executable?: string;
+    readonly powerShell?: PowerShellRunner;
+  } = {},
 ): void {
   const powerShell = options.powerShell ?? runWindowsPowerShell;
-  const result = powerShell(RUNNING_DESKTOP_QUERY_SCRIPT);
+  const targetNames: string[] = [];
+  const seenLower = new Set<string>();
+  const addTargetName = (rawName: string) => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    if (seenLower.has(lower)) return;
+    seenLower.add(lower);
+    targetNames.push(trimmed);
+  };
+  for (const name of DEFAULT_DESKTOP_PROCESS_NAMES) {
+    addTargetName(name);
+  }
+  if (options.executable) {
+    addTargetName(NodePath.win32.basename(options.executable));
+  }
+
+  const result = powerShell(RUNNING_DESKTOP_QUERY_SCRIPT, {
+    BIBCODE_DESKTOP_PROCESS_NAMES: targetNames.join("|"),
+  });
   if (result.status !== 0) {
     throw new WindowsReleaseSmokeError(
-      `Failed to query running bibcode-desktop.exe instances (exit ${String(result.status)}): ${result.stderr.trim()}`,
+      `Failed to query running BiBCode desktop instances (exit ${String(result.status)}): ${result.stderr.trim()}`,
     );
   }
   const trimmed = result.stdout.trim();
@@ -513,15 +798,18 @@ export function assertNoRunningDesktopInstance(
     return (
       typeof record.ProcessId === "number" &&
       record.ProcessId > 0 &&
-      String(record.Name ?? "").toLowerCase() === "bibcode-desktop.exe"
+      seenLower.has(String(record.Name ?? "").toLowerCase())
     );
   });
   if (running.length > 0) {
-    const pids = running
-      .map((entry) => String((entry as Record<string, unknown>).ProcessId))
+    const summary = running
+      .map((entry) => {
+        const record = entry as Record<string, unknown>;
+        return `${String(record.Name ?? "unknown")} (PID ${String(record.ProcessId)})`;
+      })
       .join(", ");
     throw new WindowsReleaseSmokeError(
-      `Refusing launch because bibcode-desktop.exe is already running (PID: ${pids}).`,
+      `Refusing launch because a BiBCode desktop instance is already running: ${summary}.`,
     );
   }
 }
@@ -1024,11 +1312,20 @@ export function sendWindowsWmClose(
   return true;
 }
 
-export function killWindowsProcessTree(pid: number): void {
+export function killWindowsProcessTree(
+  pid: number,
+  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
+): void {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  NodeChildProcess.spawnSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-    stdio: "ignore",
-  });
+  try {
+    runBoundedSyncCommand("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      timeoutMs: options.timeoutMs ?? 10_000,
+      ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+    });
+  } catch {
+    // Best-effort process tree termination during cleanup/abort.
+  }
 }
 
 export interface CleanShutdownResult {
@@ -1560,16 +1857,18 @@ const REMOVE_OWNED_FIREWALL_RULES_SCRIPT = [
   "foreach ($name in $names) { if ($name) { Remove-NetFirewallRule -Name $name -ErrorAction Stop } }",
 ].join("\n");
 
-function runWhoamiGroupsDefault(): CommandExecResult {
-  const result = NodeChildProcess.spawnSync("whoami.exe", ["/groups"], {
+export function runWhoamiGroupsDefault(
+  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
+): CommandExecResult {
+  const result = runBoundedSyncCommand("whoami.exe", ["/groups"], {
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
   });
-  if (result.error) throw result.error;
   return {
-    status: result.status ?? 1,
-    stdout: result.stdout ?? "",
-    stderr: result.stderr ?? "",
+    status: result.status,
+    stdout: typeof result.stdout === "string" ? result.stdout : result.stdout.toString("utf8"),
+    stderr: typeof result.stderr === "string" ? result.stderr : result.stderr.toString("utf8"),
   };
 }
 
@@ -1582,22 +1881,49 @@ function decodeWindowsCommandBytes(buffer: Buffer): string {
   return buffer.toString("utf8");
 }
 
-function runWslDefault(args: ReadonlyArray<string>): CommandExecResult {
-  const result = NodeChildProcess.spawnSync("wsl.exe", [...args], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.error) {
-    return {
-      status: 1,
-      stdout: "",
-      stderr: result.error.message,
-    };
+function toNodeProcessEnv(env: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) {
+      clean[key] = value;
+    }
   }
+  return clean;
+}
+
+export function runWslDefault(
+  args: ReadonlyArray<string>,
+  env?: Readonly<Record<string, string | undefined>>,
+  options: { readonly timeoutMs?: number; readonly spawnSync?: SpawnSyncRunner } = {},
+): CommandExecResult {
+  const result = runBoundedSyncCommand("wsl.exe", args, {
+    ...(env ? { env: toNodeProcessEnv(env) } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+    allowEnoentAsFailure: true,
+  });
   return {
-    status: result.status ?? 1,
-    stdout: decodeWindowsCommandBytes(result.stdout ?? Buffer.alloc(0)),
-    stderr: decodeWindowsCommandBytes(result.stderr ?? Buffer.alloc(0)),
+    status: result.status,
+    stdout: Buffer.isBuffer(result.stdout)
+      ? decodeWindowsCommandBytes(result.stdout)
+      : result.stdout,
+    stderr: Buffer.isBuffer(result.stderr)
+      ? decodeWindowsCommandBytes(result.stderr)
+      : result.stderr,
   };
+}
+
+function assertElevatedFirewallPreflight(
+  powerShell: PowerShellRunner = runWindowsPowerShell,
+  runWhoamiGroups: () => CommandExecResult = runWhoamiGroupsDefault,
+): void {
+  assertHostIsElevated(runWhoamiGroups);
+  const existingRules = queryBiBCodeRemoteAccessRules(powerShell);
+  if (existingRules.length > 0) {
+    throw new WindowsReleaseSmokeError(
+      `Refusing --allow-elevated-firewall because BiBCode Remote Access rule already exists before smoke run (program=${String(existingRules[0]?.program)}).`,
+    );
+  }
 }
 
 function assertHostIsElevated(
@@ -1884,13 +2210,7 @@ export async function runWindowsReleaseSmokeScenarios(
   const scenarios: SmokeScenarioResult[] = [];
 
   if (capabilities.allowElevatedFirewall) {
-    assertHostIsElevated(runWhoamiGroups);
-    const existingRules = queryBiBCodeRemoteAccessRules(powerShell);
-    if (existingRules.length > 0) {
-      throw new WindowsReleaseSmokeError(
-        `Refusing --allow-elevated-firewall because BiBCode Remote Access rule already exists before smoke run (program=${String(existingRules[0]?.program)}).`,
-      );
-    }
+    assertElevatedFirewallPreflight(powerShell, runWhoamiGroups);
   }
 
   let processOrCdpDead = false;
@@ -2476,7 +2796,7 @@ export async function runWindowsReleaseSmoke(
     readonly platform?: NodeJS.Platform;
     readonly lockDir?: string;
     readonly accountKey?: string;
-    readonly assertNoRunning?: () => void;
+    readonly assertNoRunning?: (input?: { readonly executable: string }) => void;
     readonly snapshotDeepLink?: (snapshotPath: string) => () => void;
     readonly launchDesktop?: (
       paths: IsolatedSmokePaths,
@@ -2493,6 +2813,8 @@ export async function runWindowsReleaseSmoke(
     readonly fileExists?: (path: string) => boolean;
     readonly isPidAlive?: (pid: number) => boolean;
     readonly signalSource?: SmokeSignalSource;
+    readonly fs?: SmokePathFs;
+    readonly pathStyle?: SmokePathStyle;
   } = {},
 ): Promise<WindowsReleaseSmokeReport> {
   // oxlint-disable-next-line bibcode/no-global-process-runtime -- Standalone CLI checks host platform at entry and supports injection in tests.
@@ -2502,6 +2824,21 @@ export async function runWindowsReleaseSmoke(
       `smoke-windows-release runs only on Windows (win32), received ${platform}.`,
     );
   }
+
+  const deadlineMs = Date.now() + args.timeoutMs;
+  const remainingForegroundTimeoutMs = () =>
+    Math.max(1, Math.min(DEFAULT_HOST_COMMAND_TIMEOUT_MS, deadlineMs - Date.now()));
+  const foregroundPowerShell: PowerShellRunner =
+    options.powerShell ??
+    ((script, env) =>
+      runWindowsPowerShell(script, env, { timeoutMs: remainingForegroundTimeoutMs() }));
+  const foregroundWhoami =
+    options.runWhoamiGroups ??
+    (() => runWhoamiGroupsDefault({ timeoutMs: remainingForegroundTimeoutMs() }));
+  const foregroundWsl =
+    options.wslRunner ??
+    ((wslArgs: ReadonlyArray<string>, wslEnv?: Readonly<Record<string, string | undefined>>) =>
+      runWslDefault(wslArgs, wslEnv, { timeoutMs: remainingForegroundTimeoutMs() }));
 
   const lock = acquireSmokeAccountLock({
     ...(options.lockDir ? { lockDir: options.lockDir } : {}),
@@ -2531,12 +2868,28 @@ export async function runWindowsReleaseSmoke(
   let skipIsolatedCleanup = false;
 
   try {
-    isolated = assertSafeIsolatedSmokePaths({
-      executable: args.executable,
-      ...(args.bibcodeHomeParent ? { bibcodeHomeParent: args.bibcodeHomeParent } : {}),
-    });
+    isolated = assertSafeIsolatedSmokePaths(
+      {
+        executable: args.executable,
+        ...(args.bibcodeHomeParent ? { bibcodeHomeParent: args.bibcodeHomeParent } : {}),
+      },
+      {
+        ...(options.fs ? { fs: options.fs } : {}),
+        ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
+      },
+    );
     const shaResult = verifyExecutableSha256(isolated.executable, args.expectedSha256);
-    (options.assertNoRunning ?? assertNoRunningDesktopInstance)();
+    if (options.assertNoRunning) {
+      options.assertNoRunning({ executable: isolated.executable });
+    } else {
+      assertNoRunningDesktopInstance({
+        executable: isolated.executable,
+        powerShell: foregroundPowerShell,
+      });
+    }
+    if (args.allowElevatedFirewall) {
+      assertElevatedFirewallPreflight(foregroundPowerShell, foregroundWhoami);
+    }
     restoreDeepLink = options.snapshotDeepLink
       ? options.snapshotDeepLink(isolated.registrySnapshotPath)
       : snapshotAndRestoreDeepLinkHandler({
@@ -2574,9 +2927,9 @@ export async function runWindowsReleaseSmoke(
           allowElevatedFirewall: args.allowElevatedFirewall,
           allowLiveWsl: args.allowLiveWsl,
           isProcessExited: () => session?.getExitInfo().exited ?? false,
-          ...(options.powerShell ? { powerShell: options.powerShell } : {}),
-          ...(options.runWhoamiGroups ? { runWhoamiGroups: options.runWhoamiGroups } : {}),
-          ...(options.wslRunner ? { wslRunner: options.wslRunner } : {}),
+          powerShell: foregroundPowerShell,
+          runWhoamiGroups: foregroundWhoami,
+          wslRunner: foregroundWsl,
           ...(options.fileExists ? { fileExists: options.fileExists } : {}),
         }),
         abortController.signal,

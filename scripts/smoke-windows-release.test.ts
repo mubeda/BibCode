@@ -21,15 +21,42 @@ import {
   parseWindowsReleaseSmokeArgs,
   queryWindowsEvent1000Crashes,
   requestCleanDesktopShutdown,
+  runWhoamiGroupsDefault,
+  runWindowsPowerShell,
+  runWindowsReg,
   runWindowsReleaseSmoke,
   runWindowsReleaseSmokeScenarios,
+  runWslDefault,
   snapshotAndRestoreDeepLinkHandler,
+  validateWindowsSmokePaths,
   verifyExecutableSha256,
   type BoundedCdpDriver,
   type CommandExecResult,
+  type SmokePathFs,
+  type SpawnSyncRunner,
 } from "./smoke-windows-release.ts";
 
 const VALID_EXE = String.raw`C:\ci-build\target\release\bibcode-desktop.exe`;
+const HOST_PATH_STYLE = NodePath.sep === "\\" ? "win32" : "posix";
+
+function makeInMemorySmokeFs(
+  options: {
+    readonly existingPaths?: ReadonlySet<string>;
+    readonly realpaths?: ReadonlyMap<string, string>;
+  } = {},
+): SmokePathFs {
+  const createdDirs: string[] = [];
+  const existing = options.existingPaths ?? new Set<string>();
+  const realpaths = options.realpaths ?? new Map<string, string>();
+  return {
+    existsSync: (target) => existing.has(target) || createdDirs.includes(target),
+    mkdirSync: (target) => {
+      createdDirs.push(target);
+    },
+    rmSync: () => undefined,
+    realpathSync: (target) => realpaths.get(target) ?? target,
+  };
+}
 
 describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
   const tempRoots: string[] = [];
@@ -169,38 +196,111 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       APPDATA: String.raw`C:\Users\test-user\AppData\Roaming`,
     };
 
-    it("rejects installed executable locations", () => {
+    it("rejects installed executable locations including dot-segment and realpath/junction bypasses", () => {
+      const memFs = makeInMemorySmokeFs();
       for (const badExe of [
         String.raw`C:\Program Files\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Program Files (x86)\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\temp\..\Program Files\BiBCode\bibcode-desktop.exe`,
+        String.raw`\\?\C:\temp\..\Program Files\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Users\test-user\AppData\Local\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Users\test-user\AppData\Local\Programs\BiBCode\bibcode-desktop.exe`,
+        String.raw`C:\Users\test-user\AppData\Local\Temp\..\BiBCode\bibcode-desktop.exe`,
         String.raw`C:\Windows\System32\bibcode-desktop.exe`,
       ]) {
         expect(() =>
           assertSafeIsolatedSmokePaths(
-            { executable: badExe, bibcodeHomeParent: makeTempDir() },
-            { env: fakeEnv, homedir: fakeEnv.USERPROFILE },
+            { executable: badExe, bibcodeHomeParent: String.raw`C:\smoke-parent` },
+            { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: memFs },
           ),
         ).toThrow(WindowsReleaseSmokeError);
       }
+
+      // Symlink / NTFS junction pointing into Program Files must be rejected after canonicalization.
+      const junctionExe = String.raw`C:\smoke-junction\app\bibcode-desktop.exe`;
+      const junctionFs = makeInMemorySmokeFs({
+        existingPaths: new Set([String.raw`C:\smoke-junction\app`]),
+        realpaths: new Map([
+          [String.raw`C:\smoke-junction\app`, String.raw`C:\Program Files\BiBCode`],
+        ]),
+      });
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          { executable: junctionExe, bibcodeHomeParent: String.raw`C:\smoke-parent` },
+          { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: junctionFs },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
+
+      // POSIX paths must always be rejected under default win32 path validation (even when tests run on Ubuntu).
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          {
+            executable: "/tmp/bibcode-desktop.exe",
+            bibcodeHomeParent: String.raw`C:\smoke-parent`,
+          },
+          { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: memFs },
+        ),
+      ).toThrow(/absolute Windows path/i);
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          { executable: VALID_EXE, bibcodeHomeParent: "/tmp/bibcode-home" },
+          { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: memFs },
+        ),
+      ).toThrow(/absolute Windows path/i);
     });
 
-    it("rejects default user profile roots for --bibcode-home", () => {
+    it("rejects default user profile roots for --bibcode-home including dot-segment and realpath/junction bypasses", () => {
+      const memFs = makeInMemorySmokeFs();
       for (const badHome of [
         String.raw`C:\Users\test-user\.bibcode`,
         String.raw`C:\Users\test-user\.bibcode\nested`,
+        String.raw`C:\x\..\Users\test-user\.bibcode`,
         String.raw`C:\Users\test-user\AppData\Local\BiBCode`,
         String.raw`C:\Users\test-user\AppData\Roaming\BiBCode`,
+        String.raw`C:\Users\test-user\AppData\Local\..\Roaming\BiBCode`,
       ]) {
         expect(() =>
           assertSafeIsolatedSmokePaths(
             { executable: VALID_EXE, bibcodeHomeParent: badHome },
-            { env: fakeEnv, homedir: fakeEnv.USERPROFILE },
+            { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: memFs },
           ),
         ).toThrow(WindowsReleaseSmokeError);
       }
+
+      const homeJunctionFs = makeInMemorySmokeFs({
+        existingPaths: new Set([String.raw`C:\smoke-home-link`]),
+        realpaths: new Map([
+          [String.raw`C:\smoke-home-link`, String.raw`C:\Users\test-user\.bibcode`],
+        ]),
+      });
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          { executable: VALID_EXE, bibcodeHomeParent: String.raw`C:\smoke-home-link\nested` },
+          { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: homeJunctionFs },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
+
+      // Canonical resolved paths are returned to downstream callers (hash, launch, dirs).
+      const canonicalFs = makeInMemorySmokeFs({
+        existingPaths: new Set([String.raw`C:\alias-build\bibcode-desktop.exe`]),
+        realpaths: new Map([
+          [
+            String.raw`C:\alias-build\bibcode-desktop.exe`,
+            String.raw`D:\ci-real\release\bibcode-desktop.exe`,
+          ],
+        ]),
+      });
+      const validated = validateWindowsSmokePaths(
+        {
+          executable: String.raw`C:\alias-build\..\alias-build\bibcode-desktop.exe`,
+          bibcodeHomeParent: String.raw`C:\smoke-parent\..\smoke-root`,
+          runId: "canon-1",
+        },
+        { env: fakeEnv, homedir: fakeEnv.USERPROFILE, fs: canonicalFs },
+      );
+      expect(validated.executable).toBe(String.raw`D:\ci-real\release\bibcode-desktop.exe`);
+      expect(validated.parentDir).toBe(String.raw`C:\smoke-root`);
+      expect(validated.runRoot).toBe(String.raw`C:\smoke-root\bibcode-smoke-canon-1`);
     });
 
     it("creates a fresh invocation-owned child dir and deletes ONLY that child dir on teardown", () => {
@@ -208,12 +308,20 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const siblingFile = NodePath.join(parentDir, "keep-me.txt");
       NodeFS.writeFileSync(siblingFile, "preserve");
 
+      const hostEnv = HOST_PATH_STYLE === "win32" ? fakeEnv : { HOME: "/home/test-user" };
+      const hostHome = HOST_PATH_STYLE === "win32" ? fakeEnv.USERPROFILE : "/home/test-user";
+      const hostExe = HOST_PATH_STYLE === "win32" ? VALID_EXE : "/tmp/ci-build/bibcode-desktop.exe";
+      const expectedParent =
+        HOST_PATH_STYLE === "win32"
+          ? NodeFS.realpathSync.native(parentDir)
+          : NodeFS.realpathSync(parentDir);
+
       const isolated = assertSafeIsolatedSmokePaths(
-        { executable: VALID_EXE, bibcodeHomeParent: parentDir, runId: "run-123" },
-        { env: fakeEnv, homedir: fakeEnv.USERPROFILE },
+        { executable: hostExe, bibcodeHomeParent: parentDir, runId: "run-123" },
+        { env: hostEnv, homedir: hostHome, pathStyle: HOST_PATH_STYLE },
       );
 
-      expect(isolated.runRoot).toBe(NodePath.join(parentDir, "bibcode-smoke-run-123"));
+      expect(isolated.runRoot).toBe(NodePath.join(expectedParent, "bibcode-smoke-run-123"));
       expect(isolated.bibcodeHome.startsWith(isolated.runRoot)).toBe(true);
       expect(isolated.webview2UserDataDir.startsWith(isolated.runRoot)).toBe(true);
       expect(NodeFS.existsSync(isolated.bibcodeHome)).toBe(true);
@@ -223,6 +331,59 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(NodeFS.existsSync(isolated.runRoot)).toBe(false);
       expect(NodeFS.existsSync(siblingFile)).toBe(true);
       expect(NodeFS.existsSync(parentDir)).toBe(true);
+
+      if (HOST_PATH_STYLE === "win32") {
+        // Exercise real NTFS junction canonicalization on Windows without touching real profile dirs.
+        const fakeLocalAppData = NodePath.join(parentDir, "FakeLocalAppData");
+        const installedCopy = NodePath.join(fakeLocalAppData, "BiBCode");
+        const junctionPath = NodePath.join(parentDir, "AppJunction");
+        NodeFS.mkdirSync(installedCopy, { recursive: true });
+        NodeFS.symlinkSync(installedCopy, junctionPath, "junction");
+        expect(() =>
+          assertSafeIsolatedSmokePaths(
+            {
+              executable: NodePath.join(junctionPath, "BiBCode.exe"),
+              bibcodeHomeParent: parentDir,
+            },
+            {
+              env: { ...fakeEnv, LOCALAPPDATA: fakeLocalAppData },
+              homedir: fakeEnv.USERPROFILE,
+              pathStyle: "win32",
+            },
+          ),
+        ).toThrow(WindowsReleaseSmokeError);
+      }
+
+      // Verify portable posix test mode works consistently on any OS (simulating Ubuntu CI /tmp paths).
+      const posixMemFs = makeInMemorySmokeFs();
+      const posixPaths = assertSafeIsolatedSmokePaths(
+        {
+          executable: "/tmp/ci/bibcode-desktop.exe",
+          bibcodeHomeParent: "/tmp/smoke-parent",
+          runId: "posix-1",
+        },
+        {
+          env: { HOME: "/home/test-user" },
+          homedir: "/home/test-user",
+          fs: posixMemFs,
+          pathStyle: "posix",
+        },
+      );
+      expect(posixPaths.runRoot).toBe("/tmp/smoke-parent/bibcode-smoke-posix-1");
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          {
+            executable: "/tmp/ci/bibcode-desktop.exe",
+            bibcodeHomeParent: "/home/test-user/.bibcode/sub",
+          },
+          {
+            env: { HOME: "/home/test-user" },
+            homedir: "/home/test-user",
+            fs: posixMemFs,
+            pathStyle: "posix",
+          },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
     });
   });
 
@@ -287,6 +448,116 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           }),
         }),
       ).toThrow(/BiBCode\.exe/i);
+
+      let capturedNamesEnv = "";
+      expect(() =>
+        assertNoRunningDesktopInstance({
+          executable: String.raw`C:\ci-build\CustomBiBCode.exe`,
+          powerShell: (script, env = {}) => {
+            expect(script).toContain("BIBCODE_DESKTOP_PROCESS_NAMES");
+            capturedNamesEnv = env.BIBCODE_DESKTOP_PROCESS_NAMES ?? "";
+            return {
+              status: 0,
+              stdout: JSON.stringify([
+                {
+                  ProcessId: 4244,
+                  Name: "CustomBiBCode.exe",
+                  ExecutablePath: String.raw`C:\ci-build\CustomBiBCode.exe`,
+                },
+              ]),
+              stderr: "",
+            };
+          },
+        }),
+      ).toThrow(/CustomBiBCode\.exe/i);
+      expect(capturedNamesEnv.split("|")).toEqual([
+        "bibcode-desktop.exe",
+        "BiBCode.exe",
+        "CustomBiBCode.exe",
+      ]);
+    });
+  });
+
+  describe("bounded host command timeouts", () => {
+    it("passes timeout and SIGKILL to all host spawnSync runners and throws WindowsReleaseSmokeError on ETIMEDOUT or signal", () => {
+      const seenTimeouts: Array<{ cmd: string; timeout?: number; killSignal?: unknown }> = [];
+      const timeoutError = Object.assign(new Error("spawnSync timed out"), { code: "ETIMEDOUT" });
+      const makeTimeoutSpawnSync =
+        (mode: "etimedout" | "sigkill"): SpawnSyncRunner =>
+        (cmd, _args, opts) => {
+          seenTimeouts.push({
+            cmd,
+            ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+            killSignal: opts.killSignal,
+          });
+          if (mode === "etimedout") {
+            return {
+              pid: 1,
+              output: [],
+              stdout: "",
+              stderr: "",
+              status: null,
+              signal: "SIGKILL",
+              error: timeoutError,
+            };
+          }
+          return {
+            pid: 1,
+            output: [],
+            stdout: "",
+            stderr: "",
+            status: null,
+            signal: "SIGKILL",
+          };
+        };
+
+      expect(() =>
+        runWindowsPowerShell(
+          "Write-Output ok",
+          {},
+          {
+            timeoutMs: 1234,
+            spawnSync: makeTimeoutSpawnSync("etimedout"),
+          },
+        ),
+      ).toThrow(/timed out/i);
+      expect(() =>
+        runWindowsReg(["query", "HKCU\\Software"], {
+          timeoutMs: 2345,
+          spawnSync: makeTimeoutSpawnSync("sigkill"),
+        }),
+      ).toThrow(/timed out/i);
+      expect(() =>
+        runWhoamiGroupsDefault({
+          timeoutMs: 3456,
+          spawnSync: makeTimeoutSpawnSync("etimedout"),
+        }),
+      ).toThrow(/timed out/i);
+      expect(() =>
+        runWslDefault(["-l", "-v"], undefined, {
+          timeoutMs: 4567,
+          spawnSync: makeTimeoutSpawnSync("etimedout"),
+        }),
+      ).toThrow(/timed out/i);
+
+      expect(seenTimeouts).toEqual([
+        { cmd: "powershell.exe", timeout: 1234, killSignal: "SIGKILL" },
+        { cmd: "reg.exe", timeout: 2345, killSignal: "SIGKILL" },
+        { cmd: "whoami.exe", timeout: 3456, killSignal: "SIGKILL" },
+        { cmd: "wsl.exe", timeout: 4567, killSignal: "SIGKILL" },
+      ]);
+
+      // ENOENT on wsl.exe still returns status 1 cleanly for capability gating.
+      const enoentSpawn: SpawnSyncRunner = () => ({
+        pid: 0,
+        output: [],
+        stdout: Buffer.alloc(0),
+        stderr: Buffer.alloc(0),
+        status: null,
+        signal: null,
+        error: Object.assign(new Error("spawn wsl.exe ENOENT"), { code: "ENOENT" }),
+      });
+      expect(runWslDefault(["-l", "-v"], undefined, { spawnSync: enoentSpawn }).status).toBe(1);
     });
   });
 
@@ -1364,6 +1635,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         },
         {
           platform: "win32",
+          pathStyle: HOST_PATH_STYLE,
           lockDir,
           accountKey: "test-user",
           assertNoRunning: () => undefined,
@@ -1415,6 +1687,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "test-user",
             assertNoRunning: () => undefined,
@@ -1484,6 +1757,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "teardown-user",
             assertNoRunning: () => undefined,
@@ -1574,6 +1848,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "scenario-crash",
             assertNoRunning: () => undefined,
@@ -1651,6 +1926,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "shutdown-crash",
             assertNoRunning: () => undefined,
@@ -1788,6 +2064,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             },
             {
               platform: "win32",
+              pathStyle: HOST_PATH_STYLE,
               lockDir,
               accountKey: `sig-${sig.toLowerCase()}`,
               assertNoRunning: () => undefined,
@@ -1862,6 +2139,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "preflight-unelevated",
             assertNoRunning: () => undefined,
@@ -1890,6 +2168,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           },
           {
             platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
             lockDir,
             accountKey: "preflight-existing-rule",
             assertNoRunning: () => undefined,
