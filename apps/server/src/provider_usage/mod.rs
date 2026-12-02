@@ -489,10 +489,8 @@ impl ProviderUsageService {
             let consume_codex_reset = self.consume_codex_reset.clone();
             let owned_request_id = request_id.to_owned();
             let worker = tokio::spawn(async move {
-                let _redemption_guard = redemption_guard;
                 let result = consume_codex_reset(owned_request_id).await;
-                drop(_redemption_guard);
-                result
+                (result, redemption_guard)
             });
             let abort_handle = worker.abort_handle();
             state
@@ -512,8 +510,8 @@ impl ProviderUsageService {
             .codex_reset_abort_handles
             .remove(&reset_id);
         guard.disarm();
-        let outcome = match worker_result {
-            Ok(result) => result?,
+        let (outcome, _redemption_guard) = match worker_result {
+            Ok((result, redemption_guard)) => (result?, redemption_guard),
             Err(join_err) if join_err.is_cancelled() => {
                 return Err(ProviderUsageCommandError::usage_access_denied(
                     "Codex usage access is not allowed.",
