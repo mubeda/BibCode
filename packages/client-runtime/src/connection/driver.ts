@@ -29,7 +29,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { verifyPreparedStorageIdentity } from "./storageIdentity.ts";
 
-const SLIDING_RENEWAL_WINDOW_MS = 15 * 24 * 60 * 60 * 1_000;
+export const SLIDING_RENEWAL_WINDOW_MS = 15 * 24 * 60 * 60 * 1_000;
 
 export type ConnectionDriverProgress =
   | {
@@ -52,6 +52,7 @@ export interface EnvironmentConnectionLease {
   readonly prepared: PreparedConnection;
   readonly session: RpcSession.RpcSession;
   readonly expiresAt?: string | null;
+  readonly sessionRenewal?: boolean;
   readonly renewalFailed?: boolean;
   /**
    * Releases what the session held back while unverified. The supervisor runs it once
@@ -248,6 +249,9 @@ export const make = Effect.gen(function* () {
       );
       if (currentCredential !== null && currentCredential.token === authenticatedCredential) {
         const expiresAtIso = authenticated?.expiresAt ?? currentCredential.expiresAt;
+        if (effectiveExpiresAt === undefined && currentCredential.expiresAt !== null) {
+          effectiveExpiresAt = currentCredential.expiresAt;
+        }
         const expiresAtMs = expiresAtIso !== null ? Date.parse(expiresAtIso) : Number.NaN;
         const nowMs = yield* Clock.currentTimeMillis;
         if (Number.isFinite(expiresAtMs) && expiresAtMs - nowMs < SLIDING_RENEWAL_WINDOW_MS) {
@@ -279,10 +283,12 @@ export const make = Effect.gen(function* () {
         session: gate.session,
       });
     }
+    let sessionRenewal = prepared.descriptor.capabilities.sessionRenewal === true;
     let renewalFailed = false;
     yield* Effect.gen(function* () {
       yield* established.ready;
       const initialConfig = yield* established.initialConfig;
+      sessionRenewal = initialConfig.environment.capabilities.sessionRenewal === true;
       yield* verifyPreparedStorageIdentity(prepared, initialConfig.environment).pipe(
         Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
       );
@@ -429,6 +435,7 @@ export const make = Effect.gen(function* () {
       prepared,
       session: gate.session,
       ...(effectiveExpiresAt !== undefined ? { expiresAt: effectiveExpiresAt } : {}),
+      sessionRenewal,
       ...(renewalFailed ? { renewalFailed: true } : {}),
       open: gate.open,
     } satisfies EnvironmentConnectionLease;
