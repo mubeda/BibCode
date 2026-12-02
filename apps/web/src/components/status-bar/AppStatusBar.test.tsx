@@ -17,6 +17,8 @@ import {
   resolveEffectiveUsageAccess,
   setFallbackUsageAccess,
 } from "../../state/providerUsageFallbackConsent";
+import { BASE_TOKEN_VALUES } from "../../themes/baseTokenValues";
+import { contrastRatio } from "../../themes/themeColor";
 import {
   AppStatusBar,
   AppStatusBarView,
@@ -1492,5 +1494,44 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     });
     expect(mountedHarness.usageQuery.refresh).toHaveBeenCalledTimes(1);
     expect(environmentId).not.toBe(legacyId);
+  });
+
+  it("uses >= 4.5:1 WCAG AA semantic contrast tokens for consent popover copy and Allow button", async () => {
+    setupEnvironment({
+      claude: "ask",
+      codex: "ask",
+      statusBarItems: ["claude", "resource-usage"],
+    });
+    const host = await mountStatusBar();
+
+    const trigger = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Allow Claude?"),
+    );
+    await act(async () => {
+      trigger?.click();
+    });
+
+    const explanation = Array.from(host.querySelectorAll("p")).find((paragraph) =>
+      paragraph.textContent?.includes("Read Claude sign-in"),
+    );
+    expect(explanation).toBeDefined();
+    expect(explanation?.className).not.toContain("text-muted-foreground");
+    const explanationUsesPopoverToken =
+      explanation?.className.includes("text-popover-foreground") ||
+      explanation?.className.includes("text-foreground");
+    expect(explanationUsesPopoverToken).toBe(true);
+
+    const allowButton = Array.from(host.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Allow",
+    );
+    expect(allowButton).toBeDefined();
+    expect(allowButton?.className).not.toContain("bg-primary");
+    expect(allowButton?.className).toContain("bg-foreground");
+    expect(allowButton?.className).toContain("text-background");
+
+    for (const theme of [BASE_TOKEN_VALUES.light, BASE_TOKEN_VALUES.dark]) {
+      expect(contrastRatio(theme["popover-foreground"], theme.popover)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(theme.background, theme.foreground)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 });
