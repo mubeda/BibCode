@@ -3227,4 +3227,284 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     expect(armWords.slice(0, blIdx)).toContain(0xa9bf7bfd);
     expect(armWords.slice(blIdx + 1, retIdx)).toContain(0xa8c17bfd);
   });
+
+  it("retains outer .setup callback frames across setup_desktop_app tail jump into startup_backend_task calling spawn (Claude #3, Codex #1)", async () => {
+    const dir = makeTempDir("tail-setup-to-helper-spawn-");
+    for (const outerBytes of [140_000, 150_000] as const) {
+      const fixture = buildCompliantFixture({
+        workDir: NodePath.join(dir, `outer-${outerBytes}`),
+        arch: "x64",
+        omitAnchors: new Set(["setup_desktop_app"]),
+        extraSpecs: [
+          {
+            symName: "bibcode_desktop_lib::run::closure$1",
+            stackBytes: outerBytes,
+            callTargetSym: "bibcode_desktop_lib::setup_desktop_app",
+          },
+          {
+            symName: "bibcode_desktop_lib::setup_desktop_app",
+            stackBytes: 2_048,
+            inlines: [{ name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 4 }],
+            tailCallTargetSym: "bibcode_desktop_lib::startup_backend_task",
+          },
+          {
+            symName: "bibcode_desktop_lib::startup_backend_task",
+            stackBytes: 4_096,
+            callTargetSym:
+              "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+          },
+          {
+            symName:
+              "tauri::async_runtime::spawn<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>>",
+            stackBytes: 130_000,
+          },
+        ],
+      });
+      await expect(
+        verifyWindowsStackBudget({
+          binary: fixture.binaryPath,
+          symbolsStore: fixture.symbolsStore,
+          arch: "x64",
+          commandsDir: REAL_COMMANDS_DIR,
+        }),
+      ).rejects.toMatchObject({
+        code: "UI_STARTUP_STACK_EXCEEDED",
+        measuredBytes: outerBytes + 4_096 + 130_000,
+      });
+    }
+  });
+
+  it("inspects direct block_on calls on tailOuterRunFrames independently of tail jumps to handle_desktop_run_event (Codex #2)", async () => {
+    const dir = makeTempDir("tail-outer-direct-block-on-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::run::closure$2",
+          stackBytes: 150_000,
+          callTargetSym: "tauri::async_runtime::block_on",
+        },
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 4_096,
+          tailCallTargetSym: "tauri::async_runtime::block_on",
+        },
+        {
+          symName: "tauri::async_runtime::block_on",
+          stackBytes: 130_000,
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+      ],
+    });
+    const pe = NodeFS.readFileSync(fixture.binaryPath);
+    const parsed = parsePeImage(pe);
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const outerFn = sym.funcs.find((f) => f.name === "bibcode_desktop_lib::run::closure$2")!;
+    const runEvtFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::handle_desktop_run_event",
+    )!;
+    const blockOnFn = sym.funcs.find((f) => f.name === "tauri::async_runtime::block_on")!;
+    const outerOff = parsed.rvaToFileOffset(outerFn.rva)!;
+    // sub rsp, 150000 (7 B) + call block_on (5 B) + add rsp, 150000 (7 B) + jmp handle_desktop_run_event (5 B)
+    pe.writeUInt8(0x48, outerOff);
+    pe.writeUInt8(0x81, outerOff + 1);
+    pe.writeUInt8(0xec, outerOff + 2);
+    pe.writeUInt32LE(150_000, outerOff + 3);
+    pe.writeUInt8(0xe8, outerOff + 7);
+    pe.writeInt32LE((blockOnFn.rva - (outerFn.rva + 12)) | 0, outerOff + 8);
+    pe.writeUInt8(0x48, outerOff + 12);
+    pe.writeUInt8(0x81, outerOff + 13);
+    pe.writeUInt8(0xc4, outerOff + 14);
+    pe.writeUInt32LE(150_000, outerOff + 15);
+    pe.writeUInt8(0xe9, outerOff + 19);
+    pe.writeInt32LE((runEvtFn.rva - (outerFn.rva + 24)) | 0, outerOff + 20);
+    NodeFS.writeFileSync(fixture.binaryPath, pe);
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "UI_EXIT_STACK_EXCEEDED", measuredBytes: 282_048 });
+  });
+
+  it("rejects uncalled physical startup helpers without verified inline or call reachability (Codex #6)", async () => {
+    const dir = makeTempDir("startup-helper-uncalled-");
+
+    // Codex #6 repro: omitStartupBackendInline + uncalled physical startup_backend_task -> MISSING_STARTUP_SPAWN
+    const uncalledHelper = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitStartupBackendInline: true,
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::startup_backend_task",
+          stackBytes: 16_384,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: uncalledHelper.binaryPath,
+        symbolsStore: uncalledHelper.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_STARTUP_SPAWN",
+      symbolName: "startup_backend_task",
+    });
+  });
+
+  it("takes max across sequential startup helper and spawn calls instead of summing them (Codex #9)", async () => {
+    const dir = makeTempDir("startup-helper-sequential-");
+
+    // Codex #9 repro: 100K setup_desktop_app calls 85K startup_backend_task (returns), then calls 90K spawn -> PASS at 190,000
+    const seqHelperAndSpawn = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["setup_desktop_app"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::setup_desktop_app",
+          stackBytes: 100_000,
+          inlines: [
+            { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+            { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+          ],
+          callTargetSym: "bibcode_desktop_lib::startup_backend_task",
+        },
+        {
+          symName: "bibcode_desktop_lib::startup_backend_task",
+          stackBytes: 85_000,
+        },
+        {
+          symName: "tauri::async_runtime::spawn",
+          stackBytes: 90_000,
+        },
+      ],
+    });
+    const seqPe = NodeFS.readFileSync(seqHelperAndSpawn.binaryPath);
+    const parsedSeq = parsePeImage(seqPe);
+    const seqSym = await indexSymFunctionsStream(seqHelperAndSpawn.symPath);
+    const seqSetup = seqSym.funcs.find((f) => f.name === "bibcode_desktop_lib::setup_desktop_app")!;
+    const seqHelper = seqSym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::startup_backend_task",
+    )!;
+    const seqSpawn = seqSym.funcs.find((f) => f.name === "tauri::async_runtime::spawn")!;
+    const seqOff = parsedSeq.rvaToFileOffset(seqSetup.rva)!;
+    seqPe.writeUInt8(0x48, seqOff);
+    seqPe.writeUInt8(0x81, seqOff + 1);
+    seqPe.writeUInt8(0xec, seqOff + 2);
+    seqPe.writeUInt32LE(100_000, seqOff + 3);
+    seqPe.writeUInt8(0xe8, seqOff + 7);
+    seqPe.writeInt32LE((seqHelper.rva - (seqSetup.rva + 12)) | 0, seqOff + 8);
+    seqPe.writeUInt8(0xe8, seqOff + 12);
+    seqPe.writeInt32LE((seqSpawn.rva - (seqSetup.rva + 17)) | 0, seqOff + 13);
+    seqPe.writeUInt8(0x48, seqOff + 17);
+    seqPe.writeUInt8(0x81, seqOff + 18);
+    seqPe.writeUInt8(0xc4, seqOff + 19);
+    seqPe.writeUInt32LE(100_000, seqOff + 20);
+    seqPe.writeUInt8(0xc3, seqOff + 24);
+    NodeFS.writeFileSync(seqHelperAndSpawn.binaryPath, seqPe);
+
+    const report = await verifyWindowsStackBudget({
+      binary: seqHelperAndSpawn.binaryPath,
+      symbolsStore: seqHelperAndSpawn.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiStartup.totalBytes).toBe(190_000);
+  });
+
+  it("requires exact equality for free-function roles so spawn::helper never satisfies tauri::async_runtime::spawn (Codex #7)", async () => {
+    const dir = makeTempDir("exact-free-fn-role-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAsyncSpawn: true,
+      extraSpecs: [
+        {
+          symName: "tauri::async_runtime::spawn::helper",
+          stackBytes: 16_384,
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_ASYNC_COMMAND_SPAWN" });
+  });
+
+  it("accepts inline block_on<prepare_desktop_runtime_for_exit> inside a called physical exit helper without standalone block_on FUNC (Codex #10)", async () => {
+    const dir = makeTempDir("inline-block-on-exit-helper-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 16_384,
+          inlines: [
+            {
+              name: "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+              offsetInFn: 4,
+            },
+          ],
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+      ],
+    });
+
+    const report = await verifyWindowsStackBudget({
+      binary: fixture.binaryPath,
+      symbolsStore: fixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiExit.totalBytes).toBe(26_624);
+  });
+
+  it("preserves and restores x30 in ARM64 useChkstk probe-only fixtures without callTargetSym (Codex #13)", async () => {
+    const dir = makeTempDir("arm64-chkstk-x30-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "arm64",
+      stackOverrides: new Map([["worker:desktop_bridge_apply_server_exposure", 65_536]]),
+      chkstkFns: new Set(["desktop_bridge_apply_server_exposure"]),
+    });
+    const pe = parsePeImage(NodeFS.readFileSync(fixture.binaryPath));
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const workerFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0",
+    )!;
+    const bytes = pe.sliceRva(workerFn.rva, workerFn.size)!;
+    const words: number[] = [];
+    for (let off = 0; off <= bytes.length - 4; off += 4) {
+      words.push(bytes.readUInt32LE(off));
+    }
+    const blIdx = words.findIndex((w) => (w & 0xfc000000) >>> 0 === 0x94000000);
+    const retIdx = words.findIndex(
+      (w, idx) => idx > blIdx && (w & 0xfffffc1f) >>> 0 === 0xd65f0000,
+    );
+    expect(blIdx).toBeGreaterThan(0);
+    expect(retIdx).toBeGreaterThan(blIdx);
+    expect(words.slice(0, blIdx)).toContain(0xa9bf7bfd);
+    expect(words.slice(blIdx + 1, retIdx)).toContain(0xa8c17bfd);
+  });
 });
