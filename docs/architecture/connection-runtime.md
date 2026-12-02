@@ -309,8 +309,9 @@ re-paired credential, and profile `expiresAt` backfill uses
 `ConnectionProfileStore.compareAndSwapExpiresAt` (keyed on matching the
 authenticated bearer token inside the catalog transaction) so it never restores
 stale endpoints or host keys. Re-pair replacements (`replaceBearerConnection`)
-also guard `expectedHostKey`, `expectedAcceptedIdentity`, and
-`nextAcceptedIdentity`, atomically verifying
+also guard `expectedHostKey`, `expectedCredentialToken` (when a saved bearer
+credential exists), `expectedAcceptedIdentity`, and `nextAcceptedIdentity`,
+atomically verifying
 `currentStorageInstanceId === previousAccepted` and writing the accepted identity
 in the same catalog transaction as the profile and credential while keeping the
 new supervisor stopped (`desired: false`), and then uninterruptibly marking
@@ -329,7 +330,12 @@ verification and sliding renewal finish (publishing `gate.session` at
 `synchronizing` if renewal is skipped or fails without reconnect). Connections
 that do not attempt renewal (outside the 15-day window, including
 `expiresAt === null`, or non-bearer targets) publish `gate.session` at
-`configuring` and never start renewal on that socket. When
+`configuring` and never start renewal on that socket; when a saved remote
+bearer with `capabilities.sessionRenewal` enabled and a finite `expiresAt`
+connects outside the 15-day window without `renewalFailed`,
+`EnvironmentSupervisor` races a scoped renewal wakeup (sleeping in <=24-hour
+chunks) that triggers an immediate reconnect once `< 15` days remain so
+sliding renewal runs on reconnect. When
 `capabilities.sessionRenewal` is enabled and the saved credential still matches,
 `ConnectionDriver` runs `auth.renewSession`, stages the replacement token via
 CAS, and sends `auth.confirmSessionRenewal`. Because confirmation atomically
@@ -360,8 +366,10 @@ classification and `traceId` if fallback is rejected; when staged
 `pending_delivery` is followed by an active `revoked` or `unknown_session`
 rejection (and no newer saved credential exists), `RpcSessionFactory` runs one
 bounded re-probe of the staged token (connecting on `primary` if a concurrent
-tab just confirmed it, or failing with the active rejection otherwise, while
-active `expired` blocks immediately without re-probing); double authoritative
+tab just confirmed it, preserving a transient or `store_error` re-probe failure
+and its `traceId` while keeping the staged slot so the supervisor retries, or
+failing with the active rejection otherwise, while active `expired` blocks
+immediately without re-probing); double authoritative
 rejections surface `ConnectionBlockedError`, and before blocking any bearer
 attempt `RpcSessionFactory` checks whether another tab already updated the saved
 credential and converts stale-credential rejections to `immediateReconnect: true`.
