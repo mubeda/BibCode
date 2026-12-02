@@ -14,6 +14,7 @@ use std::{
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     CodexRateLimitResetOutcome, ProviderUsageCommandError, ProviderUsageWindow,
@@ -109,16 +110,43 @@ enum AuthReadOutcome {
     Failed,
 }
 
-#[derive(Clone)]
+struct ActiveAuthRead {
+    id: u64,
+    sender: tokio::sync::watch::Sender<Option<AuthReadOutcome>>,
+    waiters: usize,
+    cancel: CancellationToken,
+}
+
 struct SharedAuthRead {
     id: u64,
+    path: PathBuf,
+    registry: Arc<AuthReadRegistry>,
     receiver: tokio::sync::watch::Receiver<Option<AuthReadOutcome>>,
+}
+
+impl Drop for SharedAuthRead {
+    fn drop(&mut self) {
+        let mut reads = self
+            .registry
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = reads.get_mut(&self.path)
+            && active.id == self.id
+        {
+            active.waiters = active.waiters.saturating_sub(1);
+            if active.waiters == 0 {
+                active.cancel.cancel();
+                reads.remove(&self.path);
+            }
+        }
+    }
 }
 
 static PRODUCTION_AUTH_READER: OnceLock<AuthReader> = OnceLock::new();
 
 struct AuthReadRegistry {
-    reads: Mutex<HashMap<PathBuf, SharedAuthRead>>,
+    reads: Mutex<HashMap<PathBuf, ActiveAuthRead>>,
     next_id: AtomicU64,
 }
 
@@ -136,6 +164,7 @@ struct AuthReadOwner {
     path: PathBuf,
     id: u64,
     sender: Option<tokio::sync::watch::Sender<Option<AuthReadOutcome>>>,
+    cancel: CancellationToken,
 }
 
 impl AuthReadOwner {
@@ -502,27 +531,57 @@ fn shared_auth_read_with_registry(
         .reads
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = reads.get(&path) {
-        return existing.clone();
+    if let Some(existing) = reads.get_mut(&path)
+        && !existing.cancel.is_cancelled()
+    {
+        existing.waiters = existing.waiters.saturating_add(1);
+        return SharedAuthRead {
+            id: existing.id,
+            path,
+            registry: Arc::clone(&registry),
+            receiver: existing.sender.subscribe(),
+        };
     }
 
     let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
     let (sender, receiver) = tokio::sync::watch::channel(None);
-    let shared = SharedAuthRead { id, receiver };
-    reads.insert(path.clone(), shared.clone());
+    let cancel = CancellationToken::new();
+    reads.insert(
+        path.clone(),
+        ActiveAuthRead {
+            id,
+            sender: sender.clone(),
+            waiters: 1,
+            cancel: cancel.clone(),
+        },
+    );
     drop(reads);
 
     let owner = AuthReadOwner {
-        registry,
+        registry: Arc::clone(&registry),
         path: path.clone(),
         id,
         sender: Some(sender),
+        cancel,
+    };
+    let shared = SharedAuthRead {
+        id,
+        path: path.clone(),
+        registry,
+        receiver,
     };
 
     tokio::spawn(async move {
-        let outcome = match auth_reader(path.clone()).await {
-            Ok(bytes) => AuthReadOutcome::Bytes(Arc::new(bytes)),
-            Err(()) => AuthReadOutcome::Failed,
+        if owner.cancel.is_cancelled() {
+            return;
+        }
+        let outcome = tokio::select! {
+            biased;
+            () = owner.cancel.cancelled() => return,
+            result = auth_reader(path) => match result {
+                Ok(bytes) => AuthReadOutcome::Bytes(Arc::new(bytes)),
+                Err(()) => AuthReadOutcome::Failed,
+            },
         };
         owner.publish(outcome);
     });
@@ -1408,13 +1467,20 @@ mod tests {
         let temporary = tempfile::tempdir().expect("temporary Codex home");
         let calls = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(tokio::sync::Notify::new());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
         let reader: AuthReader = Arc::new({
             let calls = calls.clone();
             let release = release.clone();
+            let started_tx = started_tx.clone();
             move |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let release = release.clone();
+                let started_tx = started_tx.clone();
                 Box::pin(async move {
+                    if let Some(tx) = started_tx.lock().expect("started tx").take() {
+                        let _ = tx.send(());
+                    }
                     release.notified().await;
                     Ok(Vec::new())
                 })
@@ -1423,14 +1489,20 @@ mod tests {
         let endpoints = CodexBackendEndpoints::for_base("http://127.0.0.1:9");
         let timeout = Duration::from_millis(20);
 
-        let usage = fetch_codex_backend_usage_with_auth_reader(
-            temporary.path(),
-            &endpoints,
-            timeout,
-            reader,
-        )
-        .await;
-        assert!(matches!(usage, CodexBackendFetch::Fallback(_)));
+        let usage = tokio::spawn({
+            let home = temporary.path().to_path_buf();
+            let endpoints = endpoints.clone();
+            async move {
+                fetch_codex_backend_usage_with_auth_reader(
+                    &home,
+                    &endpoints,
+                    Duration::from_secs(1),
+                    reader,
+                )
+                .await
+            }
+        });
+        started_rx.await.expect("shared credential read started");
         let reset = tokio::time::timeout(
             Duration::from_millis(250),
             consume_codex_rate_limit_reset_credit(
@@ -1442,6 +1514,8 @@ mod tests {
         )
         .await;
         release.notify_waiters();
+        let usage = usage.await.expect("usage task");
+        assert!(matches!(usage, CodexBackendFetch::Fallback(_)));
 
         let error = reset
             .expect("reset adapter deadline")
