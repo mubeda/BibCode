@@ -3712,4 +3712,186 @@ describe("ARM64 PE stack decoding", () => {
       measurePeFunctionStackBytes(image, fnNonSpLd1Rva, "r9_ld1_x0_base", chkstkSet).totalBytes,
     ).toBe(16);
   });
+
+  it("allows indirect tail-call epilogue ldp x29, x30, [sp], #16; br x30 when no post-prologue FP-relative SP restore exists (Codex #8)", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x120, 0);
+    ARM64_RET.copy(text, 0);
+
+    // Positive: jump-table indirect tail-call epilogue without any mov sp, x29
+    const fnTailEpilogueRva = chkstkRva + 0x20;
+    const fnTailEpilogueInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0x10000049), // +8: adr x9, #8 (+16)
+      arm64Insn(0xd61f0120), // +12: br x9
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16
+      arm64Insn(0xd61f03c0), // +20: br x30
+    ]);
+    fnTailEpilogueInsns.copy(text, fnTailEpilogueRva - chkstkRva);
+
+    // Negative: unreachable ldp x29, x30, [sp], #16; br x30 when mov sp, x29 exists in body
+    const fnTailWithFpRestoreRva = chkstkRva + 0x60;
+    const fnTailWithFpRestoreInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xb4000080), // +8: cbz x0, #16 (+24)
+      arm64Insn(0xd61f0120), // +12: br x9
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16 (unreachable case)
+      arm64Insn(0xd61f03c0), // +20: br x30 (unreachable indirect branch)
+      arm64Insn(0x910003bf), // +24: mov sp, x29 (anyPostPrologFpRestore === true)
+      arm64Insn(0xa8c17bfd), // +28: ldp x29, x30, [sp], #16
+      ARM64_RET, // +32
+    ]);
+    fnTailWithFpRestoreInsns.copy(text, fnTailWithFpRestoreRva - chkstkRva);
+
+    const xdatas = [
+      packArm64Xdata({
+        functionLengthBytes: fnTailEpilogueInsns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnTailWithFpRestoreInsns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+    ];
+    let xOff = 0;
+    const rvas = [fnTailEpilogueRva, fnTailWithFpRestoreRva];
+    const pdataEntries = rvas.map((rva, idx) => {
+      const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+      xOff += xdatas[idx]!.length;
+      return entry;
+    });
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata: Buffer.concat(pdataEntries),
+        xdata: Buffer.concat(xdatas),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    expect(
+      measurePeFunctionStackBytes(image, fnTailEpilogueRva, "codex_8_tail_br_x30", chkstkSet)
+        .totalBytes,
+    ).toBe(16);
+
+    let caught: unknown;
+    try {
+      measurePeFunctionStackBytes(
+        image,
+        fnTailWithFpRestoreRva,
+        "codex_8_tail_br_x30_with_fp_restore",
+        chkstkSet,
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(PeStackDecodeError);
+    expect((caught as PeStackDecodeError).code).toBe("UNRESOLVED_CHKSTK_PROBE");
+  });
+
+  it("detects post-indexed SIMD structure loads/stores with Rn=29 (x29) writeback before mov sp, x29 (Claude #1, Codex #2)", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x180, 0);
+    ARM64_RET.copy(text, 0);
+
+    // Reachable ld1 {v0.16b}, [x29], x10 followed by mov sp, x29
+    const fnReachLd1X29Rva = chkstkRva + 0x20;
+    const fnReachLd1X29Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0x4cca73a0), // +8: ld1 {v0.16b}, [x29], x10
+      arm64Insn(0x910003bf), // +12: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16
+      ARM64_RET, // +20
+    ]);
+    fnReachLd1X29Insns.copy(text, fnReachLd1X29Rva - chkstkRva);
+
+    // Jump-table case containing ld1 {v0.16b}, [x29], x10 followed by mov sp, x29
+    const fnJtLd1X29Rva = chkstkRva + 0x60;
+    const fnJtLd1X29Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0x10000049), // +8: adr x9, #8 (+16)
+      arm64Insn(0xd61f0120), // +12: br x9
+      arm64Insn(0x4cca73a0), // +16: ld1 {v0.16b}, [x29], x10
+      arm64Insn(0x910003bf), // +20: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +24: ldp x29, x30, [sp], #16
+      ARM64_RET, // +28
+    ]);
+    fnJtLd1X29Insns.copy(text, fnJtLd1X29Rva - chkstkRva);
+
+    // Reachable single-structure ld1r {v0.16b}, [x29], x10 followed by mov sp, x29
+    const fnReachLd1rX29Rva = chkstkRva + 0xa0;
+    const fnReachLd1rX29Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0x4dcac3a0), // +8: ld1r {v0.16b}, [x29], x10
+      arm64Insn(0x910003bf), // +12: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16
+      ARM64_RET, // +20
+    ]);
+    fnReachLd1rX29Insns.copy(text, fnReachLd1rX29Rva - chkstkRva);
+
+    // Positive control: ld1 {v0.16b}, [x0], x10 (Rn=0) followed by mov sp, x29
+    const fnPosLd1X0Rva = chkstkRva + 0xe0;
+    const fnPosLd1X0Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0x4cca7000), // +8: ld1 {v0.16b}, [x0], x10
+      arm64Insn(0x910003bf), // +12: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16
+      ARM64_RET, // +20
+    ]);
+    fnPosLd1X0Insns.copy(text, fnPosLd1X0Rva - chkstkRva);
+
+    const xdatas = [
+      packArm64Xdata({
+        functionLengthBytes: fnReachLd1X29Insns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      packArm64Xdata({ functionLengthBytes: fnJtLd1X29Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({
+        functionLengthBytes: fnReachLd1rX29Insns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      packArm64Xdata({ functionLengthBytes: fnPosLd1X0Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+    ];
+    let xOff = 0;
+    const rvas = [fnReachLd1X29Rva, fnJtLd1X29Rva, fnReachLd1rX29Rva, fnPosLd1X0Rva];
+    const pdataEntries = rvas.map((rva, idx) => {
+      const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+      xOff += xdatas[idx]!.length;
+      return entry;
+    });
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata: Buffer.concat(pdataEntries),
+        xdata: Buffer.concat(xdatas),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    for (const [rva, name] of [
+      [fnReachLd1X29Rva, "reach_ld1_x29_before_fp_restore"],
+      [fnJtLd1X29Rva, "jt_ld1_x29_before_fp_restore"],
+      [fnReachLd1rX29Rva, "reach_ld1r_x29_before_fp_restore"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        measurePeFunctionStackBytes(image, rva, name, chkstkSet);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, name).toBeInstanceOf(PeStackDecodeError);
+      expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
+    }
+
+    expect(
+      measurePeFunctionStackBytes(image, fnPosLd1X0Rva, "pos_ld1_x0_before_fp_restore", chkstkSet)
+        .totalBytes,
+    ).toBe(16);
+  });
 });
