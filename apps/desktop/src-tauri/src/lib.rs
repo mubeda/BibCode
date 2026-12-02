@@ -501,6 +501,7 @@ const DESKTOP_PREVIEW_COMMAND_NAMES: &[&str] = desktop_preview_commands!(bridge_
 enum RustToken {
     Ident(String),
     Punct(char),
+    Str(String),
     Group {
         delimiter: char,
         tokens: Vec<RustToken>,
@@ -556,14 +557,14 @@ impl<'a> RustLexer<'a> {
         }
     }
 
-    fn try_skip_raw_string(&mut self) -> bool {
+    fn try_read_raw_string(&mut self) -> Option<String> {
         let rest = self.rest();
-        let prefix_len = if rest.starts_with("br") || rest.starts_with("cr") {
-            2
+        let (prefix_len, is_utf8) = if rest.starts_with("br") || rest.starts_with("cr") {
+            (2, false)
         } else if rest.starts_with('r') {
-            1
+            (1, true)
         } else {
-            return false;
+            return None;
         };
         let after_prefix = &rest[prefix_len..];
         let hashes = after_prefix
@@ -571,10 +572,12 @@ impl<'a> RustLexer<'a> {
             .take_while(|byte| *byte == b'#')
             .count();
         if !after_prefix[hashes..].starts_with('"') {
-            return false;
+            return None;
         }
         self.advance(prefix_len + hashes + 1);
+        let content_start = self.pos;
         while let Some(ch) = self.peek() {
+            let quote_pos = self.pos;
             self.advance(ch.len_utf8());
             if ch == '"'
                 && self
@@ -586,24 +589,44 @@ impl<'a> RustLexer<'a> {
                     == hashes
             {
                 self.advance(hashes);
-                return true;
+                return Some(if is_utf8 {
+                    self.source[content_start..quote_pos].to_string()
+                } else {
+                    String::new()
+                });
             }
         }
-        true
+        Some(String::new())
     }
 
-    fn skip_quoted_string(&mut self, prefix_len: usize) {
+    fn read_quoted_string(&mut self, prefix_len: usize) -> String {
         self.advance(prefix_len + 1);
+        let mut value = String::new();
         while let Some(ch) = self.peek() {
             self.advance(ch.len_utf8());
             if ch == '\\' {
                 if let Some(escaped) = self.peek() {
                     self.advance(escaped.len_utf8());
+                    match escaped {
+                        'n' => value.push('\n'),
+                        'r' => value.push('\r'),
+                        't' => value.push('\t'),
+                        '\\' => value.push('\\'),
+                        '"' => value.push('"'),
+                        '\'' => value.push('\''),
+                        other => {
+                            value.push('\\');
+                            value.push(other);
+                        }
+                    }
                 }
             } else if ch == '"' {
                 break;
+            } else {
+                value.push(ch);
             }
         }
+        value
     }
 
     fn try_skip_char_literal(&mut self, prefix_len: usize) -> bool {
@@ -668,18 +691,22 @@ impl<'a> RustLexer<'a> {
                 self.skip_block_comment();
                 continue;
             }
-            if self.try_skip_raw_string() {
-                tokens.push(RustToken::Other);
+            if let Some(raw) = self.try_read_raw_string() {
+                tokens.push(if raw.is_empty() {
+                    RustToken::Other
+                } else {
+                    RustToken::Str(raw)
+                });
                 continue;
             }
             if (rest.starts_with("b\"") || rest.starts_with("c\"")) && rest.len() >= 2 {
-                self.skip_quoted_string(1);
+                let _ = self.read_quoted_string(1);
                 tokens.push(RustToken::Other);
                 continue;
             }
             if ch == '"' {
-                self.skip_quoted_string(0);
-                tokens.push(RustToken::Other);
+                let text = self.read_quoted_string(0);
+                tokens.push(RustToken::Str(text));
                 continue;
             }
             if rest.starts_with("b'") && self.try_skip_char_literal(1) {
@@ -995,13 +1022,297 @@ fn find_unboxed_async_tauri_commands(source: &str, registered: &[&str]) -> Vec<S
 }
 
 #[cfg(test)]
+enum BuildConditionAtom<'a> {
+    EnvVar(&'a str),
+    OkStr(&'a str),
+}
+
+#[cfg(test)]
+fn parse_build_atom<'a>(tokens: &mut &'a [RustToken]) -> Result<BuildConditionAtom<'a>, String> {
+    match *tokens {
+        [
+            RustToken::Ident(std_kw),
+            RustToken::Punct(':'),
+            RustToken::Punct(':'),
+            RustToken::Ident(env_kw),
+            RustToken::Punct(':'),
+            RustToken::Punct(':'),
+            RustToken::Ident(var_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: var_args,
+            },
+            RustToken::Punct('.'),
+            RustToken::Ident(as_deref_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: deref_args,
+            },
+            rest @ ..,
+        ] if std_kw == "std"
+            && env_kw == "env"
+            && var_kw == "var"
+            && as_deref_kw == "as_deref"
+            && deref_args.is_empty() =>
+        {
+            let [RustToken::Str(key)] = var_args.as_slice() else {
+                return Err("std::env::var(...) must take a single string literal".to_string());
+            };
+            *tokens = rest;
+            Ok(BuildConditionAtom::EnvVar(key.as_str()))
+        }
+        [
+            RustToken::Ident(ok_kw),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: ok_args,
+            },
+            rest @ ..,
+        ] if ok_kw == "Ok" => {
+            let [RustToken::Str(value)] = ok_args.as_slice() else {
+                return Err("Ok(...) must wrap a single string literal".to_string());
+            };
+            *tokens = rest;
+            Ok(BuildConditionAtom::OkStr(value.as_str()))
+        }
+        _ => Err("unsupported token sequence in build.rs target condition".to_string()),
+    }
+}
+
+#[cfg(test)]
+fn parse_build_comparison<'a>(
+    tokens: &mut &'a [RustToken],
+    target_os: &str,
+    target_env: &str,
+) -> Result<bool, String> {
+    let lhs = parse_build_atom(tokens)?;
+    let is_eq = match *tokens {
+        [RustToken::Punct('='), RustToken::Punct('='), rest @ ..] => {
+            *tokens = rest;
+            true
+        }
+        [RustToken::Punct('!'), RustToken::Punct('='), rest @ ..] => {
+            *tokens = rest;
+            false
+        }
+        _ => return Err("expected == or != in build.rs target condition".to_string()),
+    };
+    let rhs = parse_build_atom(tokens)?;
+    let (var_name, expected) = match (lhs, rhs) {
+        (BuildConditionAtom::EnvVar(var), BuildConditionAtom::OkStr(val))
+        | (BuildConditionAtom::OkStr(val), BuildConditionAtom::EnvVar(var)) => (var, val),
+        _ => {
+            return Err(
+                "comparison must compare a CARGO_CFG_* env var with Ok(\"...\")".to_string(),
+            );
+        }
+    };
+    let actual = match var_name {
+        "CARGO_CFG_TARGET_OS" => target_os,
+        "CARGO_CFG_TARGET_ENV" => target_env,
+        other => return Err(format!("unsupported build.rs target env var: {other}")),
+    };
+    let equal = actual == expected;
+    Ok(if is_eq { equal } else { !equal })
+}
+
+#[cfg(test)]
+fn parse_build_unary<'a>(
+    tokens: &mut &'a [RustToken],
+    target_os: &str,
+    target_env: &str,
+) -> Result<bool, String> {
+    match *tokens {
+        [RustToken::Punct('!'), rest @ ..] => {
+            *tokens = rest;
+            Ok(!parse_build_unary(tokens, target_os, target_env)?)
+        }
+        [
+            RustToken::Group {
+                delimiter: '(',
+                tokens: inner,
+            },
+            rest @ ..,
+        ] => {
+            *tokens = rest;
+            eval_build_target_condition(inner, target_os, target_env)
+        }
+        _ => parse_build_comparison(tokens, target_os, target_env),
+    }
+}
+
+#[cfg(test)]
+fn parse_build_and<'a>(
+    tokens: &mut &'a [RustToken],
+    target_os: &str,
+    target_env: &str,
+) -> Result<bool, String> {
+    let mut result = parse_build_unary(tokens, target_os, target_env)?;
+    while let [RustToken::Punct('&'), RustToken::Punct('&'), rest @ ..] = *tokens {
+        *tokens = rest;
+        let rhs = parse_build_unary(tokens, target_os, target_env)?;
+        result = result && rhs;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+fn parse_build_or<'a>(
+    tokens: &mut &'a [RustToken],
+    target_os: &str,
+    target_env: &str,
+) -> Result<bool, String> {
+    let mut result = parse_build_and(tokens, target_os, target_env)?;
+    while let [RustToken::Punct('|'), RustToken::Punct('|'), rest @ ..] = *tokens {
+        *tokens = rest;
+        let rhs = parse_build_and(tokens, target_os, target_env)?;
+        result = result || rhs;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+fn eval_build_target_condition(
+    tokens: &[RustToken],
+    target_os: &str,
+    target_env: &str,
+) -> Result<bool, String> {
+    let mut slice = tokens;
+    let value = parse_build_or(&mut slice, target_os, target_env)?;
+    if !slice.is_empty() {
+        return Err("unexpected trailing tokens in build.rs target condition".to_string());
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+fn tokens_mention_stack_directive(tokens: &[RustToken]) -> bool {
+    tokens.iter().any(|token| match token {
+        RustToken::Str(value) => value.contains("/STACK"),
+        RustToken::Group { tokens: inner, .. } => tokens_mention_stack_directive(inner),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn tokens_emit_windows_msvc_stack_reserve(tokens: &[RustToken]) -> bool {
+    tokens.windows(3).any(|window| match window {
+        [
+            RustToken::Ident(macro_name),
+            RustToken::Punct('!'),
+            RustToken::Group {
+                delimiter: '(',
+                tokens: args,
+            },
+        ] if macro_name == "println" => matches!(
+            args.as_slice(),
+            [RustToken::Str(arg)]
+                if arg == "cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
+                    || arg == "cargo::rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"
+        ),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn extract_windows_msvc_stack_gate(source: &str) -> Result<Vec<RustToken>, String> {
+    let tokens = RustLexer::new(source).tokenize_group(None);
+    let mut main_body = None;
+    let mut idx = 0_usize;
+    while idx < tokens.len() {
+        if matches!(tokens.get(idx), Some(RustToken::Ident(word)) if word == "fn")
+            && matches!(tokens.get(idx + 1), Some(RustToken::Ident(name)) if name == "main")
+        {
+            let (body, next_idx) = find_fn_body(&tokens, idx + 2);
+            if let Some(body) = body {
+                if main_body.is_some() {
+                    return Err("build.rs defines multiple fn main() items".to_string());
+                }
+                main_body = Some(body);
+                idx = next_idx;
+                continue;
+            }
+        }
+        if tokens_mention_stack_directive(&tokens[idx..=idx]) {
+            return Err("build.rs must not mention /STACK outside fn main()".to_string());
+        }
+        idx += 1;
+    }
+    let main_body = main_body.ok_or_else(|| "build.rs must define fn main()".to_string())?;
+
+    let mut matched_condition: Option<Vec<RustToken>> = None;
+    let mut pos = 0_usize;
+    while pos < main_body.len() {
+        if matches!(main_body.get(pos), Some(RustToken::Ident(word)) if word == "if") {
+            let cond_start = pos + 1;
+            let mut cursor = cond_start;
+            while cursor < main_body.len()
+                && !matches!(
+                    main_body.get(cursor),
+                    Some(RustToken::Group { delimiter: '{', .. })
+                )
+            {
+                cursor += 1;
+            }
+            if let Some(RustToken::Group {
+                delimiter: '{',
+                tokens: if_body,
+            }) = main_body.get(cursor)
+                && tokens_emit_windows_msvc_stack_reserve(if_body)
+            {
+                if matched_condition.is_some() {
+                    return Err("build.rs contains multiple /STACK gates".to_string());
+                }
+                if matches!(main_body.get(cursor + 1), Some(RustToken::Ident(word)) if word == "else")
+                {
+                    return Err("build.rs /STACK gate must not carry an else branch".to_string());
+                }
+                matched_condition = Some(main_body[cond_start..cursor].to_vec());
+                pos = cursor + 1;
+                continue;
+            }
+        }
+        if tokens_mention_stack_directive(&main_body[pos..=pos]) {
+            return Err("build.rs must never emit /STACK outside the top-level gate".to_string());
+        }
+        pos += 1;
+    }
+
+    matched_condition.ok_or_else(|| {
+        "build.rs must emit cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608 inside a gated if block"
+            .to_string()
+    })
+}
+
+#[cfg(test)]
+fn verify_windows_msvc_stack_reserve_gate(source: &str) -> Result<Vec<RustToken>, String> {
+    let condition_tokens = extract_windows_msvc_stack_gate(source)?;
+    const TARGET_CASES: &[(&str, &str, bool)] = &[
+        ("windows", "msvc", true),
+        ("windows", "gnu", false),
+        ("linux", "gnu", false),
+        ("macos", "", false),
+    ];
+    for &(target_os, target_env, expected) in TARGET_CASES {
+        let actual = eval_build_target_condition(&condition_tokens, target_os, target_env)?;
+        if actual != expected {
+            return Err(format!(
+                "build.rs stack reserve predicate evaluated to {actual} for ({target_os:?}, {target_env:?}), expected {expected}"
+            ));
+        }
+    }
+    Ok(condition_tokens)
+}
+
+#[cfg(test)]
 mod tests {
     use serde::Deserialize;
     use serde_json::Value;
 
     use super::{
-        DESKTOP_BRIDGE_COMMAND_NAMES, DESKTOP_PREVIEW_COMMAND_NAMES,
-        find_unboxed_async_tauri_commands,
+        DESKTOP_BRIDGE_COMMAND_NAMES, DESKTOP_PREVIEW_COMMAND_NAMES, RustToken,
+        eval_build_target_condition, find_unboxed_async_tauri_commands,
+        verify_windows_msvc_stack_reserve_gate,
     };
 
     #[test]
@@ -1219,7 +1530,7 @@ mod tests {
                 super::RustToken::Ident(ident) => current.push_str(ident),
                 super::RustToken::Punct(ch) => current.push(*ch),
                 super::RustToken::Group { delimiter, .. } => current.push(*delimiter),
-                super::RustToken::Other => current.push_str("<other>"),
+                super::RustToken::Str(_) | super::RustToken::Other => current.push_str("<other>"),
             }
             idx += 1;
         }
@@ -1504,54 +1815,91 @@ fn sync_renamed_sample() {}
 
     #[test]
     fn windows_msvc_stack_reserve_directive_is_gated_to_windows_msvc() {
-        let source = include_str!("../build.rs");
-        let code: String = source
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let condition = verify_windows_msvc_stack_reserve_gate(include_str!("../build.rs"))
+            .expect("build.rs must gate /STACK:8388608 strictly to windows + msvc");
 
-        let gated_body = code
-            .match_indices("if ")
-            .find_map(|(if_start, _)| {
-                let open_rel = code[if_start..].find('{')?;
-                let condition = &code[if_start..if_start + open_rel];
-                if !(condition.contains("CARGO_CFG_TARGET_OS")
-                    && condition.contains("\"windows\"")
-                    && condition.contains("CARGO_CFG_TARGET_ENV")
-                    && condition.contains("\"msvc\""))
-                {
-                    return None;
-                }
-                let mut depth = 0usize;
-                for (offset, ch) in code[if_start + open_rel..].char_indices() {
-                    match ch {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                let body_start = if_start + open_rel + 1;
-                                let body_end = if_start + open_rel + offset;
-                                return Some((if_start, body_end + 1, &code[body_start..body_end]));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                None
-            })
-            .expect("build.rs must gate linker args on CARGO_CFG_TARGET_OS == \"windows\" and CARGO_CFG_TARGET_ENV == \"msvc\"");
-
-        let (block_start, block_end, body) = gated_body;
-        assert!(
-            body.contains("cargo::rustc-link-arg-bin=bibcode-desktop=/STACK:8388608")
-                || body.contains("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"),
-            "gated Windows MSVC block in build.rs must emit /STACK:8388608 for bibcode-desktop"
+        assert_eq!(
+            eval_build_target_condition(&condition, "windows", "msvc"),
+            Ok(true)
         );
-        let outside = format!("{}{}", &code[..block_start], &code[block_end..]);
+        assert_eq!(
+            eval_build_target_condition(&condition, "windows", "gnu"),
+            Ok(false)
+        );
+        assert_eq!(
+            eval_build_target_condition(&condition, "linux", "gnu"),
+            Ok(false)
+        );
+        assert_eq!(
+            eval_build_target_condition(&condition, "macos", ""),
+            Ok(false)
+        );
+
+        let mut mutated = condition;
+        let and_pos = mutated
+            .windows(2)
+            .position(|pair| matches!(pair, [RustToken::Punct('&'), RustToken::Punct('&')]))
+            .expect("build.rs condition should combine OS and env checks with &&");
+        mutated[and_pos] = RustToken::Punct('|');
+        mutated[and_pos + 1] = RustToken::Punct('|');
+        assert_eq!(
+            eval_build_target_condition(&mutated, "windows", "gnu"),
+            Ok(true),
+            "replacing && with || must break the (windows, gnu) => false assertion"
+        );
+    }
+
+    #[test]
+    fn windows_msvc_stack_reserve_gate_rejects_or_mutation_and_unknown_tokens() {
+        let or_mutated = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        let err = verify_windows_msvc_stack_reserve_gate(or_mutated)
+            .expect_err("|| mutation must fail the (windows, gnu) gate check");
+        assert!(err.contains("windows"), "unexpected error: {err}");
+
+        let unsupported_predicate = r#"
+fn main() {
+    if cfg!(all(target_os = "windows", target_env = "msvc")) {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
         assert!(
-            !outside.contains("/STACK"),
-            "build.rs must never emit /STACK outside the Windows MSVC gate"
+            verify_windows_msvc_stack_reserve_gate(unsupported_predicate).is_err(),
+            "unsupported condition tokens must fail closed"
+        );
+
+        let else_leak = r#"
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    } else {
+        println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+    }
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(else_leak).is_err(),
+            "else branch on /STACK gate must be rejected"
+        );
+
+        let outside_leak = r#"
+fn main() {
+    println!("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608");
+}
+"#;
+        assert!(
+            verify_windows_msvc_stack_reserve_gate(outside_leak).is_err(),
+            "ungated /STACK emission must be rejected"
         );
     }
 
