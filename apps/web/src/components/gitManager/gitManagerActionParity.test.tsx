@@ -4,15 +4,17 @@
 import * as NodeFS from "node:fs";
 
 import { AVAILABLE_CONNECTION_STATE } from "@bibcode/client-runtime/connection";
-import type {
-  GitManagerCommitEntry,
-  GitManagerRefEntry,
-  GitManagerRefsSnapshot,
-  GitManagerStashEntry,
-  ServerConfig,
-  VcsStatusResult,
+import {
+  GitManagerOperationError,
+  type GitManagerCommitEntry,
+  type GitManagerRefEntry,
+  type GitManagerRefsSnapshot,
+  type GitManagerStashEntry,
+  type ServerConfig,
+  type VcsStatusResult,
 } from "@bibcode/contracts";
 import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSupport";
+import * as Cause from "effect/Cause";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -44,6 +46,7 @@ const h = vi.hoisted(() => ({
   remoteTags: { remote: "origin", status: "available", reason: null, tags: [] },
   noop: vi.fn(),
   runOperation: vi.fn(),
+  runSignIn: vi.fn(),
   undoCommit: vi.fn(),
   commit: vi.fn(),
   stageFiles: vi.fn(),
@@ -214,10 +217,7 @@ vi.mock("../../state/gitManager", () => ({
     unstagePartial: "cmd:unstage-partial",
   },
   runGitManagerOperation: h.runOperation,
-  runGitSignIn: vi.fn(() => ({
-    cancel: vi.fn(),
-    result: Promise.resolve({ _tag: "Success", value: { outcome: "signedIn", message: "" } }),
-  })),
+  runGitSignIn: h.runSignIn,
 }));
 
 const INITIAL_EMISSION = { _tag: "Initial", waiting: false } as const;
@@ -402,6 +402,11 @@ beforeEach(() => {
     onEvent(finished);
     return { cancel: vi.fn(), result: Promise.resolve({ _tag: "Success", value: finished }) };
   });
+  h.runSignIn.mockReset();
+  h.runSignIn.mockImplementation(() => ({
+    cancel: vi.fn(),
+    result: Promise.resolve({ _tag: "Success", value: { outcome: "signedIn", message: "" } }),
+  }));
   h.undoCommit.mockReset();
   h.undoCommit.mockResolvedValue({
     _tag: "Success",
@@ -440,10 +445,13 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       }
       expect(container.querySelector('[aria-label="Language selector"]')).toBeNull();
 
-      // Repo Overview button is visible-disabled with explanation until Phase 5.2.
+      // Repo Overview button is keyboard-focusable with aria-disabled and explanation until Phase 5.2.
       const overviewBtn = findButton("Repo Overview");
-      expect(overviewBtn?.disabled).toBe(true);
-      expect(overviewBtn?.parentElement?.title).toContain("Phase 5");
+      expect(overviewBtn?.disabled).toBe(false);
+      expect(overviewBtn?.getAttribute("aria-disabled")).toBe("true");
+      const overviewDescribedBy = overviewBtn?.getAttribute("aria-describedby") ?? "";
+      expect(overviewDescribedBy).not.toBe("");
+      expect(document.getElementById(overviewDescribedBy)?.textContent).toContain("Phase 5");
 
       // Phase 1-3 header worktree selector + branch pill + split Fetch/Pull/Push + Refresh + Undo + Stash
       expect(container.querySelector('[aria-label="Worktree"]')).not.toBeNull();
@@ -577,5 +585,429 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       expect(lightBlock).toMatch(new RegExp(`--git-lane-${i}:\\s*[^;#]*var\\(--`));
       expect(darkBlock).toMatch(new RegExp(`--git-lane-${i}:\\s*[^;#]*var\\(--`));
     }
+  });
+
+  it("cancelling sidebar remote branch deletion clears its pending sign-in offer so sign-in completion never resends delete", async () => {
+    const offer = {
+      remote: "origin",
+      destination: "https://gitlab.example.test/example-group/sample-project.git",
+      host: "gitlab.example.test",
+      direction: "push" as const,
+    };
+    const resume = {
+      _tag: "remote-branch-delete" as const,
+      cwd: "/opaque/main",
+      projectId: "project-1" as never,
+      remote: "origin",
+      branch: "topic",
+      expectedDestination: offer.destination,
+    };
+    const signInRequired = {
+      _tag: "failed",
+      operation: "remote-branch-delete",
+      code: "sign-in-required",
+      message: "Sign in to continue.",
+      blocked: null,
+      signIn: { ...offer, resume },
+    };
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      remoteBranches: [makeRef("origin/main", { isDefault: true }), makeRef("origin/topic")],
+    };
+    let resolveSignIn: (value: unknown) => void = () => undefined;
+    const cancelSignInHandle = vi.fn();
+    h.runSignIn.mockImplementation(() => ({
+      cancel: cancelSignInHandle,
+      result: new Promise((resolve) => {
+        resolveSignIn = resolve;
+      }),
+    }));
+    h.runOperation.mockImplementation((_reg, { input }, onEvent) => {
+      if (input._tag === "remote-branch-delete") {
+        onEvent(signInRequired);
+        return {
+          cancel: vi.fn(),
+          result: Promise.resolve({ _tag: "Success", value: signInRequired }),
+        };
+      }
+      const finished = { _tag: "finished", operation: input._tag, message: "Done." };
+      onEvent(finished);
+      return { cancel: vi.fn(), result: Promise.resolve({ _tag: "Success", value: finished }) };
+    });
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    // Expand Remote section in Branches sidebar and open delete dialog for origin/topic.
+    const remoteToggle = [...container.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes("Remote"),
+    );
+    expect(remoteToggle).toBeDefined();
+    await act(async () => remoteToggle?.click());
+
+    const deleteRemoteBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Delete remote branch origin/topic"]',
+    );
+    expect(deleteRemoteBtn).not.toBeNull();
+    await act(async () => deleteRemoteBtn?.click());
+
+    const dialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Delete Remote Branch?"),
+    );
+    expect(dialog).toBeDefined();
+    const confirmCheck = dialog?.querySelector<HTMLInputElement>('input[name="confirm-delete"]');
+    expect(confirmCheck).not.toBeNull();
+    await act(async () => confirmCheck?.click());
+
+    const deleteSubmit = [...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+      (btn) => btn.textContent?.includes("Delete remote branch"),
+    );
+    await act(async () => deleteSubmit?.click());
+
+    expect(h.runOperation).toHaveBeenCalledTimes(1);
+    expect(dialog?.textContent).toContain("gitlab.example.test");
+
+    // Start sign-in, then click the dialog footer Cancel button before sign-in completes.
+    await act(async () => findButton("Sign in")?.click());
+    const dialogCancel = [
+      ...(dialog?.querySelectorAll<HTMLButtonElement>("button") ?? []),
+    ].findLast((btn) => btn.textContent?.trim() === "Cancel");
+    expect(dialogCancel).toBeDefined();
+    await act(async () => dialogCancel?.click());
+
+    expect(cancelSignInHandle).toHaveBeenCalled();
+    expect(
+      [...document.body.querySelectorAll('[role="dialog"]')].some((el) =>
+        el.textContent?.includes("Delete Remote Branch?"),
+      ),
+    ).toBe(false);
+    expect(container.textContent).not.toContain("gitlab.example.test");
+
+    // Simulate sign-in completing afterwards -> ZERO second delete RPC is sent.
+    await act(async () =>
+      resolveSignIn({ _tag: "Success", value: { outcome: "signedIn", message: "" } }),
+    );
+    expect(h.runOperation).toHaveBeenCalledTimes(1);
+
+    // Also verify cancelling in approval phase (before clicking Sign in) clears the offer
+    // so a later Fetch sign-in resumes Fetch and never resends remote-branch-delete.
+    const fetchResume = {
+      _tag: "fetch" as const,
+      cwd: "/opaque/main",
+      projectId: "project-1" as never,
+      remote: "origin",
+      expectedDestination: offer.destination,
+    };
+    const fetchSignIn = {
+      _tag: "failed" as const,
+      operation: "fetch",
+      code: "sign-in-required",
+      message: "Sign in to continue.",
+      blocked: null,
+      signIn: { ...offer, direction: "fetch" as const, resume: fetchResume },
+    };
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Delete remote branch origin/topic"]')
+        ?.click(),
+    );
+    const secondDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Delete Remote Branch?"),
+    );
+    await act(async () =>
+      secondDialog?.querySelector<HTMLInputElement>('input[name="confirm-delete"]')?.click(),
+    );
+    await act(async () =>
+      [...(secondDialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find((btn) => btn.textContent?.includes("Delete remote branch"))
+        ?.click(),
+    );
+    await act(async () =>
+      [...(secondDialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .findLast((btn) => btn.textContent?.trim() === "Cancel")
+        ?.click(),
+    );
+    expect(container.textContent).not.toContain("gitlab.example.test");
+
+    h.runOperation.mockImplementation((_reg, { input }, onEvent) => {
+      if (input._tag === "fetch") {
+        onEvent(fetchSignIn);
+        return {
+          cancel: vi.fn(),
+          result: Promise.resolve({ _tag: "Success", value: fetchSignIn }),
+        };
+      }
+      const finished = { _tag: "finished", operation: input._tag, message: "Done." };
+      onEvent(finished);
+      return { cancel: vi.fn(), result: Promise.resolve({ _tag: "Success", value: finished }) };
+    });
+    h.runSignIn.mockImplementation(() => ({
+      cancel: vi.fn(),
+      result: Promise.resolve({ _tag: "Success", value: { outcome: "signedIn", message: "" } }),
+    }));
+    await act(async () => findButton("Fetch")?.click());
+    await act(async () => findButton("Sign in")?.click());
+    expect(h.runOperation.mock.calls.map((call) => call[1].input._tag)).toEqual([
+      "remote-branch-delete",
+      "remote-branch-delete",
+      "fetch",
+      "fetch",
+    ]);
+  });
+
+  it("displays typed Undo refusal inside the open header Undo confirmation dialog", async () => {
+    h.undoCommit.mockResolvedValueOnce({
+      _tag: "Failure",
+      cause: Cause.fail(
+        new GitManagerOperationError({
+          operation: "undo-commit",
+          code: "tagged-commit",
+          message: "Cannot undo commit because HEAD is tagged v1.0.0.",
+          blocked: null,
+        }),
+      ),
+    });
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Undo")?.click());
+    await act(async () => findButton("Undo Commit")?.click());
+
+    const undoDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Undo Latest Commit?"),
+    );
+    expect(undoDialog).toBeDefined();
+    expect(undoDialog?.querySelector('[role="alert"]')?.textContent).toContain(
+      "Cannot undo commit because HEAD is tagged v1.0.0.",
+    );
+  });
+
+  it("uses responsive overlay Branches and stacked Stash layout at 360px vs inline side-by-side layout at 1200px", async () => {
+    // 360px narrow mode
+    setPanelWidth(360);
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    // Branches defaults collapsed in narrow mode so tabs and content keep full width.
+    expect(container.querySelector('aside[aria-label="Branches"]')).toBeNull();
+    const toggleBranches = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show Branches sidebar"]',
+    );
+    expect(toggleBranches?.getAttribute("aria-pressed")).toBe("false");
+
+    // Toggling opens Branches as an overlay/drawer with a close button while tabs remain scrollable.
+    await act(async () => toggleBranches?.click());
+    const overlayAside = container.querySelector<HTMLElement>('aside[aria-label="Branches"]');
+    expect(overlayAside).not.toBeNull();
+    expect(overlayAside?.getAttribute("data-layout")).toBe("overlay");
+    expect(overlayAside?.className).toContain("absolute");
+    expect(
+      overlayAside?.querySelector('button[aria-label="Collapse branches sidebar"]'),
+    ).not.toBeNull();
+
+    const tabListWrapper = container.querySelector('[role="tablist"]')?.parentElement;
+    expect(tabListWrapper?.className).toContain("overflow-x-auto");
+    for (const tabEl of container.querySelectorAll<HTMLElement>('[role="tab"]')) {
+      expect(tabEl.className).toContain("shrink-0");
+    }
+
+    // Close overlay and inspect Stash vertical stack at 360px.
+    await act(async () =>
+      overlayAside
+        ?.querySelector<HTMLButtonElement>('button[aria-label="Collapse branches sidebar"]')
+        ?.click(),
+    );
+    await act(async () => findTab("Stash")?.click());
+    const narrowSplit = container.querySelector<HTMLElement>(
+      '[data-testid="git-manager-stash-split"]',
+    );
+    expect(narrowSplit).not.toBeNull();
+    expect(narrowSplit?.className).toContain("flex-col");
+    expect(narrowSplit?.className).not.toContain("grid-cols-[minmax(14rem,32%)_minmax(0,1fr)]");
+
+    // 1200px wide mode
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    setPanelWidth(1200);
+    useGitManagerStore.setState({ byProjectKey: {}, toolbarByProjectKey: {} });
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const wideAside = container.querySelector<HTMLElement>('aside[aria-label="Branches"]');
+    expect(wideAside).not.toBeNull();
+    expect(wideAside?.getAttribute("data-layout")).toBe("inline");
+    expect(wideAside?.className).not.toContain("absolute");
+
+    await act(async () => findTab("Stash")?.click());
+    const wideSplit = container.querySelector<HTMLElement>(
+      '[data-testid="git-manager-stash-split"]',
+    );
+    expect(wideSplit?.className).toContain("grid-cols-[minmax(14rem,32%)_minmax(0,1fr)]");
+  });
+
+  it("defaults single-tag Push and Create-tag push-after-create to the checked-out branch upstream remote and falls back to remotes[0]", async () => {
+    const typeTagInput = async (value: string) => {
+      const input = document.body.querySelector<HTMLInputElement>('input[aria-label="Tag name"]');
+      expect(input).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          input!,
+          value,
+        );
+        input!.dispatchEvent(new Event("input", { bubbles: true }));
+        input!.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    };
+
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      remotes: ["origin", "release"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          upstream: "release/topic",
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findTab("Tags")?.click());
+
+    // Single-tag Push defaults to "release"
+    const pushTagBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Push tag v1.0.0"]',
+    );
+    expect(pushTagBtn).not.toBeNull();
+    await act(async () => pushTagBtn?.click());
+    const pushDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Push tag v1.0.0"),
+    );
+    expect(pushDialog?.textContent).toContain("to release.");
+    await act(async () => findButton("Push Tag")?.click());
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "tag-push",
+          name: "v1.0.0",
+          remote: "release",
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    // Create-tag push-after-create defaults to "release"
+    await act(async () => findButton("Create tag")?.click());
+    const pushReleaseCheckbox = document.body.querySelector<HTMLElement>(
+      '[aria-label="Push to release after creating"]',
+    );
+    expect(pushReleaseCheckbox).not.toBeNull();
+    await typeTagInput("v2.0.0");
+    await act(async () => pushReleaseCheckbox?.closest("label")?.click());
+    await act(async () => findButton("Create Tag")?.click());
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "tag-create",
+          name: "v2.0.0",
+          pushRemote: "release",
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    // Falls back to remotes[0] ("origin") when no upstream remote is configured.
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          upstream: null,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Push tag v1.0.0"]')?.click(),
+    );
+    const fallbackPushDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Push tag v1.0.0"),
+    );
+    expect(fallbackPushDialog?.textContent).toContain("to origin.");
+    await act(async () =>
+      [...(fallbackPushDialog?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find((btn) => btn.textContent?.trim() === "Cancel")
+        ?.click(),
+    );
+
+    await act(async () => findButton("Create tag")?.click());
+    expect(
+      document.body.querySelector('[aria-label="Push to origin after creating"]'),
+    ).not.toBeNull();
+  });
+
+  it("requires a non-empty trimmed Stash message, keeps Stash changes disabled for blank/whitespace input, and trims on submit", async () => {
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findTab("Stash")?.click());
+
+    const stashInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Stash message"]',
+    );
+    expect(stashInput).not.toBeNull();
+    expect(stashInput?.placeholder).not.toContain("optional");
+    expect(container.textContent).toContain("Enter a message to save a stash.");
+
+    const stashBtn = () => findButton("Stash changes")!;
+    expect(stashBtn().disabled).toBe(true);
+    const describedBy = stashBtn().getAttribute("aria-describedby") ?? "";
+    expect(describedBy).not.toBe("");
+    expect(document.getElementById(describedBy)?.textContent).toContain(
+      "Enter a message to save a stash.",
+    );
+
+    // Empty submit does nothing.
+    await act(async () => stashBtn().click());
+    expect(h.runOperation).not.toHaveBeenCalled();
+
+    // Whitespace-only keeps button disabled and sends zero RPCs.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        stashInput!,
+        "   \t  ",
+      );
+      stashInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      stashInput!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(stashBtn().disabled).toBe(true);
+    expect(container.textContent).toContain("Enter a message to save a stash.");
+    await act(async () => {
+      stashInput!
+        .closest("form")
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(h.runOperation).not.toHaveBeenCalled();
+
+    // Non-empty message enables button, hides hint, and trims on submit.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        stashInput!,
+        "  Save work  ",
+      );
+      stashInput!.dispatchEvent(new Event("input", { bubbles: true }));
+      stashInput!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(stashBtn().disabled).toBe(false);
+    await act(async () => stashBtn().click());
+    expect(h.runOperation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "stash-push",
+          message: "Save work",
+        }),
+      }),
+      expect.any(Function),
+    );
   });
 });

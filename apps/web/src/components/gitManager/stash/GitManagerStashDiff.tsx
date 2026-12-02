@@ -101,6 +101,7 @@ export interface GitManagerStashDiffProps {
   readonly projectRef: ScopedProjectRef;
   readonly entries: ReadonlyArray<GitManagerStashEntry>;
   readonly stashesPending?: boolean;
+  readonly stacked?: boolean;
   readonly selectedStashSha: string | null;
   readonly selectedPath: string | null;
   readonly onSelectPath: (path: string) => void;
@@ -112,6 +113,7 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   projectRef,
   entries,
   stashesPending = false,
+  stacked = false,
   selectedStashSha,
   selectedPath,
   onSelectPath,
@@ -222,9 +224,20 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   if (selectedEntry === null) return null;
 
   return (
-    <section aria-label={`Stash ${selectedEntry.index} diff`} className="flex min-h-0 flex-1">
+    <section
+      aria-label={`Stash ${selectedEntry.index} diff`}
+      className={
+        stacked
+          ? "flex min-h-0 flex-1 flex-col"
+          : "@container flex min-h-0 flex-1 flex-col @[520px]:flex-row"
+      }
+    >
       <div
-        className="min-h-0 w-[min(18rem,35%)] shrink-0 border-r border-panel-separator"
+        className={
+          stacked
+            ? "min-h-24 max-h-40 shrink-0 border-b border-panel-separator"
+            : "min-h-24 max-h-40 shrink-0 border-b border-panel-separator @[520px]:max-h-none @[520px]:min-h-0 @[520px]:w-[min(18rem,35%)] @[520px]:border-r @[520px]:border-b-0"
+        }
         role="listbox"
       >
         {selectedEntry.files.length === 0 ? (

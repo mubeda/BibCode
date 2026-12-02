@@ -88,6 +88,7 @@ export function useGitManagerOperationRunner({
       onEvent?: (event: GitManagerOperationEvent) => void,
     ): Promise<boolean> => {
       lastFailureCodeRef.current = null;
+      offeredResumeTagRef.current = null;
       if (activeOperationRef.current !== null) return false;
       setOperationError(null);
       setOperationRunning(true);

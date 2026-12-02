@@ -24,6 +24,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -66,7 +67,7 @@ import { GitManagerDisabledReasonButton } from "./GitManagerDisabledReasonButton
 import { GitManagerBranchesSidebar } from "./branches/GitManagerBranchesSidebar";
 import { GitManagerMergeDialog } from "./merge/GitManagerMergeDialog";
 import { newBranchDialog } from "./toolbar/branchCreateBase";
-import { splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
+import { resolveUpstreamRemote, splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
 import { hasMergeSource } from "./merge/GitManagerMergeDialog.logic";
 import { GitManagerStashDiff } from "./stash/GitManagerStashDiff";
 import { GitManagerStashList } from "./stash/GitManagerStashList";
@@ -315,7 +316,28 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const setSelectedFile = useGitManagerStore((state) => state.setSelectedFile);
   const setProviderPaneOpen = useGitManagerStore((state) => state.setProviderPaneOpen);
   const setSelectedRef = useGitManagerStore((state) => state.setSelectedRef);
-  const [branchesSidebarOpen, setBranchesSidebarOpen] = useState(true);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const [panelWidth, setPanelWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const element = panelRef.current;
+    if (element === null) return;
+    const measure = () => {
+      const width = element.clientWidth;
+      if (width > 0) {
+        setPanelWidth((current) => (current === width ? current : width));
+      }
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const isNarrow = panelWidth !== null && panelWidth > 0 && panelWidth < 640;
+  const [branchesSidebarOverride, setBranchesSidebarOverride] = useState<boolean | null>(null);
+  const branchesSidebarOpen = branchesSidebarOverride ?? !isNarrow;
+  const stashInputId = useId();
+  const stashRequirementId = useId();
   const [stashDraftMessage, setStashDraftMessage] = useState("");
   const [switchTarget, setSwitchTarget] = useState<{
     readonly branch: GitManagerRefEntry;
@@ -361,6 +383,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const revalidateRefs = refsQuery.revalidate;
   const refsPending = refsQuery.isPending;
   const revalidateStashes = stashesQuery.revalidate;
+  const refreshStatus = statusQuery.refresh;
+  const revalidateStatus = statusQuery.revalidate;
   const checkout = `${environmentId}\u0000${cwd}`;
   const repositoryReadable = statusQuery.error === null && statusQuery.data?.isRepo === true;
   const refsFailure = refsQuery.emission?._tag === "Failure" ? refsQuery.emission.cause : null;
@@ -513,15 +537,14 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     revalidateRefs();
     if (stashTabActive) revalidateStashes();
   }, [revalidateRefs, revalidateStashes, stashTabActive]);
+  const historyBranchDialogOwnsSignInRef = useRef(false);
   const operationRunner = useGitManagerOperationRunner({
     environmentId,
     onOperationSettled: revalidateRepositoryReads,
     onSignInResumed: (request, succeeded) => {
-      if (
-        succeeded &&
-        (request._tag === "branch-delete" || request._tag === "remote-branch-delete")
-      ) {
-        setHistoryBranchDialog(null);
+      if (request._tag === "branch-delete" || request._tag === "remote-branch-delete") {
+        historyBranchDialogOwnsSignInRef.current = false;
+        if (succeeded) setHistoryBranchDialog(null);
       }
     },
   });
@@ -530,6 +553,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     operationError,
     operationRunning,
     signIn,
+    lastFailureCode,
+    offeredResumeTag,
     setOperationError,
     executeOperation,
     cancelOperation,
@@ -841,7 +866,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     (path: string) => setSelectedFile(projectRef, path),
     [projectRef, setSelectedFile],
   );
-  const toggleBranchesSidebar = useCallback(() => setBranchesSidebarOpen((open) => !open), []);
+  const toggleBranchesSidebar = useCallback(() => {
+    setBranchesSidebarOverride((current) => !(current ?? !isNarrow));
+  }, [isNarrow]);
   const openStashTab = useCallback(() => onTabChange("stash"), [onTabChange]);
   const toggleProviderPane = useCallback(
     () => setProviderPaneOpen(projectRef, !providerPaneOpen),
@@ -977,6 +1004,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         return;
       }
       const trimmed = stashDraftMessage.trim();
+      if (trimmed.length === 0) return;
       const succeeded = await executeOperation({
         _tag: "stash-push",
         cwd,
@@ -988,7 +1016,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       if (succeeded) {
         setStashDraftMessage("");
         revalidateStashes();
-        statusQuery.revalidate();
+        revalidateStatus();
       }
     },
     [
@@ -996,66 +1024,118 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       executeOperation,
       projectId,
       revalidateStashes,
+      revalidateStatus,
       stashDraftMessage,
       stashMergeDisabledReason,
-      statusQuery,
     ],
   );
   const handleRefreshRepository = useCallback(() => {
     refreshRefs();
-    statusQuery.refresh();
+    refreshStatus();
     if (stashTabActive) stashesQuery.refresh();
-  }, [refreshRefs, stashTabActive, stashesQuery, statusQuery]);
+  }, [refreshRefs, refreshStatus, stashTabActive, stashesQuery]);
+  const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
+  const performUndoCommit = useCallback(
+    async (expected?: {
+      readonly cwd: string;
+      readonly headSha: string | null;
+    }): Promise<
+      | { readonly ok: true; readonly value: GitManagerUndoCommitResult }
+      | { readonly ok: false; readonly error: string }
+    > => {
+      if (expected !== undefined) {
+        if (expected.cwd !== cwd) {
+          return { ok: false, error: "The selected worktree changed before Undo ran." };
+        }
+        if (expected.headSha !== liveHeadSha) {
+          return { ok: false, error: "The repository HEAD changed before Undo ran." };
+        }
+      }
+      if (rewriteDisabledReason !== null) {
+        return { ok: false, error: rewriteDisabledReason };
+      }
+      const targetCwd = expected?.cwd ?? cwd;
+      const result = await undoCommit({ environmentId, input: { cwd: targetCwd } });
+      if (result._tag === "Failure") {
+        const failure = squashAtomCommandFailure(result);
+        const message = isGitManagerOperationError(failure)
+          ? (failure.blocked?.message ?? failure.message)
+          : failure instanceof Error && failure.message.trim().length > 0
+            ? failure.message
+            : "Could not undo the latest commit.";
+        return { ok: false, error: message };
+      }
+      useSourceControlPanelStore
+        .getState()
+        .restoreCwdUndoDraft(
+          sourceControlDraftKey({ environmentId, cwd: targetCwd }),
+          formatCommitDraftMessage(result.value.summary, result.value.description),
+          result.value.coAuthors,
+        );
+      revalidateRepositoryReads();
+      revalidateStatus();
+      return { ok: true, value: result.value };
+    },
+    [
+      cwd,
+      environmentId,
+      liveHeadSha,
+      revalidateRepositoryReads,
+      revalidateStatus,
+      rewriteDisabledReason,
+      undoCommit,
+    ],
+  );
   const handleUndoCommit = useCallback(async (): Promise<GitManagerUndoCommitResult | null> => {
-    if (rewriteDisabledReason !== null) {
-      setOperationError(rewriteDisabledReason);
+    const outcome = await performUndoCommit();
+    if (!outcome.ok) {
+      setOperationError(outcome.error);
+      setHistoryActionMessage(outcome.error);
       return null;
     }
-    const result = await undoCommit({ environmentId, input: { cwd } });
-    if (result._tag === "Failure") {
-      const failure = squashAtomCommandFailure(result);
-      const message = isGitManagerOperationError(failure)
-        ? (failure.blocked?.message ?? failure.message)
-        : failure instanceof Error && failure.message.trim().length > 0
-          ? failure.message
-          : "Could not undo the latest commit.";
-      setOperationError(message);
-      setHistoryActionMessage(message);
-      return null;
-    }
-    useSourceControlPanelStore
-      .getState()
-      .restoreCwdUndoDraft(
-        sourceControlDraftKey({ environmentId, cwd }),
-        formatCommitDraftMessage(result.value.summary, result.value.description),
-        result.value.coAuthors,
-      );
-    revalidateRepositoryReads();
-    statusQuery.revalidate();
-    return result.value;
-  }, [
-    cwd,
-    environmentId,
-    revalidateRepositoryReads,
-    rewriteDisabledReason,
-    setOperationError,
-    statusQuery,
-    undoCommit,
-  ]);
+    return outcome.value;
+  }, [performUndoCommit, setOperationError]);
   const handleToolbarUndoCommit = useCallback(
-    async (): Promise<boolean> => (await handleUndoCommit()) !== null,
-    [handleUndoCommit],
+    async (expected?: {
+      readonly cwd: string;
+      readonly headSha: string | null;
+    }): Promise<boolean | string> => {
+      const outcome = await performUndoCommit(expected);
+      if (!outcome.ok) {
+        setOperationError(outcome.error);
+        return outcome.error;
+      }
+      setOperationError(null);
+      setHistoryActionMessage(null);
+      return true;
+    },
+    [performUndoCommit, setOperationError],
   );
   const handleMergeFinished = useCallback(() => revalidateRefs(), [revalidateRefs]);
+  const signInPhase = signIn.state?.phase ?? null;
+  const signInPending = signInPhase !== null;
+  const { cancel: cancelSignIn, decline: declineSignIn } = signIn;
   const closeHistoryBranchDialog = useCallback(() => {
-    if (!operationRunning) setHistoryBranchDialog(null);
-  }, [operationRunning]);
+    if (operationRunning) return;
+    // A sign-in offered for this dialog's deletion ends with it so later sign-in completion
+    // cannot resend an unconfirmed delete.
+    if (
+      historyBranchDialogOwnsSignInRef.current &&
+      (offeredResumeTag() === "branch-delete" || offeredResumeTag() === "remote-branch-delete")
+    ) {
+      if (signInPhase === "waiting") cancelSignIn();
+      else if (signInPhase === "approval") declineSignIn();
+    }
+    historyBranchDialogOwnsSignInRef.current = false;
+    setHistoryBranchDialog(null);
+  }, [cancelSignIn, declineSignIn, offeredResumeTag, operationRunning, signInPhase]);
   const submitHistoryBranchDialog = useCallback(
     async (submission: GitManagerBranchDialogSubmission) => {
       if (branchSyncDisabledReason !== null) {
         setHistoryActionMessage(branchSyncDisabledReason);
         return;
       }
+      if (signInPending) return;
       let request: GitManagerOperationRequest;
       switch (submission.kind) {
         case "create":
@@ -1097,9 +1177,18 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           };
           break;
       }
-      if (await executeOperation(request)) setHistoryBranchDialog(null);
+      const isDeleteRequest =
+        request._tag === "branch-delete" || request._tag === "remote-branch-delete";
+      historyBranchDialogOwnsSignInRef.current = isDeleteRequest;
+      const succeeded = await executeOperation(request);
+      if (succeeded) {
+        historyBranchDialogOwnsSignInRef.current = false;
+        setHistoryBranchDialog(null);
+      } else if (lastFailureCode() !== "sign-in-required") {
+        historyBranchDialogOwnsSignInRef.current = false;
+      }
     },
-    [branchSyncDisabledReason, cwd, executeOperation, projectId],
+    [branchSyncDisabledReason, cwd, executeOperation, lastFailureCode, projectId, signInPending],
   );
   const handleTagRowAction = useCallback(
     (action: GitManagerTagRowAction, tag: string) => {
@@ -1226,7 +1315,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       : null);
   const historyTagScope = useMemo(() => ({ environmentId, cwd }), [cwd, environmentId]);
   const historyTagNames = snapshot?.tags.map((tag) => tag.name) ?? EMPTY_TAG_NAMES;
-  const historyTagRemote = snapshot?.remotes[0] ?? null;
+  const historyTagRemote = resolveUpstreamRemote(currentBranch, snapshot?.remotes ?? EMPTY_REMOTES);
+  const stashMessageEmpty = stashDraftMessage.trim().length === 0;
+  const stashSubmitDisabledReason = operationRunning
+    ? "Wait for the current Git operation to finish."
+    : (stashMergeDisabledReason ?? (stashMessageEmpty ? "Enter a message to save a stash." : null));
   const sharedChangesRefs = useMemo(
     () => ({
       data: refsQuery.data,
@@ -1258,7 +1351,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     );
 
   return (
-    <>
+    <div ref={panelRef} className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
       <GitManagerToolbar
         branchSyncDisabledReason={branchSyncDisabledReason}
         branchesSidebarOpen={branchesSidebarOpen}
@@ -1297,7 +1390,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           {liveSignalDisabledReason}
         </p>
       )}
-      {presentedMultiCommitState !== null ? null : signInPrompt !== null ? (
+      {presentedMultiCommitState !== null ? null : signInPrompt !== null &&
+        historyBranchDialog === null ? (
         signInPrompt
       ) : (
         <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
@@ -1333,11 +1427,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           />
         </div>
       ) : null}
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         <GitManagerBranchesSidebar
           branchDisabledReason={branchSyncDisabledReason}
           localBranches={localBranches}
           open={branchesSidebarOpen}
+          overlay={isNarrow}
           refsPending={refsPending && snapshot === null}
           remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
           selectedWorktreeCwd={cwd}
@@ -1353,16 +1448,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           value={activeTab}
           onValueChange={onTabChange}
         >
-          <div className="border-b border-panel-separator px-4 py-2">
-            <TabsList className="w-fit gap-1 rounded-lg bg-muted/60 p-1">
+          <div className="min-w-0 overflow-x-auto border-b border-panel-separator px-4 py-2">
+            <TabsList className="w-fit shrink-0 gap-1 rounded-lg bg-muted/60 p-1">
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="history"
               >
                 Graph
               </TabsTab>
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="changes"
               >
                 <span>Commit</span>
@@ -1373,25 +1468,25 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 ) : null}
               </TabsTab>
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="worktrees"
               >
                 Worktrees
               </TabsTab>
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="stash"
               >
                 Stash
               </TabsTab>
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="reflog"
               >
                 Reflog
               </TabsTab>
               <TabsTab
-                className="rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
                 value="tags"
               >
                 Tags
@@ -1469,34 +1564,59 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                   <>
                     <form
                       aria-label="Create stash"
-                      className="flex shrink-0 items-center gap-2 border-b border-panel-separator px-3 py-2"
+                      className="flex shrink-0 flex-col gap-1.5 border-b border-panel-separator px-3 py-2"
                       onSubmit={(event) => void handleCreateStashSubmit(event)}
                     >
-                      <Input
-                        aria-label="Stash message"
-                        className="h-7 flex-1 text-xs"
-                        disabled={operationRunning}
-                        placeholder="Stash message (optional)…"
-                        value={stashDraftMessage}
-                        onChange={(event) => setStashDraftMessage(event.target.value)}
-                      />
-                      <GitManagerDisabledReasonButton
-                        disabledReason={
-                          operationRunning
-                            ? "Wait for the current Git operation to finish."
-                            : stashMergeDisabledReason
-                        }
-                        enabledTitle="Stash tracked and untracked changes"
-                        size="xs"
-                        type="submit"
-                        variant="outline"
-                      >
-                        Stash changes
-                      </GitManagerDisabledReasonButton>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <label
+                          className="shrink-0 text-xs font-medium text-foreground"
+                          htmlFor={stashInputId}
+                        >
+                          Stash message
+                        </label>
+                        <Input
+                          aria-describedby={stashMessageEmpty ? stashRequirementId : undefined}
+                          aria-label="Stash message"
+                          className="h-7 min-w-36 flex-1 text-xs"
+                          disabled={operationRunning}
+                          id={stashInputId}
+                          placeholder="Stash message…"
+                          required
+                          value={stashDraftMessage}
+                          onChange={(event) => setStashDraftMessage(event.target.value)}
+                        />
+                        <GitManagerDisabledReasonButton
+                          disabledReason={stashSubmitDisabledReason}
+                          enabledTitle="Stash tracked and untracked changes"
+                          size="xs"
+                          type="submit"
+                          variant="outline"
+                        >
+                          Stash changes
+                        </GitManagerDisabledReasonButton>
+                      </div>
+                      {stashMessageEmpty ? (
+                        <p className="text-xs text-muted-foreground" id={stashRequirementId}>
+                          Enter a message to save a stash.
+                        </p>
+                      ) : null}
                     </form>
-                    <div className="grid min-h-0 flex-1 grid-cols-[minmax(14rem,32%)_minmax(0,1fr)]">
+                    <div
+                      className={
+                        isNarrow
+                          ? "flex min-h-0 flex-1 flex-col"
+                          : "flex min-h-0 flex-1 flex-col @[640px]:grid @[640px]:grid-cols-[minmax(14rem,32%)_minmax(0,1fr)]"
+                      }
+                      data-testid="git-manager-stash-split"
+                    >
                       {/* A flex column gives the virtualized list a bounded height to scroll in. */}
-                      <div className="flex min-h-0 flex-col border-r border-panel-separator">
+                      <div
+                        className={
+                          isNarrow
+                            ? "flex min-h-36 max-h-52 shrink-0 flex-col border-b border-panel-separator"
+                            : "flex min-h-36 max-h-52 shrink-0 flex-col border-b border-panel-separator @[640px]:min-h-0 @[640px]:max-h-none @[640px]:border-r @[640px]:border-b-0"
+                        }
+                      >
                         {stashesQuery.error !== null && stashes.length === 0 ? (
                           <p className="p-3 text-xs text-destructive">{stashesQuery.error}</p>
                         ) : (
@@ -1515,16 +1635,19 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                           />
                         )}
                       </div>
-                      <GitManagerStashDiff
-                        entries={stashes}
-                        projectRef={projectRef}
-                        scope={scope}
-                        selectedPath={selectedFilePath}
-                        selectedStashSha={selectedStashSha}
-                        stashesPending={stashesQuery.isPending}
-                        onRefreshStashes={revalidateStashes}
-                        onSelectPath={selectStashFile}
-                      />
+                      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                        <GitManagerStashDiff
+                          entries={stashes}
+                          projectRef={projectRef}
+                          scope={scope}
+                          selectedPath={selectedFilePath}
+                          selectedStashSha={selectedStashSha}
+                          stacked={isNarrow}
+                          stashesPending={stashesQuery.isPending}
+                          onRefreshStashes={revalidateStashes}
+                          onSelectPath={selectStashFile}
+                        />
+                      </div>
                     </div>
                   </>
                 )}
@@ -1586,7 +1709,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       <GitManagerBranchDialogs
         busy={operationRunning}
         dialog={historyBranchDialog}
-        disabledReason={branchSyncDisabledReason}
+        disabledReason={
+          branchSyncDisabledReason ?? (signInPending ? "Finish or cancel the sign-in first." : null)
+        }
         errorMessage={historyOperationError}
         signInPrompt={signInPrompt}
         refs={localBranches}
@@ -1638,7 +1763,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onOpenChange={setMergeDialogOpen}
         onRunningChange={setMergeRunning}
       />
-    </>
+    </div>
   );
 });
 

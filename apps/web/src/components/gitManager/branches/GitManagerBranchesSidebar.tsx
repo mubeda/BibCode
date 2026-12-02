@@ -18,6 +18,7 @@ import { GUARD_CHECKOUT, GUARD_DELETE_BRANCH } from "../gitManagerGuardOperation
 
 export interface GitManagerBranchesSidebarProps {
   readonly open: boolean;
+  readonly overlay?: boolean;
   readonly localBranches: ReadonlyArray<GitManagerRefEntry>;
   readonly remoteBranches: ReadonlyArray<GitManagerRefEntry>;
   readonly selectedWorktreeCwd: string;
@@ -174,6 +175,7 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
 
 export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar({
   open,
+  overlay = false,
   localBranches,
   remoteBranches,
   selectedWorktreeCwd,
@@ -191,90 +193,68 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
   if (!open) return null;
 
   return (
-    <aside
-      aria-label="Branches"
-      className="flex min-h-0 w-56 max-w-full shrink-0 flex-col border-r border-panel-separator bg-background sm:w-60"
-    >
-      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border px-2.5">
-        <GitBranchIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="text-xs font-semibold text-foreground">Branches</span>
-        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-          {localBranches.length}
-        </span>
-        <div className="flex-1" />
-        <GitManagerDisabledReasonButton
-          aria-label="Create branch"
-          disabledReason={branchDisabledReason}
-          enabledTitle="Create branch"
-          size="icon-xs"
-          variant="ghost"
-          onClick={onCreateBranch}
-        >
-          <PlusIcon aria-hidden="true" className="size-3.5" />
-        </GitManagerDisabledReasonButton>
-        <Button
-          aria-label="Collapse branches sidebar"
-          size="icon-xs"
-          title="Hide branches sidebar"
-          variant="ghost"
+    <>
+      {overlay ? (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 z-10 bg-background/60"
           onClick={onToggleOpen}
-        >
-          <PanelLeftCloseIcon aria-hidden="true" className="size-3.5" />
-        </Button>
-      </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-2" data-text-surface="background">
-        <div>
-          <p className="px-1.5 pb-1 text-xs font-medium text-muted-foreground">Local</p>
-          {refsPending && localBranches.length === 0 ? (
-            <p className="px-1.5 py-1 text-xs text-muted-foreground">Loading branches…</p>
-          ) : localBranches.length === 0 ? (
-            <p className="px-1.5 py-1 text-xs text-muted-foreground">No local branches.</p>
-          ) : (
-            <ul aria-label="Local branches" className="space-y-0.5">
-              {localBranches.map((branch) => (
-                <BranchSidebarRow
-                  key={branch.name}
-                  branch={branch}
-                  branchDisabledReason={branchDisabledReason}
-                  isRemote={false}
-                  selectedWorktreeCwd={selectedWorktreeCwd}
-                  onDeleteBranch={onDeleteBranch}
-                  onDeleteRemoteBranch={onDeleteRemoteBranch}
-                  onSelectBranch={onSelectBranch}
-                  onSwitchWorktree={onSwitchWorktree}
-                />
-              ))}
-            </ul>
-          )}
+        />
+      ) : null}
+      <aside
+        aria-label="Branches"
+        className={
+          overlay
+            ? "absolute inset-y-0 left-0 z-20 flex min-h-0 w-60 max-w-[calc(100%-2rem)] flex-col border-r border-panel-separator bg-background shadow-lg"
+            : "flex min-h-0 w-56 max-w-full shrink-0 flex-col border-r border-panel-separator bg-background sm:w-60"
+        }
+        data-layout={overlay ? "overlay" : "inline"}
+      >
+        <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border px-2.5">
+          <GitBranchIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="text-xs font-semibold text-foreground">Branches</span>
+          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+            {localBranches.length}
+          </span>
+          <div className="flex-1" />
+          <GitManagerDisabledReasonButton
+            aria-label="Create branch"
+            disabledReason={branchDisabledReason}
+            enabledTitle="Create branch"
+            size="icon-xs"
+            variant="ghost"
+            onClick={onCreateBranch}
+          >
+            <PlusIcon aria-hidden="true" className="size-3.5" />
+          </GitManagerDisabledReasonButton>
+          <Button
+            aria-label="Collapse branches sidebar"
+            size="icon-xs"
+            title="Hide branches sidebar"
+            variant="ghost"
+            onClick={onToggleOpen}
+          >
+            <PanelLeftCloseIcon aria-hidden="true" className="size-3.5" />
+          </Button>
         </div>
-        {remoteBranches.length > 0 ? (
-          <div className="border-t border-border pt-2">
-            <button
-              aria-expanded={remotesExpanded}
-              className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs font-medium text-muted-foreground hover:bg-accent/55 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
-              type="button"
-              onClick={() => setRemotesExpanded((current) => !current)}
-            >
-              <ChevronRightIcon
-                aria-hidden="true"
-                className={cn(
-                  "size-3.5 shrink-0 transition-transform",
-                  remotesExpanded && "rotate-90",
-                )}
-              />
-              <span>Remote</span>
-              <span className="rounded bg-muted px-1.5 font-mono text-xs text-muted-foreground">
-                {remoteBranches.length}
-              </span>
-            </button>
-            {remotesExpanded ? (
-              <ul aria-label="Remote branches" className="mt-1 space-y-0.5">
-                {remoteBranches.map((branch) => (
+        <div
+          className="min-h-0 flex-1 space-y-3 overflow-y-auto p-2"
+          data-text-surface="background"
+        >
+          <div>
+            <p className="px-1.5 pb-1 text-xs font-medium text-muted-foreground">Local</p>
+            {refsPending && localBranches.length === 0 ? (
+              <p className="px-1.5 py-1 text-xs text-muted-foreground">Loading branches…</p>
+            ) : localBranches.length === 0 ? (
+              <p className="px-1.5 py-1 text-xs text-muted-foreground">No local branches.</p>
+            ) : (
+              <ul aria-label="Local branches" className="space-y-0.5">
+                {localBranches.map((branch) => (
                   <BranchSidebarRow
                     key={branch.name}
                     branch={branch}
                     branchDisabledReason={branchDisabledReason}
-                    isRemote
+                    isRemote={false}
                     selectedWorktreeCwd={selectedWorktreeCwd}
                     onDeleteBranch={onDeleteBranch}
                     onDeleteRemoteBranch={onDeleteRemoteBranch}
@@ -283,10 +263,49 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
                   />
                 ))}
               </ul>
-            ) : null}
+            )}
           </div>
-        ) : null}
-      </div>
-    </aside>
+          {remoteBranches.length > 0 ? (
+            <div className="border-t border-border pt-2">
+              <button
+                aria-expanded={remotesExpanded}
+                className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-xs font-medium text-muted-foreground hover:bg-accent/55 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                type="button"
+                onClick={() => setRemotesExpanded((current) => !current)}
+              >
+                <ChevronRightIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "size-3.5 shrink-0 transition-transform",
+                    remotesExpanded && "rotate-90",
+                  )}
+                />
+                <span>Remote</span>
+                <span className="rounded bg-muted px-1.5 font-mono text-xs text-muted-foreground">
+                  {remoteBranches.length}
+                </span>
+              </button>
+              {remotesExpanded ? (
+                <ul aria-label="Remote branches" className="mt-1 space-y-0.5">
+                  {remoteBranches.map((branch) => (
+                    <BranchSidebarRow
+                      key={branch.name}
+                      branch={branch}
+                      branchDisabledReason={branchDisabledReason}
+                      isRemote
+                      selectedWorktreeCwd={selectedWorktreeCwd}
+                      onDeleteBranch={onDeleteBranch}
+                      onDeleteRemoteBranch={onDeleteRemoteBranch}
+                      onSelectBranch={onSelectBranch}
+                      onSwitchWorktree={onSwitchWorktree}
+                    />
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </aside>
+    </>
   );
 });
