@@ -48,6 +48,8 @@ interface SyntheticFnSpec {
   readonly useChkstk?: boolean;
   readonly probeOnlyChkstk?: boolean;
   readonly corruptArm64AllocZ?: boolean;
+  readonly framelessLeaf?: boolean;
+  readonly customRva?: number;
   /** Optional explicit shared RVA slot key so two symbols fold onto one physical .pdata RVA. */
   readonly foldGroup?: string | undefined;
 }
@@ -141,6 +143,9 @@ function buildCompliantFixture(options: {
   readonly stackOverrides?: ReadonlyMap<string, number>;
   readonly chkstkFns?: ReadonlySet<string>;
   readonly probeOnlyChkstkFns?: ReadonlySet<string>;
+  readonly framelessLeafCommands?: ReadonlySet<string>;
+  readonly framelessAnchors?: ReadonlySet<string>;
+  readonly extraSpecs?: readonly SyntheticFnSpec[];
   readonly omitPublicChkstk?: boolean;
   readonly corruptAllocZFn?: string;
   readonly includeStackCfi?: boolean;
@@ -162,6 +167,7 @@ function buildCompliantFixture(options: {
     specs.push({
       symName: "bibcode_desktop_lib::setup_desktop_app",
       stackBytes: stackOf("setup_desktop_app", 8_192),
+      framelessLeaf: options.framelessAnchors?.has("setup_desktop_app") ?? false,
       inlines: [
         { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
         { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
@@ -237,10 +243,15 @@ function buildCompliantFixture(options: {
     if (options.omitUiCommands?.has(syncCmd)) {
       continue;
     }
-    if (options.stackOverrides?.has(`ui:${syncCmd}`) || options.foldPairs?.has(syncCmd)) {
+    if (
+      options.stackOverrides?.has(`ui:${syncCmd}`) ||
+      options.foldPairs?.has(syncCmd) ||
+      options.framelessLeafCommands?.has(syncCmd)
+    ) {
       specs.push({
         symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${syncCmd}`,
         stackBytes: stackOf(`ui:${syncCmd}`, 2_048),
+        framelessLeaf: options.framelessLeafCommands?.has(syncCmd) ?? false,
         inlines: [{ name: `bibcode_desktop_lib::bridge::${syncCmd}`, offsetInFn: 4 }],
         foldGroup: options.foldPairs?.get(syncCmd),
       });
@@ -274,6 +285,7 @@ function buildCompliantFixture(options: {
     specs.push({
       symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}`,
       stackBytes: stackOf("dispatcher", 8_192),
+      framelessLeaf: options.framelessAnchors?.has("dispatcher") ?? false,
       inlines: dispatcherInlines,
     });
   }
@@ -311,8 +323,16 @@ function buildCompliantFixture(options: {
     symName: "bibcode_server::runtime::start_embedded::async_fn$0",
     stackBytes: stackOf("server_async", 16_384),
   });
+  if (options.extraSpecs) {
+    specs.push(...options.extraSpecs);
+  }
 
-  // Assign physical RVAs cleanly (grouping foldGroup onto one RVA).
+  // Assign physical RVAs cleanly (grouping foldGroup onto one RVA, placing frameless leaves after .pdata entries).
+  const orderedSpecs = [
+    ...specs.filter((s) => !s.framelessLeaf && s.customRva === undefined),
+    ...specs.filter((s) => s.framelessLeaf && s.customRva === undefined),
+    ...specs.filter((s) => s.customRva !== undefined),
+  ];
   const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
   let nextTextRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
   const groupToRva = new Map<string, number>();
@@ -320,7 +340,11 @@ function buildCompliantFixture(options: {
   const placed: { readonly spec: SyntheticFnSpec; readonly rva: number; readonly size: number }[] =
     [];
 
-  for (const spec of specs) {
+  for (const spec of orderedSpecs) {
+    if (spec.customRva !== undefined) {
+      placed.push({ spec, rva: spec.customRva, size: 16 });
+      continue;
+    }
     if (spec.foldGroup && groupToRva.has(spec.foldGroup)) {
       const existingRva = groupToRva.get(spec.foldGroup)!;
       placed.push({ spec, rva: existingRva, size: 32 });
@@ -346,6 +370,9 @@ function buildCompliantFixture(options: {
   let xdataCursor = 0;
 
   for (const [rva, spec] of rvaToSpec) {
+    if (spec.framelessLeaf) {
+      continue;
+    }
     const textOff = rva - SYNTHETIC_PE_TEXT_RVA;
     const xdataRva = SYNTHETIC_PE_XDATA_RVA + xdataCursor;
     if (options.arch === "x64") {
@@ -909,5 +936,63 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/300000|262144/);
+  });
+
+  it("treats frameless leaf symbols inside executable .text without .pdata as 0 bytes while rejecting missing .pdata outside .text or on required anchors", async () => {
+    const dir = makeTempDir("frameless-leaf-");
+
+    const withLeaf = buildCompliantFixture({
+      workDir: NodePath.join(dir, "with-leaf"),
+      arch: "x64",
+      framelessLeafCommands: new Set(["desktop_bridge_get_linux_software_rendering"]),
+      extraSpecs: [
+        {
+          symName: "tauri::ipc::InvokeResolver::return_err",
+          stackBytes: 0,
+          framelessLeaf: true,
+        },
+      ],
+    });
+    const leafReport = await verifyWindowsStackBudget({
+      binary: withLeaf.binaryPath,
+      symbolsStore: withLeaf.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(leafReport.syncCommandsCovered).toBe(32);
+
+    const anchorMissingPdata = buildCompliantFixture({
+      workDir: NodePath.join(dir, "anchor-no-pdata"),
+      arch: "x64",
+      framelessAnchors: new Set(["setup_desktop_app"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: anchorMissingPdata.binaryPath,
+        symbolsStore: anchorMissingPdata.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/MISSING_PDATA_ENTRY|outside nearest .pdata|No .pdata entry/);
+
+    const nonExecLeaf = buildCompliantFixture({
+      workDir: NodePath.join(dir, "non-exec-rva"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "tauri::ipc::InvokeResolver::return_err",
+          stackBytes: 0,
+          customRva: 0x90000,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: nonExecLeaf.binaryPath,
+        symbolsStore: nonExecLeaf.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/MISSING_PDATA_ENTRY|outside nearest .pdata|No .pdata entry/);
   });
 });
