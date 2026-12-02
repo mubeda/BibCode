@@ -111,7 +111,7 @@ fn repository_generations() -> &'static Mutex<HashMap<PathBuf, RepositoryGenerat
     REPOSITORY_GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-async fn repository_key(cwd: &Path) -> PathBuf {
+pub(super) async fn repository_key(cwd: &Path) -> PathBuf {
     // PHASE-09 may source observations from StatusBroadcaster's
     // refs/HEAD/worktree signature; keeping identity and bump policy here makes
     // that replacement local to this module.

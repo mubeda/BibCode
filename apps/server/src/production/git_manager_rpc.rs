@@ -1959,6 +1959,11 @@ fn graph_error(operation: &str, error: GitManagerGraphError) -> Value {
             "invalid-search-cursor",
             "The commit search cursor is invalid; run the search again.",
         ),
+        GitManagerGraphError::SearchCursorExpired => operation_error(
+            operation,
+            "search-cursor-expired",
+            "Search cursor expired; run the search again.",
+        ),
         GitManagerGraphError::MalformedHistory => operation_error(
             operation,
             "malformed-git-output",

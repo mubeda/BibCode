@@ -21,7 +21,7 @@ use crate::source_control::{self, ProviderHosts};
 use super::clone_policy::ClonePlan;
 use super::manager::graph::MAX_DIFF_BUFFER_SIZE;
 use super::manager::in_progress::detect_in_progress_operation;
-use super::process::{GitWriteRegistry, LOCK_UNCHANGED_WAIT, QuiesceOutcome};
+use super::process::{GitWriteRegistry, LOCK_UNCHANGED_WAIT, LineControl, QuiesceOutcome};
 use super::worktree::{WorktreePruneDryRunRecord, parse_worktree_prune_dry_run};
 use super::{
     ChangeRequest, CreateWorktreeInput, GitCommandDiagnostics, GitCommandError,
@@ -139,6 +139,23 @@ pub(crate) trait GitProcessRunner: Send + Sync {
     ) -> BoxGitProcessFuture<'a> {
         self.run(request, cancellation)
     }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(async move {
+            let output = self.run(request, cancellation).await?;
+            for line in output.stdout.lines() {
+                if matches!(on_line(line), LineControl::Stop) {
+                    break;
+                }
+            }
+            Ok(output)
+        })
+    }
 }
 
 /// The server runtime's runner: [`ProcessRunner`], with each write admitted by the runtime's
@@ -170,6 +187,15 @@ impl GitProcessRunner for RegisteredGitRunner {
         cancellation: &'a CancellationToken,
     ) -> BoxGitProcessFuture<'a> {
         Box::pin(ProcessRunner.run_write(request, &self.writes, cancellation))
+    }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(ProcessRunner.run_streaming_lines(request, cancellation, on_line))
     }
 }
 
@@ -211,6 +237,20 @@ impl GitProcessRunner for ProcessRunner {
         cancellation: &'a CancellationToken,
     ) -> BoxGitProcessFuture<'a> {
         Box::pin(ProcessRunner::run_cleared(self, request, cancellation))
+    }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(ProcessRunner::run_streaming_lines(
+            self,
+            request,
+            cancellation,
+            on_line,
+        ))
     }
 }
 
@@ -821,32 +861,72 @@ impl GitRepository {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn git_manager_search_log_query(
+    pub(crate) async fn git_manager_search_rev_list_lines(
         &self,
+        operation: &str,
         cwd: &Path,
         tips: &[String],
         all_refs: bool,
         filter_args: &[String],
         pathspecs: &[String],
-        offset: usize,
-        limit: usize,
+        allow_rejected_pathspec: bool,
         cancellation: &CancellationToken,
-    ) -> Result<ProcessOutput, GitCommandError> {
-        let args =
-            Self::git_manager_log_args(filter_args, tips, all_refs, offset, limit, pathspecs);
-        self.execute_with_environment(
-            "GitManager.searchCommits",
-            cwd,
-            &args,
-            GitExecutionOptions {
-                allow_non_zero_exit: false,
-                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
-                output_policy: OutputPolicy::Error,
-            },
-            git_read_environment(),
-            cancellation,
-        )
-        .await
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
+        let mut args = vec!["rev-list".to_owned(), "--date-order".to_owned()];
+        args.extend(filter_args.iter().cloned());
+        if all_refs {
+            args.push("--all".to_owned());
+        } else {
+            args.extend(tips.iter().cloned());
+        }
+        args.push("--".to_owned());
+        args.extend(pathspecs.iter().cloned());
+
+        let command_args = self
+            .command_config
+            .iter()
+            .map(OsString::from)
+            .chain(args.iter().map(OsString::from))
+            .collect::<Vec<_>>();
+        let argument_count = command_args.len();
+        let request = ProcessRequest {
+            operation: operation.to_owned(),
+            command: PathBuf::from("git"),
+            args: command_args,
+            cwd: cwd.to_path_buf(),
+            env: git_read_environment(),
+            stdin: None,
+            timeout: self.command_timeout,
+            max_output_bytes: DEFAULT_OUTPUT_LIMIT,
+            output_policy: OutputPolicy::Truncate,
+            append_truncation_marker: false,
+            allow_non_zero_exit: allow_rejected_pathspec,
+        };
+        let output = self
+            .runner
+            .stream_lines(request, cancellation, on_line)
+            .await
+            .map_err(|error| git_error(operation, cwd, argument_count, error))?;
+        if output.exit_code != 0 {
+            if allow_rejected_pathspec && is_rejected_pathspec_error(&output.stderr) {
+                return Ok(());
+            }
+            return Err(git_error(
+                operation,
+                cwd,
+                argument_count,
+                ProcessError::NonZeroExit {
+                    operation: operation.to_owned(),
+                    exit_code: output.exit_code,
+                    stdout_length: output.stdout.len(),
+                    stderr_length: output.stderr.len(),
+                    stdout: output.stdout.into(),
+                    stderr: output.stderr.into(),
+                },
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn git_manager_search_no_walk(
@@ -861,13 +941,12 @@ impl GitRepository {
         );
         let mut args = vec![
             "log".to_owned(),
-            "--no-walk=sorted".to_owned(),
+            "--no-walk=unsorted".to_owned(),
             "--no-show-signature".to_owned(),
             "--no-color".to_owned(),
             "-z".to_owned(),
             "--date=raw".to_owned(),
             "--name-only".to_owned(),
-            "--date-order".to_owned(),
             format.to_owned(),
         ];
         args.extend(commit_shas.iter().cloned());
@@ -900,7 +979,7 @@ impl GitRepository {
             &args,
             GitExecutionOptions {
                 allow_non_zero_exit: true,
-                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
                 output_policy: OutputPolicy::Error,
             },
             git_read_environment(),
@@ -926,7 +1005,7 @@ impl GitRepository {
             &strings(&["cat-file", "--batch-check=%(objectname) %(objecttype)"]),
             GitExecutionOptions {
                 allow_non_zero_exit: false,
-                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
                 output_policy: OutputPolicy::Error,
             },
             GitExecutionInput {
@@ -973,22 +1052,28 @@ impl GitRepository {
     pub(crate) async fn git_manager_refs_with_peeled_types(
         &self,
         cwd: &Path,
+        merged_tips: &[String],
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, GitCommandError> {
-        let args = strings(&[
-            "for-each-ref",
-            "--format=%(refname)%09%(refname:short)%09%(if)%(*objecttype)%(then)%(*objecttype)%09%(*objectname)%(else)%(objecttype)%09%(objectname)%(end)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ]);
+        let mut args = vec![
+            "for-each-ref".to_owned(),
+            "--format=%(refname)%09%(refname:short)%09%(if)%(*objecttype)%(then)%(*objecttype)%09%(*objectname)%(else)%(objecttype)%09%(objectname)%(end)".to_owned(),
+        ];
+        for tip in merged_tips {
+            args.push(format!("--merged={tip}"));
+        }
+        args.extend(
+            ["refs/heads", "refs/remotes", "refs/tags"]
+                .into_iter()
+                .map(str::to_owned),
+        );
         self.execute_with_environment(
             "GitManager.searchCommits.refs",
             cwd,
             &args,
             GitExecutionOptions {
                 allow_non_zero_exit: false,
-                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
                 output_policy: OutputPolicy::Error,
             },
             git_read_environment(),
@@ -12495,6 +12580,17 @@ fn git_error(
         })),
         detail: detail.into(),
     }
+}
+
+/// Whether Git's stderr reports a pathspec that points outside the repository
+/// or is not a valid repository path candidate (for literal commit-search queries).
+fn is_rejected_pathspec_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("is outside repository")
+        || lower.contains("invalid path")
+        || lower.contains("invalid pathspec")
+        || lower.contains("is in submodule")
+        || lower.contains("beyond a symbolic link")
 }
 
 /// Whether Git's output, or an error detail already mapped from it, reports that the

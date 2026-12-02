@@ -246,6 +246,40 @@ mod telemetry {
             .git_manager_head_tags(cwd, &cancellation)
             .await
             .expect("HEAD tag read");
+        repository
+            .git_manager_search_rev_list_lines(
+                "GitManager.searchCommits",
+                cwd,
+                &[SHA.to_owned()],
+                false,
+                &["--fixed-strings".to_owned(), "--grep=needle".to_owned()],
+                &[],
+                false,
+                &cancellation,
+                &mut |_| crate::git::process::LineControl::Continue,
+            )
+            .await
+            .expect("search rev-list read");
+        repository
+            .git_manager_search_no_walk(cwd, &[SHA.to_owned()], &cancellation)
+            .await
+            .expect("search no-walk read");
+        repository
+            .git_manager_disambiguate_prefix(cwd, "aaaa", &cancellation)
+            .await
+            .expect("search disambiguate read");
+        repository
+            .git_manager_check_commit_objects(cwd, &[SHA.to_owned()], &cancellation)
+            .await
+            .expect("search check objects read");
+        repository
+            .git_manager_any_ref_contains(cwd, SHA, &cancellation)
+            .await
+            .expect("search ref contains read");
+        repository
+            .git_manager_refs_with_peeled_types(cwd, &[SHA.to_owned()], &cancellation)
+            .await
+            .expect("search refs read");
 
         let read_requests = runner.requests();
         assert!(!read_requests.is_empty());

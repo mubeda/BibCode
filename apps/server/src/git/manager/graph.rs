@@ -1,23 +1,25 @@
 //! Tip-pinned Git Manager commit graph reads.
 
 use std::{
-    cmp::Reverse,
     collections::{HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
-    git::{GitCommandError, GitRepository},
+    git::{GitCommandError, GitRepository, process::LineControl},
     json_size::encoded_json_len,
 };
 
 use super::generation::{
     RepositoryStateObservation, current_repository_generation, observe_repository_state,
+    repository_key,
 };
 
 pub const MAX_PINNED_TIPS: usize = 512;
@@ -205,6 +207,8 @@ pub enum GitManagerGraphError {
     TipsUnresolvable,
     #[error("the commit search cursor is invalid")]
     InvalidSearchCursor,
+    #[error("Search cursor expired; run the search again.")]
+    SearchCursorExpired,
     #[error("Git returned malformed commit history data")]
     MalformedHistory,
     #[error(transparent)]
@@ -400,163 +404,99 @@ pub async fn page(
     })
 }
 
-const SEARCH_SUBQUERY_COUNT: usize = 5;
-const SEARCH_SUBQUERY_DISCRETE_LIMIT: usize = 200;
+const SEARCH_SNAPSHOT_CACHE_CAPACITY: usize = 16;
+const SEARCH_MERGED_TIP_CHUNK_SIZE: usize = 32;
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SearchCursorState {
-    offsets: [usize; SEARCH_SUBQUERY_COUNT],
-    emitted: Vec<String>,
+    snapshot_id: String,
+    offset: usize,
 }
 
-fn decode_search_cursor(cursor: Option<&str>) -> Result<SearchCursorState, GitManagerGraphError> {
-    let Some(token) = cursor else {
-        return Ok(SearchCursorState::default());
-    };
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SearchSnapshotKey {
+    repo_canonical_path: PathBuf,
+    query: String,
+    pinned_tips_key: String,
+    snapshot_id: String,
+}
+
+struct SearchSnapshotCache {
+    capacity: usize,
+    entries: Mutex<VecDeque<(SearchSnapshotKey, Arc<[String]>)>>,
+}
+
+impl SearchSnapshotCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: Mutex::new(VecDeque::with_capacity(capacity)),
+        }
+    }
+
+    fn insert(&self, key: SearchSnapshotKey, ordered_shas: Arc<[String]>) {
+        if self.capacity == 0 {
+            return;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+            entries.remove(pos);
+        }
+        while entries.len() >= self.capacity {
+            entries.pop_front();
+        }
+        entries.push_back((key, ordered_shas));
+    }
+
+    fn get(&self, key: &SearchSnapshotKey) -> Option<Arc<[String]>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pos = entries.iter().position(|(existing, _)| existing == key)?;
+        let (found_key, shas) = entries.remove(pos)?;
+        let cloned = Arc::clone(&shas);
+        entries.push_back((found_key, shas));
+        Some(cloned)
+    }
+}
+
+fn default_search_snapshot_cache() -> &'static SearchSnapshotCache {
+    static SEARCH_SNAPSHOTS: OnceLock<SearchSnapshotCache> = OnceLock::new();
+    SEARCH_SNAPSHOTS.get_or_init(|| SearchSnapshotCache::new(SEARCH_SNAPSHOT_CACHE_CAPACITY))
+}
+
+fn format_pinned_tips_key(pinned_tips: Option<&[String]>) -> String {
+    match pinned_tips {
+        None => "default".to_owned(),
+        Some([]) => "all".to_owned(),
+        Some(tips) => format!("tips:{}", tips.join(",")),
+    }
+}
+
+fn next_snapshot_id() -> String {
+    URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes())
+}
+
+fn decode_search_cursor(token: &str) -> Result<SearchCursorState, GitManagerGraphError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(token.as_bytes())
         .map_err(|_| GitManagerGraphError::InvalidSearchCursor)?;
-    serde_json::from_slice(&bytes).map_err(|_| GitManagerGraphError::InvalidSearchCursor)
+    let state: SearchCursorState =
+        serde_json::from_slice(&bytes).map_err(|_| GitManagerGraphError::InvalidSearchCursor)?;
+    if state.snapshot_id.trim().is_empty() {
+        return Err(GitManagerGraphError::InvalidSearchCursor);
+    }
+    Ok(state)
 }
 
 fn encode_search_cursor(state: &SearchCursorState) -> Result<String, GitManagerGraphError> {
     let bytes = serde_json::to_vec(state).map_err(|_| GitManagerGraphError::MalformedHistory)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
-}
-
-enum SearchSubquerySource {
-    Log {
-        filter_args: Vec<String>,
-        pathspecs: Vec<String>,
-    },
-    ShaPrefix,
-    RefTips,
-}
-
-struct SearchSubqueryState {
-    source: SearchSubquerySource,
-    raw_offset: usize,
-    buffer: VecDeque<GitManagerCommitEntry>,
-    source_exhausted: bool,
-}
-
-struct SearchContext<'a> {
-    repository: &'a GitRepository,
-    cwd: &'a Path,
-    query: &'a str,
-    selection: &'a PagingTipSelection,
-    all_refs_scope: bool,
-    batch_limit: usize,
-    cancellation: &'a CancellationToken,
-}
-
-impl SearchSubqueryState {
-    fn new(source: SearchSubquerySource, raw_offset: usize) -> Self {
-        Self {
-            source,
-            raw_offset,
-            buffer: VecDeque::new(),
-            source_exhausted: false,
-        }
-    }
-
-    async fn refill(&mut self, ctx: &SearchContext<'_>) -> Result<(), GitManagerGraphError> {
-        if self.source_exhausted {
-            return Ok(());
-        }
-        match &self.source {
-            SearchSubquerySource::Log {
-                filter_args,
-                pathspecs,
-            } => {
-                let request_offset = self.raw_offset.saturating_add(self.buffer.len());
-                let output = ctx
-                    .repository
-                    .git_manager_search_log_query(
-                        ctx.cwd,
-                        &ctx.selection.pinned_tips,
-                        ctx.selection.degraded_to_all_paging,
-                        filter_args,
-                        pathspecs,
-                        request_offset,
-                        ctx.batch_limit + 1,
-                        ctx.cancellation,
-                    )
-                    .await?;
-                let mut parsed = parse_log_records(&output.stdout)?;
-                let has_more = parsed.len() > ctx.batch_limit;
-                parsed.truncate(ctx.batch_limit);
-                if parsed.is_empty() || !has_more {
-                    self.source_exhausted = true;
-                }
-                self.buffer.extend(parsed);
-            }
-            SearchSubquerySource::ShaPrefix => {
-                self.source_exhausted = true;
-                let candidates = resolve_sha_prefix_candidates(
-                    ctx.repository,
-                    ctx.cwd,
-                    ctx.query,
-                    ctx.selection,
-                    ctx.all_refs_scope,
-                    ctx.cancellation,
-                )
-                .await?;
-                if candidates.is_empty() {
-                    return Ok(());
-                }
-                let output = ctx
-                    .repository
-                    .git_manager_search_no_walk(ctx.cwd, &candidates, ctx.cancellation)
-                    .await?;
-                let parsed = parse_log_records(&output.stdout)?;
-                self.buffer.extend(parsed.into_iter().skip(self.raw_offset));
-            }
-            SearchSubquerySource::RefTips => {
-                self.source_exhausted = true;
-                let candidates = resolve_ref_tip_candidates(
-                    ctx.repository,
-                    ctx.cwd,
-                    ctx.query,
-                    ctx.selection,
-                    ctx.all_refs_scope,
-                    ctx.cancellation,
-                )
-                .await?;
-                if candidates.is_empty() {
-                    return Ok(());
-                }
-                let output = ctx
-                    .repository
-                    .git_manager_search_no_walk(ctx.cwd, &candidates, ctx.cancellation)
-                    .await?;
-                let parsed = parse_log_records(&output.stdout)?;
-                self.buffer.extend(parsed.into_iter().skip(self.raw_offset));
-            }
-        }
-        Ok(())
-    }
-
-    async fn ensure_head(
-        &mut self,
-        ctx: &SearchContext<'_>,
-        seen_shas: &HashSet<String>,
-    ) -> Result<bool, GitManagerGraphError> {
-        loop {
-            while let Some(front) = self.buffer.front() {
-                if seen_shas.contains(&front.sha) {
-                    self.buffer.pop_front();
-                    self.raw_offset += 1;
-                } else {
-                    return Ok(true);
-                }
-            }
-            if self.source_exhausted {
-                return Ok(false);
-            }
-            self.refill(ctx).await?;
-        }
-    }
 }
 
 async fn sha_in_scope(
@@ -588,19 +528,67 @@ async fn sha_in_scope(
     Ok(false)
 }
 
-async fn resolve_sha_prefix_candidates(
-    repository: &GitRepository,
-    cwd: &Path,
-    query: &str,
-    selection: &PagingTipSelection,
+struct SearchContext<'a> {
+    repository: &'a GitRepository,
+    cwd: &'a Path,
+    query: &'a str,
+    selection: &'a PagingTipSelection,
     all_refs_scope: bool,
-    cancellation: &CancellationToken,
+    cancellation: &'a CancellationToken,
+}
+
+async fn collect_rev_list_shas(
+    ctx: &SearchContext<'_>,
+    filter_args: &[String],
+    pathspecs: &[String],
+    allow_rejected_pathspec: bool,
 ) -> Result<Vec<String>, GitManagerGraphError> {
-    if !(4..=64).contains(&query.len()) || !query.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if ctx.query.contains('\0') {
         return Ok(Vec::new());
     }
-    let output = repository
-        .git_manager_disambiguate_prefix(cwd, query, cancellation)
+    let mut shas = Vec::new();
+    let mut malformed = false;
+    ctx.repository
+        .git_manager_search_rev_list_lines(
+            "GitManager.searchCommits",
+            ctx.cwd,
+            &ctx.selection.pinned_tips,
+            ctx.selection.degraded_to_all_paging,
+            filter_args,
+            pathspecs,
+            allow_rejected_pathspec,
+            ctx.cancellation,
+            &mut |line| {
+                let sha = line.trim();
+                if sha.is_empty() {
+                    return LineControl::Continue;
+                }
+                if !valid_object_id(sha) {
+                    malformed = true;
+                    return LineControl::Stop;
+                }
+                shas.push(sha.to_owned());
+                LineControl::Continue
+            },
+        )
+        .await?;
+    if malformed {
+        return Err(GitManagerGraphError::MalformedHistory);
+    }
+    Ok(shas)
+}
+
+async fn resolve_sha_prefix_candidates(
+    ctx: &SearchContext<'_>,
+) -> Result<Vec<String>, GitManagerGraphError> {
+    if !(4..=64).contains(&ctx.query.len())
+        || !ctx.query.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(Vec::new());
+    }
+    let output = ctx
+        .repository
+        .git_manager_disambiguate_prefix(ctx.cwd, ctx.query, ctx.cancellation)
         .await?;
     if output.exit_code != 0 {
         return Ok(Vec::new());
@@ -611,7 +599,6 @@ async fn resolve_sha_prefix_candidates(
         .map(str::trim)
         .filter(|sha| valid_object_id(sha))
         .map(str::to_owned)
-        .take(SEARCH_SUBQUERY_DISCRETE_LIMIT)
         .collect();
     if raw_candidates.is_empty() {
         return Ok(Vec::new());
@@ -619,8 +606,9 @@ async fn resolve_sha_prefix_candidates(
     raw_candidates.sort();
     raw_candidates.dedup();
 
-    let checked = repository
-        .git_manager_check_commit_objects(cwd, &raw_candidates, cancellation)
+    let checked = ctx
+        .repository
+        .git_manager_check_commit_objects(ctx.cwd, &raw_candidates, ctx.cancellation)
         .await?;
     let mut commit_candidates = Vec::new();
     for line in checked.stdout.lines() {
@@ -631,12 +619,12 @@ async fn resolve_sha_prefix_candidates(
         if parts.next() == Some("commit")
             && valid_object_id(sha)
             && sha_in_scope(
-                repository,
-                cwd,
+                ctx.repository,
+                ctx.cwd,
                 sha,
-                selection,
-                all_refs_scope,
-                cancellation,
+                ctx.selection,
+                ctx.all_refs_scope,
+                ctx.cancellation,
             )
             .await?
         {
@@ -646,21 +634,8 @@ async fn resolve_sha_prefix_candidates(
     Ok(commit_candidates)
 }
 
-async fn resolve_ref_tip_candidates(
-    repository: &GitRepository,
-    cwd: &Path,
-    query: &str,
-    selection: &PagingTipSelection,
-    all_refs_scope: bool,
-    cancellation: &CancellationToken,
-) -> Result<Vec<String>, GitManagerGraphError> {
-    let output = repository
-        .git_manager_refs_with_peeled_types(cwd, cancellation)
-        .await?;
-    let query_lower = query.to_lowercase();
-    let mut seen = HashSet::new();
-    let mut candidates = Vec::new();
-    for line in output.stdout.lines() {
+fn collect_matching_ref_tips(stdout: &str, query_lower: &str, out: &mut Vec<String>) {
+    for line in stdout.lines() {
         let mut fields = line.split('\t');
         let (Some(full_ref), Some(short_ref), Some(object_type), Some(object_sha)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
@@ -670,62 +645,107 @@ async fn resolve_ref_tip_candidates(
         if object_type != "commit" || !valid_object_id(object_sha) {
             continue;
         }
-        if !full_ref.to_lowercase().contains(&query_lower)
-            && !short_ref.to_lowercase().contains(&query_lower)
+        if !full_ref.to_lowercase().contains(query_lower)
+            && !short_ref.to_lowercase().contains(query_lower)
         {
             continue;
         }
-        if !seen.insert(object_sha.to_owned()) {
-            continue;
-        }
-        if all_refs_scope
-            || sha_in_scope(
-                repository,
-                cwd,
-                object_sha,
-                selection,
-                all_refs_scope,
-                cancellation,
-            )
-            .await?
-        {
-            candidates.push(object_sha.to_owned());
-            if candidates.len() >= SEARCH_SUBQUERY_DISCRETE_LIMIT {
-                break;
-            }
-        }
+        out.push(object_sha.to_owned());
+    }
+}
+
+async fn resolve_ref_tip_candidates(
+    ctx: &SearchContext<'_>,
+) -> Result<Vec<String>, GitManagerGraphError> {
+    if ctx.query.contains('\0') {
+        return Ok(Vec::new());
+    }
+    let query_lower = ctx.query.to_lowercase();
+    let mut candidates = Vec::new();
+    if ctx.all_refs_scope || ctx.selection.degraded_to_all_paging {
+        let output = ctx
+            .repository
+            .git_manager_refs_with_peeled_types(ctx.cwd, &[], ctx.cancellation)
+            .await?;
+        collect_matching_ref_tips(&output.stdout, &query_lower, &mut candidates);
+        return Ok(candidates);
+    }
+
+    for tip_chunk in ctx
+        .selection
+        .pinned_tips
+        .chunks(SEARCH_MERGED_TIP_CHUNK_SIZE)
+    {
+        let output = ctx
+            .repository
+            .git_manager_refs_with_peeled_types(ctx.cwd, tip_chunk, ctx.cancellation)
+            .await?;
+        collect_matching_ref_tips(&output.stdout, &query_lower, &mut candidates);
     }
     Ok(candidates)
 }
 
-fn select_next_search_head(subqueries: &[SearchSubqueryState]) -> Option<usize> {
-    let active: Vec<(usize, &GitManagerCommitEntry)> = subqueries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, subquery)| subquery.buffer.front().map(|entry| (index, entry)))
-        .collect();
-    if active.is_empty() {
-        return None;
+async fn order_matched_shas_canonically(
+    ctx: &SearchContext<'_>,
+    mut matched_shas: HashSet<String>,
+) -> Result<Vec<String>, GitManagerGraphError> {
+    if matched_shas.is_empty() {
+        return Ok(Vec::new());
     }
-    let ready: Vec<(usize, &GitManagerCommitEntry)> = active
-        .iter()
-        .copied()
-        .filter(|(_, candidate)| {
-            !active
-                .iter()
-                .any(|(_, other)| other.parents.iter().any(|parent| parent == &candidate.sha))
-        })
-        .collect();
-    let pool = if ready.is_empty() { &active } else { &ready };
-    pool.iter()
-        .max_by_key(|(_, entry)| {
-            (
-                entry.committed_at_ms,
-                entry.authored_at_ms,
-                Reverse(entry.sha.as_str()),
-            )
-        })
-        .map(|(index, _)| *index)
+    let mut ordered = Vec::with_capacity(matched_shas.len());
+    let mut malformed = false;
+    ctx.repository
+        .git_manager_search_rev_list_lines(
+            "GitManager.searchCommits.order",
+            ctx.cwd,
+            &ctx.selection.pinned_tips,
+            ctx.selection.degraded_to_all_paging,
+            &[],
+            &[],
+            false,
+            ctx.cancellation,
+            &mut |line| {
+                let sha = line.trim();
+                if sha.is_empty() {
+                    return LineControl::Continue;
+                }
+                if !valid_object_id(sha) {
+                    malformed = true;
+                    return LineControl::Stop;
+                }
+                if matched_shas.remove(sha) {
+                    ordered.push(sha.to_owned());
+                    if matched_shas.is_empty() {
+                        return LineControl::Stop;
+                    }
+                }
+                LineControl::Continue
+            },
+        )
+        .await?;
+    if malformed {
+        return Err(GitManagerGraphError::MalformedHistory);
+    }
+    Ok(ordered)
+}
+
+async fn load_full_commits_in_order(
+    repository: &GitRepository,
+    cwd: &Path,
+    shas: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Vec<GitManagerCommitEntry>, GitManagerGraphError> {
+    if shas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = repository
+        .git_manager_search_no_walk(cwd, shas, cancellation)
+        .await?;
+    let commits = parse_log_records(&output.stdout)?;
+    if commits.len() != shas.len() {
+        return Err(GitManagerGraphError::MalformedHistory);
+    }
+    Ok(commits)
 }
 
 pub async fn search_commits(
@@ -737,6 +757,30 @@ pub async fn search_commits(
     limit: usize,
     cancellation: &CancellationToken,
 ) -> Result<GitManagerSearchCommitsResult, GitManagerGraphError> {
+    search_commits_with_cache(
+        repository,
+        cwd,
+        query,
+        pinned_tips,
+        cursor,
+        limit,
+        cancellation,
+        default_search_snapshot_cache(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_commits_with_cache(
+    repository: &GitRepository,
+    cwd: &Path,
+    query: &str,
+    pinned_tips: Option<&[String]>,
+    cursor: Option<&str>,
+    limit: usize,
+    cancellation: &CancellationToken,
+    cache: &SearchSnapshotCache,
+) -> Result<GitManagerSearchCommitsResult, GitManagerGraphError> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(GitManagerSearchCommitsResult {
@@ -745,7 +789,59 @@ pub async fn search_commits(
             exhausted: true,
         });
     }
-    let cursor_state = decode_search_cursor(cursor)?;
+    let limit = limit.clamp(1, COMMIT_PAGE_SIZE);
+    let repo_canonical_path = repository_key(cwd).await;
+    let pinned_tips_key = format_pinned_tips_key(pinned_tips);
+
+    if let Some(token) = cursor {
+        if let Some(tips) = pinned_tips
+            && tips.iter().any(|tip| !valid_object_id(tip))
+        {
+            return Err(GitManagerGraphError::TipsUnresolvable);
+        }
+        let cursor_state = decode_search_cursor(token)?;
+        let snapshot_key = SearchSnapshotKey {
+            repo_canonical_path,
+            query: query.to_owned(),
+            pinned_tips_key,
+            snapshot_id: cursor_state.snapshot_id.clone(),
+        };
+        let Some(ordered_shas) = cache.get(&snapshot_key) else {
+            return Err(GitManagerGraphError::SearchCursorExpired);
+        };
+        if cursor_state.offset >= ordered_shas.len() {
+            return Err(GitManagerGraphError::InvalidSearchCursor);
+        }
+        let page_end = cursor_state
+            .offset
+            .saturating_add(limit)
+            .min(ordered_shas.len());
+        let mut commits = load_full_commits_in_order(
+            repository,
+            cwd,
+            &ordered_shas[cursor_state.offset..page_end],
+            cancellation,
+        )
+        .await?;
+        let kept = fit_page(&mut commits, true);
+        commits.truncate(kept);
+        let next_offset = cursor_state.offset.saturating_add(kept);
+        let has_more = next_offset < ordered_shas.len();
+        let next_cursor = if has_more && kept > 0 {
+            Some(encode_search_cursor(&SearchCursorState {
+                snapshot_id: cursor_state.snapshot_id,
+                offset: next_offset,
+            })?)
+        } else {
+            None
+        };
+        return Ok(GitManagerSearchCommitsResult {
+            commits,
+            next_cursor,
+            exhausted: !has_more,
+        });
+    }
+
     let all_refs_scope = pinned_tips.is_none() || matches!(pinned_tips, Some([]));
     let (selection, _) = resolve_tip_selection(repository, cwd, pinned_tips, cancellation).await?;
     if selection.pinned_tips.is_empty() && !selection.degraded_to_all_paging {
@@ -756,108 +852,72 @@ pub async fn search_commits(
         });
     }
 
-    let limit = limit.clamp(1, COMMIT_PAGE_SIZE);
-    let batch_limit = (limit + 1).max(16);
+    let grep_args = [
+        "--fixed-strings".to_owned(),
+        "--regexp-ignore-case".to_owned(),
+        format!("--grep={query}"),
+    ];
+    let author_args = [
+        "--fixed-strings".to_owned(),
+        "--regexp-ignore-case".to_owned(),
+        format!("--author={query}"),
+    ];
+    let pathspecs = [format!(":(literal){query}")];
+
     let ctx = SearchContext {
         repository,
         cwd,
         query,
         selection: &selection,
         all_refs_scope,
-        batch_limit,
         cancellation,
     };
-    let mut subqueries = [
-        SearchSubqueryState::new(
-            SearchSubquerySource::Log {
-                filter_args: vec![
-                    "--fixed-strings".to_owned(),
-                    "--regexp-ignore-case".to_owned(),
-                    format!("--grep={query}"),
-                ],
-                pathspecs: Vec::new(),
-            },
-            cursor_state.offsets[0],
-        ),
-        SearchSubqueryState::new(
-            SearchSubquerySource::Log {
-                filter_args: vec![
-                    "--fixed-strings".to_owned(),
-                    "--regexp-ignore-case".to_owned(),
-                    format!("--author={query}"),
-                ],
-                pathspecs: Vec::new(),
-            },
-            cursor_state.offsets[1],
-        ),
-        SearchSubqueryState::new(
-            SearchSubquerySource::Log {
-                filter_args: Vec::new(),
-                pathspecs: vec![format!(":(literal){query}")],
-            },
-            cursor_state.offsets[2],
-        ),
-        SearchSubqueryState::new(SearchSubquerySource::ShaPrefix, cursor_state.offsets[3]),
-        SearchSubqueryState::new(SearchSubquerySource::RefTips, cursor_state.offsets[4]),
-    ];
 
-    let mut seen_shas: HashSet<String> = cursor_state.emitted.iter().cloned().collect();
-    let mut commits = Vec::new();
-    let mut step_offsets: Vec<[usize; SEARCH_SUBQUERY_COUNT]> = Vec::new();
+    let (msg_shas, author_shas, path_shas, sha_shas, ref_shas) = tokio::try_join!(
+        collect_rev_list_shas(&ctx, &grep_args, &[], false),
+        collect_rev_list_shas(&ctx, &author_args, &[], false),
+        collect_rev_list_shas(&ctx, &[], &pathspecs, true),
+        resolve_sha_prefix_candidates(&ctx),
+        resolve_ref_tip_candidates(&ctx),
+    )?;
 
-    while commits.len() < limit {
-        for subquery in &mut subqueries {
-            subquery.ensure_head(&ctx, &seen_shas).await?;
-        }
-        let Some(best_idx) = select_next_search_head(&subqueries) else {
-            break;
-        };
-        let best = subqueries[best_idx]
-            .buffer
-            .pop_front()
-            .expect("selected subquery head exists");
-        subqueries[best_idx].raw_offset += 1;
-        seen_shas.insert(best.sha.clone());
-        for (index, subquery) in subqueries.iter_mut().enumerate() {
-            if index != best_idx
-                && subquery
-                    .buffer
-                    .front()
-                    .is_some_and(|entry| entry.sha == best.sha)
-            {
-                subquery.buffer.pop_front();
-                subquery.raw_offset += 1;
-            }
-        }
-        commits.push(best);
-        step_offsets.push([
-            subqueries[0].raw_offset,
-            subqueries[1].raw_offset,
-            subqueries[2].raw_offset,
-            subqueries[3].raw_offset,
-            subqueries[4].raw_offset,
-        ]);
+    let mut matched_shas = HashSet::new();
+    matched_shas.extend(msg_shas);
+    matched_shas.extend(author_shas);
+    matched_shas.extend(path_shas);
+    matched_shas.extend(sha_shas);
+    matched_shas.extend(ref_shas);
+
+    let ordered = order_matched_shas_canonically(&ctx, matched_shas).await?;
+    if ordered.is_empty() {
+        return Ok(GitManagerSearchCommitsResult {
+            commits: Vec::new(),
+            next_cursor: None,
+            exhausted: true,
+        });
     }
 
-    let mut has_next = false;
-    for subquery in &mut subqueries {
-        if subquery.ensure_head(&ctx, &seen_shas).await? {
-            has_next = true;
-            break;
-        }
-    }
-
-    let raw_count = commits.len();
+    let page_end = limit.min(ordered.len());
+    let mut commits =
+        load_full_commits_in_order(repository, cwd, &ordered[..page_end], cancellation).await?;
     let kept = fit_page(&mut commits, true);
-    let trimmed = kept < raw_count;
     commits.truncate(kept);
-    let more = has_next || trimmed;
-    let next_cursor = if more && kept > 0 {
-        let mut emitted = cursor_state.emitted;
-        emitted.extend(commits.iter().map(|entry| entry.sha.clone()));
+    let has_more = kept < ordered.len();
+    let next_cursor = if has_more && kept > 0 {
+        let snapshot_id = next_snapshot_id();
+        let ordered_arc: Arc<[String]> = ordered.into();
+        cache.insert(
+            SearchSnapshotKey {
+                repo_canonical_path,
+                query: query.to_owned(),
+                pinned_tips_key,
+                snapshot_id: snapshot_id.clone(),
+            },
+            ordered_arc,
+        );
         Some(encode_search_cursor(&SearchCursorState {
-            offsets: step_offsets[kept - 1],
-            emitted,
+            snapshot_id,
+            offset: kept,
         })?)
     } else {
         None
@@ -866,7 +926,7 @@ pub async fn search_commits(
     Ok(GitManagerSearchCommitsResult {
         commits,
         next_cursor,
-        exhausted: !more,
+        exhausted: !has_more,
     })
 }
 
@@ -1845,19 +1905,14 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
     }
 
     #[tokio::test]
-    async fn search_commits_cursor_is_bounded_survives_branch_deletion_and_rejects_expired_cursors() {
+    async fn search_commits_cursor_is_bounded_survives_branch_deletion_and_rejects_expired_cursors()
+    {
         let repository = repository_with_one_commit();
         let git_repository = GitRepository::default();
 
         git_with_dates(
             repository.path(),
-            &[
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "needle second match",
-            ],
+            &["commit", "-q", "--allow-empty", "-m", "needle second match"],
             1_700_001_000,
         );
         let match_two_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
@@ -1867,13 +1922,7 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         git(repository.path(), &["checkout", "-q", "-b", "topic"]);
         git_with_dates(
             repository.path(),
-            &[
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "needle first match",
-            ],
+            &["commit", "-q", "--allow-empty", "-m", "needle first match"],
             1_700_002_000,
         );
         let match_one_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
@@ -1893,7 +1942,11 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         .await
         .expect("page 1");
         assert_eq!(
-            first.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            first
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
             vec![match_one_sha.as_str()]
         );
         assert!(!first.exhausted);
@@ -1903,6 +1956,47 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
             "search cursor must stay bounded under 256 bytes, got {} bytes",
             cursor.len()
         );
+
+        // Verify LRU eviction at capacity 16 evicts the oldest snapshot cleanly while both matches exist.
+        let bounded_cache = SearchSnapshotCache::new(SEARCH_SNAPSHOT_CACHE_CAPACITY);
+        let first_evictable = search_commits_with_cache(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            None,
+            1,
+            &CancellationToken::new(),
+            &bounded_cache,
+        )
+        .await
+        .expect("seeded snapshot");
+        let evicted_cursor = first_evictable.next_cursor.expect("evictable cursor");
+        for n in 0..SEARCH_SNAPSHOT_CACHE_CAPACITY {
+            let key = SearchSnapshotKey {
+                repo_canonical_path: repository_key(repository.path()).await,
+                query: format!("evict-{n}"),
+                pinned_tips_key: "default".to_owned(),
+                snapshot_id: format!("snap-{n}"),
+            };
+            bounded_cache.insert(key, Arc::from([match_two_sha.clone()]));
+        }
+        let evicted_err = search_commits_with_cache(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            Some(&evicted_cursor),
+            1,
+            &CancellationToken::new(),
+            &bounded_cache,
+        )
+        .await
+        .expect_err("evicted snapshot cursor must return SearchCursorExpired");
+        assert!(matches!(
+            evicted_err,
+            GitManagerGraphError::SearchCursorExpired
+        ));
 
         // Delete the sole branch reaching match 1 between page 1 and page 2.
         git(repository.path(), &["branch", "-D", "topic"]);
@@ -1919,14 +2013,19 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         .await
         .expect("page 2 after branch deletion");
         assert_eq!(
-            second.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            second
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
             vec![match_two_sha.as_str()]
         );
         assert!(second.exhausted);
         assert_eq!(second.next_cursor, None);
 
-        // Unknown/evicted snapshot cursor must return an explicit expired error instead of skipping.
-        let unknown_cursor = URL_SAFE_NO_PAD.encode(br#"{"snapshotId":"missing-snapshot","offset":1}"#);
+        // Unknown snapshot cursor must return an explicit expired error instead of skipping.
+        let unknown_cursor =
+            URL_SAFE_NO_PAD.encode(br#"{"snapshotId":"missing-snapshot","offset":1}"#);
         let expired = search_commits(
             &git_repository,
             repository.path(),
@@ -1939,8 +2038,8 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         .await
         .expect_err("unknown cursor must fail explicitly");
         assert!(
-            expired.to_string().to_lowercase().contains("expired"),
-            "expected expired cursor error, got: {expired}"
+            matches!(expired, GitManagerGraphError::SearchCursorExpired),
+            "expected SearchCursorExpired, got: {expired}"
         );
     }
 
@@ -1971,8 +2070,14 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
                 .env("GIT_AUTHOR_EMAIL", "git-manager@example.test")
                 .env("GIT_COMMITTER_NAME", "Git Manager Test")
                 .env("GIT_COMMITTER_EMAIL", "git-manager@example.test")
-                .env("GIT_AUTHOR_DATE", format!("{} +0000", 1_700_000_000 + index))
-                .env("GIT_COMMITTER_DATE", format!("{} +0000", 1_700_000_000 + index))
+                .env(
+                    "GIT_AUTHOR_DATE",
+                    format!("{} +0000", 1_700_000_000 + index),
+                )
+                .env(
+                    "GIT_COMMITTER_DATE",
+                    format!("{} +0000", 1_700_000_000 + index),
+                )
                 .current_dir(repository.path())
                 .output()
                 .expect("commit-tree starts");
@@ -2032,7 +2137,13 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
 
         git(
             repository.path(),
-            &["commit", "-q", "--allow-empty", "-m", "fix ../some-search handling"],
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "fix ../some-search handling",
+            ],
         );
         let match_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
             .trim()
@@ -2050,7 +2161,11 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         .await
         .expect("outside-repository pathspec must not fail OR search");
         assert_eq!(
-            outside.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            outside
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
             vec![match_sha.as_str()]
         );
 
@@ -2103,7 +2218,10 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         fs::write(repository.path().join("a.txt"), "one\n").expect("a.txt");
         fs::write(repository.path().join("b.txt"), "two\n").expect("b.txt");
         git(repository.path(), &["add", "a.txt", "b.txt"]);
-        git(repository.path(), &["commit", "-q", "-m", "unrelated message"]);
+        git(
+            repository.path(),
+            &["commit", "-q", "-m", "unrelated message"],
+        );
         let target_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
             .trim()
             .to_owned();
