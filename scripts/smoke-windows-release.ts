@@ -1392,15 +1392,26 @@ export function killWindowsProcessTree(
   } = {},
 ): void {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  try {
-    runBoundedSyncCommand("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      timeoutMs: options.timeoutMs ?? 10_000,
-      ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
-    });
-  } catch {
-    // Best-effort process tree termination during cleanup/abort.
+  const result = runBoundedSyncCommand("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeoutMs: options.timeoutMs ?? 10_000,
+    ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+  });
+  if (result.status === 0) return;
+  const stderrText =
+    typeof result.stderr === "string" ? result.stderr : result.stderr.toString("utf8");
+  const stdoutText =
+    typeof result.stdout === "string" ? result.stdout : result.stdout.toString("utf8");
+  const detail = stderrText.trim() || stdoutText.trim();
+  const isNotFound = result.status === 128 || /\bnot found\b/iu.test(detail);
+  const verifiedExited = options.isPidExited ? options.isPidExited() : !isProcessAliveDefault(pid);
+  if (isNotFound && verifiedExited) {
+    return;
   }
+  throw new WindowsReleaseSmokeError(
+    `Failed to terminate process tree for PID ${String(pid)} via taskkill (exit ${String(result.status)}): ${detail || "no output"}`,
+  );
 }
 
 export interface CleanShutdownResult {
@@ -1685,6 +1696,14 @@ export interface IsolatedDesktopSession {
   dispose(): Promise<void>;
 }
 
+export interface SpawnedDesktopMetadata {
+  readonly pid: number;
+  readonly cdpPort: number;
+  readonly startedAtMs: number;
+  readonly getExitInfo: IsolatedDesktopSession["getExitInfo"];
+  readonly dispose: () => Promise<void>;
+}
+
 export async function launchIsolatedShippedDesktop(
   input: {
     readonly executable: string;
@@ -1705,6 +1724,8 @@ export async function launchIsolatedShippedDesktop(
     readonly killProcessTree?: (pid: number) => void;
     readonly sendWmClose?: (pid: number) => boolean;
     readonly signal?: AbortSignal;
+    readonly disposeTimeoutMs?: number;
+    readonly onSpawned?: (meta: SpawnedDesktopMetadata) => void;
   } = {},
 ): Promise<IsolatedDesktopSession> {
   if (options.signal?.aborted) {
@@ -1722,10 +1743,8 @@ export async function launchIsolatedShippedDesktop(
     .filter((entry) => entry.length > 0);
   const hasTranslatedBibcodeHome = existingWslEnv.some((entry) => {
     if (!entry.startsWith("BIBCODE_HOME/")) return false;
-    const flags = entry.slice("BIBCODE_HOME/".length);
-    return (
-      (flags.includes("p") || flags.includes("l")) && (!flags.includes("w") || flags.includes("u"))
-    );
+    const flagSet = new Set(entry.slice("BIBCODE_HOME/".length));
+    return (flagSet.has("p") || flagSet.has("l")) && (!flagSet.has("w") || flagSet.has("u"));
   });
   const withoutBareOrBadBibcodeHome = existingWslEnv.filter(
     (entry) => entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
@@ -1796,11 +1815,63 @@ export async function launchIsolatedShippedDesktop(
   const connectCdp = options.connectCdp ?? connectBoundedCdpPage;
 
   let driver: BoundedCdpDriver | undefined;
+  const getExitInfo: IsolatedDesktopSession["getExitInfo"] = () => ({
+    exited: exitedAtMs !== null,
+    code: exitCode,
+    signal: exitSignal,
+    exitedAtMs,
+  });
+
+  let disposePromise: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    disposePromise = (async () => {
+      driver?.close();
+      if (exitedAtMs !== null) return;
+      killProcessTree(pid);
+      if (exitedAtMs !== null) return;
+      const disposeTimeoutMs = options.disposeTimeoutMs ?? 5_000;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          exitPromise.then(
+            () => undefined,
+            () => undefined,
+          ),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(
+                new WindowsReleaseSmokeError(
+                  `Desktop process PID ${String(pid)} remained alive ${String(disposeTimeoutMs)} ms after killWindowsProcessTree.`,
+                ),
+              );
+            }, disposeTimeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    })();
+    return disposePromise;
+  };
+
+  options.onSpawned?.({
+    pid,
+    cdpPort,
+    startedAtMs,
+    getExitInfo,
+    dispose,
+  });
+
   let target: CdpTargetDescriptor;
   const onAbort = () => {
     driver?.close();
     if (exitedAtMs === null) {
-      killProcessTree(pid);
+      try {
+        killProcessTree(pid);
+      } catch {
+        // Termination errors are reported through dispose().
+      }
     }
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -1827,15 +1898,21 @@ export async function launchIsolatedShippedDesktop(
     });
   } catch (error) {
     driver?.close();
-    if (exitedAtMs === null) {
-      killProcessTree(pid);
+    if (!options.onSpawned) {
+      try {
+        await dispose();
+      } catch (disposeError) {
+        throw new WindowsReleaseSmokeError(
+          `${formatErrorMessage(error)} (cleanup dispose failed: ${formatErrorMessage(disposeError)})`,
+          { cause: error },
+        );
+      }
     }
     throw error;
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
   }
 
-  let disposed = false;
   return {
     pid,
     cdpPort,
@@ -1843,14 +1920,7 @@ export async function launchIsolatedShippedDesktop(
     target,
     driver,
     childEnv,
-    getExitInfo() {
-      return {
-        exited: exitedAtMs !== null,
-        code: exitCode,
-        signal: exitSignal,
-        exitedAtMs,
-      };
-    },
+    getExitInfo,
     waitForExit: () => exitPromise,
     async shutdown(shutdownTimeoutMs = 15_000) {
       driver?.close();
@@ -1862,14 +1932,7 @@ export async function launchIsolatedShippedDesktop(
         killProcessTree,
       });
     },
-    async dispose() {
-      if (disposed) return;
-      disposed = true;
-      driver?.close();
-      if (exitedAtMs === null) {
-        killProcessTree(pid);
-      }
-    },
+    dispose,
   };
 }
 
@@ -1905,11 +1968,14 @@ export interface WindowsReleaseSmokeScenarioCapabilities {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly stepTimeoutMs?: number;
   readonly powerShell?: PowerShellRunner;
+  readonly cleanupPowerShell?: PowerShellRunner;
   readonly runWhoamiGroups?: () => CommandExecResult;
   readonly wslRunner?: WslRunner;
   readonly fileExists?: (path: string) => boolean;
   readonly reserveRefusedPort?: () => Promise<number>;
   readonly isProcessExited?: () => boolean;
+  readonly signal?: AbortSignal;
+  readonly onAbortBeforeCleanup?: () => Promise<void>;
 }
 
 export interface WindowsReleaseSmokeScenarioRun {
@@ -2448,9 +2514,7 @@ function parseIpv4Octets(host: string): readonly [number, number, number, number
   return octets as [number, number, number, number];
 }
 
-function parseIpv4MappedIpv6Octets(
-  host: string,
-): readonly [number, number, number, number] | null {
+function parseIpv4MappedIpv6Octets(host: string): readonly [number, number, number, number] | null {
   const hexMatch = /^(?:::ffff:|0:0:0:0:0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/u.exec(host);
   if (hexMatch !== null) {
     const high = Number.parseInt(hexMatch[1]!, 16);
@@ -2553,11 +2617,29 @@ export async function runWindowsReleaseSmokeScenarios(
 ): Promise<WindowsReleaseSmokeScenarioRun> {
   const stepTimeoutMs = capabilities.stepTimeoutMs ?? 20_000;
   const powerShell = capabilities.powerShell ?? runWindowsPowerShell;
+  const cleanupPowerShell =
+    capabilities.cleanupPowerShell ??
+    capabilities.powerShell ??
+    ((script, env) =>
+      runWindowsPowerShell(script, env, { timeoutMs: DEFAULT_HOST_COMMAND_TIMEOUT_MS }));
   const runWhoamiGroups = capabilities.runWhoamiGroups ?? runWhoamiGroupsDefault;
   const env = capabilities.env ?? process.env;
   const cwd = capabilities.cwd ?? process.cwd();
   const scenarios: SmokeScenarioResult[] = [];
+  const throwIfAborted = () => {
+    if (capabilities.signal?.aborted) {
+      const reason = capabilities.signal.reason;
+      throw reason instanceof Error
+        ? reason
+        : new WindowsReleaseSmokeError("Windows release smoke aborted.");
+    }
+  };
+  const evalCdp = <T = unknown>(expression: string, overrideTimeoutMs?: number): Promise<T> =>
+    capabilities.signal
+      ? raceWithAbort(driver.evaluate<T>(expression, overrideTimeoutMs), capabilities.signal)
+      : driver.evaluate<T>(expression, overrideTimeoutMs);
 
+  throwIfAborted();
   if (capabilities.allowElevatedFirewall) {
     assertElevatedFirewallPreflight(powerShell, runWhoamiGroups);
   }
@@ -2573,7 +2655,8 @@ export async function runWindowsReleaseSmokeScenarios(
 
   // 1. Open Settings -> Remote servers -> Share this host and assert advertised endpoints & exposure settle.
   try {
-    shareSummary = await driver.evaluate<{
+    throwIfAborted();
+    shareSummary = await evalCdp<{
       readonly settled: boolean;
       readonly addressOptions: ReadonlyArray<string>;
       readonly exposureText: string;
@@ -2633,6 +2716,9 @@ export async function runWindowsReleaseSmokeScenarios(
       detail: `Settled with ${String(shareSummary.addressOptions.length)} share address option(s); exposure=${shareSummary.exposureText}`,
     });
   } catch (error) {
+    if (error instanceof SmokeInterruptedError || capabilities.signal?.aborted) {
+      throw error;
+    }
     const message = formatErrorMessage(error);
     scenarios.push({
       id: "share-this-host",
@@ -2645,7 +2731,7 @@ export async function runWindowsReleaseSmokeScenarios(
   }
 
   // 2. Elevated Generate + Firewall verification (or unavailable evidence).
-  if (!processOrCdpDead) {
+  if (!processOrCdpDead && !capabilities.signal?.aborted) {
     if (!capabilities.allowElevatedFirewall) {
       scenarios.push({
         id: "elevated-generate-firewall",
@@ -2675,8 +2761,9 @@ export async function runWindowsReleaseSmokeScenarios(
       let widenedByThisRun = false;
       let scenarioFailure: unknown;
       try {
+        throwIfAborted();
         widenedByThisRun = true;
-        const offer = await driver.evaluate<{
+        const offer = await evalCdp<{
           readonly pairingCode: string;
           readonly browserUrl: string;
           readonly exposureText: string;
@@ -2750,7 +2837,7 @@ export async function runWindowsReleaseSmokeScenarios(
           );
         }
 
-        await driver.evaluate(
+        await evalCdp(
           `/* smokeStep:revokeGeneratedOffer */ (async () => {
             const deadline = Date.now() + ${String(stepTimeoutMs)};
             const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2782,8 +2869,15 @@ export async function runWindowsReleaseSmokeScenarios(
         scenarioFailure = error;
       } finally {
         if (widenedByThisRun) {
+          if (capabilities.signal?.aborted && capabilities.onAbortBeforeCleanup) {
+            try {
+              await capabilities.onAbortBeforeCleanup();
+            } catch {
+              // Teardown dispose errors are captured by the caller; still attempt firewall cleanup.
+            }
+          }
           try {
-            cleanupOwnedRemoteAccessFirewallRules(capabilities.executable, powerShell);
+            cleanupOwnedRemoteAccessFirewallRules(capabilities.executable, cleanupPowerShell);
           } catch (cleanupError) {
             if (scenarioFailure === undefined) {
               scenarioFailure = cleanupError;
@@ -2794,6 +2888,11 @@ export async function runWindowsReleaseSmokeScenarios(
             }
           }
         }
+      }
+      if (scenarioFailure instanceof SmokeInterruptedError || capabilities.signal?.aborted) {
+        throw scenarioFailure instanceof Error
+          ? scenarioFailure
+          : new WindowsReleaseSmokeError("Windows release smoke aborted.");
       }
       if (scenarioFailure !== undefined) {
         scenarios.push({
@@ -2817,12 +2916,13 @@ export async function runWindowsReleaseSmokeScenarios(
   }
 
   // 3. Native SSH discovery and connection initiation via test-user@127.0.0.1:<refused-port>.
-  if (!processOrCdpDead) {
+  if (!processOrCdpDead && !capabilities.signal?.aborted) {
     try {
+      throwIfAborted();
       const refusedPort = capabilities.reserveRefusedPort
         ? await capabilities.reserveRefusedPort()
         : await reserveFreeLoopbackPort();
-      await driver.evaluate(
+      await evalCdp(
         `/* smokeStep:discoverSshHosts */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2905,7 +3005,7 @@ export async function runWindowsReleaseSmokeScenarios(
         stepTimeoutMs + 2_000,
       );
 
-      const sshResult = await driver.evaluate<{
+      const sshResult = await evalCdp<{
         readonly errorText: string;
         readonly dialogClosed: boolean;
       }>(
@@ -2980,6 +3080,9 @@ export async function runWindowsReleaseSmokeScenarios(
         detail: `Native SSH bridge executed against test-user@127.0.0.1:${String(refusedPort)} and returned: ${sshResult.errorText}`,
       });
     } catch (error) {
+      if (error instanceof SmokeInterruptedError || capabilities.signal?.aborted) {
+        throw error;
+      }
       scenarios.push({
         id: "native-ssh-initiation",
         evidenceClass: "native",
@@ -3001,9 +3104,10 @@ export async function runWindowsReleaseSmokeScenarios(
         readonly errorText?: string;
       }
     | undefined;
-  if (!processOrCdpDead) {
+  if (!processOrCdpDead && !capabilities.signal?.aborted) {
     try {
-      wslInspect = await driver.evaluate<{
+      throwIfAborted();
+      wslInspect = await evalCdp<{
         readonly settled: boolean;
         readonly available: boolean;
         readonly selectedValue: string;
@@ -3092,6 +3196,9 @@ export async function runWindowsReleaseSmokeScenarios(
         detail: `Inspected Local environment WSL controls (available=${String(wslInspect.available)}, value=${wslInspect.selectedValue}).`,
       });
     } catch (error) {
+      if (error instanceof SmokeInterruptedError || capabilities.signal?.aborted) {
+        throw error;
+      }
       wslInspect = undefined;
       scenarios.push({
         id: "wsl-settings-inspect",
@@ -3104,7 +3211,7 @@ export async function runWindowsReleaseSmokeScenarios(
     }
   }
 
-  if (!processOrCdpDead) {
+  if (!processOrCdpDead && !capabilities.signal?.aborted) {
     if (!capabilities.allowLiveWsl) {
       scenarios.push({
         id: "wsl-live-restart",
@@ -3149,7 +3256,8 @@ export async function runWindowsReleaseSmokeScenarios(
         });
       } else {
         try {
-          await driver.evaluate(
+          throwIfAborted();
+          await evalCdp(
             `/* smokeStep:toggleWslOn */ (async () => {
               const deadline = Date.now() + ${String(stepTimeoutMs)};
               const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3193,7 +3301,7 @@ export async function runWindowsReleaseSmokeScenarios(
             stepTimeoutMs + 2_000,
           );
 
-          await driver.evaluate(
+          await evalCdp(
             `/* smokeStep:toggleWslOff */ (async () => {
               const deadline = Date.now() + ${String(stepTimeoutMs)};
               const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3261,6 +3369,9 @@ export async function runWindowsReleaseSmokeScenarios(
             detail: `Toggled live WSL backend on and off cleanly for distro ${wslPrereq.distro} using ${wslPrereq.linuxBinary} and BIBCODE_HOME=${wslPrereq.wslHome}.`,
           });
         } catch (error) {
+          if (error instanceof SmokeInterruptedError || capabilities.signal?.aborted) {
+            throw error;
+          }
           scenarios.push({
             id: "wsl-live-restart",
             evidenceClass: "native",
@@ -3294,6 +3405,7 @@ export interface WindowsReleaseSmokeReport {
   };
   readonly event1000CanonicalCrashCount: number;
   readonly event1000Crashes: ReadonlyArray<WindowsEvent1000CrashRecord>;
+  readonly teardownErrors: ReadonlyArray<string>;
   readonly passed: boolean;
 }
 
@@ -3361,7 +3473,10 @@ export async function runWindowsReleaseSmoke(
     readonly snapshotDeepLink?: (snapshotPath: string) => () => void;
     readonly launchDesktop?: (
       paths: IsolatedSmokePaths,
-      launchOptions?: { readonly signal?: AbortSignal },
+      launchOptions?: {
+        readonly signal?: AbortSignal;
+        readonly onSpawned?: (meta: SpawnedDesktopMetadata) => void;
+      },
     ) => Promise<IsolatedDesktopSession>;
     readonly queryEvent1000?: (input: {
       readonly executable: string;
@@ -3395,6 +3510,13 @@ export async function runWindowsReleaseSmoke(
     ((script, env) =>
       runWindowsPowerShell(script, env, {
         timeoutMs: remainingForegroundTimeoutMs(),
+        ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
+      }));
+  const cleanupPowerShell: PowerShellRunner =
+    options.powerShell ??
+    ((script, env) =>
+      runWindowsPowerShell(script, env, {
+        timeoutMs: DEFAULT_HOST_COMMAND_TIMEOUT_MS,
         ...(options.spawnSync ? { spawnSync: options.spawnSync } : {}),
       }));
   const foregroundWhoami =
@@ -3433,11 +3555,48 @@ export async function runWindowsReleaseSmoke(
 
   let restoreDeepLink: (() => void) | undefined;
   let isolated: IsolatedSmokePaths | undefined;
+  let shaResult: ExecutableSha256Result | undefined;
   let session: IsolatedDesktopSession | undefined;
-  let finalReport: WindowsReleaseSmokeReport | undefined;
+  let launchedMeta: SpawnedDesktopMetadata | undefined;
+  let scenarioRun: WindowsReleaseSmokeScenarioRun = {
+    executableSha256: "",
+    scenarios: [],
+    hasFailures: false,
+  };
+  let scenarioUnexpectedError: unknown;
+  let cleanShutdown: WindowsReleaseSmokeReport["cleanShutdown"] = {
+    method: "WM_CLOSE",
+    exitCode: 1,
+    passed: false,
+  };
+  let shutdownError: unknown;
+  let crashes: ReadonlyArray<WindowsEvent1000CrashRecord> = [];
+  let event1000Error: unknown;
+  let event1000Queried = false;
   let primaryError: unknown;
   const teardownErrors: string[] = [];
   let skipIsolatedCleanup = false;
+  let disposePromise: Promise<void> | undefined;
+
+  const disposeSessionOnce = (): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    const target = session ?? launchedMeta;
+    if (!target) {
+      disposePromise = Promise.resolve();
+      return disposePromise;
+    }
+    disposePromise = (async () => {
+      try {
+        await target.dispose();
+      } catch (error) {
+        teardownErrors.push(`dispose: ${formatErrorMessage(error)}`);
+        if (!cleanShutdown.passed) {
+          skipIsolatedCleanup = true;
+        }
+      }
+    })();
+    return disposePromise;
+  };
 
   try {
     isolated = assertSafeIsolatedSmokePaths(
@@ -3450,7 +3609,12 @@ export async function runWindowsReleaseSmoke(
         ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
       },
     );
-    const shaResult = verifyExecutableSha256(isolated.executable, args.expectedSha256);
+    shaResult = verifyExecutableSha256(isolated.executable, args.expectedSha256);
+    scenarioRun = {
+      executableSha256: shaResult.sha256,
+      scenarios: [],
+      hasFailures: false,
+    };
     if (options.assertNoRunning) {
       options.assertNoRunning({ executable: isolated.executable });
     } else {
@@ -3469,9 +3633,12 @@ export async function runWindowsReleaseSmoke(
           ...(options.powerShell ? { powerShell: options.powerShell } : {}),
         });
 
+    const onSpawned = (meta: SpawnedDesktopMetadata) => {
+      launchedMeta = meta;
+    };
     session = options.launchDesktop
       ? await raceWithAbort(
-          options.launchDesktop(isolated, { signal: abortController.signal }),
+          options.launchDesktop(isolated, { signal: abortController.signal, onSpawned }),
           abortController.signal,
         )
       : await launchIsolatedShippedDesktop(
@@ -3482,46 +3649,47 @@ export async function runWindowsReleaseSmoke(
             ...(args.cdpPort !== undefined ? { cdpPort: args.cdpPort } : {}),
             timeoutMs: args.timeoutMs,
           },
-          { signal: abortController.signal },
+          { signal: abortController.signal, onSpawned },
         );
-
-    let scenarioRun: WindowsReleaseSmokeScenarioRun = {
-      executableSha256: shaResult.sha256,
-      scenarios: [],
-      hasFailures: false,
+    launchedMeta ??= {
+      pid: session.pid,
+      cdpPort: session.cdpPort,
+      startedAtMs: session.startedAtMs,
+      getExitInfo: session.getExitInfo,
+      dispose: session.dispose,
     };
-    let scenarioUnexpectedError: unknown;
+
+    const scenarioPromise = runWindowsReleaseSmokeScenarios(session.driver, {
+      executable: isolated.executable,
+      executableSha256: shaResult.sha256,
+      allowElevatedFirewall: args.allowElevatedFirewall,
+      allowLiveWsl: args.allowLiveWsl,
+      env: session.childEnv ?? { ...process.env, BIBCODE_HOME: isolated.bibcodeHome },
+      isProcessExited: () => session?.getExitInfo().exited ?? false,
+      powerShell: foregroundPowerShell,
+      cleanupPowerShell,
+      runWhoamiGroups: foregroundWhoami,
+      wslRunner: foregroundWsl,
+      signal: abortController.signal,
+      onAbortBeforeCleanup: disposeSessionOnce,
+      ...(options.fileExists ? { fileExists: options.fileExists } : {}),
+    });
+    scenarioPromise.catch(() => undefined);
     try {
-      scenarioRun = await raceWithAbort(
-        runWindowsReleaseSmokeScenarios(session.driver, {
-          executable: isolated.executable,
-          executableSha256: shaResult.sha256,
-          allowElevatedFirewall: args.allowElevatedFirewall,
-          allowLiveWsl: args.allowLiveWsl,
-          env: session.childEnv ?? { ...process.env, BIBCODE_HOME: isolated.bibcodeHome },
-          isProcessExited: () => session?.getExitInfo().exited ?? false,
-          powerShell: foregroundPowerShell,
-          runWhoamiGroups: foregroundWhoami,
-          wslRunner: foregroundWsl,
-          ...(options.fileExists ? { fileExists: options.fileExists } : {}),
-        }),
-        abortController.signal,
-      );
+      scenarioRun = await raceWithAbort(scenarioPromise, abortController.signal);
     } catch (error) {
       if (error instanceof SmokeInterruptedError) {
+        await disposeSessionOnce();
+        await Promise.race([
+          scenarioPromise.catch(() => undefined),
+          NodeTimersPromises.setTimeout(5_000),
+        ]);
         throw error;
       }
       scenarioUnexpectedError = error;
     }
 
     let exitedAtMs: number;
-    let cleanShutdown: {
-      readonly method: "WM_CLOSE";
-      readonly exitCode: number;
-      readonly passed: boolean;
-    };
-    let shutdownError: unknown;
-
     const preShutdownExit = session.getExitInfo();
     if (preShutdownExit.exited) {
       exitedAtMs = preShutdownExit.exitedAtMs ?? Date.now();
@@ -3550,11 +3718,7 @@ export async function runWindowsReleaseSmoke(
           throw error;
         }
         shutdownError = error;
-        try {
-          await session.dispose();
-        } catch (disposeError) {
-          teardownErrors.push(`post-shutdown dispose: ${formatErrorMessage(disposeError)}`);
-        }
+        await disposeSessionOnce();
         const postExit = session.getExitInfo();
         exitedAtMs = postExit.exitedAtMs ?? Date.now();
         cleanShutdown = {
@@ -3565,8 +3729,6 @@ export async function runWindowsReleaseSmoke(
       }
     }
 
-    let crashes: ReadonlyArray<WindowsEvent1000CrashRecord> = [];
-    let event1000Error: unknown;
     try {
       crashes = await raceWithAbort(
         options.queryEvent1000
@@ -3583,74 +3745,56 @@ export async function runWindowsReleaseSmoke(
             }),
         abortController.signal,
       );
+      event1000Queried = true;
     } catch (error) {
       if (error instanceof SmokeInterruptedError) {
         throw error;
       }
       event1000Error = error;
     }
-
-    const report: WindowsReleaseSmokeReport = {
-      executable: isolated.executable,
-      executableSha256: shaResult.sha256,
-      sha256VerifiedAgainstExpected: shaResult.verifiedAgainstExpected,
-      isolatedRunRoot: isolated.runRoot,
-      cdpPort: session.cdpPort,
-      scenarios: scenarioRun.scenarios,
-      cleanShutdown,
-      event1000CanonicalCrashCount: crashes.length,
-      event1000Crashes: crashes,
-      passed:
-        scenarioUnexpectedError === undefined &&
-        shutdownError === undefined &&
-        event1000Error === undefined &&
-        !scenarioRun.hasFailures &&
-        cleanShutdown.passed &&
-        crashes.length === 0,
-    };
-
-    if (args.jsonOut) {
-      NodeFS.mkdirSync(NodePath.dirname(args.jsonOut), { recursive: true });
-      NodeFS.writeFileSync(args.jsonOut, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-    }
-
-    if (!report.passed) {
-      const failedScenarios = scenarioRun.scenarios.filter((s) => s.status === "failed");
-      const parts: string[] = [
-        `Event 1000 canonical crashes=${String(crashes.length)}`,
-        `cleanShutdown=${String(report.cleanShutdown.passed)}`,
-      ];
-      if (failedScenarios.length > 0) {
-        parts.push(
-          `failedScenarios=${failedScenarios.map((s) => `${s.id} (${s.error ?? s.detail})`).join("; ")}`,
-        );
-      }
-      if (crashes.length > 0) {
-        parts.push(`event1000Records=[${formatEvent1000CrashSummary(crashes)}]`);
-      }
-      if (scenarioUnexpectedError !== undefined) {
-        parts.push(`scenarioError=${formatErrorMessage(scenarioUnexpectedError)}`);
-      }
-      if (shutdownError !== undefined) {
-        parts.push(`shutdownError=${formatErrorMessage(shutdownError)}`);
-      }
-      if (event1000Error !== undefined) {
-        parts.push(`event1000QueryError=${formatErrorMessage(event1000Error)}`);
-      }
-      throw new WindowsReleaseSmokeError(`Windows release smoke failed: ${parts.join(", ")}.`);
-    }
-
-    finalReport = report;
   } catch (error) {
     primaryError = error;
   } finally {
     signalSource.off("SIGINT", onSigInt);
     signalSource.off("SIGTERM", onSigTerm);
 
-    try {
-      await session?.dispose();
-    } catch (error) {
-      teardownErrors.push(`dispose: ${formatErrorMessage(error)}`);
+    await disposeSessionOnce();
+
+    if (
+      launchedMeta !== undefined &&
+      !event1000Queried &&
+      !(primaryError instanceof SmokeInterruptedError) &&
+      isolated
+    ) {
+      const startupExitedAtMs = launchedMeta.getExitInfo().exitedAtMs ?? Date.now();
+      try {
+        crashes = await raceWithAbort(
+          options.queryEvent1000
+            ? options.queryEvent1000({
+                executable: isolated.executable,
+                startedAtMs: launchedMeta.startedAtMs,
+                exitedAtMs: startupExitedAtMs,
+              })
+            : queryWindowsEvent1000Crashes({
+                executable: isolated.executable,
+                startedAtMs: launchedMeta.startedAtMs,
+                exitedAtMs: startupExitedAtMs,
+                powerShell: cleanupPowerShell,
+              }),
+          abortController.signal,
+        );
+        event1000Queried = true;
+      } catch (error) {
+        event1000Error = error;
+      }
+    }
+
+    if (args.allowElevatedFirewall && launchedMeta !== undefined && isolated) {
+      try {
+        cleanupOwnedRemoteAccessFirewallRules(isolated.executable, cleanupPowerShell);
+      } catch (error) {
+        teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
+      }
     }
 
     if (restoreDeepLink) {
@@ -3690,14 +3834,99 @@ export async function runWindowsReleaseSmoke(
     }
   }
 
+  let finalReport: WindowsReleaseSmokeReport | undefined;
+  if (launchedMeta !== undefined && isolated && shaResult) {
+    finalReport = {
+      executable: isolated.executable,
+      executableSha256: shaResult.sha256,
+      sha256VerifiedAgainstExpected: shaResult.verifiedAgainstExpected,
+      isolatedRunRoot: isolated.runRoot,
+      cdpPort: launchedMeta.cdpPort,
+      scenarios: scenarioRun.scenarios,
+      cleanShutdown,
+      event1000CanonicalCrashCount: crashes.length,
+      event1000Crashes: crashes,
+      teardownErrors: [...teardownErrors],
+      passed:
+        primaryError === undefined &&
+        scenarioUnexpectedError === undefined &&
+        shutdownError === undefined &&
+        event1000Error === undefined &&
+        teardownErrors.length === 0 &&
+        !scenarioRun.hasFailures &&
+        cleanShutdown.passed &&
+        crashes.length === 0,
+    };
+
+    if (args.jsonOut) {
+      try {
+        NodeFS.mkdirSync(NodePath.dirname(args.jsonOut), { recursive: true });
+        NodeFS.writeFileSync(args.jsonOut, `${JSON.stringify(finalReport, null, 2)}\n`, "utf8");
+      } catch (jsonOutError) {
+        teardownErrors.push(`jsonOut: ${formatErrorMessage(jsonOutError)}`);
+      }
+    }
+  }
+
   if (primaryError !== undefined) {
+    const extraParts: string[] = [];
+    if (crashes.length > 0) {
+      extraParts.push(
+        `Event 1000 canonical crashes=${String(crashes.length)}: [${formatEvent1000CrashSummary(crashes)}]`,
+      );
+    }
+    if (event1000Error !== undefined) {
+      extraParts.push(`event1000QueryError=${formatErrorMessage(event1000Error)}`);
+    }
     if (teardownErrors.length > 0) {
+      extraParts.push(`teardown errors: ${teardownErrors.join("; ")}`);
+    }
+    if (primaryError instanceof SmokeInterruptedError) {
+      if (extraParts.length > 0) {
+        throw new SmokeInterruptedError(
+          primaryError.signal,
+          `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`,
+          { cause: primaryError },
+        );
+      }
+      throw primaryError;
+    }
+    if (extraParts.length > 0) {
       throw new WindowsReleaseSmokeError(
-        `${formatErrorMessage(primaryError)} (teardown errors: ${teardownErrors.join("; ")})`,
+        `${formatErrorMessage(primaryError)} (${extraParts.join("; ")})`,
         { cause: primaryError },
       );
     }
     throw primaryError;
+  }
+
+  if (finalReport && !finalReport.passed) {
+    const failedScenarios = scenarioRun.scenarios.filter((s) => s.status === "failed");
+    const parts: string[] = [
+      `Event 1000 canonical crashes=${String(crashes.length)}`,
+      `cleanShutdown=${String(finalReport.cleanShutdown.passed)}`,
+    ];
+    if (failedScenarios.length > 0) {
+      parts.push(
+        `failedScenarios=${failedScenarios.map((s) => `${s.id} (${s.error ?? s.detail})`).join("; ")}`,
+      );
+    }
+    if (crashes.length > 0) {
+      parts.push(`event1000Records=[${formatEvent1000CrashSummary(crashes)}]`);
+    }
+    if (scenarioUnexpectedError !== undefined) {
+      parts.push(`scenarioError=${formatErrorMessage(scenarioUnexpectedError)}`);
+    }
+    if (shutdownError !== undefined) {
+      parts.push(`shutdownError=${formatErrorMessage(shutdownError)}`);
+    }
+    if (event1000Error !== undefined) {
+      parts.push(`event1000QueryError=${formatErrorMessage(event1000Error)}`);
+    }
+    if (teardownErrors.length > 0) {
+      parts.push(`teardownErrors=${teardownErrors.join("; ")}`);
+    }
+    throw new WindowsReleaseSmokeError(`Windows release smoke failed: ${parts.join(", ")}.`);
   }
 
   if (teardownErrors.length > 0) {
@@ -3707,6 +3936,17 @@ export async function runWindowsReleaseSmoke(
   }
 
   return finalReport!;
+}
+
+function findSmokeInterruptedError(error: unknown): SmokeInterruptedError | null {
+  let cursor: unknown = error;
+  const seen = new Set<unknown>();
+  while (cursor && typeof cursor === "object" && !seen.has(cursor)) {
+    if (cursor instanceof SmokeInterruptedError) return cursor;
+    seen.add(cursor);
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+  return null;
 }
 
 export async function runWindowsReleaseSmokeMain(
@@ -3727,8 +3967,9 @@ export async function runWindowsReleaseSmokeMain(
     console.error(
       `[smoke-windows-release] ${error instanceof Error ? error.message : String(error)}`,
     );
-    if (error instanceof SmokeInterruptedError) {
-      process.exitCode = error.signal === "SIGTERM" ? 143 : 130;
+    const interrupted = findSmokeInterruptedError(error);
+    if (interrupted) {
+      process.exitCode = interrupted.signal === "SIGTERM" ? 143 : 130;
     } else {
       process.exitCode = 1;
     }

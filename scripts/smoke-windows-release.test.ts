@@ -282,7 +282,9 @@ function createFakeDomHarness() {
   return { body, el, evaluate, notify };
 }
 
-function makeDomBackedDriver(evaluateFn: <T = unknown>(expr: string) => Promise<T>): BoundedCdpDriver {
+function makeDomBackedDriver(
+  evaluateFn: <T = unknown>(expr: string) => Promise<T>,
+): BoundedCdpDriver {
   return {
     page: {} as never,
     send: vi.fn(),
@@ -1352,15 +1354,18 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
       let capturedEnv: NodeJS.ProcessEnv | undefined;
       let killedTree = false;
-      const fakeChild = {
-        pid: 7777,
-        exitCode: null as number | null,
-        signalCode: null as NodeJS.Signals | null,
-        once: vi.fn(),
-        removeListener: vi.fn(),
-        stdout: null,
-        stderr: null,
+      const fakeChild = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+        pid: number;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        stdout: null;
+        stderr: null;
       };
+      fakeChild.pid = 7777;
+      fakeChild.exitCode = null;
+      fakeChild.signalCode = null;
+      fakeChild.stdout = null;
+      fakeChild.stderr = null;
       const session = await launchIsolatedShippedDesktop(
         {
           executable: VALID_EXE,
@@ -1392,6 +1397,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           }),
           killProcessTree: () => {
             killedTree = true;
+            fakeChild.exitCode = 0;
+            fakeChild.emit("exit", 0, null);
           },
         },
       );
@@ -3480,7 +3487,8 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
       const compilerDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
         // Every single CDP expression emitted MUST compile cleanly in V8 without SyntaxError!
-        new NodeVM.Script(expr);
+        const compiled = new NodeVM.Script(expr);
+        expect(compiled).toBeDefined();
         const stepMatch = /\/\*\s*smokeStep:([A-Za-z0-9_]+)\s*\*\//u.exec(expr);
         if (stepMatch?.[1]) {
           compiledSteps.push(stepMatch[1]);
@@ -3709,7 +3717,11 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
     it("[Finding 2] prevents concurrent stale-lock recovery races and ensures old handle release never deletes new holder lock", () => {
       const lockDir = makeTempDir("bibcode-lock-race-");
       const deadPid = 999_991;
-      const staleHandle = acquireSmokeAccountLock({ lockDir, accountKey: "race-user", pid: deadPid });
+      const staleHandle = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "race-user",
+        pid: deadPid,
+      });
       expect(NodeFS.existsSync(staleHandle.lockPath)).toBe(true);
 
       let contender2Lock: ReturnType<typeof acquireSmokeAccountLock> | undefined;
@@ -3743,9 +3755,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(contender2Error).toBeUndefined();
       expect(contender2Lock).toBeDefined();
       expect(NodeFS.existsSync(contender2Lock!.lockPath)).toBe(true);
-      const lockContents = JSON.parse(
-        NodeFS.readFileSync(contender2Lock!.lockPath, "utf8"),
-      ) as { pid: number; token?: string };
+      const lockContents = JSON.parse(NodeFS.readFileSync(contender2Lock!.lockPath, "utf8")) as {
+        pid: number;
+        token?: string;
+      };
       expect(lockContents.pid).toBe(202);
       expect(typeof lockContents.token).toBe("string");
 
@@ -3988,7 +4001,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         const script = String(args[args.length - 1] ?? "");
         const env = (opts.env ?? {}) as Record<string, string | undefined>;
         if (script.includes("Remove-NetFirewallRule")) {
-          psTimeouts.push({ phase: "remove", ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}) });
+          psTimeouts.push({
+            phase: "remove",
+            ...(opts.timeout !== undefined ? { timeout: opts.timeout } : {}),
+          });
           const names = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
           rules = rules.filter((r) => !names.has(String(r.name)));
           return { pid: 1, output: [], stdout: "", stderr: "", status: 0, signal: null };
@@ -4658,7 +4674,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       // (a) No-op Refresh button (even with pre-existing empty state text) MUST FAIL!
       const noopDom = createFakeDomHarness();
       const noopRefresh = noopDom.el({ tag: "button", text: "Refresh" });
-      noopDom.body.appendChild(noopDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      noopDom.body.appendChild(
+        noopDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }),
+      );
       noopDom.body.appendChild(
         noopDom.el({
           tag: "div",
@@ -4692,7 +4710,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         stepTimeoutMs: 250,
         reserveRefusedPort: async () => 54331,
       });
-      expect(noopRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe("failed");
+      expect(noopRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe(
+        "failed",
+      );
 
       // (b) Real discovery transitioning loading -> 0 hosts ("No new SSH hosts were discovered.") MUST PASS with hostCount: 0!
       const zeroDom = createFakeDomHarness();
@@ -4715,7 +4735,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           }, 15);
         },
       });
-      zeroDom.body.appendChild(zeroDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      zeroDom.body.appendChild(
+        zeroDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }),
+      );
       zeroDom.body.appendChild(
         zeroDom.el({
           tag: "div",
@@ -4754,7 +4776,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         stepTimeoutMs: 400,
         reserveRefusedPort: async () => 54332,
       });
-      expect(zeroRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe("passed");
+      expect(zeroRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe(
+        "passed",
+      );
       expect(observedZeroDiscovery).toEqual({ settled: true, hostCount: 0 });
 
       // (c) Real discovery returning 2 hosts reports hostCount: 2 (excluding manual w-full button).
