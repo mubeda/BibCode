@@ -1991,6 +1991,7 @@ export interface WindowsReleaseSmokeScenarioCapabilities {
   readonly isProcessExited?: () => boolean;
   readonly signal?: AbortSignal;
   readonly onAbortBeforeCleanup?: () => Promise<void>;
+  readonly onElevatedGenerateStart?: () => void;
 }
 
 export interface WindowsReleaseSmokeScenarioRun {
@@ -2778,6 +2779,7 @@ export async function runWindowsReleaseSmokeScenarios(
       try {
         throwIfAborted();
         widenedByThisRun = true;
+        capabilities.onElevatedGenerateStart?.();
         const offer = await evalCdp<{
           readonly pairingCode: string;
           readonly browserUrl: string;
@@ -3558,7 +3560,13 @@ export async function runWindowsReleaseSmoke(
   // oxlint-disable-next-line bibcode/no-global-process-runtime -- Signal cleanup binds to process in standalone runs and accepts test injection.
   const signalSource = options.signalSource ?? process;
   const abortController = new AbortController();
+  let inTeardown = false;
+  let teardownInterruptSignal: "SIGINT" | "SIGTERM" | undefined;
   const handleSignal = (signal: "SIGINT" | "SIGTERM") => {
+    if (inTeardown) {
+      teardownInterruptSignal ??= signal;
+      return;
+    }
     if (!abortController.signal.aborted) {
       abortController.abort(new SmokeInterruptedError(signal));
     }
@@ -3573,6 +3581,7 @@ export async function runWindowsReleaseSmoke(
   let shaResult: ExecutableSha256Result | undefined;
   let session: IsolatedDesktopSession | undefined;
   let launchedMeta: SpawnedDesktopMetadata | undefined;
+  let elevatedGenerateStarted = false;
   let scenarioRun: WindowsReleaseSmokeScenarioRun = {
     executableSha256: "",
     scenarios: [],
@@ -3687,6 +3696,9 @@ export async function runWindowsReleaseSmoke(
       wslRunner: foregroundWsl,
       signal: abortController.signal,
       onAbortBeforeCleanup: disposeSessionOnce,
+      onElevatedGenerateStart: () => {
+        elevatedGenerateStarted = true;
+      },
       ...(options.fileExists ? { fileExists: options.fileExists } : {}),
     });
     scenarioPromise.catch(() => undefined);
@@ -3770,82 +3782,85 @@ export async function runWindowsReleaseSmoke(
   } catch (error) {
     primaryError = error;
   } finally {
-    signalSource.off("SIGINT", onSigInt);
-    signalSource.off("SIGTERM", onSigTerm);
-
-    await disposeSessionOnce();
-
-    if (
-      launchedMeta !== undefined &&
-      !event1000Queried &&
-      !(primaryError instanceof SmokeInterruptedError) &&
-      isolated
-    ) {
-      const startupExitedAtMs = launchedMeta.getExitInfo().exitedAtMs ?? Date.now();
-      try {
-        crashes = await raceWithAbort(
-          options.queryEvent1000
-            ? options.queryEvent1000({
-                executable: isolated.executable,
-                startedAtMs: launchedMeta.startedAtMs,
-                exitedAtMs: startupExitedAtMs,
-              })
-            : queryWindowsEvent1000Crashes({
-                executable: isolated.executable,
-                startedAtMs: launchedMeta.startedAtMs,
-                exitedAtMs: startupExitedAtMs,
-                powerShell: cleanupPowerShell,
-              }),
-          abortController.signal,
-        );
-        event1000Queried = true;
-      } catch (error) {
-        event1000Error = error;
-      }
-    }
-
-    if (args.allowElevatedFirewall && launchedMeta !== undefined && isolated) {
-      try {
-        cleanupOwnedRemoteAccessFirewallRules(isolated.executable, cleanupPowerShell);
-      } catch (error) {
-        teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
-      }
-    }
-
-    if (restoreDeepLink) {
-      try {
-        restoreDeepLink();
-      } catch (error) {
-        let backupNote = "";
-        if (isolated && NodeFS.existsSync(isolated.registrySnapshotPath)) {
-          const durableBackupPath = NodePath.join(
-            isolated.parentDir,
-            `${NodePath.basename(isolated.runRoot)}-deeplink-recovery.reg`,
-          );
-          try {
-            NodeFS.copyFileSync(isolated.registrySnapshotPath, durableBackupPath);
-            backupNote = ` Preserved registry snapshot outside runRoot at ${durableBackupPath}.`;
-          } catch (copyError) {
-            skipIsolatedCleanup = true;
-            backupNote = ` Preserved runRoot at ${isolated.runRoot} because durable backup failed (${formatErrorMessage(copyError)}).`;
-          }
-        }
-        teardownErrors.push(`restoreDeepLink: ${formatErrorMessage(error)}${backupNote}`);
-      }
-    }
-
-    if (isolated && !skipIsolatedCleanup) {
-      try {
-        isolated.cleanup();
-      } catch (error) {
-        teardownErrors.push(`cleanup: ${formatErrorMessage(error)}`);
-      }
-    }
-
+    inTeardown = true;
     try {
-      lock.release();
-    } catch (error) {
-      teardownErrors.push(`lock.release: ${formatErrorMessage(error)}`);
+      await disposeSessionOnce();
+
+      if (
+        launchedMeta !== undefined &&
+        !event1000Queried &&
+        !(primaryError instanceof SmokeInterruptedError) &&
+        isolated
+      ) {
+        const startupExitedAtMs = launchedMeta.getExitInfo().exitedAtMs ?? Date.now();
+        try {
+          crashes = await raceWithAbort(
+            options.queryEvent1000
+              ? options.queryEvent1000({
+                  executable: isolated.executable,
+                  startedAtMs: launchedMeta.startedAtMs,
+                  exitedAtMs: startupExitedAtMs,
+                })
+              : queryWindowsEvent1000Crashes({
+                  executable: isolated.executable,
+                  startedAtMs: launchedMeta.startedAtMs,
+                  exitedAtMs: startupExitedAtMs,
+                  powerShell: cleanupPowerShell,
+                }),
+            abortController.signal,
+          );
+          event1000Queried = true;
+        } catch (error) {
+          event1000Error = error;
+        }
+      }
+
+      if (args.allowElevatedFirewall && elevatedGenerateStarted && isolated) {
+        try {
+          cleanupOwnedRemoteAccessFirewallRules(isolated.executable, cleanupPowerShell);
+        } catch (error) {
+          teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
+        }
+      }
+
+      if (restoreDeepLink) {
+        try {
+          restoreDeepLink();
+        } catch (error) {
+          let backupNote = "";
+          if (isolated && NodeFS.existsSync(isolated.registrySnapshotPath)) {
+            const durableBackupPath = NodePath.join(
+              isolated.parentDir,
+              `${NodePath.basename(isolated.runRoot)}-deeplink-recovery.reg`,
+            );
+            try {
+              NodeFS.copyFileSync(isolated.registrySnapshotPath, durableBackupPath);
+              backupNote = ` Preserved registry snapshot outside runRoot at ${durableBackupPath}.`;
+            } catch (copyError) {
+              skipIsolatedCleanup = true;
+              backupNote = ` Preserved runRoot at ${isolated.runRoot} because durable backup failed (${formatErrorMessage(copyError)}).`;
+            }
+          }
+          teardownErrors.push(`restoreDeepLink: ${formatErrorMessage(error)}${backupNote}`);
+        }
+      }
+
+      if (isolated && !skipIsolatedCleanup) {
+        try {
+          isolated.cleanup();
+        } catch (error) {
+          teardownErrors.push(`cleanup: ${formatErrorMessage(error)}`);
+        }
+      }
+
+      try {
+        lock.release();
+      } catch (error) {
+        teardownErrors.push(`lock.release: ${formatErrorMessage(error)}`);
+      }
+    } finally {
+      signalSource.off("SIGINT", onSigInt);
+      signalSource.off("SIGTERM", onSigTerm);
     }
   }
 
@@ -3868,6 +3883,7 @@ export async function runWindowsReleaseSmoke(
         shutdownError === undefined &&
         event1000Error === undefined &&
         teardownErrors.length === 0 &&
+        teardownInterruptSignal === undefined &&
         !scenarioRun.hasFailures &&
         cleanShutdown.passed &&
         crashes.length === 0,
@@ -3881,6 +3897,30 @@ export async function runWindowsReleaseSmoke(
         teardownErrors.push(`jsonOut: ${formatErrorMessage(jsonOutError)}`);
       }
     }
+  }
+
+  if (teardownInterruptSignal !== undefined && !(primaryError instanceof SmokeInterruptedError)) {
+    const interruptParts: string[] = [];
+    if (primaryError !== undefined) {
+      interruptParts.push(`primaryError=${formatErrorMessage(primaryError)}`);
+    }
+    if (crashes.length > 0) {
+      interruptParts.push(
+        `Event 1000 canonical crashes=${String(crashes.length)}: [${formatEvent1000CrashSummary(crashes)}]`,
+      );
+    }
+    if (event1000Error !== undefined) {
+      interruptParts.push(`event1000QueryError=${formatErrorMessage(event1000Error)}`);
+    }
+    if (teardownErrors.length > 0) {
+      interruptParts.push(`teardown errors: ${teardownErrors.join("; ")}`);
+    }
+    const detail = interruptParts.length > 0 ? ` (${interruptParts.join("; ")})` : "";
+    throw new SmokeInterruptedError(
+      teardownInterruptSignal,
+      `Windows release smoke interrupted during teardown by ${teardownInterruptSignal}.${detail}`,
+      primaryError !== undefined ? { cause: primaryError } : {},
+    );
   }
 
   if (primaryError !== undefined) {
