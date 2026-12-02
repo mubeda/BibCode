@@ -6374,6 +6374,137 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
 
       expect(removeCallsB).toEqual(["{rule-a}"]);
       expect(liveRulesB.map((r) => r.name)).toEqual(["{rule-b}"]);
+
+      // Part C: inner finally firewall cleanup throws; outer finally still retries ONLY rule A and leaves rule B untouched.
+      let liveRulesC: Array<Record<string, unknown>> = [];
+      let queryCallsC = 0;
+      let removeAttemptC = 0;
+      const removeCallsC: string[] = [];
+      const driverC = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("generateWideOffer")) {
+          liveRulesC = [
+            {
+              name: "{rule-a}",
+              displayName: "BiBCode Remote Access",
+              direction: "Inbound",
+              action: "Allow",
+              enabled: "True",
+              profile: "Domain, Private",
+              protocol: "TCP",
+              program: exePath,
+            },
+          ];
+          return {
+            pairingCode: "bibcode://pair?code=TEST1234",
+            browserUrl: "http://192.168.1.50:3773/pair",
+            exposureText: "Reachable at http://192.168.1.50:3773/",
+          } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        } as T;
+      });
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "r4-fw-part-c",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+            powerShell: (script, env = {}) => {
+              if (script.includes("Remove-NetFirewallRule")) {
+                removeAttemptC += 1;
+                const names = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
+                for (const name of names) {
+                  if (name) removeCallsC.push(name);
+                }
+                if (removeAttemptC === 1) {
+                  return { status: 1, stdout: "", stderr: "transient removal failure" };
+                }
+                liveRulesC = liveRulesC.filter((r) => !names.has(String(r.name)));
+                return { status: 0, stdout: "", stderr: "" };
+              }
+              queryCallsC += 1;
+              if (queryCallsC === 4) {
+                liveRulesC.push({
+                  name: "{rule-b}",
+                  displayName: "BiBCode Remote Access",
+                  direction: "Inbound",
+                  action: "Allow",
+                  enabled: "True",
+                  profile: "Domain, Private",
+                  protocol: "TCP",
+                  program: exePath,
+                });
+              }
+              return { status: 0, stdout: JSON.stringify(liveRulesC), stderr: "" };
+            },
+            launchDesktop: async () => {
+              let exited = false;
+              return {
+                pid: 9409,
+                cdpPort: 9489,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9489/devtools/page/main",
+                },
+                driver: driverC,
+                getExitInfo: () => ({
+                  exited,
+                  code: exited ? 0 : null,
+                  signal: null,
+                  exitedAtMs: exited ? 2_000 : null,
+                }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => {
+                  exited = true;
+                  return { exitCode: 0, exitedAtMs: 2_000 };
+                },
+                dispose: async () => undefined,
+              };
+            },
+            queryEvent1000: async () => [],
+          },
+        ),
+      ).rejects.toThrow(/Windows release smoke failed/i);
+
+      expect(removeAttemptC).toBe(2);
+      expect(removeCallsC).toEqual(["{rule-a}", "{rule-a}"]);
+      expect(liveRulesC.map((r) => r.name)).toEqual(["{rule-b}"]);
     });
 
     it("[R4 Finding 2] recovers abandoned empty or dead-PID .recover files while blocking on live-PID .recover", () => {

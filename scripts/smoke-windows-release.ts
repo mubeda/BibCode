@@ -15,7 +15,7 @@ import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeUtil from "node:util";
 
 import { CdpPage } from "./lib/cdp.ts";
-import { normalizeWindowsProgramPath } from "./remove-test-firewall-rules.ts";
+import { normalizeWindowsProgramPath as normalizeProgramPathBase } from "./remove-test-firewall-rules.ts";
 
 export class WindowsReleaseSmokeError extends Error {
   override readonly name = "WindowsReleaseSmokeError";
@@ -74,6 +74,10 @@ function stripWin32LongPrefix(value: string): string {
     return `\\\\${trimmed.slice(8)}`;
   }
   return trimmed.replace(/^\\\\\?\\/, "");
+}
+
+function normalizeWindowsProgramPath(value: string): string {
+  return normalizeProgramPathBase(stripWin32LongPrefix(value));
 }
 
 function isWindowsDriveAbsolute(value: string): boolean {
@@ -2110,6 +2114,8 @@ export interface WindowsReleaseSmokeScenarioCapabilities {
   readonly signal?: AbortSignal;
   readonly onAbortBeforeCleanup?: () => Promise<void>;
   readonly onElevatedGenerateStart?: () => void;
+  readonly onElevatedFirewallRuleObserved?: (ruleName: string) => void;
+  readonly onElevatedFirewallCleaned?: () => void;
 }
 
 export interface WindowsReleaseSmokeScenarioRun {
@@ -2336,11 +2342,14 @@ function assertRuleMatchesExpectedShareGrant(
 function cleanupOwnedRemoteAccessFirewallRules(
   executable: string,
   powerShell: PowerShellRunner = runWindowsPowerShell,
+  expectedRuleName?: string,
 ): void {
   const canonicalExe = normalizeWindowsProgramPath(executable);
-  const owned = queryBiBCodeRemoteAccessRules(powerShell).filter(
-    (rule) => rule.program !== null && normalizeWindowsProgramPath(rule.program) === canonicalExe,
-  );
+  const matchesRule = (rule: BiBCodeRemoteAccessFirewallRule): boolean =>
+    rule.program !== null &&
+    normalizeWindowsProgramPath(rule.program) === canonicalExe &&
+    (expectedRuleName === undefined || rule.name === expectedRuleName);
+  const owned = queryBiBCodeRemoteAccessRules(powerShell).filter(matchesRule);
   if (owned.length === 0) return;
   const removal = powerShell(REMOVE_OWNED_FIREWALL_RULES_SCRIPT, {
     BIBCODE_FIREWALL_RULE_NAMES: owned.map((rule) => rule.name).join("|"),
@@ -2350,9 +2359,7 @@ function cleanupOwnedRemoteAccessFirewallRules(
       `Failed to clean up BiBCode Remote Access rule for ${executable} (exit ${String(removal.status)}): ${removal.stderr.trim()}`,
     );
   }
-  const remaining = queryBiBCodeRemoteAccessRules(powerShell).filter(
-    (rule) => rule.program !== null && normalizeWindowsProgramPath(rule.program) === canonicalExe,
-  );
+  const remaining = queryBiBCodeRemoteAccessRules(powerShell).filter(matchesRule);
   if (remaining.length > 0) {
     throw new WindowsReleaseSmokeError(
       `BiBCode Remote Access rule for ${executable} remained present after cleanup.`,
@@ -2900,6 +2907,7 @@ export async function runWindowsReleaseSmokeScenarios(
       });
     } else {
       let widenedByThisRun = false;
+      let observedRuleName: string | undefined;
       let scenarioFailure: unknown;
       try {
         throwIfAborted();
@@ -2965,6 +2973,10 @@ export async function runWindowsReleaseSmokeScenarios(
           );
         }
         assertRuleMatchesExpectedShareGrant(rulesAfterGenerate[0]!, capabilities.executable);
+        if (rulesAfterGenerate[0]!.name.length > 0) {
+          observedRuleName = rulesAfterGenerate[0]!.name;
+          capabilities.onElevatedFirewallRuleObserved?.(observedRuleName);
+        }
 
         // Re-check exclusive ownership immediately before revoking!
         const rulesBeforeRevoke = queryBiBCodeRemoteAccessRules(powerShell);
@@ -3007,6 +3019,8 @@ export async function runWindowsReleaseSmokeScenarios(
             `BiBCode Remote Access rule remained after Revoke for ${capabilities.executable}.`,
           );
         }
+        widenedByThisRun = false;
+        capabilities.onElevatedFirewallCleaned?.();
       } catch (error) {
         scenarioFailure = error;
       } finally {
@@ -3019,7 +3033,12 @@ export async function runWindowsReleaseSmokeScenarios(
             }
           }
           try {
-            cleanupOwnedRemoteAccessFirewallRules(capabilities.executable, cleanupPowerShell);
+            cleanupOwnedRemoteAccessFirewallRules(
+              capabilities.executable,
+              cleanupPowerShell,
+              observedRuleName,
+            );
+            capabilities.onElevatedFirewallCleaned?.();
           } catch (cleanupError) {
             if (scenarioFailure === undefined) {
               scenarioFailure = cleanupError;
@@ -3714,7 +3733,8 @@ export async function runWindowsReleaseSmoke(
   let shaResult: ExecutableSha256Result | undefined;
   let session: IsolatedDesktopSession | undefined;
   let launchedMeta: SpawnedDesktopMetadata | undefined;
-  let elevatedGenerateStarted = false;
+  let elevatedFirewallCleanupPending = false;
+  let observedElevatedFirewallRuleName: string | undefined;
   let scenarioRun: WindowsReleaseSmokeScenarioRun = {
     executableSha256: "",
     scenarios: [],
@@ -3831,7 +3851,14 @@ export async function runWindowsReleaseSmoke(
       signal: abortController.signal,
       onAbortBeforeCleanup: disposeSessionOnce,
       onElevatedGenerateStart: () => {
-        elevatedGenerateStarted = true;
+        elevatedFirewallCleanupPending = true;
+      },
+      onElevatedFirewallRuleObserved: (ruleName) => {
+        observedElevatedFirewallRuleName = ruleName;
+      },
+      onElevatedFirewallCleaned: () => {
+        elevatedFirewallCleanupPending = false;
+        observedElevatedFirewallRuleName = undefined;
       },
       ...(options.fileExists ? { fileExists: options.fileExists } : {}),
     });
@@ -3968,9 +3995,15 @@ export async function runWindowsReleaseSmoke(
         }
       }
 
-      if (args.allowElevatedFirewall && elevatedGenerateStarted && isolated) {
+      if (args.allowElevatedFirewall && elevatedFirewallCleanupPending && isolated) {
         try {
-          cleanupOwnedRemoteAccessFirewallRules(isolated.executable, cleanupPowerShell);
+          cleanupOwnedRemoteAccessFirewallRules(
+            isolated.executable,
+            cleanupPowerShell,
+            observedElevatedFirewallRuleName,
+          );
+          elevatedFirewallCleanupPending = false;
+          observedElevatedFirewallRuleName = undefined;
         } catch (error) {
           teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
         }
