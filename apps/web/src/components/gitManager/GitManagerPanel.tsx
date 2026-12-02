@@ -4,6 +4,7 @@ import {
   squashAtomCommandFailure,
 } from "@bibcode/client-runtime/state/runtime";
 import {
+  type EditorId,
   GitManagerOperationError,
   type GitManagerInProgressOperation,
   type GitManagerConflictState,
@@ -41,6 +42,8 @@ import {
 import { formatCommitDraftMessage, sourceControlDraftKey } from "../../sourceControlDraft";
 import { useSourceControlPanelStore } from "../../sourceControlPanelStore";
 import { useProject, useServerConfigs } from "../../state/entities";
+import { useOpenInPreferredEditor } from "~/editorPreferences";
+import { joinWorkspacePath } from "../files/FileTreeContextMenu.logic";
 import { useEnvironment, useEnvironmentConnectionState } from "../../state/environments";
 import { gitManagerEnvironment } from "../../state/gitManager";
 import { useEnvironmentQuery } from "../../state/query";
@@ -122,6 +125,7 @@ const EMPTY_CONFLICT_PATHS: ReadonlyArray<string> = Object.freeze([]);
 const EMPTY_TAG_NAMES: ReadonlyArray<string> = Object.freeze([]);
 const EMPTY_TAGS: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
+const EMPTY_EDITORS: ReadonlyArray<EditorId> = Object.freeze([]);
 const STASH_MUTATION_OPERATIONS = new Set(["stash-apply", "stash-pop", "stash-drop"]);
 const isGitManagerOperationError = Schema.is(GitManagerOperationError);
 
@@ -288,7 +292,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   tabTransitionBaselineRef,
   onSelectedWorktreeChange,
   onTabChange,
-  onOpenCheckoutFile: _onOpenCheckoutFile,
+  onOpenCheckoutFile,
   onOpenPullRequest,
 }: GitManagerRepositorySurfacesProps) {
   const { environmentId, cwd } = scope;
@@ -1750,12 +1754,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           </div>
           <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="changes">
             <GitManagerChangesView
-              scope={scope}
-              projectRef={projectRef}
+              codeReviewDisabledReason={codeReviewDisabledReason}
               repositoryUnavailable={repositoryUnavailable}
               refsRecovering={refsRecovering}
               retrying={retrying}
+              reviewLauncher={reviewLauncher}
+              scope={scope}
+              projectRef={projectRef}
               sharedRefs={sharedChangesRefs}
+              onOpenCheckoutFile={onOpenCheckoutFile}
               onRetry={onRetry}
               onUndoCommit={handleUndoCommit}
             />
@@ -1785,9 +1792,10 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 rewriteDisabledReason={rewriteDisabledReason}
                 scope={scope}
                 tagDisabledReason={tagDisabledReason}
-                onCloseCompare={() => setCompareTargetBranch(null)}
-                onRefreshRefs={refreshRefs}
                 onAction={handleHistoryAction}
+                onCloseCompare={() => setCompareTargetBranch(null)}
+                onOpenCheckoutFile={onOpenCheckoutFile}
+                onRefreshRefs={refreshRefs}
               />
             ) : null}
           </TabsPanel>
@@ -1906,6 +1914,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                           selectedStashSha={selectedStashSha}
                           stacked={isNarrow}
                           stashesPending={stashesQuery.isPending}
+                          onOpenCheckoutFile={onOpenCheckoutFile}
                           onRefreshStashes={revalidateStashes}
                           onSelectPath={selectStashFile}
                         />
@@ -2089,6 +2098,20 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   const connection = useEnvironmentConnectionState(environmentId);
   const environmentLabel = useEnvironment(environmentId)?.label ?? "this environment";
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
+  const availableEditors = serverConfig?.availableEditors ?? EMPTY_EDITORS;
+  const hasAvailableEditors = availableEditors.length > 0;
+  const openInPreferredEditor = useOpenInPreferredEditor(environmentId, availableEditors);
+  const handleOpenCheckoutFile = useCallback(
+    (targetCwd: string, relativePath: string) => {
+      if (onOpenCheckoutFile !== undefined) {
+        onOpenCheckoutFile(targetCwd, relativePath);
+        return;
+      }
+      if (!hasAvailableEditors) return;
+      void openInPreferredEditor(joinWorkspacePath(targetCwd, relativePath));
+    },
+    [hasAvailableEditors, onOpenCheckoutFile, openInPreferredEditor],
+  );
   const availability = resolveGitManagerAvailability(
     connection.data,
     serverConfig,
@@ -2240,7 +2263,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           tabTransitionBaselineRef={tabTransitionBaselineRef}
           tagDisabledReason={effectiveDisabledReasons.tag}
           worktrees={worktrees}
-          onOpenCheckoutFile={onOpenCheckoutFile}
+          onOpenCheckoutFile={handleOpenCheckoutFile}
           onOpenPullRequest={onOpenPullRequest}
           onSelectedWorktreeChange={handleWorktreeChange}
           onTabChange={handleTabChange}

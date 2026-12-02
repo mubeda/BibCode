@@ -19,6 +19,7 @@ export type GitManagerTab =
   | "overview";
 export type GitManagerOpenDropdown = "branch" | "sync" | null;
 export type GitManagerImageDiffMode = "two-up" | "swipe" | "onion" | "difference";
+export type GitManagerDiffStyle = "unified" | "split";
 
 export interface SerializedGitManagerLineSelection {
   readonly type: "all" | "partial" | "none";
@@ -32,6 +33,8 @@ export interface SerializedGitManagerLineSelection {
 export interface GitManagerToolbarViewState {
   readonly branchFilterText: string;
   readonly openDropdown: GitManagerOpenDropdown;
+  readonly diffStyle: GitManagerDiffStyle;
+  readonly diffWrap: boolean;
 }
 
 export interface GitManagerViewState {
@@ -67,6 +70,8 @@ interface PersistedGitManagerState {
 export const DEFAULT_GIT_MANAGER_TOOLBAR_VIEW_STATE: GitManagerToolbarViewState = Object.freeze({
   branchFilterText: "",
   openDropdown: null,
+  diffStyle: "unified",
+  diffWrap: false,
 });
 
 export const DEFAULT_GIT_MANAGER_VIEW_STATE: GitManagerViewState = Object.freeze({
@@ -121,6 +126,8 @@ interface GitManagerStoreState {
   readonly setCommitDraft: (ref: ScopedProjectRef, draft: string) => void;
   readonly setBranchFilterText: (ref: ScopedProjectRef, text: string) => void;
   readonly setOpenDropdown: (ref: ScopedProjectRef, value: GitManagerOpenDropdown) => void;
+  readonly setDiffStyle: (ref: ScopedProjectRef, style: GitManagerDiffStyle) => void;
+  readonly setDiffWrap: (ref: ScopedProjectRef, wrap: boolean) => void;
 }
 
 function nextLastUsedAt(byProjectKey: Record<string, GitManagerViewState>): number {
@@ -283,6 +290,8 @@ function sanitizeToolbarViewState(value: unknown): GitManagerToolbarViewState | 
       candidate.openDropdown === "branch" || candidate.openDropdown === "sync"
         ? candidate.openDropdown
         : null,
+    diffStyle: candidate.diffStyle === "split" ? "split" : "unified",
+    diffWrap: candidate.diffWrap === true,
   };
 }
 
@@ -439,6 +448,10 @@ export const useGitManagerStore = create<GitManagerStoreState>()(
         set((state) =>
           updateToolbarProject(state, ref, (current) => ({ ...current, openDropdown: value })),
         ),
+      setDiffStyle: (ref, diffStyle) =>
+        set((state) => updateToolbarProject(state, ref, (current) => ({ ...current, diffStyle }))),
+      setDiffWrap: (ref, diffWrap) =>
+        set((state) => updateToolbarProject(state, ref, (current) => ({ ...current, diffWrap }))),
     }),
     {
       name: GIT_MANAGER_STORAGE_KEY,

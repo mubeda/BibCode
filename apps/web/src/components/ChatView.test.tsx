@@ -253,6 +253,9 @@ vi.mock("../state/shell", () => ({
   environmentShell: {
     stateAtom: (environmentId: string) => ({ key: `shell:${environmentId}` }),
   },
+  shellEnvironment: {
+    openInEditor: { key: "shell.openInEditor" },
+  },
 }));
 
 vi.mock("./device/deviceAvailability", () => ({
@@ -454,6 +457,8 @@ vi.mock("../hooks/useMediaQuery", () => ({
 
 vi.mock("~/hooks/useLocalStorage", () => ({
   useLocalStorage: (_key: string, initialValue: unknown) => [initialValue, () => undefined],
+  getLocalStorageItem: () => null,
+  setLocalStorageItem: () => undefined,
 }));
 
 vi.mock("../previewStateStore", () => ({
@@ -801,6 +806,12 @@ vi.mock("./SourceControlPanel", () => ({
   default: (props: Record<string, unknown>) => {
     h.captured["sourceControlPanel"] = props;
     return <div data-mock="source-control-panel" />;
+  },
+}));
+vi.mock("./gitManager/GitManagerPanel", () => ({
+  GitManagerPanel: (props: Record<string, unknown>) => {
+    h.captured["gitManagerPanel"] = props;
+    return <div data-mock="git-manager-panel" />;
   },
 }));
 vi.mock("./files/FilePreviewPanel", () => {
@@ -6481,6 +6492,63 @@ describe("ChatView handlers (captured from mocked children)", () => {
         );
       } finally {
         await view.unmount();
+      }
+    });
+
+    it("passes reviewLauncher and checkout-correct onOpenCheckoutFile to embedded GitManagerPanel", async () => {
+      seedReviewEnvironment({ reviewer: { kind: "chat", instanceId: codexInstanceId } });
+      seedServerThread(makeThread());
+      h.atomValuesByKey.set("atom:editors", ["vscode"]);
+      useRightPanelStore.getState().open(threadRef, "gitManager");
+      vi.unstubAllGlobals();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <ChatView environmentId={environmentId} threadId={threadId} routeKind="server" />,
+        );
+        await Promise.resolve();
+      });
+      await vi.waitFor(() => expect(h.captured["gitManagerPanel"]).toBeDefined());
+      try {
+        const panelProps = h.captured["gitManagerPanel"] as {
+          reviewLauncher?: { threadId: string; threadCwd: string; onStartReview: () => void };
+          onOpenCheckoutFile?: (checkoutCwd: string, relativePath: string) => void;
+        };
+        expect(panelProps.reviewLauncher?.threadId).toBe(threadId);
+        expect(panelProps.reviewLauncher?.threadCwd).toBe("X:/demo");
+
+        // Mismatched worktree opens external editor and NEVER opens host thread's file surface
+        await act(async () => {
+          panelProps.onOpenCheckoutFile?.("X:/other-worktree", "src/other.ts");
+        });
+        expect(commandCallsFor("shell.openInEditor")).toEqual([
+          {
+            key: "shell.openInEditor",
+            input: {
+              environmentId,
+              input: {
+                cwd: "X:/other-worktree/src/other.ts",
+                editor: "vscode",
+              },
+            },
+          },
+        ]);
+        const afterExternal = useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)];
+        expect(afterExternal?.surfaces.map((s) => s.kind)).toEqual(["gitManager"]);
+
+        // Matching thread cwd opens host thread's right-panel file preview
+        await act(async () => {
+          panelProps.onOpenCheckoutFile?.("X:/demo", "src/local.ts");
+        });
+        const afterMatching = useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)];
+        const fileSurface = afterMatching?.surfaces.find((s) => s.kind === "file");
+        expect(fileSurface).toMatchObject({ kind: "file", relativePath: "src/local.ts" });
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
       }
     });
 

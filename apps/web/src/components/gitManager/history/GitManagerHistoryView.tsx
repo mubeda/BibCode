@@ -97,6 +97,7 @@ interface GitManagerHistoryViewProps {
   readonly compareTargetBranch?: string | null | undefined;
   readonly branchCompareDisabledReason?: string | null | undefined;
   readonly onCloseCompare?: (() => void) | undefined;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
   /**
    * The repository generation the panel's refs snapshot last observed. History
    * pages share that counter, so a generation past the loaded pages means a
@@ -373,6 +374,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   compareTargetBranch = null,
   branchCompareDisabledReason = null,
   onCloseCompare,
+  onOpenCheckoutFile,
   repositoryGeneration,
   signalGeneration,
   signalPending,
@@ -1419,6 +1421,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         scope={scope}
         targetBranch={compareTargetBranch}
         onClose={() => onCloseCompare?.()}
+        onOpenCheckoutFile={onOpenCheckoutFile}
       />
     );
   }
@@ -1660,8 +1663,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
             <GitManagerCommitDetail
               environmentId={environmentId}
               cwd={cwd}
+              projectRef={projectRef}
               commit={selectedCommit}
               selectedFilePath={effectiveSelectedFilePath}
+              onOpenCheckoutFile={onOpenCheckoutFile}
               onSelectFile={handleSelectFile}
             />
           )}

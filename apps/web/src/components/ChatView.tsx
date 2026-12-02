@@ -414,6 +414,9 @@ import { environmentShell } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { ComposerHistoryMenu, type ImportedSessionThread } from "./chat/ComposerHistoryMenu";
 import { historyUnavailableReason } from "./chat/ComposerHistoryMenu.logic";
+import { useOpenInPreferredEditor } from "../editorPreferences";
+import { joinWorkspacePath } from "./files/FileTreeContextMenu.logic";
+import type { GitManagerReviewLauncher } from "./gitManager/branches/GitManagerBranchContextMenu";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
 import { MessagesTimeline, type TimelineOlderHistory } from "./chat/MessagesTimeline";
@@ -3686,6 +3689,21 @@ function ChatViewContent(props: ChatViewProps) {
     },
     [activeProject, activeThreadRef],
   );
+  const openInPreferredEditor = useOpenInPreferredEditor(
+    activeThreadRef?.environmentId ?? null,
+    availableEditors,
+  );
+  const openGitManagerCheckoutFile = useCallback(
+    (checkoutCwd: string, relativePath: string) => {
+      if (checkoutCwd === gitCwd) {
+        openFileSurface(relativePath);
+        return;
+      }
+      if (availableEditors.length === 0) return;
+      void openInPreferredEditor(joinWorkspacePath(checkoutCwd, relativePath));
+    },
+    [availableEditors.length, gitCwd, openFileSurface, openInPreferredEditor],
+  );
   const togglePreviewPanel = useCallback(() => {
     if (!activeThreadRef || !isPreviewSupportedInRuntime()) return;
     if (previewPanelOpen) {
@@ -5659,6 +5677,24 @@ function ChatViewContent(props: ChatViewProps) {
       handleStartCodeReview,
       settings.codeReviewPrompt,
     ],
+  );
+  const gitManagerReviewLauncher = useMemo<GitManagerReviewLauncher | undefined>(
+    () =>
+      activeThreadRef && gitCwd
+        ? {
+            threadId: activeThreadRef.threadId,
+            threadCwd: gitCwd,
+            onStartReview: () => {
+              const status = gitStatusQuery.data ?? null;
+              const scope = resolveCodeReviewScope(status) ?? {
+                kind: "uncommitted",
+                base: status?.defaultRefName ? `origin/${status.defaultRefName}` : null,
+              };
+              handleStartCodeReview(scope);
+            },
+          }
+        : undefined,
+    [activeThreadRef, gitCwd, gitStatusQuery.data, handleStartCodeReview],
   );
   // Send to agent (R101 to R106, R119): a person's request to another agent. The older servers
   // do not know its methods, so nothing subscribes or sends without the capability.
@@ -8610,6 +8646,8 @@ function ChatViewContent(props: ChatViewProps) {
       <Suspense fallback={null}>
         <GitManagerPanel
           projectRef={activeProjectRef}
+          reviewLauncher={gitManagerReviewLauncher}
+          onOpenCheckoutFile={openGitManagerCheckoutFile}
           onOpenPullRequest={openEmbeddedGitManagerPullRequest}
         />
       </Suspense>

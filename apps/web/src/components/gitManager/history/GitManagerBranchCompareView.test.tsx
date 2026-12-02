@@ -311,4 +311,57 @@ describe("GitManagerBranchCompareView", () => {
     expect(h.parser).not.toHaveBeenCalled();
     expect(container.textContent).toContain("too large");
   });
+
+  it("integrates Unified/Split/Wrap diff toolbar and Open file checkout callback", async () => {
+    const onOpenCheckoutFile = vi.fn();
+    h.compareResult = {
+      status: "ok",
+      mergeBaseSha: "1".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("aaa1111", "Add feature")],
+      behindCommits: [],
+      files: [{ path: "src/feature.ts", status: "added", insertions: 5, deletions: 0 }],
+    };
+    h.diffResult = {
+      _tag: "patch",
+      generation: 1,
+      source: {
+        _tag: "range",
+        baseRef: "main",
+        headRef: "feature/test",
+        path: "src/feature.ts",
+      },
+      byteLength: 100,
+      longestLineLength: 20,
+      patch: "diff --git a/src/feature.ts b/src/feature.ts",
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          branchCompareDisabledReason={null}
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="feature/test"
+          onClose={vi.fn()}
+          onOpenCheckoutFile={onOpenCheckoutFile}
+        />,
+      ),
+    );
+
+    const openBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Open file"),
+    );
+    const splitBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Split"),
+    );
+    expect(openBtn).toBeDefined();
+    expect(splitBtn).toBeDefined();
+    await act(async () => openBtn?.click());
+    expect(onOpenCheckoutFile).toHaveBeenCalledWith("/repo/main", "src/feature.ts");
+  });
 });

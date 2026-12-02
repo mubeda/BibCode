@@ -14,6 +14,7 @@ import { getRenderablePatch, resolveDiffThemeName } from "../../../lib/diffRende
 import { gitManagerEnvironment } from "../../../state/gitManager";
 import { useEnvironmentQuery } from "../../../state/query";
 import { DiffWorkerPoolProvider } from "../../DiffWorkerPoolProvider";
+import { GitManagerDiffToolbar, useGitManagerDiffPreferences } from "../diff/GitManagerDiffToolbar";
 import { classifyDiffPayload } from "./diffLadder";
 
 export interface GitManagerBranchCompareViewProps {
@@ -56,12 +57,16 @@ function statusBadge(status: GitManagerChangedFile["status"]): string {
 
 export const GitManagerBranchCompareView = memo(function GitManagerBranchCompareView({
   scope,
+  projectRef,
   baseBranch,
   targetBranch,
   branchCompareDisabledReason,
   onClose,
+  onOpenCheckoutFile,
 }: GitManagerBranchCompareViewProps) {
   const { resolvedTheme } = useTheme();
+  const { diffStyle, diffWrap, setDiffStyle, setDiffWrap } =
+    useGitManagerDiffPreferences(projectRef);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
 
@@ -161,10 +166,11 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
   const fileDiffOptions = useMemo(
     () => ({
       collapsed: false,
-      diffStyle: "unified" as const,
+      diffStyle,
+      overflow: diffWrap ? ("wrap" as const) : ("scroll" as const),
       theme: resolveDiffThemeName(resolvedTheme),
     }),
-    [resolvedTheme],
+    [diffStyle, diffWrap, resolvedTheme],
   );
 
   const showLargeDiff = useCallback(() => {
@@ -313,6 +319,24 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-text-surface="true">
+            <GitManagerDiffToolbar
+              diffStyle={diffStyle}
+              diffWrap={diffWrap}
+              openFileDisabledReason={
+                effectiveSelectedPath === null ? "Select a changed file first." : null
+              }
+              onDiffStyleChange={setDiffStyle}
+              onDiffWrapChange={setDiffWrap}
+              {...(onOpenCheckoutFile !== undefined
+                ? {
+                    onOpenFile: () => {
+                      if (effectiveSelectedPath !== null) {
+                        onOpenCheckoutFile(scope.cwd, effectiveSelectedPath);
+                      }
+                    },
+                  }
+                : {})}
+            />
             {effectiveSelectedPath === null ? (
               <div className="p-4 text-xs text-muted-foreground">
                 Select a changed file to inspect its three-dot branch diff.

@@ -165,6 +165,39 @@ describe("GitManagerCommitBox", () => {
       useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message,
     ).not.toContain("Co-Authored-By");
   });
+
+  it("populates the shared draft from AI commit message generation and gates Review with AI", async () => {
+    const onGenerateCommitMessage = vi.fn(async () => "feat: generated message\n\nBody text");
+    const onStartReview = vi.fn();
+
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      onGenerateCommitMessage,
+      generateCommitMessageDisabledReason: null,
+      reviewDisabledReason: null,
+      reviewLauncher: { threadId: "t-1", threadCwd: "/repo", onStartReview },
+    });
+
+    await act(async () => buttonWithText("Generate commit message").click());
+    await vi.waitFor(() => expect(onGenerateCommitMessage).toHaveBeenCalledOnce());
+    expect(useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message).toBe(
+      "feat: generated message\n\nBody text",
+    );
+
+    const reviewBtn = buttonWithText("Review with AI");
+    expect(reviewBtn.disabled).toBe(false);
+    await act(async () => reviewBtn.click());
+    expect(onStartReview).toHaveBeenCalledOnce();
+
+    // Worktree cwd mismatch disables Review with AI with an explicit explanation
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      reviewDisabledReason: null,
+      reviewLauncher: { threadId: "t-1", threadCwd: "/repo/other-worktree", onStartReview },
+    });
+    expect(buttonWithText("Review with AI").disabled).toBe(true);
+    expect(container.textContent).toContain("/repo/other-worktree");
+  });
 });
 
 describe("GitManagerUndoCommitStrip", () => {

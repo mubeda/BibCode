@@ -1,0 +1,204 @@
+// @vitest-environment happy-dom
+
+import type {
+  EnvironmentId,
+  GitManagerDiff,
+  GitManagerStashEntry,
+  ProjectId,
+  ScopedProjectRef,
+} from "@bibcode/contracts";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { useGitManagerStore } from "../../../gitManagerStore";
+
+const h = vi.hoisted(() => ({
+  diff: null as GitManagerDiff | null,
+  parser: vi.fn((patch: string | undefined) =>
+    patch
+      ? {
+          kind: "files" as const,
+          files: [
+            { name: "src/stash.ts", prevName: "src/stash.ts", type: "change" as const, hunks: [] },
+          ],
+        }
+      : { kind: "raw" as const, text: "", reason: "empty" },
+  ),
+  codeViewProps: [] as Array<Record<string, unknown>>,
+}));
+
+vi.mock("@legendapp/list/react", () => ({
+  LegendList: (props: {
+    data: ReadonlyArray<unknown>;
+    keyExtractor: (item: unknown) => string;
+    renderItem: (input: { item: unknown; index: number }) => React.ReactNode;
+  }) => (
+    <div>
+      {props.data.map((item, index) => (
+        <div key={props.keyExtractor(item)}>{props.renderItem({ item, index })}</div>
+      ))}
+    </div>
+  ),
+}));
+
+vi.mock("../../../state/gitManager", () => ({
+  gitManagerEnvironment: {
+    getDiff: vi.fn(() => ({ kind: "stash-diff" })),
+  },
+}));
+
+vi.mock("../../../state/query", () => ({
+  useEnvironmentQuery: () => ({
+    data: h.diff,
+    emission: { _tag: "Success" },
+    error: null,
+    isPending: false,
+    refresh: vi.fn(),
+  }),
+}));
+
+vi.mock("../../../hooks/useTheme", () => ({
+  useTheme: () => ({ resolvedTheme: "dark" }),
+}));
+
+vi.mock("~/lib/diffRendering", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/lib/diffRendering")>();
+  return {
+    ...actual,
+    getRenderablePatch: h.parser,
+    buildFileDiffRenderKey: () => "stash-key",
+    resolveFileDiffPath: () => "src/stash.ts",
+  };
+});
+
+vi.mock("../../DiffWorkerPoolProvider", () => ({
+  DiffWorkerPoolProvider: ({ children }: { children?: React.ReactNode }) => children,
+}));
+
+vi.mock("../../diffs/AnnotatableCodeView", () => ({
+  AnnotatableCodeView: (props: Record<string, unknown>) => {
+    h.codeViewProps.push(props);
+    return <div data-testid="stash-code-view" />;
+  },
+}));
+
+import { GitManagerStashDiff } from "./GitManagerStashDiff";
+
+const projectRef = {
+  environmentId: "environment-1" as EnvironmentId,
+  projectId: "project-1" as ProjectId,
+} as ScopedProjectRef;
+
+const scope = {
+  environmentId: "environment-1" as EnvironmentId,
+  cwd: "/repo/wt",
+};
+
+const entry: GitManagerStashEntry = {
+  index: 0,
+  sha: "a".repeat(40),
+  message: "WIP on feature",
+  committedAtMs: 1_700_000_000_000,
+  parents: [],
+  files: [{ path: "src/stash.ts", status: "modified", insertions: 1, deletions: 0 }],
+};
+
+let container: HTMLDivElement;
+let root: Root | null;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  useGitManagerStore.setState({ byProjectKey: {}, toolbarByProjectKey: {} });
+  h.diff = {
+    _tag: "patch",
+    generation: 1,
+    source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+    byteLength: 100,
+    longestLineLength: 20,
+    patch: "diff --git a/src/stash.ts b/src/stash.ts",
+  };
+  h.parser.mockClear();
+  h.codeViewProps.length = 0;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  root = null;
+  container.remove();
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+});
+
+function button(text: string): HTMLButtonElement {
+  const match = [...container.querySelectorAll("button")].find((candidate) =>
+    candidate.textContent?.includes(text),
+  );
+  if (!match) throw new Error(`Missing button: ${text}`);
+  return match;
+}
+
+describe("GitManagerStashDiff", () => {
+  it("integrates Unified/Split/Wrap diff toolbar and Open file checkout callback", async () => {
+    const onOpenCheckoutFile = vi.fn();
+    await act(async () =>
+      root?.render(
+        <GitManagerStashDiff
+          entries={[entry]}
+          projectRef={projectRef}
+          scope={scope}
+          selectedPath="src/stash.ts"
+          selectedStashSha={entry.sha}
+          stacked={false}
+          stashesPending={false}
+          onOpenCheckoutFile={onOpenCheckoutFile}
+          onRefreshStashes={vi.fn()}
+          onSelectPath={vi.fn()}
+        />,
+      ),
+    );
+
+    await act(async () => button("Split").click());
+    expect((h.codeViewProps.at(-1)?.options as { diffStyle?: string } | undefined)?.diffStyle).toBe(
+      "split",
+    );
+    await act(async () => button("Wrap").click());
+    expect((h.codeViewProps.at(-1)?.options as { overflow?: string } | undefined)?.overflow).toBe(
+      "wrap",
+    );
+    await act(async () => button("Open file").click());
+    expect(onOpenCheckoutFile).toHaveBeenCalledWith("/repo/wt", "src/stash.ts");
+  });
+
+  it("enforces pre-parser size ladder on >4.4 MB stash diffs", async () => {
+    h.diff = {
+      _tag: "patch",
+      generation: 1,
+      source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+      byteLength: 4_500_000,
+      longestLineLength: 50,
+      patch: "diff --git a/src/stash.ts b/src/stash.ts",
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerStashDiff
+          entries={[entry]}
+          projectRef={projectRef}
+          scope={scope}
+          selectedPath="src/stash.ts"
+          selectedStashSha={entry.sha}
+          stacked={false}
+          stashesPending={false}
+          onRefreshStashes={vi.fn()}
+          onSelectPath={vi.fn()}
+        />,
+      ),
+    );
+
+    expect(h.parser).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("too large");
+  });
+});

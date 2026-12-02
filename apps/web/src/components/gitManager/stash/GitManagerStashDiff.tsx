@@ -10,7 +10,7 @@ import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { FileIcon } from "lucide-react";
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { DraftId } from "~/composerDraftStore";
 import { useTheme } from "~/hooks/useTheme";
@@ -25,6 +25,8 @@ import { gitManagerEnvironment } from "~/state/gitManager";
 import { useEnvironmentQuery } from "~/state/query";
 
 import { AnnotatableCodeView } from "../../diffs/AnnotatableCodeView";
+import { GitManagerDiffToolbar, useGitManagerDiffPreferences } from "../diff/GitManagerDiffToolbar";
+import { classifyDiffPayload } from "../history/diffLadder";
 
 const STASH_FILE_ROW_HEIGHT = 29;
 const FILE_LIST_STYLE = Object.freeze({ height: "100%" });
@@ -106,6 +108,7 @@ export interface GitManagerStashDiffProps {
   readonly selectedPath: string | null;
   readonly onSelectPath: (path: string) => void;
   readonly onRefreshStashes: () => void;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
 }
 
 export const GitManagerStashDiff = memo(function GitManagerStashDiff({
@@ -118,9 +121,13 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   selectedPath,
   onSelectPath,
   onRefreshStashes,
+  onOpenCheckoutFile,
 }: GitManagerStashDiffProps) {
   const { environmentId, cwd } = scope;
   const { resolvedTheme } = useTheme();
+  const { diffStyle, diffWrap, setDiffStyle, setDiffWrap } =
+    useGitManagerDiffPreferences(projectRef);
+  const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
   const selectedEntry = useMemo(
     () => entries.find((entry) => entry.sha === selectedStashSha) ?? null,
     [entries, selectedStashSha],
@@ -162,11 +169,40 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
     onRefreshStashes();
   }, [missingRefreshKey, onRefreshStashes]);
 
-  const patch = diffQuery.data?._tag === "patch" ? diffQuery.data.patch : null;
-  const renderablePatch = useMemo(
-    () => getRenderablePatch(patch ?? undefined, "git-manager-stash"),
-    [patch],
-  );
+  const diff = diffQuery.data;
+  const diffTag = diff?._tag ?? null;
+  const diffGeneration = diff?.generation ?? null;
+  const diffByteLength = diff?.byteLength ?? 0;
+  const diffLongestLineLength = diff?.longestLineLength ?? 0;
+  const patch = diff?._tag === "patch" ? diff.patch : null;
+  const diffClassification = useMemo(() => {
+    if (diff === null) return null;
+    if (diffTag === "unrenderable") return "unrenderable" as const;
+    if (diffTag === "large-text") return "large-text" as const;
+    return classifyDiffPayload({
+      byteLength: diffByteLength,
+      longestLineLength: diffLongestLineLength,
+      ...(diffTag === "image" ? { kind: "image" as const } : {}),
+    });
+  }, [diff, diffByteLength, diffLongestLineLength, diffTag]);
+  const currentDiffKey =
+    activePath === null || selectedStashSha === null || diffGeneration === null
+      ? null
+      : `${selectedStashSha}\u0000${activePath}\u0000${diffGeneration}`;
+  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
+  const renderablePatch = useMemo(() => {
+    if (
+      patch === null ||
+      diffClassification === "unrenderable" ||
+      (diffClassification === "large-text" && !largeDiffAllowed)
+    ) {
+      return null;
+    }
+    return getRenderablePatch(patch, "git-manager-stash");
+  }, [diffClassification, largeDiffAllowed, patch]);
+  const showLargeDiff = useCallback(() => {
+    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
+  }, [currentDiffKey]);
   const codeViewFiles = useMemo(
     () =>
       renderablePatch?.kind === "files"
@@ -182,14 +218,14 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   const codeViewOptions = useMemo(
     () => ({
       collapsed: false,
-      diffStyle: "unified" as const,
+      diffStyle,
       lineDiffType: "none" as const,
-      overflow: "scroll" as const,
+      overflow: diffWrap ? ("wrap" as const) : ("scroll" as const),
       theme: resolveDiffThemeName(resolvedTheme),
       themeType: resolvedTheme,
       stickyHeaders: true,
     }),
-    [resolvedTheme],
+    [diffStyle, diffWrap, resolvedTheme],
   );
   const composerDraftTarget = useMemo(
     () => DraftId.make(`git-manager-stash:${environmentId}:${projectRef.projectId}`),
@@ -255,49 +291,80 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
             />
           )}
         </div>
-        <div aria-live="polite" className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
-          {activePath === null ? (
-            <p className="p-3 text-xs text-muted-foreground">Select a changed file.</p>
-          ) : diffQuery.isPending && diffQuery.data === null ? (
-            <p className="p-3 text-xs text-muted-foreground" role="status">
-              Loading stash diff…
-            </p>
-          ) : diffQuery.error !== null && diffQuery.data === null ? (
-            <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
-          ) : diffQuery.data?._tag === "large-text" ? (
-            <p className="p-3 text-xs text-muted-foreground">
-              This stash diff is too large to render.
-            </p>
-          ) : diffQuery.data?._tag === "unrenderable" ? (
-            <p className="p-3 text-xs text-muted-foreground">This stash diff cannot be rendered.</p>
-          ) : diffQuery.data?._tag === "image" ? (
-            <p className="p-3 text-xs text-muted-foreground">
-              Image stash diffs are not available yet.
-            </p>
-          ) : renderablePatch?.kind === "files" ? (
-            <Suspense fallback={DIFF_PREPARING_FALLBACK}>
-              <DiffWorkerPoolProvider>
-                <AnnotatableCodeView
-                  className="diff-render-surface h-full min-h-0 overflow-auto"
-                  composerDraftTarget={composerDraftTarget}
-                  files={codeViewFiles}
-                  options={codeViewOptions}
-                  renderHeaderPrefix={renderHeaderPrefix}
-                  sectionId={`git-manager-stash:${selectedEntry.sha}`}
-                  sectionTitle={`Stash ${selectedEntry.index}`}
-                />
-              </DiffWorkerPoolProvider>
-            </Suspense>
-          ) : renderablePatch?.kind === "raw" ? (
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
-              <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
-                {renderablePatch.text}
-              </pre>
-            </div>
-          ) : (
-            <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
-          )}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <GitManagerDiffToolbar
+            diffStyle={diffStyle}
+            diffWrap={diffWrap}
+            openFileDisabledReason={activePath === null ? "Select a changed file first." : null}
+            onDiffStyleChange={setDiffStyle}
+            onDiffWrapChange={setDiffWrap}
+            {...(onOpenCheckoutFile !== undefined
+              ? {
+                  onOpenFile: () => {
+                    if (activePath !== null) {
+                      onOpenCheckoutFile(cwd, activePath);
+                    }
+                  },
+                }
+              : {})}
+          />
+          <div aria-live="polite" className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
+            {activePath === null ? (
+              <p className="p-3 text-xs text-muted-foreground">Select a changed file.</p>
+            ) : diffQuery.isPending && diffQuery.data === null ? (
+              <p className="p-3 text-xs text-muted-foreground" role="status">
+                Loading stash diff…
+              </p>
+            ) : diffQuery.error !== null && diffQuery.data === null ? (
+              <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+            ) : diffClassification === "unrenderable" ? (
+              <p className="p-3 text-xs text-muted-foreground">
+                This stash diff cannot be rendered.
+              </p>
+            ) : diffClassification === "large-text" && !largeDiffAllowed ? (
+              <div className="space-y-2 p-3">
+                <p className="text-xs text-muted-foreground">
+                  This stash diff is too large to render inline.
+                </p>
+                {patch !== null ? (
+                  <button
+                    className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+                    type="button"
+                    onClick={showLargeDiff}
+                  >
+                    Show diff anyway
+                  </button>
+                ) : null}
+              </div>
+            ) : diff?._tag === "image" ? (
+              <p className="p-3 text-xs text-muted-foreground">
+                Image stash diffs are not available yet.
+              </p>
+            ) : renderablePatch?.kind === "files" ? (
+              <Suspense fallback={DIFF_PREPARING_FALLBACK}>
+                <DiffWorkerPoolProvider>
+                  <AnnotatableCodeView
+                    className="diff-render-surface h-full min-h-0 overflow-auto"
+                    composerDraftTarget={composerDraftTarget}
+                    files={codeViewFiles}
+                    options={codeViewOptions}
+                    renderHeaderPrefix={renderHeaderPrefix}
+                    sectionId={`git-manager-stash:${selectedEntry.sha}`}
+                    sectionTitle={`Stash ${selectedEntry.index}`}
+                  />
+                </DiffWorkerPoolProvider>
+              </Suspense>
+            ) : renderablePatch?.kind === "raw" ? (
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
+                <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
+                  {renderablePatch.text}
+                </pre>
+              </div>
+            ) : (
+              <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
+            )}
+          </div>
         </div>
       </section>
     </div>

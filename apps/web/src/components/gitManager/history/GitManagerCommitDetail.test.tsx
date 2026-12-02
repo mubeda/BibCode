@@ -56,6 +56,7 @@ vi.mock("@pierre/diffs/react", () => ({
 }));
 
 import { GitManagerCommitDetail } from "./GitManagerCommitDetail";
+import { useGitManagerStore } from "../../../gitManagerStore";
 
 let container: HTMLDivElement;
 let root: Root | null;
@@ -190,5 +191,42 @@ describe("GitManagerCommitDetail", () => {
     );
 
     expect(container.textContent).not.toContain("more files");
+  });
+
+  it("integrates Unified/Split/Wrap diff toolbar and checkout-correct Open file without bypassing size ladder", async () => {
+    useGitManagerStore.setState({ byProjectKey: {}, toolbarByProjectKey: {} });
+    const onOpenCheckoutFile = vi.fn();
+    await act(async () =>
+      root?.render(
+        <GitManagerCommitDetail
+          environmentId={"env-a" as EnvironmentId}
+          cwd="/repo/wt"
+          commit={commit}
+          selectedFilePath="src/large.ts"
+          onOpenCheckoutFile={onOpenCheckoutFile}
+          onSelectFile={() => undefined}
+        />,
+      ),
+    );
+
+    const splitBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Split"),
+    );
+    const wrapBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Wrap"),
+    );
+    const openBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Open file"),
+    );
+    expect(splitBtn).toBeDefined();
+    expect(wrapBtn).toBeDefined();
+    expect(openBtn).toBeDefined();
+
+    await act(async () => splitBtn?.click());
+    await act(async () => wrapBtn?.click());
+    expect(h.parser).not.toHaveBeenCalled();
+
+    await act(async () => openBtn?.click());
+    expect(onOpenCheckoutFile).toHaveBeenCalledWith("/repo/wt", "src/large.ts");
   });
 });

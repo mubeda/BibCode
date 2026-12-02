@@ -3,7 +3,7 @@ import type {
   GitManagerCoAuthor,
   GitManagerUndoCommitResult,
 } from "@bibcode/contracts";
-import { Settings2Icon, UserPlusIcon, XIcon } from "lucide-react";
+import { BotIcon, Settings2Icon, SparklesIcon, UserPlusIcon, XIcon } from "lucide-react";
 import {
   memo,
   type ChangeEvent,
@@ -30,6 +30,7 @@ import {
 } from "./commitBox.logic";
 import { GitManagerUndoCommitStrip } from "./GitManagerUndoCommitStrip";
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
+import type { GitManagerReviewLauncher } from "../branches/GitManagerBranchContextMenu";
 
 export interface GitManagerCommitSubmission {
   readonly message: string;
@@ -55,6 +56,10 @@ export interface GitManagerCommitBoxProps {
   } | null;
   readonly workingTreeDirty?: boolean;
   readonly onUndo?: () => Promise<GitManagerUndoCommitResult | null>;
+  readonly onGenerateCommitMessage?: (() => Promise<string | null>) | undefined;
+  readonly generateCommitMessageDisabledReason?: string | null | undefined;
+  readonly reviewDisabledReason?: string | null | undefined;
+  readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
 }
 
 function splitDraftMessage(message: string): { summary: string; description: string } {
@@ -85,6 +90,10 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   latestCommit = null,
   workingTreeDirty = false,
   onUndo,
+  onGenerateCommitMessage,
+  generateCommitMessageDisabledReason = null,
+  reviewDisabledReason = null,
+  reviewLauncher,
 }: GitManagerCommitBoxProps) {
   const {
     message,
@@ -101,10 +110,27 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   const [allowEmpty, setAllowEmpty] = useState(false);
   const [isAmending, setIsAmending] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGeneratingMessage, setIsGeneratingMessage] = useState(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const { summary, description } = splitDraftMessage(message);
   const placeholderSummary = buildPlaceholderSummary(includedPaths);
   const busy = isBusy || isSubmitting;
+  const effectiveGenerateDisabledReason = busy
+    ? "Wait for the current Git operation to finish."
+    : isGeneratingMessage
+      ? "Generating commit message…"
+      : (generateCommitMessageDisabledReason ??
+        (onGenerateCommitMessage === undefined
+          ? "Commit message generation is unavailable."
+          : null));
+  const effectiveReviewDisabledReason =
+    reviewDisabledReason ??
+    (reviewLauncher === null || reviewLauncher === undefined
+      ? "Open a project thread to run an AI review."
+      : reviewLauncher.threadCwd !== scope.cwd
+        ? `Switch to the thread worktree (${reviewLauncher.threadCwd}) to review this checkout.`
+        : null);
   const enabled =
     disabledReason === null &&
     isCommitEnabled({
@@ -223,6 +249,29 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
       restored.coAuthors,
     );
   }, [onUndo, restoreUndo]);
+  const handleGenerateCommitMessage = useCallback(async () => {
+    if (onGenerateCommitMessage === undefined || effectiveGenerateDisabledReason !== null) return;
+    setGenerateError(null);
+    setIsGeneratingMessage(true);
+    try {
+      const generated = await onGenerateCommitMessage();
+      if (generated !== null && generated.trim().length > 0) {
+        setMessage(generated);
+      }
+    } catch (error) {
+      setGenerateError(
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : "Could not generate a commit message.",
+      );
+    } finally {
+      setIsGeneratingMessage(false);
+    }
+  }, [effectiveGenerateDisabledReason, onGenerateCommitMessage, setMessage]);
+  const handleStartReview = useCallback(() => {
+    if (effectiveReviewDisabledReason !== null || !reviewLauncher) return;
+    reviewLauncher.onStartReview();
+  }, [effectiveReviewDisabledReason, reviewLauncher]);
 
   return (
     <>
@@ -245,8 +294,26 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
           </Button>
         ) : null}
 
-        <label className="block space-y-1 text-xs font-medium" htmlFor="git-manager-summary">
-          Summary
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-medium" htmlFor="git-manager-summary">
+              Summary
+            </label>
+            {onGenerateCommitMessage !== undefined ? (
+              <GitManagerDisabledReasonButton
+                className="h-6 gap-1 px-2 text-xs sm:text-xs"
+                disabledReason={effectiveGenerateDisabledReason}
+                enabledTitle="Generate commit message with AI"
+                size="xs"
+                type="button"
+                variant="outline"
+                onClick={() => void handleGenerateCommitMessage()}
+              >
+                <SparklesIcon aria-hidden="true" className="size-3.5" />
+                <span>{isGeneratingMessage ? "Generating…" : "Generate commit message"}</span>
+              </GitManagerDisabledReasonButton>
+            ) : null}
+          </div>
           <Input
             autoComplete="off"
             id="git-manager-summary"
@@ -255,7 +322,12 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
             value={summary}
             onChange={handleSummaryChange}
           />
-        </label>
+        </div>
+        {generateError === null ? null : (
+          <p aria-live="polite" className="text-xs text-destructive" role="alert">
+            {generateError}
+          </p>
+        )}
         {isSummaryOverIdealLength(summary) ? (
           <p aria-live="polite" className="text-xs text-warning">
             Summary is over the ideal 50-character length.
@@ -365,10 +437,27 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
           >
             {busy ? "Committing…" : `Commit ${includedPaths.length} files to ${branch}`}
           </GitManagerDisabledReasonButton>
+          {reviewLauncher !== undefined ? (
+            <GitManagerDisabledReasonButton
+              className="gap-1.5 text-xs sm:text-xs"
+              disabledReason={effectiveReviewDisabledReason}
+              enabledTitle="Review changes in active thread with AI"
+              size="sm"
+              type="button"
+              variant="outline"
+              onClick={handleStartReview}
+            >
+              <BotIcon aria-hidden="true" className="size-3.5" />
+              <span>Review with AI</span>
+            </GitManagerDisabledReasonButton>
+          ) : null}
         </div>
         {disabledReason === null ? null : (
           <p className="text-xs text-muted-foreground">{disabledReason}</p>
         )}
+        {reviewLauncher !== undefined && effectiveReviewDisabledReason !== null ? (
+          <p className="text-xs text-muted-foreground">{effectiveReviewDisabledReason}</p>
+        ) : null}
       </form>
       {latestCommit === null || onUndo === undefined ? null : (
         <GitManagerUndoCommitStrip

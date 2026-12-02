@@ -58,6 +58,7 @@ import { GitManagerRepositoryUnavailable } from "../GitManagerRepositoryUnavaila
 import type { RepositoryUnavailable } from "../gitManagerRepositoryAvailability";
 import { joinWorkspacePath, parentRelativePath } from "../../files/FileTreeContextMenu.logic";
 import { GitManagerAgentActivity } from "./GitManagerAgentActivity";
+import type { GitManagerReviewLauncher } from "../branches/GitManagerBranchContextMenu";
 import { GitManagerChangesSplit, GitManagerCommitPane } from "./GitManagerChangesPanes";
 import { GitManagerCommitBox, type GitManagerCommitSubmission } from "./GitManagerCommitBox";
 import { GitManagerDiscardDialog } from "./GitManagerDiscardDialog";
@@ -97,6 +98,9 @@ export interface GitManagerChangesViewProps {
   readonly sharedRefs?: GitManagerSharedRefsQuery;
   /** Shared header-aware undo handler owned by `GitManagerPanel`. */
   readonly onUndoCommit?: () => Promise<GitManagerUndoCommitResult | null>;
+  readonly codeReviewDisabledReason?: string | null | undefined;
+  readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
 }
 
 type ChangeContextAction =
@@ -255,6 +259,9 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   onRetry,
   sharedRefs,
   onUndoCommit,
+  codeReviewDisabledReason = null,
+  reviewLauncher = null,
+  onOpenCheckoutFile,
 }: GitManagerChangesViewProps) {
   const { environmentId, cwd } = scope;
   const { projectId } = projectRef;
@@ -356,6 +363,10 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const refreshStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
   const stageFiles = useAtomCommand(vcsEnvironment.stageFiles, { reportFailure: false });
   const unstageFiles = useAtomCommand(vcsEnvironment.unstageFiles, { reportFailure: false });
+  const generateCommitMessage = useAtomCommand(
+    vcsEnvironment.generateCommitMessage ?? vcsEnvironment.refreshStatus,
+    { label: "generateCommitMessage", reportFailure: false },
+  );
   const commit = useAtomCommand(gitManagerEnvironment.commit, { reportFailure: false });
   const undoCommit = useAtomCommand(gitManagerEnvironment.undoCommit, { reportFailure: false });
   const discard = useAtomCommand(gitManagerEnvironment.discard, { reportFailure: false });
@@ -644,12 +655,46 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       }
     });
   }, [addRecoveryNotice, cwd, discard, environmentId, pendingDiscard, recoveryKey]);
+  const handleGenerateCommitMessage = useCallback(async (): Promise<string | null> => {
+    if (vcsEnvironment.generateCommitMessage === undefined) return null;
+    const result = await generateCommitMessage({
+      environmentId,
+      input: {
+        cwd,
+        ...(includedPaths.length > 0 ? { filePaths: includedPaths } : {}),
+      },
+    });
+    if (result._tag === "Failure") {
+      throw new Error(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
+    }
+    const generated = result.value;
+    if (
+      generated !== null &&
+      typeof generated === "object" &&
+      "message" in generated &&
+      typeof generated.message === "string"
+    ) {
+      return generated.message;
+    }
+    return null;
+  }, [cwd, environmentId, generateCommitMessage, includedPaths]);
+  const generateCommitMessageDisabledReason =
+    files.length === 0
+      ? "Modify or stage files before generating a commit message."
+      : vcsEnvironment.generateCommitMessage === undefined
+        ? "Commit message generation is unavailable in this environment."
+        : null;
+
   const handleOpenExternal = useCallback(
     (path: string) => {
+      if (onOpenCheckoutFile !== undefined) {
+        onOpenCheckoutFile(cwd, path);
+        return;
+      }
       if (availableEditors.length === 0) return;
       void openInPreferredEditor(joinWorkspacePath(cwd, path));
     },
-    [availableEditors.length, cwd, openInPreferredEditor],
+    [availableEditors.length, cwd, onOpenCheckoutFile, openInPreferredEditor],
   );
   const handleContextMenu = useCallback(
     (path: string, position: { x: number; y: number }) => {
@@ -879,6 +924,12 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
                   path={selectedRow.path}
                   projectRef={stableProjectRef}
                   scope={scope}
+                  openFileDisabledReason={
+                    onOpenCheckoutFile === undefined && availableEditors.length === 0
+                      ? "No configured editor."
+                      : null
+                  }
+                  onOpenFile={() => handleOpenExternal(selectedRow.path)}
                 />
               )
             }
@@ -933,12 +984,16 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         <GitManagerCommitBox
           branch={branch}
           disabledReason={commitDisabledReason}
+          generateCommitMessageDisabledReason={generateCommitMessageDisabledReason}
           includedPaths={includedPaths}
           isBusy={mutationBusy}
           latestCommit={latestLocalCommit}
+          reviewDisabledReason={codeReviewDisabledReason}
+          reviewLauncher={reviewLauncher}
           scope={scope}
           workingTreeDirty={refsQuery.data.isDirty === true}
           onCommit={handleCommit}
+          onGenerateCommitMessage={handleGenerateCommitMessage}
           onUndo={handleUndo}
         />
       </GitManagerCommitPane>
