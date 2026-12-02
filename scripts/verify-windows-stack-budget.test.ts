@@ -52,6 +52,7 @@ interface SyntheticFnSpec {
     readonly name: string;
     readonly offsetInFn?: number;
     readonly size?: number;
+    readonly inlineDepth?: number;
   }[];
   readonly useChkstk?: boolean;
   readonly probeOnlyChkstk?: boolean;
@@ -732,7 +733,7 @@ function buildCompliantFixture(options: {
       const originId = inlineIds.get(inl.name)!;
       const inlRva = item.rva + (inl.offsetInFn ?? 4);
       const inlSize = (inl.size ?? 4).toString(16);
-      lines.push(`INLINE 0 1 0 ${originId} ${inlRva.toString(16)} ${inlSize}`);
+      lines.push(`INLINE ${inl.inlineDepth ?? 0} 1 0 ${originId} ${inlRva.toString(16)} ${inlSize}`);
     }
     lines.push(`${item.rva.toString(16)} 4 10 0`);
   }
@@ -4222,11 +4223,12 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
           symName: "bibcode_desktop_lib::exit_helper",
           stackBytes: 16_384,
           inlines: [
-            { name: "tauri::async_runtime::block_on", offsetInFn: 4, size: 8 },
+            { name: "tauri::async_runtime::block_on", offsetInFn: 4, size: 8, inlineDepth: 0 },
             {
               name: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
               offsetInFn: 4,
               size: 8,
+              inlineDepth: 1,
             },
           ],
         },
@@ -4273,6 +4275,304 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       verifyWindowsStackBudget({
         binary: nonOverlappingFixture.binaryPath,
         symbolsStore: nonOverlappingFixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_EXIT_BLOCK_ON" });
+  });
+
+  it("rejects startup helper tail or direct call back into an active setup frame with RECURSIVE_STARTUP_HELPER (R9 Codex #1)", async () => {
+    const dir = makeTempDir("recursive-setup-callback-");
+    for (const edgeKind of ["tail", "direct"] as const) {
+      const fixture = buildCompliantFixture({
+        workDir: NodePath.join(dir, edgeKind),
+        arch: "x64",
+        omitAnchors: new Set(["setup_desktop_app"]),
+        extraSpecs: [
+          {
+            symName: "bibcode_desktop_lib::setup_desktop_app",
+            stackBytes: 80_000,
+            inlines: [
+              { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+              { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+            ],
+            callTargetSym: "bibcode_desktop_lib::startup_backend_task",
+          },
+          {
+            symName: "bibcode_desktop_lib::startup_backend_task",
+            stackBytes: 100_000,
+            ...(edgeKind === "tail"
+              ? { tailCallTargetSym: "bibcode_desktop_lib::setup_desktop_app" }
+              : { callTargetSym: "bibcode_desktop_lib::setup_desktop_app" }),
+          },
+        ],
+      });
+
+      await expect(
+        verifyWindowsStackBudget({
+          binary: fixture.binaryPath,
+          symbolsStore: fixture.symbolsStore,
+          arch: "x64",
+          commandsDir: REAL_COMMANDS_DIR,
+        }),
+      ).rejects.toMatchObject({
+        code: "RECURSIVE_STARTUP_HELPER",
+        category: "ui-startup",
+      });
+    }
+  });
+
+  it("fails closed on corrupt ARM64 .pdata candidate unwind metadata when targeted by an exit caller (R9 Codex #3)", async () => {
+    const dir = makeTempDir("arm64-corrupt-pdata-exit-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "arm64",
+      omitAnchors: new Set(["handle_desktop_run_event", "prepare_desktop_runtime_for_exit"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::preceding_exit_adjacent_fn",
+          stackBytes: 64,
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 145_000,
+          inlines: [
+            {
+              name: "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+              offsetInFn: 4,
+            },
+          ],
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+        {
+          symName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+          stackBytes: 140_000,
+        },
+      ],
+    });
+
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const precedingFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::preceding_exit_adjacent_fn",
+    )!;
+    const helperFn = sym.funcs.find((f) => f.name === "bibcode_desktop_lib::exit_helper")!;
+    expect(precedingFn.rva + precedingFn.size).toBe(helperFn.rva);
+
+    const rewrittenSym = NodeFS.readFileSync(fixture.symPath, "utf8")
+      .split("\n")
+      .filter(
+        (line) =>
+          line !==
+          `FUNC ${helperFn.rva.toString(16)} ${helperFn.size.toString(16)} 0 bibcode_desktop_lib::exit_helper`,
+      )
+      .map((line) =>
+        line ===
+        `FUNC ${precedingFn.rva.toString(16)} ${precedingFn.size.toString(16)} 0 bibcode_desktop_lib::preceding_exit_adjacent_fn`
+          ? `FUNC ${precedingFn.rva.toString(16)} ${(precedingFn.size + helperFn.size).toString(16)} 0 bibcode_desktop_lib::preceding_exit_adjacent_fn`
+          : line,
+      )
+      .join("\n");
+    NodeFS.writeFileSync(fixture.symPath, rewrittenSym, "utf8");
+
+    const pe = NodeFS.readFileSync(fixture.binaryPath);
+    const parsed = parsePeImage(pe);
+    const pdataSection = parsed.sections.find((s) => s.name === ".pdata")!;
+    let patched = false;
+    for (let off = 0; off + 8 <= pdataSection.sizeOfRawData; off += 8) {
+      const fileOff = pdataSection.pointerToRawData + off;
+      if (pe.readUInt32LE(fileOff) === helperFn.rva) {
+        pe.writeUInt32LE(3, fileOff + 4);
+        patched = true;
+        break;
+      }
+    }
+    expect(patched).toBe(true);
+    NodeFS.writeFileSync(fixture.binaryPath, pe);
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toBeInstanceOf(PeStackDecodeError);
+  });
+
+  it("scopes isWorkerParent exclusion to the physical .pdata entry for spanning Breakpad worker FUNCs (R9 Codex #4)", async () => {
+    const dir = makeTempDir("worker-parent-pdata-scope-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "prepare_desktop_runtime_for_exit"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::unrelated::async_fn$0",
+          stackBytes: 64,
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 145_000,
+          inlines: [
+            {
+              name: "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+              offsetInFn: 4,
+            },
+          ],
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+        {
+          symName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+          stackBytes: 140_000,
+        },
+      ],
+    });
+
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const precedingFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::unrelated::async_fn$0",
+    )!;
+    const helperFn = sym.funcs.find((f) => f.name === "bibcode_desktop_lib::exit_helper")!;
+    expect(precedingFn.rva + precedingFn.size).toBe(helperFn.rva);
+
+    const rewrittenSym = NodeFS.readFileSync(fixture.symPath, "utf8")
+      .split("\n")
+      .filter(
+        (line) =>
+          line !==
+          `FUNC ${helperFn.rva.toString(16)} ${helperFn.size.toString(16)} 0 bibcode_desktop_lib::exit_helper`,
+      )
+      .map((line) =>
+        line ===
+        `FUNC ${precedingFn.rva.toString(16)} ${precedingFn.size.toString(16)} 0 bibcode_desktop_lib::unrelated::async_fn$0`
+          ? `FUNC ${precedingFn.rva.toString(16)} ${(precedingFn.size + helperFn.size).toString(16)} 0 bibcode_desktop_lib::unrelated::async_fn$0`
+          : line,
+      )
+      .join("\n");
+    NodeFS.writeFileSync(fixture.symPath, rewrittenSym, "utf8");
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "UI_EXIT_STACK_EXCEEDED",
+      measuredBytes: 293_192,
+    });
+  });
+
+  it("excludes spanning Breakpad parentFuncRva and coveringRva from inline targetSet and exitCallTargetRvas when .pdata resolves elsewhere (R9 Codex #5)", async () => {
+    const dir = makeTempDir("exclude-mismatched-parent-rva-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "block_on"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::preceding_exit_adjacent_fn",
+        },
+        {
+          symName: "bibcode_desktop_lib::preceding_exit_adjacent_fn",
+          stackBytes: 64,
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 16_384,
+          inlines: [
+            {
+              name: "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+              offsetInFn: 4,
+            },
+          ],
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+      ],
+    });
+
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const precedingFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::preceding_exit_adjacent_fn",
+    )!;
+    const helperFn = sym.funcs.find((f) => f.name === "bibcode_desktop_lib::exit_helper")!;
+    expect(precedingFn.rva + precedingFn.size).toBe(helperFn.rva);
+
+    const rewrittenSym = NodeFS.readFileSync(fixture.symPath, "utf8")
+      .split("\n")
+      .filter(
+        (line) =>
+          line !==
+          `FUNC ${helperFn.rva.toString(16)} ${helperFn.size.toString(16)} 0 bibcode_desktop_lib::exit_helper`,
+      )
+      .map((line) =>
+        line ===
+        `FUNC ${precedingFn.rva.toString(16)} ${precedingFn.size.toString(16)} 0 bibcode_desktop_lib::preceding_exit_adjacent_fn`
+          ? `FUNC ${precedingFn.rva.toString(16)} ${(precedingFn.size + helperFn.size).toString(16)} 0 bibcode_desktop_lib::preceding_exit_adjacent_fn`
+          : line,
+      )
+      .join("\n");
+    NodeFS.writeFileSync(fixture.symPath, rewrittenSym, "utf8");
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({ code: "MISSING_EXIT_BLOCK_ON" });
+  });
+
+  it("rejects reversed or equal Breakpad inlineDepth between bare block_on and prepare_desktop_runtime_for_exit (R9 Codex #6)", async () => {
+    const dir = makeTempDir("reversed-inline-depth-");
+    const reversedFixture = buildCompliantFixture({
+      workDir: NodePath.join(dir, "reversed"),
+      arch: "x64",
+      omitAnchors: new Set([
+        "handle_desktop_run_event",
+        "block_on",
+        "prepare_desktop_runtime_for_exit",
+      ]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 16_384,
+          inlines: [
+            {
+              name: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+              offsetInFn: 7,
+              size: 12,
+              inlineDepth: 0,
+            },
+            { name: "tauri::async_runtime::block_on", offsetInFn: 8, size: 4, inlineDepth: 1 },
+          ],
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: reversedFixture.binaryPath,
+        symbolsStore: reversedFixture.symbolsStore,
         arch: "x64",
         commandsDir: REAL_COMMANDS_DIR,
       }),
