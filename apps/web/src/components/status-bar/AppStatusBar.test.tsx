@@ -39,6 +39,7 @@ const mountedHarness = vi.hoisted(() => ({
       settings: { usageAccess: { claude: string; codex: string } };
     } | null;
   } | null,
+  clientSettingsHydrated: true,
   clientSettings: {
     statusBarItems: ["claude", "codex", "resource-usage"] as string[],
     statusBarUsageMode: "detailed" as const,
@@ -113,6 +114,7 @@ vi.mock("../../state/use-atom-command", () => ({
 vi.mock("../../hooks/useSettings", () => ({
   useClientSettings: (selector: (settings: typeof mountedHarness.clientSettings) => unknown) =>
     selector(mountedHarness.clientSettings),
+  useClientSettingsHydrated: () => mountedHarness.clientSettingsHydrated,
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn() }));
@@ -849,6 +851,7 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     __resetProviderUsageFallbackConsentForTests();
     mountedHarness.environmentId = null;
     mountedHarness.environment = null;
+    mountedHarness.clientSettingsHydrated = true;
     mountedHarness.refreshProviderUsage.mockReset().mockResolvedValue({ _tag: "Success" });
     mountedHarness.consumeCodexRateLimitReset.mockReset();
     mountedHarness.updateSettings.mockReset().mockResolvedValue({ _tag: "Success" });
@@ -1194,15 +1197,61 @@ describe("AppStatusBar usage consent and visibility filtering", () => {
     });
 
     // Degrades safely if localStorage throws.
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    const getItemSpy = vi.spyOn(localStorage, "getItem").mockImplementation(() => {
       throw new Error("storage blocked");
     });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    const setItemSpy = vi.spyOn(localStorage, "setItem").mockImplementation(() => {
       throw new Error("quota exceeded");
     });
-    act(() => {
-      expect(() => setFallbackUsageAccess(environmentId, "claude", "deny")).not.toThrow();
+    try {
+      act(() => {
+        expect(() => setFallbackUsageAccess(environmentId, "claude", "deny")).not.toThrow();
+      });
+      expect(getFallbackUsageAccess(environmentId).claude).toBe("deny");
+    } finally {
+      getItemSpy.mockRestore();
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("does not poll hidden providers before client settings hydrate", async () => {
+    vi.useFakeTimers();
+    const environmentId = setupEnvironment({
+      claude: "allow",
+      codex: "allow",
+      statusBarItems: ["claude", "codex", "resource-usage"],
     });
-    expect(getFallbackUsageAccess(environmentId).claude).toBe("deny");
+    mountedHarness.clientSettingsHydrated = false;
+
+    const host = await mountStatusBar();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS * 2);
+    });
+    expect(mountedHarness.refreshProviderUsage).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-provider="claude"]')).toBeNull();
+
+    // Hydrate with Claude hidden and Codex visible: only Codex may poll.
+    mountedHarness.clientSettingsHydrated = true;
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["resource-usage"],
+    };
+    await mountStatusBar();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(STATUS_BAR_USAGE_REFRESH_INTERVAL_MS);
+    });
+    expect(mountedHarness.refreshProviderUsage).not.toHaveBeenCalled();
+
+    // When a hydrated visible allowed provider appears, startup polling begins for that provider only.
+    mountedHarness.clientSettings = {
+      ...mountedHarness.clientSettings,
+      statusBarItems: ["codex", "resource-usage"],
+    };
+    await mountStatusBar();
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledTimes(1);
+    expect(mountedHarness.refreshProviderUsage).toHaveBeenCalledWith({
+      environmentId,
+      input: { providers: ["codex"], force: false },
+    });
   });
 });
