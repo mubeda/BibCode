@@ -186,6 +186,7 @@ function makeEnv(
       readonly codex: "ask" | "allow" | "deny";
     };
     readonly phase?: string;
+    readonly serverConfig?: MockEnvironment["serverConfig"];
   } = {},
 ): MockEnvironment {
   const settings: UnifiedSettings = {
@@ -197,10 +198,13 @@ function makeEnv(
     environmentId,
     label,
     connection: { phase: options.phase ?? "connected", error: null, traceId: null },
-    serverConfig: {
-      environment: { capabilities: { usageAccess: options.usageAccessSupported ?? true } },
-      settings,
-    },
+    serverConfig:
+      options.serverConfig !== undefined
+        ? options.serverConfig
+        : {
+            environment: { capabilities: { usageAccess: options.usageAccessSupported ?? true } },
+            settings,
+          },
   };
 }
 
@@ -403,5 +407,55 @@ describe("StatusBarSettingsSection", () => {
       JSON.parse(localStorage.getItem(fallbackUsageAccessStorageKey(legacyId)) ?? "{}"),
     ).toEqual({ claude: "ask", codex: "deny" });
     expect(h.registryRefresh).toHaveBeenCalledWith(h.providerUsageAtoms.get(legacyId));
+  });
+
+  it("disables usage access controls without writing fallback storage when serverConfig is null", async () => {
+    const offlineId = EnvironmentId.make("offline-remote");
+    const offlineEnv = makeEnv(offlineId, "Offline Box", {
+      phase: "disconnected",
+      serverConfig: null,
+    });
+    const connectingId = EnvironmentId.make("connecting-remote");
+    const connectingEnv = makeEnv(connectingId, "Connecting Box", {
+      phase: "connecting",
+      serverConfig: null,
+    });
+    h.environments = [offlineEnv, connectingEnv];
+    h.primaryEnvironment = offlineEnv;
+    h.activeEnvironmentId = offlineId;
+
+    await mountSection();
+
+    expect(control("toggle-group", "Claude usage access").props.disabled).toBe(true);
+    expect(control("toggle-group", "Codex usage access").props.disabled).toBe(true);
+    expect(control("toggle-group", "Claude usage access").props.value).toEqual([]);
+    expect(control("toggle-group", "Codex usage access").props.value).toEqual([]);
+    expect(mountedContainer?.textContent).toContain(
+      "Connect to this environment to view or change usage access.",
+    );
+
+    await act(async () => {
+      invoke(control("toggle-group", "Claude usage access"), "onValueChange", ["allow"]);
+      invoke(control("toggle-group", "Codex usage access"), "onValueChange", ["deny"]);
+      await Promise.resolve();
+    });
+
+    expect(h.updateEnvSettingsCalls).toHaveLength(0);
+    expect(localStorage.getItem(fallbackUsageAccessStorageKey(offlineId))).toBeNull();
+
+    // Switching to connecting remote with serverConfig: null shows loading message and stays disabled.
+    await act(async () => {
+      invoke(control("select", "Usage access environment"), "onValueChange", connectingId);
+    });
+    expect(control("toggle-group", "Claude usage access").props.disabled).toBe(true);
+    expect(control("toggle-group", "Codex usage access").props.disabled).toBe(true);
+    expect(mountedContainer?.textContent).toContain("Loading environment capabilities...");
+
+    await act(async () => {
+      invoke(control("toggle-group", "Claude usage access"), "onValueChange", ["allow"]);
+      await Promise.resolve();
+    });
+    expect(h.updateEnvSettingsCalls).toHaveLength(0);
+    expect(localStorage.getItem(fallbackUsageAccessStorageKey(connectingId))).toBeNull();
   });
 });
