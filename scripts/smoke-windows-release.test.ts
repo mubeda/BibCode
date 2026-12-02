@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Tests exercise Node filesystem/temp isolation for the Windows smoke script.
 // @effect-diagnostics globalDate:off - Tests mock CDP waitFor timestamps.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -112,6 +113,24 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const lock2 = acquireSmokeAccountLock({ lockDir, accountKey: "test-user" });
       expect(NodeFS.existsSync(lock2.lockPath)).toBe(true);
       lock2.release();
+    });
+
+    it("recovers a stale account lock left by a dead PID while rejecting an unparseable or active lock", () => {
+      const lockDir = makeTempDir("bibcode-stale-lock-");
+      const exited = NodeChildProcess.spawnSync(process.execPath, ["-e", ""], {
+        stdio: "ignore",
+      });
+      const deadPid = exited.pid ?? 999_999;
+      const staleLock = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "test-user",
+        pid: deadPid,
+      });
+      expect(NodeFS.existsSync(staleLock.lockPath)).toBe(true);
+
+      const recovered = acquireSmokeAccountLock({ lockDir, accountKey: "test-user" });
+      expect(NodeFS.existsSync(recovered.lockPath)).toBe(true);
+      recovered.release();
     });
   });
 
@@ -287,6 +306,51 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           runReg: () => ({ status: 5, stdout: "", stderr: "ERROR: Access is denied." }),
         }),
       ).toThrow(WindowsReleaseSmokeError);
+    });
+
+    it("preserves the registry snapshot on disk and allows retry when reg import fails after delete", () => {
+      const dir = makeTempDir("bibcode-reg-preserve-");
+      const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
+      let failImport = true;
+      const runReg = vi.fn((args: ReadonlyArray<string>) => {
+        if (args[0] === "export") {
+          NodeFS.writeFileSync(args[2]!, "Windows Registry Editor Version 5.00\r\n");
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "import" && failImport) {
+          return { status: 1, stdout: "", stderr: "ERROR: Error accessing the registry." };
+        }
+        return { status: 0, stdout: "HKEY_CURRENT_USER\\Software\\Classes\\bibcode", stderr: "" };
+      });
+
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
+      expect(NodeFS.existsSync(snapshotPath)).toBe(true);
+
+      expect(() => restore()).toThrow(snapshotPath);
+      expect(NodeFS.existsSync(snapshotPath)).toBe(true);
+
+      failImport = false;
+      restore();
+      expect(NodeFS.existsSync(snapshotPath)).toBe(false);
+    });
+
+    it("handles localized non-English missing-key messages without failing restore or initial check", () => {
+      const dir = makeTempDir("bibcode-reg-locale-");
+      const snapshotPath = NodePath.join(dir, "bibcode-deeplink.reg");
+      const runReg = vi.fn((args: ReadonlyArray<string>) => {
+        if (args[0] === "query" || args[0] === "delete") {
+          return {
+            status: 1,
+            stdout: "",
+            stderr:
+              "FEHLER: Der angegebene Registrierungsschlüssel bzw. Wert wurde nicht gefunden.",
+          };
+        }
+        return { status: 0, stdout: "", stderr: "" };
+      });
+
+      const restore = snapshotAndRestoreDeepLinkHandler({ snapshotPath, runReg });
+      expect(() => restore()).not.toThrow();
     });
   });
 
@@ -1329,6 +1393,258 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       };
       expect(writtenCrashReport.passed).toBe(false);
       expect(writtenCrashReport.event1000CanonicalCrashCount).toBe(1);
+    });
+
+    it("runs every teardown step even if dispose and restore throw, preserves primary error, and keeps registry backup outside runRoot", async () => {
+      const parentDir = makeTempDir("bibcode-teardown-parent-");
+      const lockDir = makeTempDir("bibcode-teardown-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+      const { driver } = makeScenarioCdpDriver();
+
+      let snapshotCreatedPath = "";
+      let capturedRunRoot = "";
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "teardown-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: (snapshotPath) => {
+              snapshotCreatedPath = snapshotPath;
+              NodeFS.writeFileSync(snapshotPath, "Windows Registry Editor Version 5.00\r\n");
+              return () => {
+                throw new WindowsReleaseSmokeError(`reg import failed for ${snapshotPath}`);
+              };
+            },
+            launchDesktop: async (paths) => {
+              capturedRunRoot = paths.runRoot;
+              return {
+                pid: 9010,
+                cdpPort: 9446,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9446/devtools/page/main",
+                },
+                driver,
+                getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+                dispose: async () => {
+                  throw new Error("dispose failed");
+                },
+              };
+            },
+            queryEvent1000: async () => {
+              throw new WindowsReleaseSmokeError("primary Event 1000 failure");
+            },
+          },
+        ),
+      ).rejects.toThrow(/primary Event 1000 failure/);
+
+      // Lock MUST have been released even though dispose() and restoreDeepLink() threw.
+      const reacquired = acquireSmokeAccountLock({ lockDir, accountKey: "teardown-user" });
+      reacquired.release();
+
+      // Registry snapshot backup must survive outside deleted runRoot.
+      expect(NodeFS.existsSync(capturedRunRoot)).toBe(false);
+      const preservedBackups = NodeFS.readdirSync(parentDir).filter((name) =>
+        name.endsWith(".reg"),
+      );
+      expect(preservedBackups.length).toBeGreaterThanOrEqual(1);
+      expect(snapshotCreatedPath).not.toBe("");
+    });
+
+    it("queries Event 1000 and writes --json-out even when a scenario or WM_CLOSE shutdown fails", async () => {
+      const parentDir = makeTempDir("bibcode-crash-scenario-parent-");
+      const lockDir = makeTempDir("bibcode-crash-scenario-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      const failingDriver: BoundedCdpDriver = {
+        page: {} as never,
+        send: vi.fn(),
+        click: vi.fn(),
+        typeCharacter: vi.fn(),
+        pressKey: vi.fn(),
+        close: vi.fn(),
+        waitFor: vi.fn(),
+        evaluate: vi.fn(async (expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            throw new Error("CDP connection closed during share-this-host");
+          }
+          return true as never;
+        }),
+      };
+
+      const jsonOut1 = NodePath.join(parentDir, "scenario-crash-report.json");
+      let event1000Called1 = false;
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            jsonOut: jsonOut1,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "scenario-crash",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            launchDesktop: async () => ({
+              pid: 9011,
+              cdpPort: 9447,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9447/devtools/page/main",
+              },
+              driver: failingDriver,
+              getExitInfo: () => ({
+                exited: true,
+                code: -1073741819,
+                signal: null,
+                exitedAtMs: 1_800,
+              }),
+              waitForExit: async () => ({
+                code: -1073741819,
+                signal: null,
+                exitedAtMs: 1_800,
+              }),
+              shutdown: async () => {
+                throw new WindowsReleaseSmokeError("WM_CLOSE unavailable after crash");
+              },
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => {
+              event1000Called1 = true;
+              return [
+                {
+                  timeCreatedIso: "2026-12-01T12:00:01.850Z",
+                  timeCreatedMs: 1_850,
+                  providerName: "Application Error",
+                  exceptionCode: "0xc0000005",
+                  faultingProcessId: "0x2333",
+                  faultingApplicationPath: exePath,
+                  message: "Access violation",
+                },
+              ];
+            },
+          },
+        ),
+      ).rejects.toThrow(/share-this-host[\s\S]*0xc0000005|0xc0000005[\s\S]*share-this-host/);
+      expect(event1000Called1).toBe(true);
+      expect(NodeFS.existsSync(jsonOut1)).toBe(true);
+      const report1 = JSON.parse(NodeFS.readFileSync(jsonOut1, "utf8")) as {
+        passed: boolean;
+        event1000CanonicalCrashCount: number;
+        scenarios: ReadonlyArray<{ id: string; status: string }>;
+      };
+      expect(report1.passed).toBe(false);
+      expect(report1.event1000CanonicalCrashCount).toBe(1);
+      expect(report1.scenarios.find((s) => s.id === "share-this-host")?.status).toBe("failed");
+
+      // Also verify WM_CLOSE crash (shutdown throwing non-zero) still queries Event 1000 and writes --json-out.
+      const { driver: okDriver } = makeScenarioCdpDriver();
+      const jsonOut2 = NodePath.join(parentDir, "shutdown-crash-report.json");
+      let event1000Called2 = false;
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            jsonOut: jsonOut2,
+          },
+          {
+            platform: "win32",
+            lockDir,
+            accountKey: "shutdown-crash",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            launchDesktop: async () => ({
+              pid: 9012,
+              cdpPort: 9448,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9448/devtools/page/main",
+              },
+              driver: okDriver,
+              getExitInfo: () => ({
+                exited: false,
+                code: null,
+                signal: null,
+                exitedAtMs: null,
+              }),
+              waitForExit: async () => ({
+                code: -1073741571,
+                signal: null,
+                exitedAtMs: 2_000,
+              }),
+              shutdown: async () => {
+                throw new WindowsReleaseSmokeError(
+                  "Desktop exited non-zero during WM_CLOSE shutdown (code=-1073741571 / 0xc00000fd).",
+                );
+              },
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => {
+              event1000Called2 = true;
+              return [
+                {
+                  timeCreatedIso: "2026-12-01T12:00:02.100Z",
+                  timeCreatedMs: 2_100,
+                  providerName: "Application Error",
+                  exceptionCode: "0xc00000fd",
+                  faultingProcessId: "0x2334",
+                  faultingApplicationPath: exePath,
+                  message: "Stack overflow on WM_CLOSE",
+                },
+              ];
+            },
+          },
+        ),
+      ).rejects.toThrow(/0xc00000fd/);
+      expect(event1000Called2).toBe(true);
+      expect(NodeFS.existsSync(jsonOut2)).toBe(true);
+      const report2 = JSON.parse(NodeFS.readFileSync(jsonOut2, "utf8")) as {
+        passed: boolean;
+        cleanShutdown: { passed: boolean };
+        event1000CanonicalCrashCount: number;
+      };
+      expect(report2.passed).toBe(false);
+      expect(report2.cleanShutdown.passed).toBe(false);
+      expect(report2.event1000CanonicalCrashCount).toBe(1);
     });
   });
 });
