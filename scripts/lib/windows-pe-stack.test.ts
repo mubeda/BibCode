@@ -3134,4 +3134,290 @@ describe("ARM64 PE stack decoding", () => {
     expect(measured.hasChkstkProbe).toBe(false);
     expect(measured.probedBytes).toBeUndefined();
   });
+
+  it("fails closed when ARM64 reachable jump-table br xN hides post-prologue allocations or x29/FP restores while allowing pure jump tables and dead br after ret (R8 Claude #1, Codex #2)", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x280, 0);
+    ARM64_RET.copy(text, 0);
+
+    // Claude #1: stp x29,x30,[sp,#-16]!; mov x29,sp; br x9; sub sp,sp,#4096; add sp,sp,#4096; ldp x29,x30,[sp],#16; ret
+    const fnClaude1Rva = chkstkRva + 0x20;
+    const fnClaude1Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd61f0120), // +8: br x9
+      arm64Insn(0xd14007ff), // +12: sub sp, sp, #4096 (unreachable from direct CFG)
+      arm64Insn(0x914007ff), // +16: add sp, sp, #4096
+      arm64Insn(0xa8c17bfd), // +20: ldp x29, x30, [sp], #16
+      ARM64_RET, // +24
+    ]);
+    fnClaude1Insns.copy(text, fnClaude1Rva - chkstkRva);
+
+    // Codex #2: 16B frame, sub sp,#16; add sp,#16; adr x9,case_body; br x9; case_body: sub sp,#48; str x0,[sp]; add sp,#48; ldp; ret
+    const fnCodex2Rva = chkstkRva + 0x60;
+    const fnCodex2Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd10043ff), // +8: sub sp, sp, #16
+      arm64Insn(0x910043ff), // +12: add sp, sp, #16
+      arm64Insn(0x10000049), // +16: adr x9, +8 (+24)
+      arm64Insn(0xd61f0120), // +20: br x9
+      arm64Insn(0xd100c3ff), // +24 (case_body): sub sp, sp, #48
+      arm64Insn(0xf90003e0), // +28: str x0, [sp]
+      arm64Insn(0x9100c3ff), // +32: add sp, sp, #48
+      arm64Insn(0xa8c17bfd), // +36: ldp x29, x30, [sp], #16
+      ARM64_RET, // +40
+    ]);
+    fnCodex2Insns.copy(text, fnCodex2Rva - chkstkRva);
+
+    // Reachable br x9 alongside post-prologue x29 write + FP-relative SP restore must fail closed.
+    const fnX29FpRva = chkstkRva + 0xb0;
+    const fnX29FpInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd61f0120), // +8: br x9
+      arm64Insn(0xd10043fd), // +12: sub x29, sp, #16 (writes x29)
+      ARM64_RET, // +16
+      arm64Insn(0x910003bf), // +20: mov sp, x29 (FP-relative SP restore)
+      arm64Insn(0xa8c17bfd), // +24: ldp x29, x30, [sp], #16
+      ARM64_RET, // +28
+    ]);
+    fnX29FpInsns.copy(text, fnX29FpRva - chkstkRva);
+
+    // Reachable br x9 alongside unreachable unmodeled SP write (str x0, [sp, #-16]!) must fail closed.
+    const fnUnmodeledBrRva = chkstkRva + 0xf0;
+    const fnUnmodeledBrInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd61f0120), // +8: br x9
+      arm64Insn(0xf81f0fe0), // +12: str x0, [sp, #-16]!
+      arm64Insn(0xa8c17bfd), // +16: ldp x29, x30, [sp], #16
+      ARM64_RET, // +20
+    ]);
+    fnUnmodeledBrInsns.copy(text, fnUnmodeledBrRva - chkstkRva);
+
+    // Pure jump-table function with zero body SP writes in case blocks passes.
+    const fnPureJtRva = chkstkRva + 0x130;
+    const fnPureJtInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B, save = 16 B)
+      arm64Insn(0x10000049), // +8: adr x9, +8 (+16)
+      arm64Insn(0xd61f0120), // +12: br x9
+      arm64Insn(0x11000400), // +16: add w0, w0, #1
+      arm64Insn(0xa8c17bfd), // +20: ldp x29, x30, [sp], #16
+      ARM64_RET, // +24
+    ]);
+    fnPureJtInsns.copy(text, fnPureJtRva - chkstkRva);
+
+    // Dead br x9 after ret stays ignored and passes.
+    const fnDeadBrSubRva = chkstkRva + 0x170;
+    const fnDeadBrSubInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B, save = 16 B)
+      arm64Insn(0xa8c17bfd), // +8: ldp x29, x30, [sp], #16
+      ARM64_RET, // +12
+      arm64Insn(0xd61f0120), // +16: dead br x9 after ret
+      arm64Insn(0xd14007ff), // +20: dead sub sp, sp, #4096 after dead br
+      ARM64_RET, // +24
+    ]);
+    fnDeadBrSubInsns.copy(text, fnDeadBrSubRva - chkstkRva);
+
+    const xdatas = [
+      packArm64Xdata({ functionLengthBytes: fnClaude1Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnCodex2Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnX29FpInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({
+        functionLengthBytes: fnUnmodeledBrInsns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      packArm64Xdata({ functionLengthBytes: fnPureJtInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnDeadBrSubInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+    ];
+    let xOff = 0;
+    const rvas = [
+      fnClaude1Rva,
+      fnCodex2Rva,
+      fnX29FpRva,
+      fnUnmodeledBrRva,
+      fnPureJtRva,
+      fnDeadBrSubRva,
+    ];
+    const pdataEntries = rvas.map((rva, idx) => {
+      const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+      xOff += xdatas[idx]!.length;
+      return entry;
+    });
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata: Buffer.concat(pdataEntries),
+        xdata: Buffer.concat(xdatas),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    for (const [rva, name] of [
+      [fnClaude1Rva, "r8_claude_1_br_hidden_sub_sp"],
+      [fnCodex2Rva, "r8_codex_2_br_case_body_alloc"],
+      [fnX29FpRva, "r8_br_x29_clobber_and_fp_restore"],
+      [fnUnmodeledBrRva, "r8_br_unreachable_unmodeled_sp"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        measurePeFunctionStackBytes(image, rva, name, chkstkSet);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, name).toBeInstanceOf(PeStackDecodeError);
+      expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
+    }
+
+    const pureMeasured = measurePeFunctionStackBytes(
+      image,
+      fnPureJtRva,
+      "r8_pure_jump_table",
+      chkstkSet,
+    );
+    expect(pureMeasured.totalBytes).toBe(16);
+
+    const deadMeasured = measurePeFunctionStackBytes(
+      image,
+      fnDeadBrSubRva,
+      "r8_dead_br_after_ret",
+      chkstkSet,
+    );
+    expect(deadMeasured.totalBytes).toBe(16);
+  });
+
+  it("rejects non-zero ARM64 sub sp, x29, #imm while allowing mov sp, x29, add sp, x29, #imm, and sub sp, x29, #0 (R8 Claude #2, Codex #3)", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x180, 0);
+    ARM64_RET.copy(text, 0);
+
+    const fnSub4080Rva = chkstkRva + 0x20;
+    const fnSub4080Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd13fc3bf), // +8: sub sp, x29, #4080
+      arm64Insn(0xa8c17bfd), // +12: ldp x29, x30, [sp], #16
+      ARM64_RET, // +16
+    ]);
+    fnSub4080Insns.copy(text, fnSub4080Rva - chkstkRva);
+
+    const fnSub16Rva = chkstkRva + 0x50;
+    const fnSub16Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0: stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4: mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd10043bf), // +8: sub sp, x29, #16
+      arm64Insn(0xa8c17bfd), // +12: ldp x29, x30, [sp], #16
+      ARM64_RET, // +16
+    ]);
+    fnSub16Insns.copy(text, fnSub16Rva - chkstkRva);
+
+    const fnMovSpRva = chkstkRva + 0x80;
+    const fnMovSpInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4
+      arm64Insn(0xd10043ff), // +8: sub sp, sp, #16
+      arm64Insn(0x910003bf), // +12: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +16
+      ARM64_RET, // +20
+    ]);
+    fnMovSpInsns.copy(text, fnMovSpRva - chkstkRva);
+
+    const fnAdd16Rva = chkstkRva + 0xb0;
+    const fnAdd16Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4
+      arm64Insn(0xd10043ff), // +8: sub sp, sp, #16
+      arm64Insn(0x910043bf), // +12: add sp, x29, #16
+      arm64Insn(0xa8c17bfd), // +16
+      ARM64_RET, // +20
+    ]);
+    fnAdd16Insns.copy(text, fnAdd16Rva - chkstkRva);
+
+    const fnSubZeroRva = chkstkRva + 0xe0;
+    const fnSubZeroInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4
+      arm64Insn(0xd10043ff), // +8: sub sp, sp, #16
+      arm64Insn(0xd10003bf), // +12: sub sp, x29, #0
+      arm64Insn(0xa8c17bfd), // +16
+      ARM64_RET, // +20
+    ]);
+    fnSubZeroInsns.copy(text, fnSubZeroRva - chkstkRva);
+
+    const fnSubZeroLsl12Rva = chkstkRva + 0x110;
+    const fnSubZeroLsl12Insns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4
+      arm64Insn(0xd10043ff), // +8: sub sp, sp, #16
+      arm64Insn(0xd14003bf), // +12: sub sp, x29, #0, lsl #12
+      arm64Insn(0xa8c17bfd), // +16
+      ARM64_RET, // +20
+    ]);
+    fnSubZeroLsl12Insns.copy(text, fnSubZeroLsl12Rva - chkstkRva);
+
+    const xdatas = [
+      packArm64Xdata({ functionLengthBytes: fnSub4080Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnSub16Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnMovSpInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnAdd16Insns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({ functionLengthBytes: fnSubZeroInsns.length, opcodes: [0xe1, 0x81, 0xe4] }),
+      packArm64Xdata({
+        functionLengthBytes: fnSubZeroLsl12Insns.length,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+    ];
+    let xOff = 0;
+    const rvas = [
+      fnSub4080Rva,
+      fnSub16Rva,
+      fnMovSpRva,
+      fnAdd16Rva,
+      fnSubZeroRva,
+      fnSubZeroLsl12Rva,
+    ];
+    const pdataEntries = rvas.map((rva, idx) => {
+      const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+      xOff += xdatas[idx]!.length;
+      return entry;
+    });
+    const image = parsePeImage(
+      syntheticPeArm64({
+        text,
+        pdata: Buffer.concat(pdataEntries),
+        xdata: Buffer.concat(xdatas),
+      }),
+    );
+    const chkstkSet = new Set([chkstkRva]);
+
+    for (const [rva, name] of [
+      [fnSub4080Rva, "r8_sub_sp_x29_4080"],
+      [fnSub16Rva, "r8_sub_sp_x29_16"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        measurePeFunctionStackBytes(image, rva, name, chkstkSet);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, name).toBeInstanceOf(PeStackDecodeError);
+      expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
+    }
+
+    expect(measurePeFunctionStackBytes(image, fnMovSpRva, "r8_mov_sp_x29", chkstkSet).totalBytes).toBe(
+      32,
+    );
+    expect(measurePeFunctionStackBytes(image, fnAdd16Rva, "r8_add_sp_x29_16", chkstkSet).totalBytes).toBe(
+      32,
+    );
+    expect(measurePeFunctionStackBytes(image, fnSubZeroRva, "r8_sub_sp_x29_0", chkstkSet).totalBytes).toBe(
+      32,
+    );
+    expect(
+      measurePeFunctionStackBytes(image, fnSubZeroLsl12Rva, "r8_sub_sp_x29_0_lsl12", chkstkSet)
+        .totalBytes,
+    ).toBe(32);
+  });
 });
