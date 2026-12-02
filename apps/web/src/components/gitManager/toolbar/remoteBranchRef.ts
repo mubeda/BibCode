@@ -36,3 +36,27 @@ export function remoteDeleteBlockedReason(
   if (split === null) return "Delete is blocked: the remote of this branch is unknown.";
   return ref.isDefault ? "Delete is blocked: this is the remote's default branch." : null;
 }
+
+/**
+ * Resolves the remote for a branch's upstream ref (picking the longest matching remote name),
+ * falling back to the first configured remote when no upstream matches.
+ */
+export function resolveUpstreamRemote(
+  branch: GitManagerRefEntry | null,
+  remotes: ReadonlyArray<string>,
+): string | null {
+  const upstream = branch?.upstream ?? null;
+  if (upstream !== null) {
+    let bestMatch: string | null = null;
+    for (const remote of remotes) {
+      if (
+        upstream.startsWith(`${remote}/`) &&
+        (bestMatch === null || remote.length > bestMatch.length)
+      ) {
+        bestMatch = remote;
+      }
+    }
+    if (bestMatch !== null) return bestMatch;
+  }
+  return remotes[0] ?? null;
+}

@@ -19,9 +19,19 @@ import {
   MoreHorizontalIcon,
   PanelLeftIcon,
   RefreshCwIcon,
+  TriangleAlertIcon,
   Undo2Icon,
 } from "lucide-react";
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  type MouseEvent,
+  useCallback,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import { DEFAULT_GIT_MANAGER_VIEW_STATE, useGitManagerStore } from "../../gitManagerStore";
 import { gitManagerEnvironment } from "../../state/gitManager";
@@ -37,7 +47,7 @@ import { GitSignInPrompt } from "../gitSignIn/GitSignInPrompt";
 import { newBranchDialog } from "./toolbar/branchCreateBase";
 import { GitManagerBranchDropdown } from "./toolbar/GitManagerBranchDropdown";
 import { GitManagerOperationBanner } from "./toolbar/GitManagerOperationBanner";
-import { splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
+import { resolveUpstreamRemote, splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
 import {
   GitManagerSyncButton,
   type SyncOperationKind,
@@ -68,6 +78,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../ui/select";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 interface WorktreeOption {
   readonly value: string;
@@ -78,6 +89,14 @@ interface WorktreeOption {
 interface BranchCheckoutTarget {
   readonly branch: GitManagerRefEntry;
   readonly isRemote: boolean;
+}
+
+interface PendingUndoTarget {
+  readonly cwd: string;
+  readonly checkoutLabel: string;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly subject: string | null;
 }
 
 /**
@@ -99,6 +118,10 @@ function leaveChangesSwitchFailure(
 const EMPTY_BRANCHES: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
 
+function preventDisabledClick(event: MouseEvent<HTMLButtonElement>) {
+  event.preventDefault();
+}
+
 /** The only branch dialog requests that reach a remote, and so can need a sign-in. */
 function isBranchDialogRequest(tag: string | null): boolean {
   return tag === "branch-delete" || tag === "remote-branch-delete";
@@ -115,11 +138,7 @@ function remoteForBranch(
   branch: GitManagerRefEntry | null,
   remotes: ReadonlyArray<string>,
 ): string {
-  if (branch?.upstream !== null && branch?.upstream !== undefined) {
-    const matchingRemote = remotes.find((remote) => branch.upstream?.startsWith(`${remote}/`));
-    if (matchingRemote !== undefined) return matchingRemote;
-  }
-  return remotes[0] ?? "origin";
+  return resolveUpstreamRemote(branch, remotes) ?? "origin";
 }
 
 function remoteBranchName(branch: GitManagerRefEntry, remote: string): string | null {
@@ -172,7 +191,10 @@ export interface GitManagerToolbarProps {
   readonly onToggleBranchesSidebar?: () => void;
   readonly onOpenStashTab?: () => void;
   readonly onRefresh?: () => void;
-  readonly onUndoCommit?: () => Promise<boolean>;
+  readonly onUndoCommit?: (expected?: {
+    readonly cwd: string;
+    readonly headSha: string | null;
+  }) => Promise<boolean | string>;
   readonly undoDisabledReason?: string | null;
   readonly providerToggleLabel?: string;
   readonly providerToggleAriaLabel?: string;
@@ -291,15 +313,59 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const hasUpstream = currentBranch?.upstream !== null && currentBranch?.upstream !== undefined;
 
   const undoReasonId = useId();
+  const repoOverviewReasonId = useId();
   const [branchDialogState, setBranchDialogState] = useState<{
     readonly dialog: GitManagerBranchDialog;
     readonly baselineEvent: unknown;
   } | null>(null);
   const [switchTarget, setSwitchTarget] = useState<BranchCheckoutTarget | null>(null);
-  const [undoDialogOpen, setUndoDialogOpen] = useState(false);
+  const [undoState, setUndoState] = useState<{
+    readonly contextKey: string;
+    readonly target: PendingUndoTarget;
+    readonly error: string | null;
+    readonly attemptFailed: boolean;
+  } | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const undoBusyRef = useRef(false);
   const latestOperationEventRef = useRef<unknown>(null);
+
+  const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
+  const liveCheckoutLabel =
+    worktreeOptions.find((option) => option.value === selectedWorktreeCwd)?.label ??
+    selectedWorktreeCwd;
+  const liveUndoContextKey =
+    repositoryUnavailable === null ? `${selectedWorktreeCwd}\u0000${liveHeadSha ?? ""}` : null;
+  const undoTarget =
+    undoState !== null && liveUndoContextKey !== null && undoState.contextKey === liveUndoContextKey
+      ? undoState.target
+      : null;
+  if (undoState !== null && undoState.contextKey !== liveUndoContextKey) {
+    setUndoState(null);
+  }
+  const undoTargetCommitsAtom = useMemo(() => {
+    if (undoTarget === null || typeof gitManagerEnvironment.getCommits !== "function") {
+      return null;
+    }
+    return gitManagerEnvironment.getCommits({
+      environmentId,
+      input: { cwd: undoTarget.cwd, offset: 0, limit: 1 },
+    });
+  }, [environmentId, undoTarget]);
+  const undoTargetCommitsQuery = useEnvironmentQuery(undoTargetCommitsAtom);
+  const undoHeadCommit = undoTargetCommitsQuery.data?.commits[0] ?? null;
+  const activeUndoTarget = undoTarget;
+  const undoError = activeUndoTarget === null ? null : (undoState?.error ?? null);
+  const undoAttemptFailed = activeUndoTarget !== null && undoState?.attemptFailed === true;
+  const liveCwdRef = useRef(selectedWorktreeCwd);
+  const liveHeadShaRef = useRef(liveHeadSha);
+  const repositoryUnavailableRef = useRef(repositoryUnavailable);
+  const undoTargetRef = useRef(activeUndoTarget);
+  useLayoutEffect(() => {
+    liveCwdRef.current = selectedWorktreeCwd;
+    liveHeadShaRef.current = liveHeadSha;
+    repositoryUnavailableRef.current = repositoryUnavailable;
+    undoTargetRef.current = activeUndoTarget;
+  }, [activeUndoTarget, liveHeadSha, repositoryUnavailable, selectedWorktreeCwd]);
 
   const setBranchDialog = useCallback((dialog: GitManagerBranchDialog | null) => {
     setBranchDialogState(
@@ -598,20 +664,93 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   }, [onRefresh, revalidateRefs]);
   const openUndoDialog = useCallback(() => {
     if (undoDisabledReason !== null && undoDisabledReason !== undefined) return;
-    setUndoDialogOpen(true);
-  }, [undoDisabledReason]);
+    if (liveUndoContextKey === null) return;
+    setUndoState({
+      contextKey: liveUndoContextKey,
+      target: {
+        cwd: selectedWorktreeCwd,
+        checkoutLabel: liveCheckoutLabel,
+        branch: currentBranchName,
+        headSha: liveHeadSha,
+        subject:
+          undoHeadCommit !== null && (liveHeadSha === null || undoHeadCommit.sha === liveHeadSha)
+            ? undoHeadCommit.subject
+            : null,
+      },
+      error: null,
+      attemptFailed: false,
+    });
+  }, [
+    currentBranchName,
+    liveCheckoutLabel,
+    liveHeadSha,
+    liveUndoContextKey,
+    selectedWorktreeCwd,
+    undoDisabledReason,
+    undoHeadCommit,
+  ]);
+  const closeUndoDialog = useCallback(() => {
+    setUndoState(null);
+  }, []);
+  const handleUndoDialogOpenChange = useCallback(
+    (open: boolean) => {
+      if (!open) closeUndoDialog();
+    },
+    [closeUndoDialog],
+  );
   const confirmUndoCommit = useCallback(async () => {
-    if (undoBusyRef.current || onUndoCommit === undefined) return;
+    const target = undoTargetRef.current;
+    if (undoBusyRef.current || onUndoCommit === undefined || target === null) return;
+    if (
+      repositoryUnavailableRef.current !== null ||
+      target.cwd !== liveCwdRef.current ||
+      target.headSha !== liveHeadShaRef.current
+    ) {
+      closeUndoDialog();
+      return;
+    }
+    const targetContextKey = `${target.cwd}\u0000${target.headSha ?? ""}`;
     undoBusyRef.current = true;
     setUndoBusy(true);
+    setUndoState((current) =>
+      current === null || current.contextKey !== targetContextKey
+        ? current
+        : { ...current, error: null, attemptFailed: false },
+    );
     try {
-      const restored = await onUndoCommit();
-      if (restored) setUndoDialogOpen(false);
+      const outcome = await onUndoCommit({ cwd: target.cwd, headSha: target.headSha });
+      if (outcome === true) {
+        setUndoState((current) =>
+          current === null || current.contextKey !== targetContextKey ? current : null,
+        );
+      } else if (typeof outcome === "string") {
+        setUndoState((current) =>
+          current === null || current.contextKey !== targetContextKey
+            ? current
+            : { ...current, error: outcome, attemptFailed: false },
+        );
+      } else {
+        setUndoState((current) =>
+          current === null || current.contextKey !== targetContextKey
+            ? current
+            : { ...current, error: null, attemptFailed: true },
+        );
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : "Could not undo the latest commit.";
+      setUndoState((current) =>
+        current === null || current.contextKey !== targetContextKey
+          ? current
+          : { ...current, error: message, attemptFailed: false },
+      );
     } finally {
       undoBusyRef.current = false;
       setUndoBusy(false);
     }
-  }, [onUndoCommit]);
+  }, [closeUndoDialog, onUndoCommit]);
   const runSyncOperation = useCallback(
     (kind: SyncOperationKind, options: SyncOperationOptions) => {
       if (branchSyncDisabledReason !== null) {
@@ -682,6 +821,17 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     (onToggleProviderPane === undefined
       ? "Pull request visibility is owned by the Git Manager panel."
       : null);
+  const activeUndoSubject =
+    activeUndoTarget === null
+      ? null
+      : (activeUndoTarget.subject ??
+        (undoHeadCommit !== null &&
+        (activeUndoTarget.headSha === null || undoHeadCommit.sha === activeUndoTarget.headSha)
+          ? undoHeadCommit.subject
+          : null));
+  const displayedUndoError =
+    undoError ??
+    (undoAttemptFailed ? (operationError ?? "Could not undo the latest commit.") : null);
 
   return (
     <div className="min-w-0 shrink-0">
@@ -831,11 +981,28 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               {effectiveUndoDisabledReason}
             </span>
           )}
-          <span className="inline-flex" title={repoOverviewDisabledReason}>
-            <Button aria-label="Repo Overview" disabled size="xs" variant="ghost">
+          <Tooltip>
+            {/* Stays focusable while disabled, so its tooltip and aria-describedby explain why. */}
+            <TooltipTrigger
+              render={
+                <Button
+                  aria-describedby={repoOverviewReasonId}
+                  aria-disabled="true"
+                  aria-label="Repo Overview"
+                  className="cursor-not-allowed opacity-64"
+                  size="xs"
+                  variant="ghost"
+                  onClick={preventDisabledClick}
+                />
+              }
+            >
               <BarChart3Icon aria-hidden="true" className="size-3.5" />
               <span className="sr-only">Repo Overview</span>
-            </Button>
+            </TooltipTrigger>
+            <TooltipPopup side="bottom">{repoOverviewDisabledReason}</TooltipPopup>
+          </Tooltip>
+          <span className="sr-only" id={repoOverviewReasonId}>
+            {repoOverviewDisabledReason}
           </span>
           <Menu>
             <MenuTrigger
@@ -927,7 +1094,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         onOpenChange={changeSwitchDialogOpen}
         onResolve={resolveSwitchWithChanges}
       />
-      <Dialog open={undoDialogOpen} onOpenChange={setUndoDialogOpen}>
+      <Dialog open={activeUndoTarget !== null} onOpenChange={handleUndoDialogOpenChange}>
         <DialogPopup>
           <DialogHeader>
             <DialogTitle>Undo Latest Commit?</DialogTitle>
@@ -936,13 +1103,54 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               its message and co-authors into your commit draft. No files are deleted.
             </DialogDescription>
           </DialogHeader>
+          {activeUndoTarget === null ? null : (
+            <div className="space-y-3 px-6 pb-4">
+              <div className="space-y-1 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                <p className="font-medium text-foreground">
+                  {activeUndoTarget.checkoutLabel}
+                  {activeUndoTarget.branch !== null &&
+                  activeUndoTarget.branch !== activeUndoTarget.checkoutLabel
+                    ? ` (${activeUndoTarget.branch})`
+                    : ""}
+                </p>
+                <p
+                  className="truncate font-mono text-xs text-muted-foreground"
+                  title={activeUndoTarget.cwd}
+                >
+                  {activeUndoTarget.cwd}
+                </p>
+                {activeUndoTarget.headSha === null && activeUndoSubject === null ? null : (
+                  <p className="text-xs text-foreground">
+                    {activeUndoTarget.headSha === null ? null : (
+                      <span className="font-mono text-muted-foreground">
+                        {activeUndoTarget.headSha.slice(0, 7)}
+                      </span>
+                    )}
+                    {activeUndoSubject === null ? null : (
+                      <span>
+                        {activeUndoTarget.headSha === null ? "" : " "}
+                        {activeUndoSubject}
+                      </span>
+                    )}
+                  </p>
+                )}
+              </div>
+              {displayedUndoError === null ? null : (
+                <div
+                  className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-foreground"
+                  role="alert"
+                >
+                  <TriangleAlertIcon
+                    aria-hidden="true"
+                    className="mt-0.5 size-4 shrink-0 text-destructive"
+                  />
+                  <span className="min-w-0 flex-1 whitespace-pre-line">{displayedUndoError}</span>
+                </div>
+              )}
+            </div>
+          )}
           <DialogFooter>
-            <Button
-              autoFocus
-              disabled={undoBusy}
-              variant="outline"
-              onClick={() => setUndoDialogOpen(false)}
-            >
+            <Button autoFocus disabled={undoBusy} variant="outline" onClick={closeUndoDialog}>
               Cancel
             </Button>
             <Button

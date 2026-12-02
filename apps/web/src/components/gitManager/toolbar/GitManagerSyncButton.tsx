@@ -79,20 +79,24 @@ export interface GitManagerSyncButtonProps {
 function SyncIcon({
   kind,
   running,
+  className,
 }: {
   readonly kind: SyncOperationKind;
   readonly running: boolean;
+  readonly className?: string | undefined;
 }) {
+  const iconClass =
+    className === undefined ? "size-3.5 shrink-0" : `size-3.5 shrink-0 ${className}`;
   if (running) {
-    return <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />;
+    return <LoaderCircleIcon aria-hidden="true" className={`${iconClass} animate-spin`} />;
   }
   if (isPushOperation(kind)) {
-    return <CloudUploadIcon aria-hidden="true" className="size-3.5 shrink-0" />;
+    return <CloudUploadIcon aria-hidden="true" className={iconClass} />;
   }
   if (kind === "pull") {
-    return <GitPullRequestArrowIcon aria-hidden="true" className="size-3.5 shrink-0" />;
+    return <GitPullRequestArrowIcon aria-hidden="true" className={iconClass} />;
   }
-  return <CloudDownloadIcon aria-hidden="true" className="size-3.5 shrink-0" />;
+  return <CloudDownloadIcon aria-hidden="true" className={iconClass} />;
 }
 
 export const GitManagerSyncButton = memo(function GitManagerSyncButton({
@@ -260,7 +264,7 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
           aria-describedby={pushDisabledReason ? pushId : undefined}
           className={
             pushKind === "force-push" && pushDisabledReason === null
-              ? "inline-flex items-center gap-1.5 rounded-md border border-destructive/40 px-2 py-1 text-xs font-medium text-destructive outline-none hover:bg-destructive/10 focus-visible:ring-2 disabled:opacity-60"
+              ? "inline-flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 px-2 py-1 text-xs font-medium text-foreground outline-none hover:bg-destructive/10 focus-visible:ring-2 disabled:opacity-60"
               : "inline-flex items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs font-medium outline-none hover:bg-accent focus-visible:ring-2 disabled:opacity-60"
           }
           disabled={pushDisabledReason !== null}
@@ -274,6 +278,11 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
           onClick={triggerPush}
         >
           <SyncIcon
+            className={
+              pushKind === "force-push" && pushDisabledReason === null
+                ? "text-destructive"
+                : undefined
+            }
             kind={pushKind}
             running={
               runningOp === "push" || runningOp === "publish-branch" || runningOp === "force-push"
@@ -284,7 +293,7 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
           {state.ahead > 0 ? (
             <span
               aria-label={`${state.ahead} ahead`}
-              className="rounded bg-muted px-1 font-mono text-xs"
+              className="rounded bg-muted px-1 font-mono text-xs text-foreground"
             >
               ↑{state.ahead}
             </span>

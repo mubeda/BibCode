@@ -535,7 +535,7 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain('aria-label="Choose branch"');
     expect(markup).toContain("Loading repository state.");
     expect(markup).toContain('title="Loading repository state."');
-    expect(markup).toContain('title="Repo Overview arrives in Phase 5."');
+    expect(markup).toContain("Repo Overview arrives in Phase 5.");
   });
 
   it("exposes overflow menu actions and Undo dialog from the redesigned header", async () => {
@@ -1272,5 +1272,213 @@ describe("GitManagerToolbar", () => {
     expect(h.refsAtom).toHaveBeenCalledOnce();
     expect(markup).toContain('aria-label="Choose branch"');
     expect(markup).toContain("Fetch origin");
+  });
+
+  it("captures worktree/branch/HEAD in Undo confirmation and closes if selected worktree or HEAD changes while open", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const onUndoCommit = vi.fn(async () => true);
+    h.snapshot = {
+      ...refsSnapshot(),
+      headRef: "feature",
+      localBranches: [
+        ref("main", { isDefault: true, worktreePath: "/opaque/main", tipSha: "a".repeat(40) }),
+        ref("feature", {
+          current: true,
+          worktreePath: "/opaque/feature",
+          tipSha: "f".repeat(40),
+        }),
+      ],
+    };
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      const renderWith = async (cwd: string) => {
+        await act(async () =>
+          root.render(
+            <GitManagerToolbar
+              projectRef={currentProject}
+              mainCheckoutCwd="/opaque/main"
+              selectedWorktreeCwd={cwd}
+              worktrees={worktrees}
+              catalogPending={false}
+              catalogError={null}
+              repositoryUnavailable={null}
+              branchSyncDisabledReason={null}
+              stashMergeDisabledReason={null}
+              tagDisabledReason={null}
+              onSelectedWorktreeChange={() => undefined}
+              onUndoCommit={onUndoCommit}
+            />,
+          ),
+        );
+      };
+      await renderWith("/opaque/feature");
+
+      const undoBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]');
+      await act(async () => undoBtn?.click());
+
+      expect(document.body.textContent).toContain("Undo Latest Commit?");
+      expect(document.body.textContent).toContain("feature");
+      expect(document.body.textContent).toContain("/opaque/feature");
+      expect(document.body.textContent).toContain("fffffff");
+
+      // Catalog removes linked worktree and falls back to main checkout while dialog is open.
+      h.snapshot = refsSnapshot();
+      await renderWith("/opaque/main");
+
+      expect(document.body.textContent).not.toContain("Undo Latest Commit?");
+      expect(onUndoCommit).not.toHaveBeenCalled();
+
+      // Also closes/invalidates if HEAD SHA changes on the same worktree while open.
+      h.snapshot = {
+        ...refsSnapshot(),
+        headRef: "feature",
+        localBranches: [
+          ref("feature", {
+            current: true,
+            worktreePath: "/opaque/feature",
+            tipSha: "f".repeat(40),
+          }),
+        ],
+      };
+      await renderWith("/opaque/feature");
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]')?.click(),
+      );
+      expect(document.body.textContent).toContain("Undo Latest Commit?");
+
+      h.snapshot = {
+        ...refsSnapshot(),
+        headRef: "feature",
+        localBranches: [
+          ref("feature", {
+            current: true,
+            worktreePath: "/opaque/feature",
+            tipSha: "e".repeat(40),
+          }),
+        ],
+      };
+      await renderWith("/opaque/feature");
+
+      expect(document.body.textContent).not.toContain("Undo Latest Commit?");
+      expect(onUndoCommit).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
+  });
+
+  it("keeps Undo confirmation open and renders refusal errors inside a role=alert inside the dialog", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    h.snapshot = refsSnapshot();
+    const onUndoCommit = vi
+      .fn<() => Promise<boolean>>()
+      .mockRejectedValueOnce(new Error("Cannot undo commit: HEAD is tagged v1.0.0."))
+      .mockResolvedValueOnce(true);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () =>
+        root.render(
+          <GitManagerToolbar
+            projectRef={currentProject}
+            mainCheckoutCwd="/opaque/main"
+            selectedWorktreeCwd="/opaque/main"
+            worktrees={worktrees}
+            catalogPending={false}
+            catalogError={null}
+            repositoryUnavailable={null}
+            branchSyncDisabledReason={null}
+            stashMergeDisabledReason={null}
+            tagDisabledReason={null}
+            onSelectedWorktreeChange={() => undefined}
+            onUndoCommit={onUndoCommit}
+          />,
+        ),
+      );
+
+      await act(async () =>
+        container.querySelector<HTMLButtonElement>('button[aria-label="Undo"]')?.click(),
+      );
+      const confirmBtn = () =>
+        [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
+          (btn) => btn.textContent?.trim() === "Undo Commit",
+        );
+      await act(async () => confirmBtn()?.click());
+
+      const dialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+        el.textContent?.includes("Undo Latest Commit?"),
+      );
+      expect(dialog).toBeDefined();
+      const alert = dialog?.querySelector('[role="alert"]');
+      expect(alert).not.toBeNull();
+      expect(alert?.textContent).toContain("Cannot undo commit: HEAD is tagged v1.0.0.");
+
+      // Retrying succeeds and closes the dialog cleanly.
+      await act(async () => confirmBtn()?.click());
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
+  });
+
+  it("keeps Repo Overview keyboard-focusable with aria-disabled, aria-describedby, tooltip, and no-op click", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    h.snapshot = refsSnapshot();
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () =>
+        root.render(
+          <GitManagerToolbar
+            projectRef={currentProject}
+            mainCheckoutCwd="/opaque/main"
+            selectedWorktreeCwd="/opaque/main"
+            worktrees={worktrees}
+            catalogPending={false}
+            catalogError={null}
+            repositoryUnavailable={null}
+            branchSyncDisabledReason={null}
+            stashMergeDisabledReason={null}
+            tagDisabledReason={null}
+            onSelectedWorktreeChange={() => undefined}
+          />,
+        ),
+      );
+
+      const overviewBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Repo Overview"]',
+      );
+      expect(overviewBtn).not.toBeNull();
+      expect(overviewBtn?.disabled).toBe(false);
+      expect(overviewBtn?.tabIndex).toBeGreaterThanOrEqual(0);
+      expect(overviewBtn?.getAttribute("aria-disabled")).toBe("true");
+      const describedBy = overviewBtn?.getAttribute("aria-describedby") ?? "";
+      expect(describedBy).not.toBe("");
+      expect(document.getElementById(describedBy)?.textContent).toContain(
+        "Repo Overview arrives in Phase 5.",
+      );
+
+      // Focus triggers visible tooltip and click is a no-op.
+      await act(async () => {
+        overviewBtn?.focus();
+        overviewBtn?.click();
+      });
+      expect(h.runOperation).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 });
