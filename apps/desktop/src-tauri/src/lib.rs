@@ -1347,6 +1347,59 @@ pub async fn sample_trailing_comma_boxed_async(app: AppHandle<Runtime>) -> Resul
     }
 
     #[test]
+    fn windows_msvc_stack_reserve_directive_is_gated_to_windows_msvc() {
+        let source = include_str!("../build.rs");
+        let code: String = source
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let gated_body = code
+            .match_indices("if ")
+            .find_map(|(if_start, _)| {
+                let open_rel = code[if_start..].find('{')?;
+                let condition = &code[if_start..if_start + open_rel];
+                if !(condition.contains("CARGO_CFG_TARGET_OS")
+                    && condition.contains("\"windows\"")
+                    && condition.contains("CARGO_CFG_TARGET_ENV")
+                    && condition.contains("\"msvc\""))
+                {
+                    return None;
+                }
+                let mut depth = 0usize;
+                for (offset, ch) in code[if_start + open_rel..].char_indices() {
+                    match ch {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let body_start = if_start + open_rel + 1;
+                                let body_end = if_start + open_rel + offset;
+                                return Some((if_start, body_end + 1, &code[body_start..body_end]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .expect("build.rs must gate linker args on CARGO_CFG_TARGET_OS == \"windows\" and CARGO_CFG_TARGET_ENV == \"msvc\"");
+
+        let (block_start, block_end, body) = gated_body;
+        assert!(
+            body.contains("cargo::rustc-link-arg-bin=bibcode-desktop=/STACK:8388608")
+                || body.contains("cargo:rustc-link-arg-bin=bibcode-desktop=/STACK:8388608"),
+            "gated Windows MSVC block in build.rs must emit /STACK:8388608 for bibcode-desktop"
+        );
+        let outside = format!("{}{}", &code[..block_start], &code[block_end..]);
+        assert!(
+            !outside.contains("/STACK"),
+            "build.rs must never emit /STACK outside the Windows MSVC gate"
+        );
+    }
+
+    #[test]
     fn desktop_bridge_permission_toml_round_trips_without_schema_drift() {
         let source = include_str!("../permissions/desktop-bridge.toml");
         let parsed: toml::Value = toml::from_str(source).expect("permission TOML should parse");
