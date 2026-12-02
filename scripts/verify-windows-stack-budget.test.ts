@@ -995,4 +995,64 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       }),
     ).rejects.toThrow(/MISSING_PDATA_ENTRY|outside nearest .pdata|No .pdata entry/);
   });
+
+  it("never classifies async_fn$ inside generic args of spawn/InvokeResolver/box_desktop_command as a worker poll body", async () => {
+    const dir = makeTempDir("generic-spawn-worker-");
+
+    // 150,000 dispatcher + missing worker + 130,000 tauri::async_runtime::spawn<...async_fn$0> must fail UI IPC budget
+    const overUi = buildCompliantFixture({
+      workDir: NodePath.join(dir, "over-ui"),
+      arch: "x64",
+      omitWorkerCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      stackOverrides: new Map([["dispatcher", 150_000]]),
+      extraSpecs: [
+        {
+          symName:
+            "tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0>",
+          stackBytes: 130_000,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overUi.binaryPath,
+        symbolsStore: overUi.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/UI_IPC_STACK_EXCEEDED|282048|262144/);
+
+    // Even when UI stays within budget, spawn<...async_fn$0> must NOT satisfy worker coverage
+    const missingWorker = buildCompliantFixture({
+      workDir: NodePath.join(dir, "missing-worker"),
+      arch: "x64",
+      omitWorkerCommands: new Set(["desktop_bridge_apply_server_exposure"]),
+      stackOverrides: new Map([["dispatcher", 20_000]]),
+      extraSpecs: [
+        {
+          symName:
+            "tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::desktop_bridge_apply_server_exposure::async_fn$0>",
+          stackBytes: 130_000,
+        },
+        {
+          symName:
+            "tauri::ipc::InvokeResolver::respond_async_serialized<bibcode_desktop_lib::bridge::desktop_preview_create_tab::async_fn$0>",
+          stackBytes: 8_192,
+        },
+        {
+          symName:
+            "bibcode_desktop_lib::box_desktop_command<bibcode_desktop_lib::bridge::desktop_preview_navigate::async_fn$0>",
+          stackBytes: 4_096,
+        },
+      ],
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingWorker.binaryPath,
+        symbolsStore: missingWorker.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/desktop_bridge_apply_server_exposure/);
+  });
 });
