@@ -323,12 +323,15 @@ refresh persisted expiry). When a confirmed E2EE paired session has fewer than
 `sessionRenewal`, the client initiates crash-safe, two-phase sliding renewal
 immediately after authentication (before subscriptions or terminal input
 leases): `auth.renewSession` mints a pending replacement session bound to
-`renews_session_id` (excluded from **Paired clients** while pending), the
-client stages the replacement alongside its active token in dual-slot storage,
-and `auth.confirmSessionRenewal` runs one atomic SQLite transaction verifying
-`renews_session_id` matches the caller, promoting the replacement to active,
-revoking the superseded session, and closing the live socket so the client
-promotes its staged slot and reconnects immediately. On reconnect with a staged
+`renews_session_id` (excluded from **Paired clients** while pending), and the
+client stages the replacement alongside its active token in dual-slot storage.
+On `auth.confirmSessionRenewal`, one atomic SQLite transaction verifies that
+`renews_session_id` matches the caller, activates the replacement session, and
+revokes the superseded session. The server sends the
+`auth.confirmSessionRenewal` reply and then closes the superseded WebSocket
+connection after the reply flushes. The client reconnects immediately using the
+staged credential, and promotes the staged slot to active only after staged
+authentication succeeds. On reconnect with a staged
 token, the client discards the staged token only on a signature-verified
 `revoked`, `unknown_session`, or `expired` rejection and falls back to the
 active token without entering a blocking auth-error state on `pending_delivery`
