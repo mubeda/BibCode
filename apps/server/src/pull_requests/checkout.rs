@@ -420,6 +420,7 @@ fn guard(
                 tip_sha: String::new(),
                 upstream: None,
                 upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,

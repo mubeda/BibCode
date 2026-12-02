@@ -21,7 +21,6 @@ use super::generation::{
     RepositoryStateObservation, current_repository_generation, observe_repository_state,
     repository_key,
 };
-use super::operations::is_branch_name;
 use super::stash::{GitManagerChangedFile, parse_stash_file_list};
 
 pub const MAX_PINNED_TIPS: usize = 512;
@@ -1221,6 +1220,28 @@ async fn search_commits_with_budget(
     })
 }
 
+fn is_compare_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "@"
+        && !name.starts_with(['-', '/'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains("//")
+        && !name.chars().any(|character| {
+            character.is_control()
+                || character.is_whitespace()
+                || matches!(character, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        && name.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+        })
+}
+
 pub(crate) fn valid_compare_ref(value: &str) -> bool {
     if value == "HEAD" || valid_object_id(value) {
         return true;
@@ -1230,12 +1251,12 @@ pub(crate) fn valid_compare_ref(value: &str) -> bool {
         .or_else(|| value.strip_prefix("refs/remotes/"))
         .or_else(|| value.strip_prefix("refs/tags/"))
     {
-        return is_branch_name(rest);
+        return is_compare_ref_name(rest);
     }
     if value.starts_with("refs/") {
         return false;
     }
-    is_branch_name(value)
+    is_compare_ref_name(value)
 }
 
 pub(crate) async fn resolve_compare_ref(
@@ -1244,7 +1265,13 @@ pub(crate) async fn resolve_compare_ref(
     reference: &str,
     cancellation: &CancellationToken,
 ) -> Result<Option<String>, GitCommandError> {
-    let candidates: Vec<String> = if reference == "HEAD" || reference.starts_with("refs/") {
+    let candidates: Vec<String> = if valid_object_id(reference) {
+        vec![
+            reference.to_owned(),
+            format!("refs/heads/{reference}"),
+            format!("refs/remotes/{reference}"),
+        ]
+    } else if reference == "HEAD" || reference.starts_with("refs/") {
         vec![reference.to_owned()]
     } else {
         vec![
@@ -2972,6 +2999,10 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         assert!(valid_compare_ref("HEAD"));
         assert!(valid_compare_ref(&"a".repeat(40)));
         assert!(valid_compare_ref("main"));
+        assert!(valid_compare_ref("+main"));
+        assert!(valid_compare_ref("+topic"));
+        assert!(valid_compare_ref("refs/heads/+topic"));
+        assert!(valid_compare_ref("refs/remotes/origin/+topic"));
         assert!(valid_compare_ref("origin/topic"));
         assert!(valid_compare_ref("refs/heads/origin/topic"));
         assert!(valid_compare_ref("refs/remotes/origin/topic"));
@@ -2981,13 +3012,17 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
             "",
             " main",
             "-n",
+            "-flag",
             "--output=/tmp/evil",
-            "+main",
+            "refs/heads/-flag",
             "/main",
             "main/",
             "main.",
             "main..other",
+            "main..topic",
             "main@{0}",
+            "topic@{0}",
+            "HEAD~1",
             "main~1",
             "main^2",
             "main:file.txt",

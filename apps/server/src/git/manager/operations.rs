@@ -459,6 +459,10 @@ pub enum GitManagerOperationRequest {
         project_id: String,
         base: String,
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
     },
     CherryPick {
         cwd: PathBuf,
@@ -1073,6 +1077,9 @@ pub async fn run_branch_or_sync_operation(
                         "Git repository operation state could not be revalidated.",
                     )
                 })?;
+                if let Some(error) = refuse_stale_rebase_target(&snapshot, &locked_request) {
+                    return Err(error);
+                }
                 if let Some(reason) = blocked_reason_for_operation(&snapshot, &locked_request) {
                     return Err(blocked_operation_error(operation, reason));
                 }
@@ -2472,6 +2479,49 @@ async fn local_branch_tip(
         cancellation,
     )
     .await
+}
+
+fn refuse_stale_rebase_target(
+    snapshot: &GitManagerRefsSnapshot,
+    request: &GitManagerOperationRequest,
+) -> Option<GitManagerOperationError> {
+    let GitManagerOperationRequest::Rebase {
+        target,
+        expected_branch,
+        expected_head_sha,
+        ..
+    } = request
+    else {
+        return None;
+    };
+    let operation = request.operation();
+    if let Some(expected_branch) = expected_branch.as_deref()
+        && (snapshot.head_ref.as_deref() != Some(expected_branch) || target != expected_branch)
+    {
+        return Some(operation_error(
+            operation,
+            "head-moved",
+            &format!(
+                "The checked-out branch changed before rebase started (expected {expected_branch}). Refresh and try again."
+            ),
+        ));
+    }
+    if let Some(expected_head_sha) = expected_head_sha.as_deref() {
+        let live_head_sha = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.current)
+            .map(|branch| branch.tip_sha.as_str())
+            .or(snapshot.detached_sha.as_deref());
+        if live_head_sha != Some(expected_head_sha) {
+            return Some(operation_error(
+                operation,
+                "head-moved",
+                "The current branch moved to a different commit before rebase started. Refresh and try again.",
+            ));
+        }
+    }
+    None
 }
 
 /// #397 round 3: a delete with its remote resumed after a sign-in refuses, before anything is
@@ -4375,6 +4425,7 @@ mod tests {
                 tip_sha: git(cwd, &["rev-parse", "HEAD"]),
                 upstream: None,
                 upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: true,
@@ -4663,6 +4714,25 @@ mod tests {
                 if base == "main" && target == "topic"
         ));
 
+        let pinned_rebase: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
+            "_tag": "rebase",
+            "cwd": "/repo",
+            "projectId": "project-1",
+            "base": "main",
+            "target": "topic",
+            "expectedBranch": "topic",
+            "expectedHeadSha": "a".repeat(40),
+        }))
+        .expect("pinned rebase request");
+        assert!(matches!(
+            pinned_rebase,
+            GitManagerOperationRequest::Rebase {
+                expected_branch: Some(ref branch),
+                expected_head_sha: Some(ref sha),
+                ..
+            } if branch == "topic" && sha == &"a".repeat(40)
+        ));
+
         let squash: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
             "_tag": "squash",
             "cwd": "/repo",
@@ -4832,6 +4902,7 @@ mod tests {
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/topic".into()),
                 upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
@@ -4896,6 +4967,7 @@ mod tests {
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
                 upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
@@ -4915,6 +4987,8 @@ mod tests {
             project_id: "project-1".into(),
             base: "main".into(),
             target: "topic".into(),
+            expected_branch: None,
+            expected_head_sha: None,
         };
 
         let reason = blocked_reason_for_operation(&snapshot, &request)
@@ -4942,6 +5016,7 @@ mod tests {
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
                 upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
@@ -8270,5 +8345,119 @@ mod transfer_gate_tests {
                 "{outcome}: no status read was admitted after the push ended"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rebase_refuses_head_moved_when_expected_branch_or_tip_changed_externally() {
+        let harness = harness().await;
+        // Advance `main` with a file commit and create `topic` with a distinct commit.
+        std::fs::write(harness.cwd.join("main.txt"), "main\n").expect("write main");
+        git(&harness.cwd, &["add", "main.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "main progress"]);
+
+        git(&harness.cwd, &["checkout", "-q", "-b", "topic", "HEAD~1"]);
+        std::fs::write(harness.cwd.join("topic.txt"), "topic\n").expect("write topic");
+        git(&harness.cwd, &["add", "topic.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "topic work"]);
+        let topic_sha_output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse topic");
+        let topic_sha = String::from_utf8_lossy(&topic_sha_output.stdout)
+            .trim()
+            .to_owned();
+
+        // Simulate external checkout to `other` while confirmation was open for `topic`.
+        git(&harness.cwd, &["checkout", "-q", "-b", "other", "topic"]);
+        let stale_branch_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": topic_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("external checkout must refuse stale rebase");
+        assert_eq!(stale_branch_error.code, "head-moved");
+        let topic_after = Command::new("git")
+            .args(["rev-parse", "topic"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse topic after");
+        assert_eq!(
+            String::from_utf8_lossy(&topic_after.stdout).trim(),
+            topic_sha
+        );
+
+        // Switch back to `topic`, then move its tip externally; stale SHA must also refuse.
+        git(&harness.cwd, &["checkout", "-q", "topic"]);
+        std::fs::write(harness.cwd.join("topic2.txt"), "topic2\n").expect("write topic2");
+        git(&harness.cwd, &["add", "topic2.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "topic extra"]);
+        let moved_sha_output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse moved");
+        let moved_sha = String::from_utf8_lossy(&moved_sha_output.stdout)
+            .trim()
+            .to_owned();
+        assert_ne!(moved_sha, topic_sha);
+
+        let stale_sha_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": topic_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("moved tip must refuse stale rebase");
+        assert_eq!(stale_sha_error.code, "head-moved");
+
+        // Matching branch + tip succeeds.
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": moved_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("matching branch and head SHA should rebase cleanly");
     }
 }

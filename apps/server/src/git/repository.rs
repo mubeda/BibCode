@@ -374,6 +374,12 @@ impl WorktreePathPolicy {
     }
 }
 
+struct SuffixedWorktreeBase<'a> {
+    branch_prefix: &'a str,
+    start_point: &'a str,
+    base_ref_name: Option<&'a str>,
+}
+
 struct OwnedWorktreePath {
     path: PathBuf,
     identity: OwnedWorktreePathIdentity,
@@ -1196,7 +1202,7 @@ impl GitRepository {
             cwd,
             &strings(&[
                 "for-each-ref",
-                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)%09%(committerdate:unix)%09%(upstream:remotename)",
+                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)%09%(committerdate:unix)%09%(upstream:remotename)%09%(upstream:remoteref)",
                 "refs/heads",
                 "refs/remotes",
                 "refs/tags",
@@ -1887,6 +1893,7 @@ impl GitRepository {
     ) -> Result<ProcessOutput, GitCommandError> {
         let range = format!("{base_sha}...{head_sha}");
         let mut args = vec![
+            LITERAL_PATHSPECS.into(),
             "diff".into(),
             "--patch".into(),
             "--no-color".into(),
@@ -3903,22 +3910,61 @@ impl GitRepository {
         } else {
             false
         };
-        if new_ref_existed
-            && let Some(new_ref) = input.new_ref_name.as_deref()
-            && self
+        if new_ref_existed && let Some(new_ref) = input.new_ref_name.as_deref() {
+            let base_is_same_local_branch =
+                input.ref_name == new_ref || input.ref_name == format!("refs/heads/{new_ref}");
+            let occupied = self
                 .worktree_map(&input.cwd, cancellation)
                 .await?
-                .contains_key(new_ref)
-        {
-            return self
-                .create_suffixed_worktree_from_occupied_branch(
-                    &input.cwd,
-                    new_ref,
-                    requested_path.as_ref(),
-                    path_policy.as_ref(),
-                    cancellation,
-                )
-                .await;
+                .contains_key(new_ref);
+            if base_is_same_local_branch {
+                if occupied {
+                    return self
+                        .create_suffixed_worktree_from_base(
+                            &input.cwd,
+                            SuffixedWorktreeBase {
+                                branch_prefix: new_ref,
+                                start_point: new_ref,
+                                base_ref_name: input.base_ref_name.as_deref(),
+                            },
+                            requested_path.as_ref(),
+                            path_policy.as_ref(),
+                            cancellation,
+                        )
+                        .await;
+                }
+            } else {
+                let same_commit = if occupied {
+                    false
+                } else {
+                    let local_oid = self
+                        .resolve_worktree_commit_oid(
+                            &input.cwd,
+                            &format!("refs/heads/{new_ref}"),
+                            cancellation,
+                        )
+                        .await?;
+                    let base_oid = self
+                        .resolve_worktree_commit_oid(&input.cwd, &input.ref_name, cancellation)
+                        .await?;
+                    local_oid.is_some() && local_oid == base_oid
+                };
+                if occupied || !same_commit {
+                    return self
+                        .create_suffixed_worktree_from_base(
+                            &input.cwd,
+                            SuffixedWorktreeBase {
+                                branch_prefix: new_ref,
+                                start_point: &input.ref_name,
+                                base_ref_name: input.base_ref_name.as_deref(),
+                            },
+                            requested_path.as_ref(),
+                            path_policy.as_ref(),
+                            cancellation,
+                        )
+                        .await;
+                }
+            }
         }
         let owned_path = if requested_path.is_none()
             && path_policy
@@ -4060,8 +4106,35 @@ impl GitRepository {
         path_policy: Option<&WorktreePathPolicy>,
         cancellation: &CancellationToken,
     ) -> Result<VcsCreateWorktreeResult, GitCommandError> {
+        self.create_suffixed_worktree_from_base(
+            cwd,
+            SuffixedWorktreeBase {
+                branch_prefix: base_ref,
+                start_point: base_ref,
+                base_ref_name: None,
+            },
+            requested_path,
+            path_policy,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn create_suffixed_worktree_from_base(
+        &self,
+        cwd: &Path,
+        base: SuffixedWorktreeBase<'_>,
+        requested_path: Option<&PathBuf>,
+        path_policy: Option<&WorktreePathPolicy>,
+        cancellation: &CancellationToken,
+    ) -> Result<VcsCreateWorktreeResult, GitCommandError> {
+        let SuffixedWorktreeBase {
+            branch_prefix,
+            start_point,
+            base_ref_name,
+        } = base;
         for suffix in 2..(2 + MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS) {
-            let candidate = format!("{base_ref}-{suffix}");
+            let candidate = format!("{branch_prefix}-{suffix}");
             if self
                 .local_branch_exists(cwd, &candidate, cancellation)
                 .await?
@@ -4095,7 +4168,7 @@ impl GitRepository {
                     ));
                 }
             };
-            self.prepare_detached_owned_worktree(cwd, base_ref, &owned_path, cancellation)
+            self.prepare_detached_owned_worktree(cwd, start_point, &owned_path, cancellation)
                 .await?;
 
             match self
@@ -4103,6 +4176,19 @@ impl GitRepository {
                 .await
             {
                 Ok(()) => {
+                    if let Some(base_ref) = base_ref_name {
+                        self.run(
+                            "GitVcsDriver.createWorktree.configureBaseRef",
+                            cwd,
+                            &[
+                                "config".into(),
+                                format!("branch.{candidate}.bibcode-base-ref"),
+                                base_ref.into(),
+                            ],
+                            cancellation,
+                        )
+                        .await?;
+                    }
                     let canonical_path = tokio::fs::canonicalize(owned_path.path())
                         .await
                         .unwrap_or(path);
@@ -4137,9 +4223,39 @@ impl GitRepository {
             "GitVcsDriver.createWorktree",
             cwd,
             &format!(
-                "No available worktree branch was found for '{base_ref}' after {MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS} attempts. Remove an unused suffixed branch or choose another base."
+                "No available worktree branch was found for '{branch_prefix}' after {MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS} attempts. Remove an unused suffixed branch or choose another base."
             ),
         ))
+    }
+
+    async fn resolve_worktree_commit_oid(
+        &self,
+        cwd: &Path,
+        reference: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitVcsDriver.createWorktree.resolveBase",
+                cwd,
+                &[
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--end-of-options".into(),
+                    format!("{reference}^{{commit}}"),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok((output.exit_code == 0)
+            .then(|| output.stdout.trim().to_owned())
+            .filter(|sha| !sha.is_empty()))
     }
 
     async fn prepare_detached_owned_worktree(
@@ -13854,6 +13970,89 @@ mod worktree_ownership_tests {
             !git(repo.path(), &["worktree", "list", "--porcelain"])
                 .replace('\\', "/")
                 .contains(&display_path(&path))
+        );
+    }
+
+    #[tokio::test]
+    async fn create_worktree_from_remote_ref_preserves_remote_tip_when_local_name_collides() {
+        let repo = repository();
+        let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Local `topic` sits at commit A (base_sha).
+        git(repo.path(), &["branch", "topic"]);
+
+        // Remote `origin/topic` sits at a distinct commit B (remote_sha).
+        git(repo.path(), &["checkout", "-q", "--detach"]);
+        fs::write(repo.path().join("remote.txt"), "from remote\n").expect("remote file");
+        git(repo.path(), &["add", "remote.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "remote tip"]);
+        let remote_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(base_sha, remote_sha);
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/topic", &remote_sha],
+        );
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        // 1) Free local `topic` at commit A must not override `refs/remotes/origin/topic` at B.
+        let parent = tempfile::tempdir().expect("worktree parent");
+        let worktree_repo = GitRepository::default();
+        let created_free = worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(parent.path().join("wt-from-remote-1")),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("create worktree from remote ref with colliding free local branch");
+        assert_eq!(created_free.worktree.ref_name, "topic-2");
+        assert_eq!(
+            git(
+                Path::new(&created_free.worktree.path),
+                &["rev-parse", "HEAD"]
+            ),
+            remote_sha
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "topic"]), base_sha);
+
+        // 2) Occupied local `topic` at commit A must also preserve `refs/remotes/origin/topic` at B,
+        // picking the next unused suffix (`topic-3` since `topic-2` now exists).
+        let occupied_topic_path = parent.path().join("wt-occupied-local-topic");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                occupied_topic_path.to_str().unwrap(),
+                "topic",
+            ],
+        );
+        let created_occupied = worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(parent.path().join("wt-from-remote-2")),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("create worktree from remote ref with colliding occupied local branch");
+        assert_eq!(created_occupied.worktree.ref_name, "topic-3");
+        assert_eq!(
+            git(
+                Path::new(&created_occupied.worktree.path),
+                &["rev-parse", "HEAD"]
+            ),
+            remote_sha
         );
     }
 }

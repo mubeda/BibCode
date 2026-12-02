@@ -44,8 +44,12 @@ use crate::{
         },
         validate_pathspecs,
     },
+    json_size::encoded_json_len,
     persistence::Repositories,
-    rpc::{RpcRegistry, RpcRequest, RpcResult, RpcSessionContext, RpcStreamChunk},
+    rpc::{
+        MAX_RECORDED_MESSAGE_BYTES, RpcRegistry, RpcRequest, RpcResult, RpcSessionContext,
+        RpcStreamChunk,
+    },
     source_control::{
         ProviderKind as SourceControlProviderKind, PullRequestService, ResolvePullRequestInput,
         checks::ProviderChecksResult,
@@ -57,6 +61,8 @@ use crate::{
 };
 
 const OPERATION_STREAM_CAPACITY: usize = 8;
+/// Leave envelope headroom below the 64 MiB RPC transport limit (`MAX_RECORDED_MESSAGE_BYTES`).
+const MAX_DIFF_RPC_PAYLOAD_BYTES: usize = MAX_RECORDED_MESSAGE_BYTES - 64 * 1024;
 
 pub const GIT_MANAGER_UNARY_METHODS: &[&str] = &[
     "gitManager.commit",
@@ -2109,6 +2115,21 @@ where
     if let (Some(value), Some(metadata)) = (value.as_object_mut(), metadata.as_object()) {
         value.extend(metadata.clone());
     }
+    if value.get("_tag") == Some(&Value::String("patch".to_owned()))
+        && !matches!(
+            encoded_json_len(&value),
+            Ok(encoded_bytes) if encoded_bytes <= MAX_DIFF_RPC_PAYLOAD_BYTES
+        )
+    {
+        let mut unrenderable = json!({ "_tag": "unrenderable" });
+        if let (Some(unrenderable), Some(metadata)) =
+            (unrenderable.as_object_mut(), metadata.as_object())
+        {
+            unrenderable.extend(metadata.clone());
+            unrenderable.insert("generation".to_owned(), json!(0));
+        }
+        return unrenderable;
+    }
     value
 }
 
@@ -3556,6 +3577,256 @@ mod tests {
             invalid["message"],
             "The requested branch reference is invalid."
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_comparison_sha_cannot_be_shadowed_by_a_same_named_branch() {
+        let repo = TempDir::new().expect("repo");
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Git Manager Test"]);
+        git(root, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(root.join("pinned.txt"), "base\n").expect("write pinned base");
+        git(root, &["add", "pinned.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+        let base_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .expect("rev-parse base")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+
+        git(root, &["checkout", "-q", "-b", "topic"]);
+        fs::write(root.join("pinned.txt"), "pinned target\n").expect("write pinned target");
+        git(root, &["add", "pinned.txt"]);
+        git(root, &["commit", "-q", "-m", "pinned target commit"]);
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(root)
+                .output()
+                .expect("rev-parse head")
+                .stdout,
+        )
+        .expect("utf8")
+        .trim()
+        .to_owned();
+
+        // Create a local branch literally named after `head_sha` pointing to a different commit.
+        git(root, &["checkout", "-q", "main"]);
+        git(root, &["checkout", "-q", "-b", &head_sha]);
+        fs::write(root.join("shadow.txt"), "wrong shadow branch\n").expect("write shadow");
+        git(root, &["add", "shadow.txt"]);
+        git(root, &["commit", "-q", "-m", "shadow branch commit"]);
+
+        let diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": root,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": base_sha,
+                            "headRef": head_sha,
+                            "path": "pinned.txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("pinned SHA range diff");
+        assert_eq!(diff["_tag"], "patch");
+        let patch = diff["patch"].as_str().expect("patch");
+        assert!(patch.contains("+pinned target"), "{patch}");
+        assert!(!patch.contains("shadow"), "{patch}");
+
+        let compared = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": root,
+                        "baseBranch": base_sha,
+                        "targetBranch": head_sha
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("pinned SHA compareBranch");
+        assert_eq!(compared["headTipSha"], head_sha);
+        assert_eq!(
+            compared["aheadCommits"][0]["subject"],
+            "pinned target commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn range_diff_treats_rename_brackets_as_literal_pathspecs() {
+        let repo = TempDir::new().expect("repo");
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Git Manager Test"]);
+        git(root, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(
+            root.join("a[1].txt"),
+            "bracket line 1\nline 2\nline 3\nline 4\n",
+        )
+        .expect("write bracket file");
+        fs::write(root.join("a1.txt"), "sibling before\n").expect("write sibling file");
+        git(root, &["add", "a[1].txt", "a1.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+
+        git(root, &["checkout", "-q", "-b", "topic"]);
+        git(root, &["mv", "a[1].txt", "z.txt"]);
+        fs::write(root.join("a1.txt"), "sibling modified\n").expect("modify sibling file");
+        git(root, &["add", "a1.txt"]);
+        git(root, &["commit", "-q", "-m", "rename bracket and edit a1"]);
+
+        let compared = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": root,
+                        "baseBranch": "refs/heads/main",
+                        "targetBranch": "refs/heads/topic"
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compareBranch");
+        let renamed = compared["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "z.txt")
+            .expect("renamed z.txt");
+        assert_eq!(renamed["status"], "renamed");
+        assert_eq!(renamed["oldPath"], "a[1].txt");
+
+        let range_diff = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.getDiff",
+                    json!({
+                        "cwd": root,
+                        "source": {
+                            "_tag": "range",
+                            "baseRef": compared["baseTipSha"],
+                            "headRef": compared["headTipSha"],
+                            "path": "z.txt",
+                            "oldPath": "a[1].txt"
+                        }
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("literal pathspec rename range diff");
+        assert_eq!(range_diff["_tag"], "patch");
+        let patch = range_diff["patch"].as_str().expect("patch");
+        assert!(patch.contains("rename from a[1].txt"), "{patch}");
+        assert!(patch.contains("rename to z.txt"), "{patch}");
+        assert!(!patch.contains("a1.txt"), "{patch}");
+        assert!(!patch.contains("sibling modified"), "{patch}");
+    }
+
+    #[test]
+    fn render_diff_degrades_large_text_to_unrenderable_when_json_exceeds_transport_cap() {
+        let source = GitManagerDiffSource::WorkingTree {
+            path: "giant.txt".to_owned(),
+            staged: false,
+        };
+        let raw_over_cap = ProcessOutput {
+            exit_code: 0,
+            stdout: "x".repeat(MAX_DIFF_RPC_PAYLOAD_BYTES + 1),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let degraded_raw = render_diff_with_parser(source.clone(), raw_over_cap, true, |_| {
+            panic!("parser must not run for oversized large-text diff");
+        });
+        assert_eq!(degraded_raw["_tag"], "unrenderable");
+        assert!(degraded_raw.get("patch").is_none());
+
+        // 12 MB of control characters expands to 72 MB when JSON-escaped (`\u0001`).
+        let escaped_over_cap = ProcessOutput {
+            exit_code: 0,
+            stdout: "\u{0001}".repeat(12_000_000),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let degraded_escaped = render_diff_with_parser(source, escaped_over_cap, true, |_| {
+            panic!("parser must not run for JSON-expanded large-text diff");
+        });
+        assert_eq!(degraded_escaped["_tag"], "unrenderable");
+        assert!(degraded_escaped.get("patch").is_none());
+    }
+
+    #[tokio::test]
+    async fn compare_branch_accepts_plus_prefixed_branch_names_while_rejecting_unsafe_syntax() {
+        let repo = TempDir::new().expect("repo");
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["config", "user.name", "Git Manager Test"]);
+        git(root, &["config", "user.email", "git-manager@example.test"]);
+        fs::write(root.join("base.txt"), "base\n").expect("write base");
+        git(root, &["add", "base.txt"]);
+        git(root, &["commit", "-q", "-m", "base"]);
+
+        git(root, &["checkout", "-q", "-b", "+topic"]);
+        fs::write(root.join("plus.txt"), "plus branch\n").expect("write plus");
+        git(root, &["add", "plus.txt"]);
+        git(root, &["commit", "-q", "-m", "plus branch commit"]);
+
+        for target in ["+topic", "refs/heads/+topic"] {
+            let compared = GitManagerRpcServices
+                .handle_read_unary(
+                    request(
+                        "gitManager.compareBranch",
+                        json!({
+                            "cwd": root,
+                            "baseBranch": "main",
+                            "targetBranch": target
+                        }),
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("compareBranch should accept {target}: {error:?}"));
+            assert_eq!(compared["status"], "ok");
+            assert_eq!(compared["aheadCount"], 1);
+            assert_eq!(compared["aheadCommits"][0]["subject"], "plus branch commit");
+        }
+
+        for rejected in ["-flag", "main..topic", "HEAD~1", "topic@{0}"] {
+            let error = GitManagerRpcServices
+                .handle_read_unary(
+                    request(
+                        "gitManager.compareBranch",
+                        json!({
+                            "cwd": root,
+                            "baseBranch": "main",
+                            "targetBranch": rejected
+                        }),
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("unsafe compare ref must remain rejected");
+            assert_eq!(error["code"], "invalid-request", "for {rejected}");
+        }
     }
 }
 
