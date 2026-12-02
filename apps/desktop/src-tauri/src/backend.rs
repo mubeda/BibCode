@@ -589,7 +589,7 @@ type BackendStartPublishGate = (oneshot::Sender<ManagedBackend>, oneshot::Receiv
 #[cfg(test)]
 type ListenerBindRetryRecord = Vec<(String, Option<Duration>)>;
 
-trait WslCommandResolver: Send + Sync {
+pub(crate) trait WslCommandResolver: Send + Sync {
     fn command(&self) -> std::process::Command;
 
     fn server_binary_candidates(&self) -> Result<Vec<PathBuf>, String>;
@@ -890,8 +890,12 @@ impl BackendSupervisor {
         Self::default()
     }
 
+    pub(crate) fn wsl_command(&self) -> std::process::Command {
+        self.wsl_command_resolver.command()
+    }
+
     #[cfg(test)]
-    fn with_wsl_resolver(wsl_command_resolver: Arc<dyn WslCommandResolver>) -> Self {
+    pub(crate) fn with_wsl_resolver(wsl_command_resolver: Arc<dyn WslCommandResolver>) -> Self {
         Self {
             wsl_command_resolver,
             ..Self::default()

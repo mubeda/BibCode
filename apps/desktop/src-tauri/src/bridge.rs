@@ -849,17 +849,21 @@ fn parse_wsl_distro_list(stdout: &[u8]) -> Vec<WslDistro> {
         .collect()
 }
 
-fn read_wsl_environment() -> (bool, Vec<WslDistro>) {
+fn read_wsl_environment_with(command: impl FnOnce() -> Command) -> (bool, Vec<WslDistro>) {
     if !cfg!(target_os = "windows") {
         return (false, Vec::new());
     }
 
-    let mut command = Command::new("wsl.exe");
+    let mut command = command();
     configure_background_std_command(&mut command);
     match command.args(["-l", "-v"]).output() {
         Ok(output) if output.status.success() => (true, parse_wsl_distro_list(&output.stdout)),
         _ => (false, Vec::new()),
     }
+}
+
+fn read_wsl_environment() -> (bool, Vec<WslDistro>) {
+    read_wsl_environment_with(|| Command::new("wsl.exe"))
 }
 
 fn extract_wsl_distro_from_environment_id(environment_id: &str) -> Option<String> {
@@ -986,7 +990,7 @@ fn resolve_pick_folder_dialog_default_path<R: Runtime>(
 }
 
 fn wsl_state(settings: &DesktopSettings, backend: &BackendSupervisor) -> Value {
-    let (available, distros) = read_wsl_environment();
+    let (available, distros) = read_wsl_environment_with(|| backend.wsl_command());
     let preflight_error = match backend.primary_plan_error() {
         Some(BackendPlanError::WslPrimaryUnavailable { detail }) => Some(json!({
             "kind": "wsl-primary-unavailable",
@@ -2495,11 +2499,15 @@ pub async fn desktop_bridge_install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BackendUnavailableEnvironment;
+    use crate::backend::{BackendUnavailableEnvironment, WslCommandResolver};
     use std::future::Future;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Barrier, Mutex, mpsc};
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        mpsc,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[tokio::test]
@@ -5376,18 +5384,39 @@ mod tests {
         assert_eq!(next, 42);
     }
 
+    struct StubWslCommandResolver {
+        command_path: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl WslCommandResolver for StubWslCommandResolver {
+        fn command(&self) -> Command {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Command::new(&self.command_path)
+        }
+
+        fn server_binary_candidates(&self) -> Result<Vec<PathBuf>, String> {
+            Ok(Vec::new())
+        }
+    }
+
     #[tokio::test]
     async fn boxed_bridge_commands_preserve_native_valid_and_structured_error_contracts() {
         use crate::config::IsolatedTestDataRoot;
         use tauri::test::mock_builder;
 
         let temp = tempfile::tempdir().expect("isolated desktop data root");
+        let wsl_calls = Arc::new(AtomicUsize::new(0));
+        let backend = BackendSupervisor::with_wsl_resolver(Arc::new(StubWslCommandResolver {
+            command_path: temp.path().join("stub-missing-wsl.exe"),
+            calls: Arc::clone(&wsl_calls),
+        }));
         let mut context = crate::desktop_context();
         context.config_mut().identifier =
             format!("com.bibcode.bridge-boxing-tests-{}", std::process::id());
         let app = mock_builder()
             .manage(IsolatedTestDataRoot::new(temp.path().join("data-root")))
-            .manage(BackendSupervisor::new())
+            .manage(backend)
             .manage(ServerExposureCoordinator::default())
             .manage(SshEnvironmentManager::new())
             .manage(SshPasswordPromptManager::new())
@@ -5415,6 +5444,14 @@ mod tests {
         .await
         .expect("disabling WSL backend should succeed");
         assert_eq!(wsl["enabled"], false);
+        assert_eq!(wsl["available"], false);
+        assert_eq!(wsl["distros"], json!([]));
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            wsl_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "WSL discovery must route through BackendSupervisor's WslCommandResolver"
+        );
 
         let update = desktop_bridge_check_for_update(
             app.handle().clone(),
