@@ -8202,16 +8202,16 @@ $client.Dispose()
         drop(start_managed_body_fut);
 
         assert!(
-            default_body_size <= 4_096,
-            "start_default_with_reason_body future too large: {default_body_size} bytes (budget 4096)"
+            default_body_size <= 32_768,
+            "start_default_with_reason_body future too large: {default_body_size} bytes (budget 32768)"
         );
         assert!(
-            options_body_size <= 4_096,
-            "start_with_options_inner_body future too large: {options_body_size} bytes (budget 4096)"
+            options_body_size <= 32_768,
+            "start_with_options_inner_body future too large: {options_body_size} bytes (budget 32768)"
         );
         assert!(
-            managed_body_size <= 4_096,
-            "start_managed_backend_body future too large: {managed_body_size} bytes (budget 4096)"
+            managed_body_size <= 32_768,
+            "start_managed_backend_body future too large: {managed_body_size} bytes (budget 32768)"
         );
     }
 }

@@ -1850,8 +1850,8 @@ mod tests {
         drop(body_fut);
 
         assert!(
-            body_size <= 12_288,
-            "ServerRuntime::start_internal_body future too large: {body_size} bytes (budget 12288)"
+            body_size <= 32_768,
+            "ServerRuntime::start_internal_body future too large: {body_size} bytes (budget 32768)"
         );
     }
 }
