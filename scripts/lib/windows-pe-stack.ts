@@ -2276,10 +2276,15 @@ function scanArm64ChkstkProbe(
 ): {
   readonly inPrologProbedBytes: number | undefined;
   readonly postPrologProbedBytes: number | undefined;
+  readonly postPrologBodyAllocBytes: number | undefined;
 } {
   const funcLenBytes = Math.max(0, endAddress - beginAddress);
   if (funcLenBytes < 4) {
-    return { inPrologProbedBytes: undefined, postPrologProbedBytes: undefined };
+    return {
+      inPrologProbedBytes: undefined,
+      postPrologProbedBytes: undefined,
+      postPrologBodyAllocBytes: undefined,
+    };
   }
   const funcBytes = image.sliceRva(beginAddress, funcLenBytes);
   if (!funcBytes) {
@@ -2295,12 +2300,12 @@ function scanArm64ChkstkProbe(
   // Build ARM64 direct CFG and predecessor graphs BEFORE resolving probes so x15 can trace across branches.
   const succsByOffset = new Map<number, number[]>();
   const predsByOffsetAll = new Map<number, number[]>();
-  let indirectBranchRva: number | undefined;
+  const indirectBranchOffsets = new Set<number>();
   for (let off = 0; off <= funcBytes.length - 4; off += 4) {
     const insn = funcBytes.readUInt32LE(off);
     const cf = decodeArm64ControlFlow(insn, off);
-    if (cf.isIndirectBranch && off >= effectivePrologLen && indirectBranchRva === undefined) {
-      indirectBranchRva = beginAddress + off;
+    if (cf.isIndirectBranch && off >= effectivePrologLen) {
+      indirectBranchOffsets.add(off);
     }
     const succs: number[] = [];
     if (cf.fallsThrough && off + 4 < funcBytes.length) {
@@ -2429,34 +2434,6 @@ function scanArm64ChkstkProbe(
     }
   }
 
-  let bodySubSpImmCount = 0;
-  let hasUnmodeledBodySpWrite = false;
-  for (let off = effectivePrologLen; off <= funcBytes.length - 4; off += 4) {
-    const insn = funcBytes.readUInt32LE(off);
-    if (isArm64SubSpImm(insn)) {
-      bodySubSpImmCount += 1;
-    } else if (isArm64UnmodeledSpWrite(insn)) {
-      hasUnmodeledBodySpWrite = true;
-    }
-  }
-
-  if (postPrologProbes.size === 0 && bodySubSpImmCount === 0 && !hasUnmodeledBodySpWrite) {
-    return { inPrologProbedBytes, postPrologProbedBytes: undefined };
-  }
-
-  if (indirectBranchRva !== undefined) {
-    throw new PeStackDecodeError(
-      "UNRESOLVED_CHKSTK_PROBE",
-      `ARM64 function ${symbolName} contains unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)} alongside post-prologue SP adjustments`,
-      { symbolName, rva: indirectBranchRva },
-    );
-  }
-
-  let sumAllProbes = 0;
-  for (const probe of postPrologProbes.values()) {
-    sumAllProbes += probe;
-  }
-
   const reachableFromProlog = new Set<number>();
   if (effectivePrologLen < funcBytes.length) {
     reachableFromProlog.add(effectivePrologLen);
@@ -2471,17 +2448,32 @@ function scanArm64ChkstkProbe(
       }
     }
   }
+
+  let reachableBodySubSpImmCount = 0;
+  let hasReachableUnmodeledBodySpWrite = false;
+  let hasReachableFpRelativeSpRestore = false;
+  let hasReachableX29Write = false;
+  const reachableIndirectBranchOffsets: number[] = [];
   const x29ClobberedIn = new Set<number>();
   const clobberQueue: number[] = [];
   let sumAllPostPrologImmAllocs = 0;
   for (const off of reachableFromProlog) {
     const insn = funcBytes.readUInt32LE(off);
     if (isArm64SubSpImm(insn)) {
+      reachableBodySubSpImmCount += 1;
       const sh = (insn >>> 22) & 1;
       const imm12 = (insn >>> 10) & 0xfff;
       sumAllPostPrologImmAllocs += imm12 << (sh ? 12 : 0);
+    } else if (isArm64FpRelativeSpRestore(insn)) {
+      hasReachableFpRelativeSpRestore = true;
+    } else if (isArm64UnmodeledSpWrite(insn)) {
+      hasReachableUnmodeledBodySpWrite = true;
+    }
+    if (indirectBranchOffsets.has(off)) {
+      reachableIndirectBranchOffsets.push(off);
     }
     if (arm64InsnWritesX29(insn)) {
+      hasReachableX29Write = true;
       for (const succ of succsByOffset.get(off) ?? []) {
         if (!x29ClobberedIn.has(succ)) {
           x29ClobberedIn.add(succ);
@@ -2490,6 +2482,35 @@ function scanArm64ChkstkProbe(
       }
     }
   }
+  reachableIndirectBranchOffsets.sort((a, b) => a - b);
+
+  if (
+    postPrologProbes.size === 0 &&
+    reachableBodySubSpImmCount === 0 &&
+    !hasReachableUnmodeledBodySpWrite &&
+    !(hasReachableFpRelativeSpRestore && hasReachableX29Write)
+  ) {
+    return {
+      inPrologProbedBytes,
+      postPrologProbedBytes: undefined,
+      postPrologBodyAllocBytes: undefined,
+    };
+  }
+
+  if (postPrologProbes.size > 0 && reachableIndirectBranchOffsets.length > 0) {
+    const indirectBranchRva = beginAddress + reachableIndirectBranchOffsets[0]!;
+    throw new PeStackDecodeError(
+      "UNRESOLVED_CHKSTK_PROBE",
+      `ARM64 function ${symbolName} contains unresolved indirect branch at RVA 0x${indirectBranchRva.toString(16)} alongside post-prologue __chkstk probes`,
+      { symbolName, rva: indirectBranchRva },
+    );
+  }
+
+  let sumAllProbes = 0;
+  for (const probe of postPrologProbes.values()) {
+    sumAllProbes += probe;
+  }
+
   for (let i = 0; i < clobberQueue.length; i += 1) {
     const curr = clobberQueue[i]!;
     for (const succ of succsByOffset.get(curr) ?? []) {
@@ -2501,7 +2522,7 @@ function scanArm64ChkstkProbe(
   }
   const maxAcyclicLive = sumAllProbes + sumAllPostPrologImmAllocs;
 
-  // Worklist fixpoint across ALL CFG edges (forward and backward), restore-aware for mov sp, x29, add sp, sp, #imm, and sub sp, sp, #imm.
+  // Worklist fixpoint across ALL CFG edges (forward and backward), restore-aware for FP-relative SP restores, add/sub sp, and post-index restores.
   const liveIn = new Map<number, number>();
   const queue: number[] = [];
   const inQueue = new Set<number>();
@@ -2515,7 +2536,7 @@ function scanArm64ChkstkProbe(
   let relaxCount = 0;
   const maxRelax = Math.max(
     256,
-    Math.floor(funcBytes.length / 4) * (postPrologProbes.size + bodySubSpImmCount + 4) * 8,
+    Math.floor(funcBytes.length / 4) * (postPrologProbes.size + reachableBodySubSpImmCount + 4) * 8,
   );
   let qHead = 0;
   while (qHead < queue.length) {
@@ -2530,12 +2551,12 @@ function scanArm64ChkstkProbe(
       if (liveAfter > peak) {
         peak = liveAfter;
       }
-    } else if (insn === 0x910003bf) {
-      // Fail closed when mov sp, x29 is reached with x29 potentially clobbered post-prologue.
+    } else if (isArm64FpRelativeSpRestore(insn)) {
+      // Fail closed when mov/sub/add sp, x29 is reached with x29 potentially clobbered post-prologue.
       if (x29ClobberedIn.has(off)) {
         throw new PeStackDecodeError(
           "UNRESOLVED_CHKSTK_PROBE",
-          `ARM64 mov sp, x29 at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} uses a possibly clobbered x29`,
+          `ARM64 FP-relative SP restore at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} uses a possibly clobbered x29`,
           { symbolName, rva: beginAddress + off },
         );
       }
@@ -2555,14 +2576,19 @@ function scanArm64ChkstkProbe(
       if (liveAfter > peak) {
         peak = liveAfter;
       }
-    } else if (isArm64UnmodeledSpWrite(insn)) {
-      throw new PeStackDecodeError(
-        "UNRESOLVED_CHKSTK_PROBE",
-        `ARM64 post-prologue unmodeled SP write at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName}`,
-        { symbolName, rva: beginAddress + off },
-      );
     } else {
-      liveAfter = live;
+      const postIndexRestoreBytes = decodeArm64PostIndexSpRestoreBytes(insn);
+      if (postIndexRestoreBytes !== undefined) {
+        liveAfter = Math.max(0, live - postIndexRestoreBytes);
+      } else if (isArm64UnmodeledSpWrite(insn)) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_CHKSTK_PROBE",
+          `ARM64 post-prologue unmodeled SP write at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName}`,
+          { symbolName, rva: beginAddress + off },
+        );
+      } else {
+        liveAfter = live;
+      }
     }
 
     if (liveAfter > maxAcyclicLive) {
@@ -2593,6 +2619,18 @@ function scanArm64ChkstkProbe(
     }
   }
 
+  for (const brOff of reachableIndirectBranchOffsets) {
+    const liveAtBranch = liveIn.get(brOff) ?? 0;
+    if (liveAtBranch > 0) {
+      const brRva = beginAddress + brOff;
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 function ${symbolName} contains unresolved indirect branch at RVA 0x${brRva.toString(16)} with ${liveAtBranch} bytes of live post-prologue stack allocation`,
+        { symbolName, rva: brRva },
+      );
+    }
+  }
+
   let anyProbeUnreachable = false;
   for (const probeOff of postPrologProbes.keys()) {
     if (!liveIn.has(probeOff)) {
@@ -2606,7 +2644,8 @@ function scanArm64ChkstkProbe(
 
   return {
     inPrologProbedBytes,
-    postPrologProbedBytes: postPrologProbes.size > 0 || peak > 0 ? peak : undefined,
+    postPrologProbedBytes: postPrologProbes.size > 0 ? peak : undefined,
+    postPrologBodyAllocBytes: postPrologProbes.size === 0 && peak > 0 ? peak : undefined,
   };
 }
 
@@ -2618,7 +2657,12 @@ function isArm64AddSpImm(insn: number): boolean {
   return (insn & 0xff8003ff) >>> 0 === 0x910003ff;
 }
 
-function isArm64PostIndexSpRestore(insn: number): boolean {
+function isArm64FpRelativeSpRestore(insn: number): boolean {
+  const u = insn >>> 0;
+  return (u & 0xff8003ff) >>> 0 === 0x910003bf || (u & 0xff8003ff) >>> 0 === 0xd10003bf;
+}
+
+function decodeArm64PostIndexSpRestoreBytes(insn: number): number | undefined {
   const u = insn >>> 0;
   // Post-indexed LDP/LDPSW (GPR or SIMD/FP) with Rn=31 (SP), non-negative imm7, and opc != 3
   if (
@@ -2626,20 +2670,28 @@ function isArm64PostIndexSpRestore(insn: number): boolean {
     (u & 0xc0000000) >>> 0 !== 0xc0000000 &&
     (u & 0x00200000) === 0
   ) {
-    return true;
+    const imm7 = (u >>> 15) & 0x7f;
+    const opc = (u >>> 30) & 3;
+    const isSimd = (u & 0x04000000) !== 0;
+    const scale = isSimd ? 4 << opc : opc === 2 ? 8 : 4;
+    return imm7 * scale;
   }
   // Post-indexed single-register LDR (GPR or SIMD/FP) with Rn=31 (SP) and non-negative imm9
   if ((u & 0x3b600fe0) >>> 0 === 0x384007e0 && (u & 0x00100000) === 0) {
-    return true;
+    return (u >>> 12) & 0x1ff;
   }
-  return false;
+  return undefined;
+}
+
+function isArm64PostIndexSpRestore(insn: number): boolean {
+  return decodeArm64PostIndexSpRestoreBytes(insn) !== undefined;
 }
 
 function isArm64UnmodeledSpWrite(insn: number): boolean {
   const u = insn >>> 0;
   return (
     arm64InsnModifiesSp(u) &&
-    u !== 0x910003bf &&
+    !isArm64FpRelativeSpRestore(u) &&
     !isArm64SubSpImm(u) &&
     !isArm64AddSpImm(u) &&
     !isArm64PostIndexSpRestore(u)
@@ -2796,15 +2848,16 @@ export function measurePeFunctionStackBytes(
   }
 
   const decoded = decodeArm64UnwindInfo(image, entry, symbolName);
-  const { inPrologProbedBytes, postPrologProbedBytes } = scanArm64ChkstkProbe(
-    image,
-    entry.beginAddress,
-    decoded.endAddress,
-    decoded.prologByteLength,
-    decoded.isPacked,
-    chkstkRvas,
-    symbolName,
-  );
+  const { inPrologProbedBytes, postPrologProbedBytes, postPrologBodyAllocBytes } =
+    scanArm64ChkstkProbe(
+      image,
+      entry.beginAddress,
+      decoded.endAddress,
+      decoded.prologByteLength,
+      decoded.isPacked,
+      chkstkRvas,
+      symbolName,
+    );
   let resolvedAllocBytes = decoded.fixedAllocBytes;
   if (inPrologProbedBytes !== undefined) {
     if (decoded.fixedAllocBytes === 0) {
@@ -2829,7 +2882,11 @@ export function measurePeFunctionStackBytes(
     prologueSaveBytes: decoded.preIndexedSaveBytes,
     fixedAllocBytes: decoded.fixedAllocBytes,
     probedBytes,
-    totalBytes: decoded.preIndexedSaveBytes + resolvedAllocBytes + (postPrologProbedBytes ?? 0),
+    totalBytes:
+      decoded.preIndexedSaveBytes +
+      resolvedAllocBytes +
+      (postPrologProbedBytes ?? 0) +
+      (postPrologBodyAllocBytes ?? 0),
     hasChkstkProbe: probedBytes !== undefined,
   };
 }
