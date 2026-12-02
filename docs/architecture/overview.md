@@ -3392,14 +3392,19 @@ See [RPC and orchestration](./rpc-and-orchestration.md) and
   stack. Every registered async command across
   `apps/desktop/src-tauri/src/bridge.rs`,
   `apps/desktop/src-tauri/src/preview/commands.rs`, and the `desktop-e2e`
-  teardown command in `apps/desktop/src-tauri/src/lib.rs` boxes its entire
-  future body on the heap through `box_desktop_command` (`Pin<Box<dyn Future + Send>>`)
-  so the UI dispatch frame holds only a pointer-sized future. The host anchors
-  `setup_desktop_app` and `handle_desktop_run_event` (`#[inline(never)]`, plus
-  `prepare_desktop_runtime_for_exit`) isolate lifecycle frames, and lazy
-  startup constructors (`startup_backend_task` and `startup_update_checks_task`)
-  likewise box their bodies through `box_desktop_command` (unit-tested `<= 2048`
-  bytes on the caller stack). The R8 static unit-test convention guard in
+  teardown command in `apps/desktop/src-tauri/src/lib.rs` boxes its heavy inner
+  command future on the heap through `box_desktop_command`
+  (`Pin<Box<dyn Future + Send>>`) so the UI dispatch frame holds only a
+  pointer-sized future. Only `setup_desktop_app` and `handle_desktop_run_event`
+  carry `#[inline(never)]` to isolate lifecycle frames;
+  `prepare_desktop_runtime_for_exit` is a plain `async fn` driven via
+  `tauri::async_runtime::block_on` from `handle_desktop_run_event` and measured
+  under `ui-exit`. Lazy startup constructors (`startup_backend_task` and
+  `startup_update_checks_task`) likewise box their heavy inner command futures
+  through `box_desktop_command` (`Pin<Box<dyn Future + Send>>`), with a unit
+  test bounding each returned startup future object (`size_of_val`) to
+  `<= 2048` bytes while compiled stack-frame sizes are enforced by
+  `scripts/verify-windows-stack-budget.ts`. The R8 static unit-test convention guard in
   `apps/desktop/src-tauri/src/lib.rs` (`find_unboxed_async_tauri_commands` over
   all registered bridge, preview, and lib commands) requires every async
   `#[tauri::command]` (both `async fn` and `#[tauri::command(async)] fn`) to

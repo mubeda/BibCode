@@ -148,10 +148,14 @@ if that run logs an error too, if the stored file holds a different number of `S
 or if there was no dSYM to set aside, and otherwise prints that the binary's records are all
 stored (#364).
 
-The desktop jobs run `scripts/build-desktop-artifact.ts --symbols`:
-`tauri build --no-bundle`, then `scripts/dump-symbols.ts`, then (on Windows x64
-and ARM64) `scripts/verify-windows-stack-budget.ts`, then the strip, then
-`tauri bundle`. On Windows, `scripts/verify-windows-stack-budget.ts` resolves
+The desktop jobs run `scripts/build-desktop-artifact.ts --symbols`. On Linux and
+macOS, the sequence is `tauri build --no-bundle`, then `scripts/dump-symbols.ts`,
+then binary stripping (`strip --strip-all` on Linux, plain `strip` on macOS),
+then `tauri bundle`. On Windows (x64 and ARM64), binary stripping does not run
+(Windows PDBs live externally and the linked executable ships unstripped), so the
+sequence is `tauri build --no-bundle`, then `scripts/dump-symbols.ts`, then
+`scripts/verify-windows-stack-budget.ts`, then `tauri bundle`. On Windows,
+`scripts/verify-windows-stack-budget.ts` resolves
 the dumped Breakpad `.sym` strictly by PE CodeView RSDS debug ID and normalized
 architecture, classifies sync versus async Tauri commands directly from
 `apps/desktop/src-tauri/src`, decodes PE-native `.pdata`/`.xdata` unwind
