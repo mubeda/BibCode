@@ -2190,36 +2190,40 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             accountKey: "shutdown-crash",
             assertNoRunning: () => undefined,
             snapshotDeepLink: () => () => undefined,
-            launchDesktop: async () => ({
-              pid: 9012,
-              cdpPort: 9448,
-              startedAtMs: 1_000,
-              target: {
-                id: "main",
-                type: "page",
-                title: "BiBCode",
-                url: "http://tauri.localhost/",
-                webSocketDebuggerUrl: "ws://127.0.0.1:9448/devtools/page/main",
-              },
-              driver: okDriver,
-              getExitInfo: () => ({
-                exited: false,
-                code: null,
-                signal: null,
-                exitedAtMs: null,
-              }),
-              waitForExit: async () => ({
-                code: -1073741571,
-                signal: null,
-                exitedAtMs: 2_000,
-              }),
-              shutdown: async () => {
-                throw new WindowsReleaseSmokeError(
-                  "Desktop exited non-zero during WM_CLOSE shutdown (code=-1073741571 / 0xc00000fd).",
-                );
-              },
-              dispose: async () => undefined,
-            }),
+            launchDesktop: async () => {
+              let exited = false;
+              return {
+                pid: 9012,
+                cdpPort: 9448,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9448/devtools/page/main",
+                },
+                driver: okDriver,
+                getExitInfo: () => ({
+                  exited,
+                  code: exited ? -1073741571 : null,
+                  signal: null,
+                  exitedAtMs: exited ? 2_000 : null,
+                }),
+                waitForExit: async () => ({
+                  code: -1073741571,
+                  signal: null,
+                  exitedAtMs: 2_000,
+                }),
+                shutdown: async () => {
+                  exited = true;
+                  throw new WindowsReleaseSmokeError(
+                    "Desktop exited non-zero during WM_CLOSE shutdown (code=-1073741571 / 0xc00000fd).",
+                  );
+                },
+                dispose: async () => undefined,
+              };
+            },
             queryEvent1000: async () => {
               event1000Called2 = true;
               return [
@@ -7807,7 +7811,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                       clickedButtons.push("Switch to Windows");
                       wslSelectValue = "Off";
                       trigger.textContent = "Off";
-                      rowContent.replaceChildren(dom.el({ tag: "h3", text: "WSL backend" }), trigger);
+                      rowContent.replaceChildren(
+                        dom.el({ tag: "h3", text: "WSL backend" }),
+                        trigger,
+                      );
                     },
                   }),
                 );
@@ -7968,7 +7975,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           );
         },
       });
-      uncheckedRow.replaceChildren(uncheckedDom.el({ tag: "h3", text: "WSL backend" }), uncheckedTrigger);
+      uncheckedRow.replaceChildren(
+        uncheckedDom.el({ tag: "h3", text: "WSL backend" }),
+        uncheckedTrigger,
+      );
       uncheckedDom.body.appendChild(uncheckedRow);
 
       const uncheckedDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
@@ -8368,16 +8378,12 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           throw Object.assign(new Error(`Hard link unsupported (${code})`), { code });
         };
 
-        const lockOptions = {
+        const acquired = acquireSmokeAccountLock({
           lockDir,
           accountKey: "exfat-user",
           pid: 4321,
           linkSync: linkSyncMock,
-        } as Parameters<typeof acquireSmokeAccountLock>[0] & {
-          readonly linkSync?: (existingPath: string, newPath: string) => void;
-        };
-
-        const acquired = acquireSmokeAccountLock(lockOptions);
+        });
         expect(linkCalls).toBeGreaterThan(0);
         expect(NodeFS.existsSync(acquired.lockPath)).toBe(true);
         const parsed = JSON.parse(NodeFS.readFileSync(acquired.lockPath, "utf8")) as {
@@ -8396,8 +8402,6 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             pid: 9999,
             isPidAlive: () => true,
             linkSync: linkSyncMock,
-          } as Parameters<typeof acquireSmokeAccountLock>[0] & {
-            readonly linkSync?: (existingPath: string, newPath: string) => void;
           }),
         ).toThrow(/holds lock/i);
 

@@ -349,12 +349,22 @@ function tryReadLockHolder(lockPath: string): LockHolderInfo | null {
   }
 }
 
+const HARD_LINK_UNSUPPORTED_CODES: ReadonlySet<string> = new Set([
+  "EPERM",
+  "ENOTSUP",
+  "ENOSYS",
+  "EXDEV",
+  "EINVAL",
+  "EOPNOTSUPP",
+]);
+
 export function acquireSmokeAccountLock(
   options: {
     readonly lockDir?: string;
     readonly accountKey?: string;
     readonly pid?: number;
     readonly isPidAlive?: (pid: number) => boolean;
+    readonly linkSync?: (existingPath: string, newPath: string) => void;
   } = {},
 ): SmokeAccountLock {
   const lockDir = options.lockDir ?? NodeOS.tmpdir();
@@ -373,6 +383,7 @@ export function acquireSmokeAccountLock(
   const lockPath = NodePath.join(lockDir, `bibcode-windows-release-smoke-${sanitizedAccount}.lock`);
   const recoverPath = `${lockPath}.recover`;
   const isPidAlive = options.isPidAlive ?? isProcessAliveDefault;
+  const linkSync = options.linkSync ?? NodeFS.linkSync;
   const ownerPid = options.pid ?? process.pid;
   const token = NodeCrypto.randomUUID();
   const payload = `${JSON.stringify({
@@ -386,7 +397,42 @@ export function acquireSmokeAccountLock(
     const tmpPath = `${targetPath}.tmp-${String(ownerPid)}-${NodeCrypto.randomUUID()}`;
     NodeFS.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
     try {
-      NodeFS.linkSync(tmpPath, targetPath);
+      try {
+        linkSync(tmpPath, targetPath);
+      } catch (linkError) {
+        const code = (linkError as NodeJS.ErrnoException | undefined)?.code;
+        if (!code || !HARD_LINK_UNSUPPORTED_CODES.has(code)) {
+          throw linkError;
+        }
+        const fd = NodeFS.openSync(
+          targetPath,
+          NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
+          0o600,
+        );
+        let writeComplete = false;
+        try {
+          const buffer = Buffer.from(payload, "utf8");
+          let offset = 0;
+          while (offset < buffer.length) {
+            const written = NodeFS.writeSync(fd, buffer, offset, buffer.length - offset);
+            if (written <= 0) {
+              throw new WindowsReleaseSmokeError(
+                `Short write while writing smoke account lock ${targetPath}.`,
+              );
+            }
+            offset += written;
+          }
+          writeComplete = true;
+        } finally {
+          try {
+            NodeFS.closeSync(fd);
+          } finally {
+            if (!writeComplete) {
+              NodeFS.rmSync(targetPath, { force: true });
+            }
+          }
+        }
+      }
     } finally {
       NodeFS.rmSync(tmpPath, { force: true });
     }
@@ -1997,15 +2043,18 @@ export async function launchIsolatedShippedDesktop(
     exitedAtMs,
   });
 
-  let killRequested = false;
-  let killRequestError: unknown;
-  const requestKillProcessTreeOnce = () => {
-    if (exitedAtMs !== null || killRequested) return;
-    killRequested = true;
+  let killSucceeded = false;
+  const killErrors: unknown[] = [];
+  const requestKillProcessTreeOnce = ({
+    allowRetryAfterError = false,
+  }: { readonly allowRetryAfterError?: boolean } = {}) => {
+    if (exitedAtMs !== null || killSucceeded) return;
+    if (killErrors.length > 0 && !allowRetryAfterError) return;
     try {
       killProcessTree(pid);
+      killSucceeded = true;
     } catch (error) {
-      killRequestError = error;
+      killErrors.push(error);
     }
   };
 
@@ -2015,9 +2064,14 @@ export async function launchIsolatedShippedDesktop(
     disposePromise = (async () => {
       driver?.close();
       if (exitedAtMs !== null) return;
-      requestKillProcessTreeOnce();
-      if (killRequestError !== undefined && exitedAtMs === null) {
-        throw killRequestError;
+      requestKillProcessTreeOnce({ allowRetryAfterError: true });
+      if (!killSucceeded && exitedAtMs === null && killErrors.length > 0) {
+        if (killErrors.length === 1) {
+          throw killErrors[0];
+        }
+        throw new WindowsReleaseSmokeError(
+          `Failed to terminate desktop process PID ${String(pid)} across ${String(killErrors.length)} attempts: ${killErrors.map((err) => formatErrorMessage(err)).join("; ")}`,
+        );
       }
       if (exitedAtMs !== null) return;
       const disposeTimeoutMs = options.disposeTimeoutMs ?? 5_000;
@@ -2057,7 +2111,7 @@ export async function launchIsolatedShippedDesktop(
   let target: CdpTargetDescriptor;
   const onAbort = () => {
     driver?.close();
-    requestKillProcessTreeOnce();
+    requestKillProcessTreeOnce({ allowRetryAfterError: false });
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -2092,7 +2146,7 @@ export async function launchIsolatedShippedDesktop(
         ? options.signal.reason
         : error;
     if (effectiveError instanceof SmokeInterruptedError) {
-      requestKillProcessTreeOnce();
+      requestKillProcessTreeOnce({ allowRetryAfterError: false });
     }
     if (!options.onSpawned) {
       try {
@@ -2133,7 +2187,12 @@ export async function launchIsolatedShippedDesktop(
         timeoutMs: shutdownTimeoutMs,
         ...(options.sendWmClose ? { sendWmClose: options.sendWmClose } : {}),
         waitForExit: () => exitPromise,
-        killProcessTree,
+        killProcessTree: () => {
+          requestKillProcessTreeOnce({ allowRetryAfterError: true });
+          if (!killSucceeded && exitedAtMs === null && killErrors.length > 0) {
+            throw killErrors[killErrors.length - 1];
+          }
+        },
       });
     },
     dispose,
@@ -2410,14 +2469,20 @@ function cleanupOwnedRemoteAccessFirewallRules(
   executable: string,
   powerShell: PowerShellRunner = runWindowsPowerShell,
   expectedRuleName?: string,
-): void {
+): boolean {
   const canonicalExe = normalizeWindowsProgramPath(executable);
   const matchesRule = (rule: BiBCodeRemoteAccessFirewallRule): boolean =>
     rule.program !== null &&
     normalizeWindowsProgramPath(rule.program) === canonicalExe &&
     (expectedRuleName === undefined || rule.name === expectedRuleName);
   const owned = queryBiBCodeRemoteAccessRules(powerShell).filter(matchesRule);
-  if (owned.length === 0) return;
+  if (owned.length === 0) return false;
+  if (expectedRuleName === undefined && owned.length > 1) {
+    const ambiguousNames = owned.map((rule) => rule.name.trim() || "<unnamed>").join(", ");
+    throw new WindowsReleaseSmokeError(
+      `Refusing ambiguous firewall cleanup for ${executable}: found ${String(owned.length)} matching BiBCode Remote Access rules (${ambiguousNames}) without an observed rule name.`,
+    );
+  }
   const removal = powerShell(REMOVE_OWNED_FIREWALL_RULES_SCRIPT, {
     BIBCODE_FIREWALL_RULE_NAMES: owned.map((rule) => rule.name).join("|"),
   });
@@ -2432,6 +2497,7 @@ function cleanupOwnedRemoteAccessFirewallRules(
       `BiBCode Remote Access rule for ${executable} remained present after cleanup.`,
     );
   }
+  return true;
 }
 
 function parseWslDistroList(stdout: string): ReadonlyArray<{
@@ -2452,12 +2518,28 @@ function parseWslDistroList(stdout: string): ReadonlyArray<{
   return distros;
 }
 
+function readCaseInsensitiveEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  pattern: RegExp,
+): string | undefined {
+  let matched: string | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (pattern.test(key)) {
+      const trimmed = value?.trim();
+      if (trimmed) {
+        matched = trimmed;
+      }
+    }
+  }
+  return matched;
+}
+
 export function resolveWindowsSideWslBinaryCandidates(
   cwd: string,
   env: Readonly<Record<string, string | undefined>>,
 ): ReadonlyArray<string> {
   const candidates: string[] = [];
-  const envPath = env.BIBCODE_WSL_SERVER_BINARY?.trim();
+  const envPath = readCaseInsensitiveEnv(env, /^bibcode_wsl_server_binary$/iu);
   if (envPath) {
     candidates.push(envPath);
   }
@@ -2528,8 +2610,8 @@ export function verifyLiveWslPrerequisites(options: {
   const fileExists = options.fileExists ?? isRegularFile;
   const wslRunner = options.wslRunner ?? runWslDefault;
 
-  const windowsBibcodeHome = options.env.BIBCODE_HOME?.trim();
-  const wslEnvEntries = (options.env.WSLENV ?? "")
+  const windowsBibcodeHome = readCaseInsensitiveEnv(options.env, /^bibcode_home$/iu);
+  const wslEnvEntries = (readCaseInsensitiveEnv(options.env, /^wslenv$/iu) ?? "")
     .split(":")
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
@@ -3040,21 +3122,25 @@ export async function runWindowsReleaseSmokeScenarios(
           );
         }
         assertRuleMatchesExpectedShareGrant(rulesAfterGenerate[0]!, capabilities.executable);
-        if (rulesAfterGenerate[0]!.name.length > 0) {
-          observedRuleName = rulesAfterGenerate[0]!.name;
-          capabilities.onElevatedFirewallRuleObserved?.(observedRuleName);
+        if (rulesAfterGenerate[0]!.name.trim().length === 0) {
+          throw new WindowsReleaseSmokeError(
+            `BiBCode Remote Access rule returned an empty rule name after widening (program=${String(rulesAfterGenerate[0]!.program)}).`,
+          );
         }
+        observedRuleName = rulesAfterGenerate[0]!.name;
+        capabilities.onElevatedFirewallRuleObserved?.(observedRuleName);
 
         // Re-check exclusive ownership immediately before revoking!
         const rulesBeforeRevoke = queryBiBCodeRemoteAccessRules(powerShell);
         const canonicalExe = normalizeWindowsProgramPath(capabilities.executable);
         const ownedBeforeRevoke =
           rulesBeforeRevoke.length === 1 &&
+          rulesBeforeRevoke[0]!.name === observedRuleName &&
           rulesBeforeRevoke[0]!.program !== null &&
           normalizeWindowsProgramPath(rulesBeforeRevoke[0]!.program) === canonicalExe;
         if (!ownedBeforeRevoke) {
           throw new WindowsReleaseSmokeError(
-            `Refusing normal revoke because BiBCode Remote Access firewall rule ownership changed (found ${String(rulesBeforeRevoke.length)} rule(s), program=${String(rulesBeforeRevoke[0]?.program)}).`,
+            `Refusing normal revoke because BiBCode Remote Access firewall rule ownership changed (expected name=${observedRuleName}, found ${String(rulesBeforeRevoke.length)} rule(s), name=${String(rulesBeforeRevoke[0]?.name)}, program=${String(rulesBeforeRevoke[0]?.program)}).`,
           );
         }
 
@@ -3100,12 +3186,14 @@ export async function runWindowsReleaseSmokeScenarios(
             }
           }
           try {
-            cleanupOwnedRemoteAccessFirewallRules(
+            const cleaned = cleanupOwnedRemoteAccessFirewallRules(
               capabilities.executable,
               cleanupPowerShell,
               observedRuleName,
             );
-            capabilities.onElevatedFirewallCleaned?.();
+            if (cleaned) {
+              capabilities.onElevatedFirewallCleaned?.();
+            }
           } catch (cleanupError) {
             if (scenarioFailure === undefined) {
               scenarioFailure = cleanupError;
@@ -3520,16 +3608,51 @@ export async function runWindowsReleaseSmokeScenarios(
               if (!matchedDistro) {
                 throw new Error("WSL distro " + JSON.stringify(targetDistro) + " was not found in UI selector (observed: " + (lastObserved.join(", ") || "none") + ").");
               }
+              let confirmed = false;
               while (Date.now() < deadline) {
-                const confirm = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Run both backends");
-                if (confirm) { confirm.click(); break; }
+                const confirm = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Use only WSL");
+                if (confirm) { confirm.click(); confirmed = true; break; }
                 await sleep(50);
               }
+              if (!confirmed) {
+                throw new Error('Confirm button "Use only WSL" not found when enabling WSL backend.');
+              }
               while (Date.now() < deadline) {
-                if (document.querySelector('[aria-label="Run WSL only"]')) return { enabled: true, distro: targetDistro };
+                const heading = Array.from(document.querySelectorAll('h3')).find((h) => {
+                  const t = (h.textContent || "").trim();
+                  return t === "WSL backend" || t === "WSL backend unavailable";
+                });
+                const currentTrigger = document.querySelector('button[aria-label="WSL backend"]');
+                const scope =
+                  (heading && (heading.closest('.border-t') || heading.parentElement?.parentElement?.parentElement?.parentElement)) ||
+                  (currentTrigger && currentTrigger.closest('.border-t')) ||
+                  document.body;
+                const rowText = scope.innerText || scope.textContent || "";
+                const alertTexts = Array.from(scope.querySelectorAll('.text-destructive, [role="alert"]'))
+                  .map((node) => (node.textContent || "").trim())
+                  .filter(Boolean);
+                if (
+                  rowText.includes("Couldn't load the WSL backend state.") ||
+                  rowText.includes("Desktop bridge unavailable") ||
+                  rowText.includes("Desktop integration is unavailable") ||
+                  rowText.includes("WSL backend state unavailable") ||
+                  rowText.includes("WSL backend couldn't start:") ||
+                  alertTexts.length > 0
+                ) {
+                  throw new Error("WSL backend enable entered error state: " + (alertTexts.join("; ") || rowText.trim()));
+                }
+                const wslOnlySwitch = document.querySelector('[aria-label="Run WSL only"]');
+                const wslOnlyActive =
+                  Boolean(wslOnlySwitch) &&
+                  (wslOnlySwitch.getAttribute("aria-checked") === "true" ||
+                    wslOnlySwitch.hasAttribute("data-checked") ||
+                    Boolean(wslOnlySwitch.checked));
+                if (wslOnlyActive) {
+                  return { enabled: true, wslOnly: true, distro: targetDistro };
+                }
                 await sleep(50);
               }
-              throw new Error("Timed out waiting for WSL backend to enable.");
+              throw new Error("Timed out waiting for WSL-only backend to become active.");
             })()`,
             stepTimeoutMs + 2_000,
           );
@@ -3581,7 +3704,10 @@ export async function runWindowsReleaseSmokeScenarios(
                 throw new Error("WSL Off option not found in UI selector.");
               }
               while (Date.now() < deadline) {
-                const confirm = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Disable WSL");
+                const confirm = Array.from(document.querySelectorAll('button')).find((b) => {
+                  const text = (b.textContent || "").trim();
+                  return text === "Switch to Windows" || text === "Disable WSL";
+                });
                 if (confirm) { confirm.click(); break; }
                 if (assertCleanOffOrContinue()) return { enabled: false };
                 await sleep(50);
@@ -3818,6 +3944,7 @@ export async function runWindowsReleaseSmoke(
   let crashes: ReadonlyArray<WindowsEvent1000CrashRecord> = [];
   let event1000Error: unknown;
   let event1000Queried = false;
+  let observedExitedAtMs: number | null = null;
   let primaryError: unknown;
   const teardownErrors: string[] = [];
   let skipIsolatedCleanup = false;
@@ -3945,10 +4072,11 @@ export async function runWindowsReleaseSmoke(
       scenarioUnexpectedError = error;
     }
 
-    let exitedAtMs: number;
+    let exitedAtMs: number | null = null;
     const preShutdownExit = session.getExitInfo();
     if (preShutdownExit.exited) {
-      exitedAtMs = preShutdownExit.exitedAtMs ?? Date.now();
+      exitedAtMs = preShutdownExit.exitedAtMs;
+      observedExitedAtMs = exitedAtMs;
       cleanShutdown = {
         method: "WM_CLOSE",
         attempted: false,
@@ -3970,7 +4098,8 @@ export async function runWindowsReleaseSmoke(
           session.shutdown(Math.min(15_000, args.timeoutMs)),
           abortController.signal,
         );
-        exitedAtMs = shutdownResult.exitedAtMs;
+        exitedAtMs = session.getExitInfo().exitedAtMs ?? shutdownResult.exitedAtMs;
+        observedExitedAtMs = exitedAtMs;
         cleanShutdown = {
           method: "WM_CLOSE",
           attempted: true,
@@ -3984,7 +4113,8 @@ export async function runWindowsReleaseSmoke(
         shutdownError = error;
         await disposeSessionOnce();
         const postExit = session.getExitInfo();
-        exitedAtMs = postExit.exitedAtMs ?? Date.now();
+        exitedAtMs = postExit.exitedAtMs;
+        observedExitedAtMs = exitedAtMs;
         cleanShutdown = {
           method: "WM_CLOSE",
           attempted: true,
@@ -3994,28 +4124,34 @@ export async function runWindowsReleaseSmoke(
       }
     }
 
-    try {
-      crashes = await raceWithAbort(
-        options.queryEvent1000
-          ? options.queryEvent1000({
-              executable: isolated.executable,
-              startedAtMs: session.startedAtMs,
-              exitedAtMs,
-            })
-          : queryWindowsEvent1000Crashes({
-              executable: isolated.executable,
-              startedAtMs: session.startedAtMs,
-              exitedAtMs,
-              ...(options.powerShell ? { powerShell: options.powerShell } : {}),
-            }),
-        abortController.signal,
+    if (exitedAtMs === null) {
+      event1000Error = new WindowsReleaseSmokeError(
+        "Skipped post-shutdown Event 1000 query because desktop process exit was never observed.",
       );
-      event1000Queried = true;
-    } catch (error) {
-      if (error instanceof SmokeInterruptedError) {
-        throw error;
+    } else {
+      try {
+        crashes = await raceWithAbort(
+          options.queryEvent1000
+            ? options.queryEvent1000({
+                executable: isolated.executable,
+                startedAtMs: session.startedAtMs,
+                exitedAtMs,
+              })
+            : queryWindowsEvent1000Crashes({
+                executable: isolated.executable,
+                startedAtMs: session.startedAtMs,
+                exitedAtMs,
+                ...(options.powerShell ? { powerShell: options.powerShell } : {}),
+              }),
+          abortController.signal,
+        );
+        event1000Queried = true;
+      } catch (error) {
+        if (error instanceof SmokeInterruptedError) {
+          throw error;
+        }
+        event1000Error = error;
       }
-      event1000Error = error;
     }
   } catch (error) {
     primaryError = error;
@@ -4040,40 +4176,65 @@ export async function runWindowsReleaseSmoke(
         !(primaryError instanceof SmokeInterruptedError) &&
         isolated
       ) {
-        const startupExitedAtMs = launchedMeta.getExitInfo().exitedAtMs ?? Date.now();
-        try {
-          crashes = await raceWithAbort(
-            options.queryEvent1000
-              ? options.queryEvent1000({
-                  executable: isolated.executable,
-                  startedAtMs: launchedMeta.startedAtMs,
-                  exitedAtMs: startupExitedAtMs,
-                })
-              : queryWindowsEvent1000Crashes({
-                  executable: isolated.executable,
-                  startedAtMs: launchedMeta.startedAtMs,
-                  exitedAtMs: startupExitedAtMs,
-                  powerShell: cleanupPowerShell,
-                }),
-            abortController.signal,
+        const startupExitedAtMs = launchedMeta.getExitInfo().exitedAtMs ?? observedExitedAtMs;
+        if (startupExitedAtMs === null) {
+          event1000Error ??= new WindowsReleaseSmokeError(
+            "Skipped post-shutdown Event 1000 query because desktop process exit was never observed.",
           );
-          event1000Queried = true;
-        } catch (error) {
-          event1000Error = error;
+        } else {
+          try {
+            crashes = await raceWithAbort(
+              options.queryEvent1000
+                ? options.queryEvent1000({
+                    executable: isolated.executable,
+                    startedAtMs: launchedMeta.startedAtMs,
+                    exitedAtMs: startupExitedAtMs,
+                  })
+                : queryWindowsEvent1000Crashes({
+                    executable: isolated.executable,
+                    startedAtMs: launchedMeta.startedAtMs,
+                    exitedAtMs: startupExitedAtMs,
+                    powerShell: cleanupPowerShell,
+                  }),
+              abortController.signal,
+            );
+            event1000Queried = true;
+          } catch (error) {
+            event1000Error = error;
+          }
         }
       }
 
-      if (args.allowElevatedFirewall && elevatedFirewallCleanupPending && isolated) {
+      if (args.allowElevatedFirewall && isolated && launchedMeta !== undefined) {
+        if (elevatedFirewallCleanupPending) {
+          try {
+            cleanupOwnedRemoteAccessFirewallRules(
+              isolated.executable,
+              cleanupPowerShell,
+              observedElevatedFirewallRuleName,
+            );
+            elevatedFirewallCleanupPending = false;
+            observedElevatedFirewallRuleName = undefined;
+          } catch (error) {
+            teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
+          }
+        }
         try {
-          cleanupOwnedRemoteAccessFirewallRules(
-            isolated.executable,
-            cleanupPowerShell,
-            observedElevatedFirewallRuleName,
+          const canonicalExe = normalizeWindowsProgramPath(isolated.executable);
+          const leftoverRules = queryBiBCodeRemoteAccessRules(cleanupPowerShell).filter(
+            (rule) =>
+              rule.program !== null && normalizeWindowsProgramPath(rule.program) === canonicalExe,
           );
-          elevatedFirewallCleanupPending = false;
-          observedElevatedFirewallRuleName = undefined;
+          if (leftoverRules.length > 0) {
+            const ruleNames = leftoverRules
+              .map((rule) => rule.name.trim() || "<unnamed>")
+              .join(", ");
+            teardownErrors.push(
+              `firewallLeftover: BiBCode Remote Access firewall rule(s) remained open for ${isolated.executable} after teardown (${ruleNames}).`,
+            );
+          }
         } catch (error) {
-          teardownErrors.push(`firewallCleanup: ${formatErrorMessage(error)}`);
+          teardownErrors.push(`firewallLeftoverCheck: ${formatErrorMessage(error)}`);
         }
       }
 
