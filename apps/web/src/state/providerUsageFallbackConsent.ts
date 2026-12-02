@@ -71,6 +71,7 @@ function handleStorageEvent(event: StorageEvent): void {
   if (event.key === null) {
     memoryFallback.clear();
     snapshotCache.clear();
+    syncStorageListener();
     for (const environmentId of listenersByEnvironment.keys()) {
       notifyEnvironmentListeners(environmentId);
     }
@@ -80,12 +81,13 @@ function handleStorageEvent(event: StorageEvent): void {
   const environmentId = event.key.slice(STORAGE_KEY_PREFIX.length) as EnvironmentId;
   memoryFallback.delete(environmentId);
   snapshotCache.delete(environmentId);
+  syncStorageListener();
   notifyEnvironmentListeners(environmentId);
 }
 
 function syncStorageListener(): void {
   if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
-  const hasSubscribers = listenersByEnvironment.size > 0;
+  const hasSubscribers = listenersByEnvironment.size > 0 || memoryFallback.size > 0;
   if (hasSubscribers && !storageListenerAttached) {
     window.addEventListener("storage", handleStorageEvent);
     storageListenerAttached = true;
@@ -100,17 +102,19 @@ export function getFallbackUsageAccess(
 ): ProviderUsageAccessSettings {
   if (environmentId === null) return DEFAULT_FALLBACK_USAGE_ACCESS;
 
-  let resolved: ProviderUsageAccessSettings | null = null;
-  const storage = getSafeStorage();
-  if (storage !== null) {
-    try {
-      resolved = parseStoredConsent(storage.getItem(fallbackUsageAccessStorageKey(environmentId)));
-    } catch {
-      resolved = null;
+  let resolved: ProviderUsageAccessSettings | null = memoryFallback.get(environmentId) ?? null;
+  if (resolved === null) {
+    const storage = getSafeStorage();
+    if (storage !== null) {
+      try {
+        resolved = parseStoredConsent(storage.getItem(fallbackUsageAccessStorageKey(environmentId)));
+      } catch {
+        resolved = null;
+      }
     }
   }
   if (resolved === null) {
-    resolved = memoryFallback.get(environmentId) ?? DEFAULT_FALLBACK_USAGE_ACCESS;
+    resolved = DEFAULT_FALLBACK_USAGE_ACCESS;
   }
 
   if (resolved.claude === "ask" && resolved.codex === "ask") {
@@ -152,6 +156,7 @@ export function setFallbackUsageAccess(
   if (!persisted) {
     memoryFallback.set(environmentId, next);
   }
+  syncStorageListener();
   snapshotCache.set(environmentId, next);
   notifyEnvironmentListeners(environmentId);
 }
@@ -204,4 +209,5 @@ export function resolveEffectiveUsageAccess(
 export function __resetProviderUsageFallbackConsentForTests(): void {
   snapshotCache.clear();
   memoryFallback.clear();
+  syncStorageListener();
 }
