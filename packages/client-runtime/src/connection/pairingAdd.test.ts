@@ -20,6 +20,8 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Random from "effect/Random";
+import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -29,7 +31,21 @@ import * as Socket from "effect/socket/Socket";
 
 import { remoteHttpClientLayer } from "../rpc/http.ts";
 import * as RpcSession from "../rpc/session.ts";
+import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as Persistence from "../platform/persistence.ts";
+import {
+  type ConnectionCatalogDocument,
+  EMPTY_CONNECTION_CATALOG_DOCUMENT,
+  compareAndSwapProfileExpiresAtInCatalog,
+  registerConnectionInCatalog,
+  relabelConnectionInCatalog,
+  removeCatalogValue,
+  removeConnectionFromCatalog,
+  removeConnectionRegistrationFromCatalog,
+  replaceCatalogValue,
+  replaceConnectionInCatalog,
+  replaceSavedConnectionCredential,
+} from "../platform/storageDocument.ts";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -38,6 +54,9 @@ import {
   type ConnectionRegistration,
   SshConnectionProfile,
 } from "./catalog.ts";
+import * as Connectivity from "./connectivity.ts";
+import * as ConnectionCredentialStore from "./credentialStore.ts";
+import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
@@ -58,8 +77,11 @@ import {
   rePairSavedBearerServer,
   verifyAndAddPairingCode,
 } from "./pairingAdd.ts";
+import * as ConnectionProfileStore from "./profileStore.ts";
 import * as EnvironmentRegistry from "./registry.ts";
-import { storageIdentityTargetKey } from "./storageIdentity.ts";
+import { EnvironmentSelection } from "./selection.ts";
+import { storageIdentityTargetKey, verifyPreparedStorageIdentity } from "./storageIdentity.ts";
+import * as ConnectionWakeups from "./wakeups.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-paired");
 /** What the client keys the saved entry by: derived from the host's store. */
@@ -1883,5 +1905,577 @@ describe("rePairSavedBearerServer", () => {
         expect(restored).toEqual({ target: savedTarget, profile: Option.some(legacyProfile) });
         expect(harness.savedCredentials.get(savedTarget.connectionId)).toEqual(savedCredential);
       }),
+  );
+
+  const makeCatalogRegistryRuntime = Effect.fn("TestPairingAdd.makeCatalogRegistryRuntime")(
+    function* (options: {
+      readonly catalogRef: Ref.Ref<ConnectionCatalogDocument>;
+      readonly descriptorByUrl: (url: string) => ExecutionEnvironmentDescriptor;
+      readonly sessionReplyByUrl: (url: string) => Effect.Effect<{
+        readonly storageInstanceId: string;
+        readonly credential: string;
+      }>;
+      readonly beforeIdentityTransition?: (
+        targetKey: string,
+        catalogRef: Ref.Ref<ConnectionCatalogDocument>,
+      ) => Effect.Effect<void>;
+      readonly onDriverConnect?: (
+        entry: ConnectionCatalogEntry,
+      ) => void;
+    }) {
+      const targetStore = Persistence.ConnectionTargetStore.of({
+        list: Ref.get(options.catalogRef).pipe(Effect.map((doc) => doc.targets)),
+      });
+      const registrationStore = Persistence.ConnectionRegistrationStore.of({
+        register: (registration) =>
+          Ref.update(options.catalogRef, (doc) => registerConnectionInCatalog(doc, registration)),
+        replaceConnection: (replacement) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const res = replaceConnectionInCatalog(doc, replacement);
+            return [
+              { replaced: res.replaced, current: res.current, previous: res.previous },
+              res.replaced ? res.document : doc,
+            ] as const;
+          }),
+        removeIfMatching: (registration) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const res = removeConnectionRegistrationFromCatalog(doc, registration);
+            return [
+              { removed: res.removed, current: res.current },
+              res.removed ? res.document : doc,
+            ] as const;
+          }),
+        remove: (target) =>
+          Ref.update(options.catalogRef, (doc) => removeConnectionFromCatalog(doc, target)),
+        relabel: (environmentId, label) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const res = relabelConnectionInCatalog(doc, environmentId, label);
+            return res === null
+              ? ([Option.none(), doc] as const)
+              : ([Option.some(res.target), res.document] as const);
+          }),
+      });
+      const identityStore = Persistence.AcceptedStorageIdentityStore.of({
+        get: (targetKey) =>
+          Ref.get(options.catalogRef).pipe(
+            Effect.map((doc) =>
+              Option.fromUndefinedOr(
+                doc.acceptedStorageIdentities.find((c) => c.targetKey === targetKey)
+                  ?.storageInstanceId,
+              ),
+            ),
+          ),
+        accept: (identity) =>
+          Ref.update(options.catalogRef, (doc) => ({
+            ...doc,
+            acceptedStorageIdentities: replaceCatalogValue(
+              doc.acceptedStorageIdentities,
+              (c) => c.targetKey,
+              identity,
+            ),
+          })),
+        rollbackAcceptance: (identity, previousStorageInstanceId) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const matches = doc.acceptedStorageIdentities.some(
+              (c) =>
+                c.targetKey === identity.targetKey &&
+                c.storageInstanceId === identity.storageInstanceId,
+            );
+            if (!matches) return [false, doc] as const;
+            const without = removeCatalogValue(
+              doc.acceptedStorageIdentities,
+              (c) => c.targetKey,
+              identity.targetKey,
+            );
+            return [
+              true,
+              {
+                ...doc,
+                acceptedStorageIdentities:
+                  previousStorageInstanceId === null
+                    ? without
+                    : replaceCatalogValue(without, (c) => c.targetKey, {
+                        targetKey: identity.targetKey,
+                        storageInstanceId: previousStorageInstanceId,
+                      }),
+              },
+            ] as const;
+          }),
+        transition: (targetKey, decide) =>
+          Effect.gen(function* () {
+            yield* options.beforeIdentityTransition?.(targetKey, options.catalogRef) ?? Effect.void;
+            return yield* Ref.modify(options.catalogRef, (doc) => {
+              const current =
+                doc.acceptedStorageIdentities.find((c) => c.targetKey === targetKey)
+                  ?.storageInstanceId ?? null;
+              const res = decide(current);
+              if (res.mutation._tag === "Keep") {
+                return [res.result, doc] as const;
+              }
+              return [
+                res.result,
+                {
+                  ...doc,
+                  acceptedStorageIdentities: replaceCatalogValue(
+                    doc.acceptedStorageIdentities,
+                    (c) => c.targetKey,
+                    {
+                      targetKey,
+                      storageInstanceId: res.mutation.storageInstanceId,
+                    },
+                  ),
+                },
+              ] as const;
+            });
+          }),
+      });
+      const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
+        get: (connectionId) =>
+          Ref.get(options.catalogRef).pipe(
+            Effect.map((doc) =>
+              Option.fromUndefinedOr(doc.profiles.find((p) => p.connectionId === connectionId)),
+            ),
+          ),
+        put: (profile) =>
+          Ref.update(options.catalogRef, (doc) => ({
+            ...doc,
+            profiles: replaceCatalogValue(doc.profiles, (p) => p.connectionId, profile),
+          })),
+        remove: (connectionId) =>
+          Ref.update(options.catalogRef, (doc) => ({
+            ...doc,
+            profiles: removeCatalogValue(doc.profiles, (p) => p.connectionId, connectionId),
+          })),
+        compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const res = compareAndSwapProfileExpiresAtInCatalog(
+              doc,
+              connectionId,
+              expectedToken,
+              expiresAt,
+            );
+            return [res.swapped, res.swapped ? res.document : doc] as const;
+          }),
+      });
+      const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
+        get: (connectionId) =>
+          Ref.get(options.catalogRef).pipe(
+            Effect.map((doc) =>
+              Option.fromUndefinedOr(
+                doc.credentials.find((c) => c.connectionId === connectionId)?.credential,
+              ),
+            ),
+          ),
+        put: (connectionId, credential) =>
+          Ref.update(options.catalogRef, (doc) => ({
+            ...doc,
+            credentials: replaceCatalogValue(doc.credentials, (c) => c.connectionId, {
+              connectionId,
+              credential,
+            }),
+          })),
+        remove: (connectionId) =>
+          Ref.update(options.catalogRef, (doc) => ({
+            ...doc,
+            credentials: removeCatalogValue(doc.credentials, (c) => c.connectionId, connectionId),
+          })),
+        putIfSaved: (connectionId, credential) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const next = replaceSavedConnectionCredential(doc, connectionId, credential);
+            return next === null ? [false, doc] : [true, next];
+          }),
+        compareAndSwapCredential: (connectionId, predicate, next) =>
+          Ref.modify(options.catalogRef, (doc) => {
+            const current = doc.credentials.find((c) => c.connectionId === connectionId)?.credential;
+            if (current === undefined || !predicate(current)) return [false, doc] as const;
+            const resolvedNext = typeof next === "function" ? next(current) : next;
+            const updated = replaceSavedConnectionCredential(doc, connectionId, resolvedNext);
+            return updated === null ? [false, doc] : [true, updated];
+          }),
+      });
+      const driver = ConnectionDriver.ConnectionDriver.of({
+        connect: (entry, reportProgress) =>
+          Effect.gen(function* () {
+            options.onDriverConnect?.(entry);
+            yield* reportProgress({ stage: "preparing" });
+            const profile =
+              Option.isSome(entry.profile) && entry.profile.value._tag === "BearerConnectionProfile"
+                ? entry.profile.value
+                : null;
+            if (profile === null) {
+              return yield* new ConnectionBlockedError({
+                reason: "configuration",
+                detail: "Missing profile",
+              });
+            }
+            if (profile.hostKey === null) {
+              return yield* new ConnectionBlockedError({
+                reason: "authentication",
+                detail: "Legacy token expired.",
+              });
+            }
+            const desc = options.descriptorByUrl(profile.httpBaseUrl);
+            const prepared: PreparedConnection = {
+              environmentId: entry.target.environmentId,
+              label: entry.target.label,
+              descriptor: desc,
+              httpBaseUrl: profile.httpBaseUrl,
+              socketUrl: `${profile.wsBaseUrl}ws-e2ee`,
+              httpAuthorization: null,
+              e2ee: {
+                hostKey: profile.hostKey,
+                auth: { kind: "bearer", credential: "unused" },
+              },
+              target: entry.target,
+            };
+            // Real supervisor path verifies prepared storage identity before opening!
+            yield* verifyPreparedStorageIdentity(prepared).pipe(
+              Effect.provideService(Persistence.AcceptedStorageIdentityStore, identityStore),
+            );
+            yield* reportProgress({ stage: "opening", prepared });
+            const session = {
+              client: {} as RpcSession.RpcSession["client"],
+              initialConfig: Effect.succeed({ environment: desc } as ServerConfig),
+              ready: Effect.void,
+              probe: Effect.void,
+              closed: Effect.never,
+              e2eeAuthenticated: Effect.succeed(null),
+            } satisfies RpcSession.RpcSession;
+            yield* reportProgress({ stage: "configuring", prepared, session });
+            yield* reportProgress({ stage: "synchronizing", prepared, session });
+            return { prepared, session, open: Effect.void };
+          }),
+      });
+      const cacheStore = Persistence.EnvironmentCacheStore.of({
+        loadShell: () => Effect.succeed(Option.none()),
+        saveShell: () => Effect.void,
+        loadThread: () => Effect.succeed(Option.none()),
+        saveThread: () => Effect.void,
+        removeThread: () => Effect.void,
+        clear: () => Effect.void,
+      });
+      const registry = yield* EnvironmentRegistry.make.pipe(
+        Effect.provideService(Persistence.ConnectionTargetStore, targetStore),
+        Effect.provideService(Persistence.ConnectionRegistrationStore, registrationStore),
+        Effect.provideService(Persistence.AcceptedStorageIdentityStore, identityStore),
+        Effect.provideService(Persistence.EnvironmentCacheStore, cacheStore),
+        Effect.provideService(
+          Persistence.EnvironmentOwnedDataCleanup,
+          Persistence.EnvironmentOwnedDataCleanup.of({ clear: () => Effect.void }),
+        ),
+        Effect.provideService(ConnectionProfileStore.ConnectionProfileStore, profileStore),
+        Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentialStore),
+        Effect.provideService(
+          Connectivity.Connectivity,
+          Connectivity.Connectivity.of({
+            status: Effect.succeed("online"),
+            changes: Stream.empty,
+          }),
+        ),
+        Effect.provideService(ConnectionDriver.ConnectionDriver, driver),
+        Effect.provideService(
+          ConnectionWakeups.ConnectionWakeups,
+          ConnectionWakeups.ConnectionWakeups.of({
+            changes: Stream.empty,
+            focusVisibility: Stream.empty,
+          }),
+        ),
+        Effect.provideService(
+          EnvironmentSelection,
+          EnvironmentSelection.of({
+            current: Effect.succeed(null),
+            changes: Stream.empty,
+          }),
+        ),
+        Effect.provideService(
+          ClientCapabilities.SshEnvironmentGateway,
+          ClientCapabilities.SshEnvironmentGateway.of({
+            provision: () => Effect.die(new Error("unused")),
+            ensureTunnel: () => Effect.die(new Error("unused")),
+            mintBearer: () => Effect.die(new Error("unused")),
+            disconnect: () => Effect.void,
+          }),
+        ),
+        Effect.provideService(Random.Random, {
+          nextDoubleUnsafe: () => 0.5,
+          nextIntUnsafe: () => 0,
+        }),
+      );
+      const httpLayer = remoteHttpClientLayer((input) =>
+        Promise.resolve(Response.json(options.descriptorByUrl(String(input)))),
+      );
+      const sessions = RpcSession.RpcSessionFactory.of({
+        connect: (prepared) =>
+          Effect.gen(function* () {
+            const reply = yield* options.sessionReplyByUrl(prepared.httpBaseUrl);
+            const desc = options.descriptorByUrl(prepared.httpBaseUrl);
+            return {
+              client: {
+                [WS_METHODS.authConfirmPairing]: () => Effect.succeed({}),
+              } as unknown as RpcSession.RpcSession["client"],
+              connected: Effect.void,
+              ready: Effect.void,
+              initialConfig: Effect.succeed({
+                environment: {
+                  ...desc,
+                  storageInstanceId: reply.storageInstanceId,
+                },
+              } as ServerConfig),
+              probe: Effect.void,
+              closed: Effect.never,
+              e2eeAuthenticated: Effect.succeed({
+                type: "e2ee_authenticated",
+                storageInstanceId: reply.storageInstanceId,
+                environmentId: desc.environmentId,
+                credential: reply.credential,
+                expiresAt: "2026-12-30T00:00:00.000Z",
+                pairingConfirmationRequired: true,
+              }),
+              authenticatedSlot: Effect.succeed("primary"),
+            } satisfies RpcSession.EstablishingRpcSession;
+          }),
+      });
+      const runRePair = (
+        envId: EnvironmentId,
+        payload: RemotePairingCodePayload,
+        rePairOptions?: { readonly confirmIdentityChange?: boolean },
+      ) =>
+        rePairSavedBearerServer(envId, encodePairingCode(payload), rePairOptions).pipe(
+          Effect.provide(httpLayer),
+          Effect.provideService(RpcSession.RpcSessionFactory, sessions),
+          Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
+          Effect.provideService(Persistence.AcceptedStorageIdentityStore, identityStore),
+        );
+      return { registry, runRePair };
+    },
+  );
+
+  it.effect(
+    "does not start supervisor before accepted storage identity is persisted on legacy Pair again, and rolls back cleanly on external identity race",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const legacyProfile = new BearerConnectionProfile({
+            ...savedProfile,
+            hostKey: null,
+          });
+          const catalogRef = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [legacyProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: savedCredential }],
+          });
+          const newHostConnects: string[] = [];
+          let desiredDuringTransition: boolean | null = null;
+          let connectsDuringTransition = 0;
+
+          const runtime = yield* makeCatalogRegistryRuntime({
+            catalogRef,
+            descriptorByUrl: () => descriptor({ storageInstanceId: STORAGE_IDENTITY }),
+            sessionReplyByUrl: () =>
+              Effect.succeed({
+                storageInstanceId: STORAGE_IDENTITY,
+                credential: "minted-new-cred",
+              }),
+            onDriverConnect: (entry) => {
+              if (
+                Option.isSome(entry.profile) &&
+                entry.profile.value._tag === "BearerConnectionProfile" &&
+                entry.profile.value.hostKey !== null
+              ) {
+                newHostConnects.push(entry.profile.value.hostKey);
+              }
+            },
+            beforeIdentityTransition: () =>
+              Effect.gen(function* () {
+                // Yield to let any prematurely-started supervisor execute verifyPreparedStorageIdentity!
+                for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+                desiredDuringTransition = (yield* runtime.registry.state(savedEnvId)).desired;
+                connectsDuringTransition = newHostConnects.length;
+              }),
+          });
+
+          yield* runtime.registry.start;
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+          expect((yield* runtime.registry.state(savedEnvId)).phase).toBe("blocked");
+
+          const result = yield* runtime.runRePair(savedEnvId, validPayload(), {
+            confirmIdentityChange: true,
+          });
+          expect(result).toBe(savedEnvId);
+          expect(desiredDuringTransition).toBe(false);
+          expect(connectsDuringTransition).toBe(0);
+
+          for (let i = 0; i < 20; i += 1) yield* Effect.yieldNow;
+          expect((yield* runtime.registry.state(savedEnvId)).phase).toBe("connected");
+          expect(newHostConnects).toEqual([HOST_KEY]);
+
+          // External concurrent write during legacy Pair again must roll back cleanly without leaving the new storageInstanceId pinned.
+          const raceCatalogRef = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [legacyProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: savedCredential }],
+          });
+          let racedOnce = false;
+          const raceRuntime = yield* makeCatalogRegistryRuntime({
+            catalogRef: raceCatalogRef,
+            descriptorByUrl: () => descriptor({ storageInstanceId: STORAGE_IDENTITY }),
+            sessionReplyByUrl: () =>
+              Effect.succeed({
+                storageInstanceId: STORAGE_IDENTITY,
+                credential: "minted-raced-cred",
+              }),
+            beforeIdentityTransition: (targetKey, ref) =>
+              Effect.gen(function* () {
+                for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
+                if (!racedOnce) {
+                  racedOnce = true;
+                  yield* Ref.update(ref, (doc) => ({
+                    ...doc,
+                    acceptedStorageIdentities: replaceCatalogValue(
+                      doc.acceptedStorageIdentities,
+                      (c) => c.targetKey,
+                      { targetKey, storageInstanceId: "external-winner-store" },
+                    ),
+                  }));
+                }
+              }),
+          });
+          yield* raceRuntime.registry.start;
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+          const racedRes = yield* raceRuntime
+            .runRePair(savedEnvId, validPayload(), { confirmIdentityChange: true })
+            .pipe(Effect.result);
+          expect(Result.isFailure(racedRes)).toBe(true);
+          const finalDoc = yield* Ref.get(raceCatalogRef);
+          expect(finalDoc.acceptedStorageIdentities).toEqual([
+            {
+              targetKey: storageIdentityTargetKey(savedTarget),
+              storageInstanceId: "external-winner-store",
+            },
+          ]);
+          expect(finalDoc.profiles[0]).toEqual(legacyProfile);
+          expect(finalDoc.credentials[0]?.credential).toEqual(savedCredential);
+          expect((yield* raceRuntime.registry.state(savedEnvId)).desired).toBe(true);
+        }),
+      ),
+  );
+
+  it.effect(
+    "serializes two concurrent tabs running legacy Pair again for Host A and Host B with zero corrupted pin",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
+          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+          const storageA = "storage-host-a";
+          const storageB = "storage-host-b";
+          const legacyProfile = new BearerConnectionProfile({
+            ...savedProfile,
+            hostKey: null,
+          });
+          const sharedCatalog = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [legacyProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: savedCredential }],
+          });
+          const bPaused = yield* Deferred.make<void>();
+          const releaseB = yield* Deferred.make<void>();
+          const aBeforeIdentity = yield* Deferred.make<void>();
+          const releaseAIdentity = yield* Deferred.make<void>();
+
+          const aConnects: string[] = [];
+          let aDesiredBeforeIdentity: boolean | null = null;
+          let aConnectsBeforeIdentity = 0;
+
+          const tabA = yield* makeCatalogRegistryRuntime({
+            catalogRef: sharedCatalog,
+            descriptorByUrl: (url) =>
+              descriptor({ storageInstanceId: url.includes("host-a") ? storageA : storageB }),
+            sessionReplyByUrl: () =>
+              Effect.succeed({ storageInstanceId: storageA, credential: "cred-a" }),
+            onDriverConnect: (entry) => {
+              if (
+                Option.isSome(entry.profile) &&
+                entry.profile.value._tag === "BearerConnectionProfile" &&
+                entry.profile.value.hostKey !== null
+              ) {
+                aConnects.push(entry.profile.value.hostKey);
+              }
+            },
+            beforeIdentityTransition: () =>
+              Effect.gen(function* () {
+                for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
+                aDesiredBeforeIdentity = (yield* tabA.registry.state(savedEnvId)).desired;
+                aConnectsBeforeIdentity = aConnects.length;
+                yield* Deferred.succeed(aBeforeIdentity, undefined);
+                yield* Deferred.await(releaseAIdentity);
+              }),
+          });
+          const tabB = yield* makeCatalogRegistryRuntime({
+            catalogRef: sharedCatalog,
+            descriptorByUrl: (url) =>
+              descriptor({ storageInstanceId: url.includes("host-a") ? storageA : storageB }),
+            sessionReplyByUrl: () =>
+              Deferred.succeed(bPaused, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseB)),
+                Effect.as({ storageInstanceId: storageB, credential: "cred-b" }),
+              ),
+          });
+
+          const fiberB = yield* tabB
+            .runRePair(
+              savedEnvId,
+              validPayload({
+                endpoint: "http://host-b.example.test:3773",
+                hostKey: hostKeyB,
+                storageInstanceId: storageB,
+              }),
+              { confirmIdentityChange: true },
+            )
+            .pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(bPaused);
+
+          const fiberA = yield* tabA
+            .runRePair(
+              savedEnvId,
+              validPayload({
+                endpoint: "http://host-a.example.test:3773",
+                hostKey: hostKeyA,
+                storageInstanceId: storageA,
+              }),
+              { confirmIdentityChange: true },
+            )
+            .pipe(Effect.result, Effect.forkChild);
+
+          // Pause Tab A right after replaceBearerConnection and before identities.transition,
+          // then let Tab B try to write concurrently.
+          yield* Deferred.await(aBeforeIdentity);
+          yield* Deferred.succeed(releaseB, undefined);
+          const resultB = yield* Fiber.join(fiberB);
+
+          yield* Deferred.succeed(releaseAIdentity, undefined);
+          const resultA = yield* Fiber.join(fiberA);
+          expect(aDesiredBeforeIdentity).toBe(false);
+          expect(aConnectsBeforeIdentity).toBe(0);
+          expect(Result.isFailure(resultB)).toBe(true);
+          expect(resultA).toEqual(Result.succeed(savedEnvId));
+
+          const doc = yield* Ref.get(sharedCatalog);
+          expect(doc.acceptedStorageIdentities).toEqual([
+            { targetKey: storageIdentityTargetKey(savedTarget), storageInstanceId: storageA },
+          ]);
+          const prof = doc.profiles.find((p) => p.connectionId === savedTarget.connectionId);
+          expect(prof?._tag === "BearerConnectionProfile" ? prof.hostKey : null).toBe(hostKeyA);
+          expect(doc.credentials.find((c) => c.connectionId === savedTarget.connectionId)?.credential).toEqual(
+            new BearerConnectionCredential({
+              token: "cred-a",
+              expiresAt: "2026-12-30T00:00:00.000Z",
+            }),
+          );
+        }),
+      ),
   );
 });

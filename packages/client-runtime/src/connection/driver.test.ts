@@ -1164,4 +1164,243 @@ describe("ConnectionDriver sliding renewal", () => {
         expect(confirmFailLease.renewalFailed).toBe(true);
       }),
   );
+
+  it.effect(
+    "reports configuring immediately with session for null expiresAt and with null session for <15d bearer",
+    () =>
+      Effect.gen(function* () {
+        const nullReady = yield* Deferred.make<void>();
+        const nullProgress: Array<ConnectionDriver.ConnectionDriverProgress> = [];
+        const nullHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-null",
+            expiresAt: null,
+          }),
+          sessionRenewalCapability: true,
+          ready: Deferred.await(nullReady),
+        });
+        const nullConnecting = yield* nullHarness.driver
+          .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
+            Effect.sync(() => {
+              nullProgress.push(progress);
+            }),
+          )
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust(0);
+        expect(nullProgress.map((p) => p.stage)).toEqual(["preparing", "opening", "configuring"]);
+        const nullConfiguring = nullProgress.find((p) => p.stage === "configuring");
+        expect(nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null).not.toBeNull();
+        expect(nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : undefined).toBeDefined();
+        yield* Deferred.succeed(nullReady, undefined);
+        const nullLease = yield* Fiber.join(nullConnecting);
+        expect(nullLease.session).toBe(
+          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null,
+        );
+
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewingReady = yield* Deferred.make<void>();
+        const renewingProgress: Array<ConnectionDriver.ConnectionDriverProgress> = [];
+        const renewingHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-soon",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          ready: Deferred.await(renewingReady),
+        });
+        const renewingConnecting = yield* renewingHarness.driver
+          .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
+            Effect.sync(() => {
+              renewingProgress.push(progress);
+            }),
+          )
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* TestClock.adjust(0);
+        expect(renewingProgress.map((p) => p.stage)).toEqual([
+          "preparing",
+          "opening",
+          "configuring",
+        ]);
+        const renewingConfiguring = renewingProgress.find((p) => p.stage === "configuring");
+        expect(
+          renewingConfiguring && "session" in renewingConfiguring
+            ? renewingConfiguring.session
+            : undefined,
+        ).toBeNull();
+        yield* Deferred.succeed(renewingReady, undefined);
+        const err = yield* Fiber.join(renewingConnecting);
+        expect(err._tag).toBe("ConnectionTransientError");
+      }),
+  );
+
+  it.effect(
+    "evaluates sliding renewal eligibility once before configuring so crossing <15d during initialConfig does not renew after publishing session",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const boundaryExpiry = DateTime.formatIso(
+          DateTime.makeUnsafe(nowMs + 15 * 24 * 60 * 60 * 1_000 + 1_000),
+        );
+        const ready = yield* Deferred.make<void>();
+        let subscribeShellCalls = 0;
+        const harness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-boundary",
+            expiresAt: boundaryExpiry,
+          }),
+          authReplyExpiresAt: boundaryExpiry,
+          sessionRenewalCapability: true,
+          ready: Deferred.await(ready),
+          onSubscribeShell: () => {
+            subscribeShellCalls += 1;
+          },
+        });
+
+        const connecting = yield* harness.driver
+          .connect({ target: bearerTarget, profile: Option.none() }, (progress) =>
+            Effect.gen(function* () {
+              if (
+                progress.stage === "configuring" &&
+                progress.session !== undefined &&
+                progress.session !== null
+              ) {
+                yield* Stream.runDrain(
+                  progress.session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}),
+                ).pipe(Effect.ignore, Effect.forkChild);
+                yield* Effect.yieldNow;
+              }
+            }),
+          )
+          .pipe(Effect.forkChild);
+
+        yield* TestClock.adjust(0);
+        for (let i = 0; i < 10; i += 1) yield* Effect.yieldNow;
+        expect(subscribeShellCalls).toBe(1);
+
+        // Cross the 15-day boundary while initialConfig is still loading.
+        yield* TestClock.adjust("2 seconds");
+        yield* Deferred.succeed(ready, undefined);
+
+        const lease = yield* Fiber.join(connecting);
+        expect(lease.prepared.environmentId).toBe(bearerTarget.environmentId);
+        expect(yield* Ref.get(harness.renewCalls)).toBe(0);
+        expect(yield* Ref.get(harness.confirmCalls)).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "CAS-clears stagedBearerToken on typed auth.confirmSessionRenewal failure while marking renewalFailed",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+        const harness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-bad",
+              credential: "staged-bad",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+          onConfirmSessionRenewal: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "invalid-replacement",
+                message: "Confirm rejected.",
+              }),
+            ),
+        });
+
+        const lease = yield* Effect.scoped(
+          harness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect(lease.renewalFailed).toBe(true);
+        expect(harness.credentialsMap.get(bearerTarget.connectionId)).toEqual(
+          new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "retries idempotent renewal on fallback-authenticated connect when stagedBearerToken exists and marks renewalFailed if recovery fails",
+    () =>
+      Effect.gen(function* () {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const expiringSoon = isoDaysFrom(nowMs, 3);
+        const renewedExpiry = isoDaysFrom(nowMs, 30);
+
+        const recoverHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+            stagedBearerToken: "staged-pending",
+            stagedExpiresAt: renewedExpiry,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          authenticatedSlot: "fallback",
+          fallbackPreparedCredential: { staged: "staged-pending", fallback: "active-1" },
+          onRenewSession: () =>
+            Effect.succeed({
+              replacementSessionId: "sess-pending",
+              credential: "staged-pending",
+              expiresAt: DateTime.makeUnsafe(renewedExpiry),
+            }),
+        });
+
+        const err = yield* Effect.scoped(
+          recoverHarness.driver
+            .connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void)
+            .pipe(Effect.flip),
+        );
+        expect(err._tag).toBe("ConnectionTransientError");
+        if (err._tag === "ConnectionTransientError") {
+          expect(err.immediateReconnect).toBe(true);
+        }
+        expect(yield* Ref.get(recoverHarness.renewCalls)).toBe(1);
+        expect(yield* Ref.get(recoverHarness.confirmCalls)).toEqual(["sess-pending"]);
+
+        const failRecoverHarness = yield* makeBearerHarness({
+          initialCredential: new BearerConnectionCredential({
+            token: "active-1",
+            expiresAt: expiringSoon,
+            stagedBearerToken: "staged-pending",
+            stagedExpiresAt: renewedExpiry,
+          }),
+          authReplyExpiresAt: expiringSoon,
+          sessionRenewalCapability: true,
+          authenticatedSlot: "fallback",
+          fallbackPreparedCredential: { staged: "staged-pending", fallback: "active-1" },
+          onRenewSession: () =>
+            Effect.fail(
+              new AuthSessionRenewalError({
+                reason: "store-error",
+                message: "Cannot mint replacement.",
+              }),
+            ),
+        });
+
+        const failLease = yield* Effect.scoped(
+          failRecoverHarness.driver.connect(
+            { target: bearerTarget, profile: Option.none() },
+            () => Effect.void,
+          ),
+        );
+        expect(failLease.renewalFailed).toBe(true);
+      }),
+  );
 });
