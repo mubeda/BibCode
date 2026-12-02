@@ -293,16 +293,38 @@ function isProcessAliveDefault(pid: number): boolean {
   }
 }
 
-function tryReadLockHolderPid(lockPath: string): number | null {
+interface LockHolderInfo {
+  readonly pid: number;
+  readonly token: string | null;
+}
+
+function tryReadLockHolder(lockPath: string): LockHolderInfo | null {
   try {
     const raw = NodeFS.readFileSync(lockPath, "utf8");
-    const parsed = JSON.parse(raw) as { readonly pid?: unknown };
+    const parsed = JSON.parse(raw) as { readonly pid?: unknown; readonly token?: unknown };
     if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
-      return parsed.pid;
+      const token =
+        typeof parsed.token === "string" && parsed.token.length > 0 ? parsed.token : null;
+      return { pid: parsed.pid, token };
     }
     return null;
   } catch {
     return null;
+  }
+}
+
+function restoreClaimedLock(staleClaimPath: string, lockPath: string): void {
+  try {
+    NodeFS.linkSync(staleClaimPath, lockPath);
+  } catch (linkError) {
+    const linkCode = (linkError as NodeJS.ErrnoException | undefined)?.code;
+    if (linkCode !== "EEXIST" && !NodeFS.existsSync(lockPath)) {
+      try {
+        NodeFS.renameSync(staleClaimPath, lockPath);
+      } catch {
+        // Ignore if another contender already replaced lockPath.
+      }
+    }
   }
 }
 
@@ -335,6 +357,10 @@ export function acquireSmokeAccountLock(
       NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
       0o600,
     );
+  const lockHeldError = () =>
+    new WindowsReleaseSmokeError(
+      `Another Windows release smoke run holds lock ${lockPath}. Wait for it to finish before starting another run.`,
+    );
 
   let fd: number;
   try {
@@ -342,26 +368,47 @@ export function acquireSmokeAccountLock(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code === "EEXIST") {
-      const holderPid = tryReadLockHolderPid(lockPath);
-      if (holderPid !== null && !isPidAlive(holderPid)) {
-        NodeFS.rmSync(lockPath, { force: true });
+      const holder = tryReadLockHolder(lockPath);
+      if (holder !== null && !isPidAlive(holder.pid)) {
+        const staleClaimPath = `${lockPath}.stale-${String(options.pid ?? process.pid)}-${NodeCrypto.randomUUID()}`;
+        try {
+          NodeFS.renameSync(lockPath, staleClaimPath);
+        } catch (renameError) {
+          const renameCode = (renameError as NodeJS.ErrnoException | undefined)?.code;
+          if (renameCode === "ENOENT") {
+            throw lockHeldError();
+          }
+          throw new WindowsReleaseSmokeError(
+            `Failed to recover stale smoke account lock ${lockPath}: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
+          );
+        }
+        try {
+          const claimed = tryReadLockHolder(staleClaimPath);
+          if (
+            claimed === null ||
+            claimed.pid !== holder.pid ||
+            claimed.token !== holder.token ||
+            isPidAlive(claimed.pid)
+          ) {
+            restoreClaimedLock(staleClaimPath, lockPath);
+            throw lockHeldError();
+          }
+        } finally {
+          NodeFS.rmSync(staleClaimPath, { force: true });
+        }
         try {
           fd = openExclusive();
         } catch (retryError) {
           const retryCode = (retryError as NodeJS.ErrnoException | undefined)?.code;
           if (retryCode === "EEXIST") {
-            throw new WindowsReleaseSmokeError(
-              `Another Windows release smoke run holds lock ${lockPath}. Wait for it to finish before starting another run.`,
-            );
+            throw lockHeldError();
           }
           throw new WindowsReleaseSmokeError(
             `Failed to acquire smoke account lock ${lockPath}: ${retryError instanceof Error ? retryError.message : String(retryError)}`,
           );
         }
       } else {
-        throw new WindowsReleaseSmokeError(
-          `Another Windows release smoke run holds lock ${lockPath}. Wait for it to finish before starting another run.`,
-        );
+        throw lockHeldError();
       }
     } else {
       throw new WindowsReleaseSmokeError(
@@ -370,9 +417,11 @@ export function acquireSmokeAccountLock(
     }
   }
 
+  const token = NodeCrypto.randomUUID();
   try {
     const payload = JSON.stringify({
       pid: options.pid ?? process.pid,
+      token,
       acquiredAt: new Date().toISOString(),
     });
     NodeFS.writeFileSync(fd, `${payload}\n`, "utf8");
@@ -386,7 +435,10 @@ export function acquireSmokeAccountLock(
     release() {
       if (released) return;
       released = true;
-      NodeFS.rmSync(lockPath, { force: true });
+      const current = tryReadLockHolder(lockPath);
+      if (current?.token === token) {
+        NodeFS.rmSync(lockPath, { force: true });
+      }
     },
   };
 }
@@ -523,12 +575,22 @@ export function validateWindowsSmokePaths(
     const canonicalParent = canonicalizeExistingPath(resolvedParent, fsOps, "posix");
     const homedirRaw = options.homedir ?? env.HOME ?? NodeOS.homedir();
     const resolvedHomedir = NodePath.posix.resolve(homedirRaw);
-    const forbiddenPosix = NodePath.posix.join(resolvedHomedir, ".bibcode");
+    const canonicalHomedir = canonicalizeExistingPath(resolvedHomedir, fsOps, "posix");
+    const forbiddenPosixRoots = [
+      ...new Set([
+        NodePath.posix.join(resolvedHomedir, ".bibcode"),
+        canonicalizeExistingPath(NodePath.posix.join(resolvedHomedir, ".bibcode"), fsOps, "posix"),
+        NodePath.posix.join(canonicalHomedir, ".bibcode"),
+        canonicalizeExistingPath(NodePath.posix.join(canonicalHomedir, ".bibcode"), fsOps, "posix"),
+      ]),
+    ];
     for (const candidate of [resolvedParent, canonicalParent]) {
-      if (isSameOrDescendantPosixPath(candidate, forbiddenPosix)) {
-        throw new WindowsReleaseSmokeError(
-          `Refusing default BiBCode profile root ${parentDirRaw} for --bibcode-home.`,
-        );
+      for (const forbiddenPosix of forbiddenPosixRoots) {
+        if (isSameOrDescendantPosixPath(candidate, forbiddenPosix)) {
+          throw new WindowsReleaseSmokeError(
+            `Refusing default BiBCode profile root ${parentDirRaw} for --bibcode-home.`,
+          );
+        }
       }
     }
     const runRoot = NodePath.posix.join(canonicalParent, `bibcode-smoke-${runId}`);
@@ -571,26 +633,38 @@ export function validateWindowsSmokePaths(
     }
   }
   const localAppDataRaw = env.LOCALAPPDATA?.trim();
-  const resolveWin32IfAbsolute = (raw: string): string => {
-    if (!isWindowsDriveAbsolute(raw)) return raw;
-    const resolved = NodePath.win32.resolve(stripWin32LongPrefix(raw).replaceAll("/", "\\"));
-    return canonicalizeExistingPath(resolved, fsOps, "win32");
+  const expandWin32RootCandidates = (baseRaw: string, leaf: string): ReadonlyArray<string> => {
+    if (!isWindowsDriveAbsolute(baseRaw)) {
+      return [normalizeWindowsProgramPath(NodePath.win32.join(baseRaw, leaf))];
+    }
+    const logicalBase = NodePath.win32.resolve(stripWin32LongPrefix(baseRaw).replaceAll("/", "\\"));
+    const canonicalBase = canonicalizeExistingPath(logicalBase, fsOps, "win32");
+    const results = new Set<string>();
+    for (const base of [logicalBase, canonicalBase]) {
+      const joined = NodePath.win32.join(base, leaf);
+      results.add(normalizeWindowsProgramPath(joined));
+      results.add(normalizeWindowsProgramPath(canonicalizeExistingPath(joined, fsOps, "win32")));
+    }
+    return [...results];
   };
   if (localAppDataRaw) {
-    const resolvedLocalAppData = resolveWin32IfAbsolute(localAppDataRaw);
-    const installedLocalAppData = normalizeWindowsProgramPath(
-      NodePath.win32.join(resolvedLocalAppData, "BiBCode"),
-    );
-    const installedPrograms = normalizeWindowsProgramPath(
-      NodePath.win32.join(resolvedLocalAppData, "Programs"),
-    );
+    const installedLocalAppDataCandidates = expandWin32RootCandidates(localAppDataRaw, "BiBCode");
+    const installedProgramsCandidates = expandWin32RootCandidates(localAppDataRaw, "Programs");
     for (const normalizedExe of exeCandidates) {
-      if (isSameOrDescendantPath(normalizedExe, installedLocalAppData)) {
+      if (
+        installedLocalAppDataCandidates.some((installedLocalAppData) =>
+          isSameOrDescendantPath(normalizedExe, installedLocalAppData),
+        )
+      ) {
         throw new WindowsReleaseSmokeError(
           `Refusing installed executable under %LOCALAPPDATA%\\BiBCode: ${executableRaw}.`,
         );
       }
-      if (isSameOrDescendantPath(normalizedExe, installedPrograms)) {
+      if (
+        installedProgramsCandidates.some((installedPrograms) =>
+          isSameOrDescendantPath(normalizedExe, installedPrograms),
+        )
+      ) {
         throw new WindowsReleaseSmokeError(
           `Refusing installed executable under %LOCALAPPDATA%\\Programs: ${executableRaw}.`,
         );
@@ -623,15 +697,12 @@ export function validateWindowsSmokePaths(
   }
 
   const homedirRaw = options.homedir ?? env.USERPROFILE ?? NodeOS.homedir();
-  const resolvedHomedir = resolveWin32IfAbsolute(homedirRaw);
   const appDataRaw = env.APPDATA?.trim();
   const forbiddenProfileRoots = [
-    NodePath.win32.join(resolvedHomedir, ".bibcode"),
-    ...(localAppDataRaw
-      ? [NodePath.win32.join(resolveWin32IfAbsolute(localAppDataRaw), "BiBCode")]
-      : []),
-    ...(appDataRaw ? [NodePath.win32.join(resolveWin32IfAbsolute(appDataRaw), "BiBCode")] : []),
-  ].map(normalizeWindowsProgramPath);
+    ...expandWin32RootCandidates(homedirRaw, ".bibcode"),
+    ...(localAppDataRaw ? expandWin32RootCandidates(localAppDataRaw, "BiBCode") : []),
+    ...(appDataRaw ? expandWin32RootCandidates(appDataRaw, "BiBCode") : []),
+  ];
 
   for (const normalizedParent of parentCandidates) {
     for (const forbidden of forbiddenProfileRoots) {
@@ -1645,9 +1716,27 @@ export async function launchIsolatedShippedDesktop(
   const cdpPort = await reserveFreeLoopbackPort(input.cdpPort);
   const baseEnv: Record<string, string | undefined> = { ...(options.baseEnv ?? process.env) };
   delete baseEnv.BIBCODE_PORT;
+  const existingWslEnv = (baseEnv.WSLENV ?? "")
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  const hasTranslatedBibcodeHome = existingWslEnv.some((entry) => {
+    if (!entry.startsWith("BIBCODE_HOME/")) return false;
+    const flags = entry.slice("BIBCODE_HOME/".length);
+    return (
+      (flags.includes("p") || flags.includes("l")) && (!flags.includes("w") || flags.includes("u"))
+    );
+  });
+  const withoutBareOrBadBibcodeHome = existingWslEnv.filter(
+    (entry) => entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
+  );
+  const childWslEnv = hasTranslatedBibcodeHome
+    ? existingWslEnv.join(":")
+    : [...withoutBareOrBadBibcodeHome, "BIBCODE_HOME/p"].join(":");
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     BIBCODE_HOME: input.bibcodeHome,
+    WSLENV: childWslEnv,
     WEBVIEW2_USER_DATA_FOLDER: input.webview2UserDataDir,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${String(cdpPort)}`,
   };
@@ -2165,6 +2254,7 @@ export function verifyLiveWslPrerequisites(options: {
   const fileExists = options.fileExists ?? isRegularFile;
   const wslRunner = options.wslRunner ?? runWslDefault;
 
+  const windowsBibcodeHome = options.env.BIBCODE_HOME?.trim();
   const wslEnvEntries = (options.env.WSLENV ?? "")
     .split(":")
     .map((entry) => entry.trim())
@@ -2172,8 +2262,14 @@ export function verifyLiveWslPrerequisites(options: {
   const bibcodeWslEnvEntries = wslEnvEntries.filter(
     (entry) => entry === "BIBCODE_HOME" || entry.startsWith("BIBCODE_HOME/"),
   );
-  let propagatesBibcodeHome = false;
-  if (options.env.BIBCODE_HOME && bibcodeWslEnvEntries.length > 0) {
+  if (windowsBibcodeHome) {
+    if (bibcodeWslEnvEntries.length === 0) {
+      return {
+        ok: false,
+        reason:
+          "Unavailable evidence: WSLENV does not propagate Windows BIBCODE_HOME as a translated Linux path (/p).",
+      };
+    }
     for (const entry of bibcodeWslEnvEntries) {
       const slashIndex = entry.indexOf("/");
       const flags = slashIndex >= 0 ? entry.slice(slashIndex + 1) : "";
@@ -2187,7 +2283,6 @@ export function verifyLiveWslPrerequisites(options: {
         };
       }
     }
-    propagatesBibcodeHome = true;
   }
 
   const candidates = resolveWindowsSideWslBinaryCandidates(options.cwd, options.env);
@@ -2278,9 +2373,9 @@ export function verifyLiveWslPrerequisites(options: {
     };
   }
 
-  if (propagatesBibcodeHome && options.env.BIBCODE_HOME) {
+  if (windowsBibcodeHome) {
     const translatedHomeRes = wslRunner(
-      ["-d", targetDistro.name, "--", "wslpath", "-a", options.env.BIBCODE_HOME],
+      ["-d", targetDistro.name, "--", "wslpath", "-a", windowsBibcodeHome],
       options.env,
     );
     const rawExpectedHome = translatedHomeRes.stdout.trim().split(/\r?\n/u)[0]?.trim() ?? "";
@@ -3028,24 +3123,32 @@ export async function runWindowsReleaseSmokeScenarios(
         error: "WSL settings inspection failed before live WSL toggle.",
       });
     } else {
+      let wslPrereq: ReturnType<typeof verifyLiveWslPrerequisites>;
       try {
-        const wslPrereq = verifyLiveWslPrerequisites({
+        wslPrereq = verifyLiveWslPrerequisites({
           cwd,
           env,
           ...(capabilities.fileExists ? { fileExists: capabilities.fileExists } : {}),
           ...(capabilities.wslRunner ? { wslRunner: capabilities.wslRunner } : {}),
         });
-        if (!wslPrereq.ok || !wslInspect.available) {
-          scenarios.push({
-            id: "wsl-live-restart",
-            evidenceClass: "unavailable",
-            status: "unavailable",
-            detail: "Live WSL prerequisites were not satisfied; WSL was not toggled.",
-            unavailableReason: !wslPrereq.ok
-              ? wslPrereq.reason
-              : "Unavailable evidence: Local environment UI reported WSL backend unavailable.",
-          });
-        } else {
+      } catch (probeError) {
+        wslPrereq = {
+          ok: false,
+          reason: `Unavailable evidence: WSL prerequisite probe failed (${formatErrorMessage(probeError)}).`,
+        };
+      }
+      if (!wslPrereq.ok || !wslInspect.available) {
+        scenarios.push({
+          id: "wsl-live-restart",
+          evidenceClass: "unavailable",
+          status: "unavailable",
+          detail: "Live WSL prerequisites were not satisfied; WSL was not toggled.",
+          unavailableReason: !wslPrereq.ok
+            ? wslPrereq.reason
+            : "Unavailable evidence: Local environment UI reported WSL backend unavailable.",
+        });
+      } else {
+        try {
           await driver.evaluate(
             `/* smokeStep:toggleWslOn */ (async () => {
               const deadline = Date.now() + ${String(stepTimeoutMs)};
@@ -3157,15 +3260,15 @@ export async function runWindowsReleaseSmokeScenarios(
             status: "passed",
             detail: `Toggled live WSL backend on and off cleanly for distro ${wslPrereq.distro} using ${wslPrereq.linuxBinary} and BIBCODE_HOME=${wslPrereq.wslHome}.`,
           });
+        } catch (error) {
+          scenarios.push({
+            id: "wsl-live-restart",
+            evidenceClass: "native",
+            status: "failed",
+            detail: "Live WSL backend toggle scenario failed.",
+            error: formatErrorMessage(error),
+          });
         }
-      } catch (error) {
-        scenarios.push({
-          id: "wsl-live-restart",
-          evidenceClass: "native",
-          status: "failed",
-          detail: "Live WSL backend toggle scenario failed.",
-          error: formatErrorMessage(error),
-        });
       }
     }
   }

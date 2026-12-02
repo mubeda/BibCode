@@ -2508,7 +2508,10 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(badWslEnv.res.ok).toBe(false);
 
       // Verify explicit child env is forwarded to wslRunner!
-      const childEnv = { BIBCODE_HOME: String.raw`C:\smoke\bibcode-home` };
+      const childEnv = {
+        BIBCODE_HOME: String.raw`C:\smoke\bibcode-home`,
+        WSLENV: "BIBCODE_HOME/p",
+      };
       const good = runWithEnvLine(
         "HOME=/home/test-user\nBIBCODE_HOME=/tmp/bibcode-smoke-wsl-1\n",
         childEnv,
