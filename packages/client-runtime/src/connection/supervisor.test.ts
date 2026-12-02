@@ -1758,7 +1758,8 @@ describe("EnvironmentSupervisor", () => {
           ],
         ]);
         const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
-          get: (connectionId) => Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
+          get: (connectionId) =>
+            Effect.succeed(Option.fromNullishOr(credentials.get(connectionId))),
           put: (connectionId, credential) =>
             Effect.sync(() => void credentials.set(connectionId, credential)),
           remove: (connectionId) => Effect.sync(() => void credentials.delete(connectionId)),
@@ -1858,7 +1859,10 @@ describe("EnvironmentSupervisor", () => {
           Effect.provideService(ConnectionResolver.ConnectionResolver, resolver),
           Effect.provideService(RpcSession.RpcSessionFactory, sessions),
           Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
-          Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentialStore),
+          Effect.provideService(
+            ConnectionCredentialStore.ConnectionCredentialStore,
+            credentialStore,
+          ),
           Effect.provideService(ConnectionProfileStore.ConnectionProfileStore, profileStore),
         );
         const networkStatus = yield* SubscriptionRef.make<NetworkStatus>("online");
@@ -1919,7 +1923,9 @@ describe("EnvironmentSupervisor", () => {
           stage: "configuring",
           attempt: 1,
         });
-        expect(Option.isNone(yield* SubscriptionRef.get(supervisor.subscriptionSession!))).toBe(true);
+        expect(Option.isNone(yield* SubscriptionRef.get(supervisor.subscriptionSession!))).toBe(
+          true,
+        );
         expect(yield* Ref.get(publishedSubSessions)).toHaveLength(0);
 
         yield* TestClock.adjust("4 seconds");
@@ -1929,9 +1935,9 @@ describe("EnvironmentSupervisor", () => {
         );
         expect(connected.phase).toBe("connected");
         const finalCred = credentials.get(bearerTarget.connectionId);
-        expect(
-          finalCred?._tag === "BearerConnectionCredential" ? finalCred.token : null,
-        ).toBe("staged-2");
+        expect(finalCred?._tag === "BearerConnectionCredential" ? finalCred.token : null).toBe(
+          "staged-2",
+        );
         expect(yield* Ref.get(publishedSubSessions)).toHaveLength(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
