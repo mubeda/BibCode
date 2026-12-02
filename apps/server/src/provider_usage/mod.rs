@@ -248,6 +248,8 @@ struct ProviderUsageState {
     provider_refresh_generations: BTreeMap<ProviderUsageProvider, u128>,
     provider_worker_abort_handles:
         BTreeMap<ProviderUsageProvider, BTreeMap<u128, tokio::task::AbortHandle>>,
+    next_codex_reset_id: u64,
+    codex_reset_abort_handles: BTreeMap<u64, tokio::task::AbortHandle>,
     refresh_started_at_ms: BTreeMap<u128, i64>,
 }
 
@@ -273,6 +275,39 @@ pub struct ProviderUsageService {
     state: Arc<Mutex<ProviderUsageState>>,
     consume_codex_reset: ConsumeCodexReset,
     codex_reset_lock: Arc<Mutex<()>>,
+}
+
+struct CodexResetWorkerGuard {
+    state: Arc<Mutex<ProviderUsageState>>,
+    reset_id: u64,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+impl CodexResetWorkerGuard {
+    fn disarm(&mut self) {
+        self.abort_handle = None;
+    }
+}
+
+impl Drop for CodexResetWorkerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+            if let Ok(mut state) = self.state.try_lock() {
+                state.codex_reset_abort_handles.remove(&self.reset_id);
+            } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let state = Arc::clone(&self.state);
+                let reset_id = self.reset_id;
+                runtime.spawn(async move {
+                    state
+                        .lock()
+                        .await
+                        .codex_reset_abort_handles
+                        .remove(&reset_id);
+                });
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +364,11 @@ impl ProviderUsageService {
                 state.provider_refresh_generations.remove(&provider);
                 if let Some(handles) = state.provider_worker_abort_handles.remove(&provider) {
                     for (_, handle) in handles {
+                        handle.abort();
+                    }
+                }
+                if provider == ProviderUsageProvider::Codex {
+                    for (_, handle) in std::mem::take(&mut state.codex_reset_abort_handles) {
                         handle.abort();
                     }
                 }
@@ -437,15 +477,52 @@ impl ProviderUsageService {
             }
         }
         let _redemption = self.codex_reset_lock.lock().await;
-        {
-            let state = self.state.lock().await;
+        let (reset_id, mut worker, abort_handle) = {
+            let mut state = self.state.lock().await;
             if state.usage_access.codex != crate::server_settings::ProviderUsageAccess::Allow {
                 return Err(ProviderUsageCommandError::usage_access_denied(
                     "Codex usage access is not allowed.",
                 ));
             }
-        }
-        let outcome = (self.consume_codex_reset)(request_id.to_owned()).await?;
+            state.next_codex_reset_id = state.next_codex_reset_id.saturating_add(1);
+            let reset_id = state.next_codex_reset_id;
+            let consume_codex_reset = self.consume_codex_reset.clone();
+            let owned_request_id = request_id.to_owned();
+            let worker = tokio::spawn(async move { consume_codex_reset(owned_request_id).await });
+            let abort_handle = worker.abort_handle();
+            state
+                .codex_reset_abort_handles
+                .insert(reset_id, abort_handle.clone());
+            (reset_id, worker, abort_handle)
+        };
+        let mut guard = CodexResetWorkerGuard {
+            state: Arc::clone(&self.state),
+            reset_id,
+            abort_handle: Some(abort_handle),
+        };
+        let worker_result = (&mut worker).await;
+        guard.disarm();
+        self.state
+            .lock()
+            .await
+            .codex_reset_abort_handles
+            .remove(&reset_id);
+        let outcome = match worker_result {
+            Ok(result) => result?,
+            Err(join_err) if join_err.is_cancelled() => {
+                return Err(ProviderUsageCommandError::usage_access_denied(
+                    "Codex usage access is not allowed.",
+                ));
+            }
+            Err(join_err) if join_err.is_panic() => {
+                std::panic::resume_unwind(join_err.into_panic());
+            }
+            Err(_) => {
+                return Err(ProviderUsageCommandError::new(
+                    "Codex reset request failed.",
+                ));
+            }
+        };
         let usage = self
             .refresh_with_policy(
                 Some(vec![ProviderUsageProvider::Codex]),
