@@ -658,6 +658,7 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
       "STACK WIN 4 1020 20 0 0 0 0 0 0 0 0",
       "FUNC m 1050 10 0 bibcode_desktop_lib::setup_desktop_app",
       "INLINE 0 10 0 1 1054 4",
+      "PUBLIC 1050 0 bibcode_desktop_lib::bridge::desktop_preview_go_forward",
       "",
     ].join("\r\n");
     NodeFS.writeFileSync(symPath, content, "utf8");
@@ -666,6 +667,13 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
     expect(indexed.module.arch).toBe("x64");
     expect(indexed.module.debugId).toBe("112233445566778899AABBCCDDEEFF001a");
     expect(indexed.chkstkRvas.has(0x1000)).toBe(true);
+    expect(
+      indexed.publics.some(
+        (p) =>
+          p.rva === 0x1050 &&
+          p.name === "bibcode_desktop_lib::bridge::desktop_preview_go_forward",
+      ),
+    ).toBe(true);
     expect(indexed.inlineOrigins.get(0)).toBe(
       "bibcode_desktop_lib::bridge::desktop_bridge_get_bridge_metadata",
     );

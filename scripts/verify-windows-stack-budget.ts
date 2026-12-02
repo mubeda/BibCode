@@ -86,6 +86,11 @@ export interface SymFuncRecord {
   readonly name: string;
 }
 
+export interface SymPublicRecord {
+  readonly rva: number;
+  readonly name: string;
+}
+
 export interface SymInlineRecord {
   readonly originId: number;
   readonly name: string | undefined;
@@ -99,6 +104,7 @@ export interface IndexedSymSymbols {
   readonly module: SymModuleHeader;
   readonly chkstkRvas: ReadonlySet<number>;
   readonly funcs: readonly SymFuncRecord[];
+  readonly publics: readonly SymPublicRecord[];
   readonly inlineOrigins: ReadonlyMap<number, string>;
   readonly inlines: readonly SymInlineRecord[];
 }
@@ -516,6 +522,24 @@ function splitWhitespaceLimit(line: string, count: number): string[] {
   return tokens;
 }
 
+function isRelevantPublicSymbol(name: string): boolean {
+  return (
+    name.includes("bibcode_desktop_lib::") ||
+    name.includes("bibcode_server::") ||
+    name.includes("__cmd__") ||
+    name.includes("desktop_") ||
+    name.includes("tauri::async_runtime::") ||
+    name.includes("InvokeResolver") ||
+    name.includes("box_desktop_command") ||
+    name.startsWith("tokio::runtime::task::raw::") ||
+    name.includes("drop_in_place<tokio::runtime::task::core::Cell<") ||
+    name.includes("setup_desktop_app") ||
+    name.includes("handle_desktop_run_event") ||
+    name.includes("prepare_desktop_runtime_for_exit") ||
+    name.includes("startup_")
+  );
+}
+
 export async function indexSymFunctionsStream(
   symPath: string,
   options?: { readonly highWaterMark?: number },
@@ -532,6 +556,7 @@ export async function indexSymFunctionsStream(
   let moduleHeader: SymModuleHeader | undefined;
   const chkstkRvas = new Set<number>();
   const funcs: SymFuncRecord[] = [];
+  const publics: SymPublicRecord[] = [];
   const inlineOrigins = new Map<number, string>();
   const inlines: SymInlineRecord[] = [];
   let currentFunc: SymFuncRecord | undefined;
@@ -607,8 +632,12 @@ export async function indexSymFunctionsStream(
       if (parts.length >= 4 + offset) {
         const rva = Number.parseInt(parts[1 + offset]!, 16);
         const name = parts[3 + offset]!;
-        if (name === "__chkstk" && Number.isFinite(rva)) {
-          chkstkRvas.add(rva);
+        if (Number.isFinite(rva)) {
+          if (name === "__chkstk") {
+            chkstkRvas.add(rva);
+          } else if (isRelevantPublicSymbol(name)) {
+            publics.push({ rva, name });
+          }
         }
       }
       return;
@@ -669,6 +698,7 @@ export async function indexSymFunctionsStream(
     module: moduleHeader,
     chkstkRvas,
     funcs,
+    publics,
     inlineOrigins,
     inlines,
   };
@@ -776,7 +806,7 @@ function isWorkerPollSymbolName(name: string): boolean {
 }
 
 function extractSymbolSegments(name: string): readonly string[] {
-  return name.split(/::|[<>(),{}\s]+/).filter(Boolean);
+  return name.split(/::|[<>(),{}\s$]+/).filter(Boolean);
 }
 
 function symbolContainsCommandToken(name: string, cmd: string): boolean {
@@ -1160,12 +1190,66 @@ export async function verifyWindowsStackBudget(
     list.push(m);
   };
 
+  const seenFuncKeys = new Set<string>();
+  const sortedFuncs = [...sym.funcs].sort((a, b) => a.rva - b.rva);
+  for (const fn of sym.funcs) {
+    seenFuncKeys.add(`${fn.rva}:${fn.name}`);
+  }
+  const isCoveredByFuncRecord = (rva: number): boolean => {
+    let lo = 0;
+    let hi = sortedFuncs.length - 1;
+    let candidateIndex = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const fn = sortedFuncs[mid]!;
+      if (fn.rva <= rva) {
+        candidateIndex = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (candidateIndex >= 0) {
+      const fn = sortedFuncs[candidateIndex]!;
+      if (rva === fn.rva || rva < fn.rva + fn.size) {
+        return true;
+      }
+    }
+    for (const m of measuredByBegin.values()) {
+      if (rva >= m.beginAddress && rva < m.endAddress) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const coveredPublicAliases = sym.publics.filter(
+    (pub) => !seenFuncKeys.has(`${pub.rva}:${pub.name}`) && isCoveredByFuncRecord(pub.rva),
+  );
+  const publicCmdsByRva = new Map<number, string[]>();
+  for (const pub of coveredPublicAliases) {
+    const cmds = findMatchingCommandNames(pub.name, allCommands);
+    if (cmds.length > 0) {
+      let list = publicCmdsByRva.get(pub.rva);
+      if (!list) {
+        list = [];
+        publicCmdsByRva.set(pub.rva, list);
+      }
+      for (const cmd of cmds) {
+        if (!list.includes(cmd)) {
+          list.push(cmd);
+        }
+      }
+    }
+  }
+
   const recordUiAndWorkerSymbol = (
     rva: number,
     name: string,
     isInline: boolean,
     parentFuncName?: string,
     parentFuncRva?: number,
+    isPublicAlias = false,
   ): void => {
     const execPath = stripGenericArgs(name);
     const isWorker = isWorkerPollSymbolName(name);
@@ -1230,7 +1314,10 @@ export async function verifyWindowsStackBudget(
           appendToCommandMap(cmdMap, cmd, m);
         }
       } else if (isInline && parentFuncName !== undefined) {
-        const parentCmds = findMatchingCommandNames(parentFuncName, allCommands);
+        const parentCmds = [
+          ...findMatchingCommandNames(parentFuncName, allCommands),
+          ...(parentFuncRva !== undefined ? (publicCmdsByRva.get(parentFuncRva) ?? []) : []),
+        ];
         if (parentCmds.length > 0) {
           for (const cmd of parentCmds) {
             appendToCommandMap(cmdMap, cmd, m);
@@ -1258,7 +1345,7 @@ export async function verifyWindowsStackBudget(
         for (const cmd of matchedCmds) {
           appendToCommandMap(uiCmdFrames, cmd, m);
         }
-      } else {
+      } else if (!isPublicAlias) {
         const childInlines = inlinesByParentRva.get(rva) ?? [];
         const mapsViaInline = childInlines.some(
           (inl) => inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
@@ -1280,6 +1367,9 @@ export async function verifyWindowsStackBudget(
 
   for (const fn of sym.funcs) {
     recordUiAndWorkerSymbol(fn.rva, fn.name, false);
+  }
+  for (const pub of coveredPublicAliases) {
+    recordUiAndWorkerSymbol(pub.rva, pub.name, false, undefined, undefined, true);
   }
   for (const inl of sym.inlines) {
     if (inl.name) {
