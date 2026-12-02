@@ -2153,6 +2153,14 @@ function arm64InsnWritesX29(insn: number): boolean {
   if ((u & 0xbf80fc00) >>> 0 === 0x0e003c00 && (u & 0x1f) === 29) {
     return true;
   }
+  // Advanced SIMD load/store multiple structures (post-indexed) with Rn=29 (x29)
+  if ((u & 0xbf800000) >>> 0 === 0x0c800000 && ((u >>> 5) & 0x1f) === 29) {
+    return true;
+  }
+  // Advanced SIMD load/store single structure (post-indexed) with Rn=29 (x29)
+  if ((u & 0xbf800000) >>> 0 === 0x0d800000 && ((u >>> 5) & 0x1f) === 29) {
+    return true;
+  }
   return false;
 }
 
@@ -2591,47 +2599,46 @@ function scanArm64ChkstkProbe(
         unreachableX29WriteOffsets.push(off);
       }
     }
-    if (
-      anyPostPrologFpRestore &&
-      reachableIndirectBranchOffsets.some((brOff) => x29ClobberedIn.has(brOff))
-    ) {
-      throw new PeStackDecodeError(
-        "UNRESOLVED_CHKSTK_PROBE",
-        `ARM64 function ${symbolName} contains reachable x29 write flowing to indirect branch at RVA 0x${indirectBranchRva.toString(16)} with FP-relative SP restore`,
-        { symbolName, rva: indirectBranchRva },
-      );
-    }
-    for (const x29Off of unreachableX29WriteOffsets) {
-      const insn = funcBytes.readUInt32LE(x29Off);
-      if (anyPostPrologFpRestore && !isArm64StackX29Restore(insn)) {
+    if (anyPostPrologFpRestore) {
+      if (reachableIndirectBranchOffsets.some((brOff) => x29ClobberedIn.has(brOff))) {
         throw new PeStackDecodeError(
           "UNRESOLVED_CHKSTK_PROBE",
-          `ARM64 function ${symbolName} contains unreachable non-epilogue x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} alongside indirect branch at RVA 0x${indirectBranchRva.toString(16)} and FP-relative SP restore`,
-          { symbolName, rva: beginAddress + x29Off },
+          `ARM64 function ${symbolName} contains reachable x29 write flowing to indirect branch at RVA 0x${indirectBranchRva.toString(16)} with FP-relative SP restore`,
+          { symbolName, rva: indirectBranchRva },
         );
       }
-      const x29Visited = new Set<number>([x29Off]);
-      const x29Queue: number[] = [];
-      for (const succ of succsByOffset.get(x29Off) ?? []) {
-        if (!x29Visited.has(succ)) {
-          x29Visited.add(succ);
-          x29Queue.push(succ);
-        }
-      }
-      for (let i = 0; i < x29Queue.length; i += 1) {
-        const curr = x29Queue[i]!;
-        const currInsn = funcBytes.readUInt32LE(curr);
-        if (isArm64FpRelativeSpRestore(currInsn) || indirectBranchOffsets.has(curr)) {
+      for (const x29Off of unreachableX29WriteOffsets) {
+        const insn = funcBytes.readUInt32LE(x29Off);
+        if (!isArm64StackX29Restore(insn)) {
           throw new PeStackDecodeError(
             "UNRESOLVED_CHKSTK_PROBE",
-            `ARM64 function ${symbolName} contains unreachable x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} reaching FP-relative SP restore or indirect branch at RVA 0x${(beginAddress + curr).toString(16)}`,
+            `ARM64 function ${symbolName} contains unreachable non-epilogue x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} alongside indirect branch at RVA 0x${indirectBranchRva.toString(16)} and FP-relative SP restore`,
             { symbolName, rva: beginAddress + x29Off },
           );
         }
-        for (const succ of succsByOffset.get(curr) ?? []) {
+        const x29Visited = new Set<number>([x29Off]);
+        const x29Queue: number[] = [];
+        for (const succ of succsByOffset.get(x29Off) ?? []) {
           if (!x29Visited.has(succ)) {
             x29Visited.add(succ);
             x29Queue.push(succ);
+          }
+        }
+        for (let i = 0; i < x29Queue.length; i += 1) {
+          const curr = x29Queue[i]!;
+          const currInsn = funcBytes.readUInt32LE(curr);
+          if (isArm64FpRelativeSpRestore(currInsn) || indirectBranchOffsets.has(curr)) {
+            throw new PeStackDecodeError(
+              "UNRESOLVED_CHKSTK_PROBE",
+              `ARM64 function ${symbolName} contains unreachable x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} reaching FP-relative SP restore or indirect branch at RVA 0x${(beginAddress + curr).toString(16)}`,
+              { symbolName, rva: beginAddress + x29Off },
+            );
+          }
+          for (const succ of succsByOffset.get(curr) ?? []) {
+            if (!x29Visited.has(succ)) {
+              x29Visited.add(succ);
+              x29Queue.push(succ);
+            }
           }
         }
       }
