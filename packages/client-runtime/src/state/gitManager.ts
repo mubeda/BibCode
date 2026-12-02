@@ -85,20 +85,54 @@ export function createGitManagerEnvironmentAtoms<R, E>(
         label: "environment-data:git-manager:history-first-page",
         staleTimeMs: 10_000,
         idleTtlMs: 0,
-        transportCutoffKey: (input) => ({ cwd: input.cwd, limit: input.limit }),
+        transportCutoffKey: (input) => ({
+          cwd: input.cwd,
+          limit: input.limit,
+          ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+        }),
         execute: (input: {
           readonly cwd: string;
+          readonly pinnedTips?: ReadonlyArray<string> | undefined;
           readonly limit: number;
           /** Local query-cache identity, unique per read and never reused; never sent over RPC. */
           readonly refreshCacheKey: string;
         }) =>
           request(WS_METHODS.gitManagerGetCommits, {
             cwd: input.cwd,
+            ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
             limit: input.limit,
             fitFirstCommit: true,
           }),
       }),
     ),
+    searchCommits: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:search-commits",
+      staleTimeMs: 10_000,
+      idleTtlMs: 0,
+      transportCutoffKey: (input) => ({
+        cwd: input.cwd,
+        query: input.query,
+        ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+      }),
+      execute: (input: {
+        readonly cwd: string;
+        readonly query: string;
+        readonly pinnedTips?: ReadonlyArray<string> | undefined;
+        readonly cursor?: string | null | undefined;
+        readonly limit?: number | undefined;
+        /** Local query-cache identity, never sent over RPC. */
+        readonly refreshCacheKey?: string | undefined;
+      }) =>
+        request(WS_METHODS.gitManagerSearchCommits, {
+          cwd: input.cwd,
+          query: input.query,
+          ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        }),
+    }),
     getRetainedCommitPages: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:git-manager:retained-history",
       staleTimeMs: 10_000,

@@ -36,6 +36,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   ),
   vcsStatusSummary: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerReads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerCommitSearch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerCommitOperations: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),

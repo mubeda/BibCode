@@ -113,6 +113,7 @@ async fn production_runtime_registers_every_git_manager_method() {
             ("gitManager.listPullRequests", MethodMode::Unary),
             ("gitManager.previewMerge", MethodMode::Unary),
             ("gitManager.runOperation", MethodMode::Stream),
+            ("gitManager.searchCommits", MethodMode::Unary),
             ("gitManager.stagePartial", MethodMode::Unary),
             ("gitManager.undoCommit", MethodMode::Unary),
             ("gitManager.unstagePartial", MethodMode::Unary),

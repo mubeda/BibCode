@@ -15,7 +15,7 @@ use crate::{
         manager::{
             graph::{
                 GitManagerGraphError, MAX_DIFF_BUFFER_SIZE, MAX_DIFF_LINE_CHARACTERS,
-                MAX_REASONABLE_DIFF_SIZE, page,
+                MAX_REASONABLE_DIFF_SIZE, page, search_commits,
             },
             guards::{GuardInput, evaluate_guards},
             in_progress::detect_in_progress_operation,
@@ -66,6 +66,7 @@ pub const GIT_MANAGER_UNARY_METHODS: &[&str] = &[
     "gitManager.getStashes",
     "gitManager.listPullRequests",
     "gitManager.previewMerge",
+    "gitManager.searchCommits",
     "gitManager.stagePartial",
     "gitManager.undoCommit",
     "gitManager.unstagePartial",
@@ -607,6 +608,22 @@ impl ConfiguredGitManagerRpcServices {
                         input.offset.unwrap_or(0),
                         input.limit.unwrap_or(100),
                         input.fit_first_commit == Some(true),
+                        &cancellation,
+                    )
+                    .await
+                    .map_err(|error| graph_error(&request.tag, error)),
+                )
+            }
+            "gitManager.searchCommits" => {
+                let input: GitManagerSearchCommitsInput = decode(request.payload, &request.tag)?;
+                encode_result(
+                    search_commits(
+                        &self.repository,
+                        &input.cwd,
+                        &input.query,
+                        input.pinned_tips.as_deref(),
+                        input.cursor.as_deref(),
+                        input.limit.unwrap_or(100),
                         &cancellation,
                     )
                     .await
@@ -1193,6 +1210,7 @@ pub fn register_git_manager_rpc(
             **method,
             "gitManager.getRefs"
                 | "gitManager.getCommits"
+                | "gitManager.searchCommits"
                 | "gitManager.getDiff"
                 | "gitManager.getStashes"
                 | "gitManager.getRemoteTags"
@@ -1215,6 +1233,7 @@ pub fn register_git_manager_rpc(
     for method in [
         "gitManager.getRefs",
         "gitManager.getCommits",
+        "gitManager.searchCommits",
         "gitManager.getDiff",
         "gitManager.getStashes",
         "gitManager.getRemoteTags",
@@ -1375,6 +1394,16 @@ struct GitManagerGetCommitsInput {
     limit: Option<usize>,
     /// The client shows `changedFilesOmitted`, so a huge first commit may be cut (#390).
     fit_first_commit: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GitManagerSearchCommitsInput {
+    cwd: PathBuf,
+    query: String,
+    pinned_tips: Option<Vec<String>>,
+    cursor: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1925,6 +1954,11 @@ fn graph_error(operation: &str, error: GitManagerGraphError) -> Value {
             "history-tips-unresolvable",
             "The pinned history snapshot is no longer available; refresh the history.",
         ),
+        GitManagerGraphError::InvalidSearchCursor => operation_error(
+            operation,
+            "invalid-search-cursor",
+            "The commit search cursor is invalid; run the search again.",
+        ),
         GitManagerGraphError::MalformedHistory => operation_error(
             operation,
             "malformed-git-output",
@@ -2270,6 +2304,7 @@ mod tests {
         for method in [
             "gitManager.getRefs",
             "gitManager.getCommits",
+            "gitManager.searchCommits",
             "gitManager.getDiff",
             "gitManager.getStashes",
             "gitManager.previewMerge",
@@ -2279,6 +2314,30 @@ mod tests {
                 Some("orchestration:read")
             );
         }
+        assert!(GIT_MANAGER_UNARY_METHODS.contains(&"gitManager.searchCommits"));
+    }
+
+    #[tokio::test]
+    async fn search_commits_read_handler_returns_matching_commits() {
+        let repository = repository_with_change();
+        let cwd = repository.path().to_string_lossy().into_owned();
+        let response = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.searchCommits",
+                    json!({
+                        "cwd": cwd,
+                        "query": "base",
+                        "limit": 10
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("searchCommits response");
+        assert_eq!(response["commits"].as_array().map(Vec::len), Some(1));
+        assert_eq!(response["exhausted"], true);
+        assert_eq!(response["nextCursor"], Value::Null);
     }
 
     #[test]

@@ -427,6 +427,22 @@ export const GitManagerGetCommitsInput = Schema.Struct({
 });
 export type GitManagerGetCommitsInput = typeof GitManagerGetCommitsInput.Type;
 
+export const GitManagerSearchCommitsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  query: TrimmedNonEmptyStringSchema,
+  pinnedTips: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+  cursor: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(100))),
+});
+export type GitManagerSearchCommitsInput = typeof GitManagerSearchCommitsInput.Type;
+
+export const GitManagerSearchCommitsResult = Schema.Struct({
+  commits: Schema.Array(GitManagerCommitEntry),
+  nextCursor: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  exhausted: Schema.Boolean,
+});
+export type GitManagerSearchCommitsResult = typeof GitManagerSearchCommitsResult.Type;
+
 export const GitManagerGetDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   source: GitManagerDiffSource,

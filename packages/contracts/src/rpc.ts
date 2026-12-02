@@ -221,6 +221,8 @@ import {
   GitManagerRefsSnapshot,
   GitManagerRemoteTags,
   GitManagerRemoteTagsInput,
+  GitManagerSearchCommitsInput,
+  GitManagerSearchCommitsResult,
   GitManagerSignalEvent,
   GitManagerStashEntry,
   GitManagerUndoCommitResult,
@@ -620,6 +622,7 @@ export const WS_METHODS = {
   // Git Manager methods
   gitManagerGetRefs: "gitManager.getRefs",
   gitManagerGetCommits: "gitManager.getCommits",
+  gitManagerSearchCommits: "gitManager.searchCommits",
   gitManagerGetDiff: "gitManager.getDiff",
   gitManagerGetStashes: "gitManager.getStashes",
   gitManagerGetRemoteTags: "gitManager.getRemoteTags",
@@ -1666,6 +1669,12 @@ export const WsGitManagerGetCommitsRpc = Rpc.make(WS_METHODS.gitManagerGetCommit
   error: GitManagerOperationError,
 });
 
+export const WsGitManagerSearchCommitsRpc = Rpc.make(WS_METHODS.gitManagerSearchCommits, {
+  payload: GitManagerSearchCommitsInput,
+  success: GitManagerSearchCommitsResult,
+  error: GitManagerOperationError,
+});
+
 export const WsGitManagerGetDiffRpc = Rpc.make(WS_METHODS.gitManagerGetDiff, {
   payload: GitManagerGetDiffInput,
   success: GitManagerDiff,
@@ -2615,6 +2624,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorktreeRemoveRpc,
   WsGitManagerGetRefsRpc,
   WsGitManagerGetCommitsRpc,
+  WsGitManagerSearchCommitsRpc,
   WsGitManagerGetDiffRpc,
   WsGitManagerGetStashesRpc,
   WsGitManagerGetRemoteTagsRpc,

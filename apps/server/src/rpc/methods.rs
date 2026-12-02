@@ -94,6 +94,7 @@ pub const ACTIVE_RPC_METHODS: &[RpcMethodSpec] = &[
     read_unary("gitManager.listPullRequests"),
     read_unary("gitManager.previewMerge"),
     mutation_stream("gitManager.runOperation"),
+    read_unary("gitManager.searchCommits"),
     mutation_unary("gitManager.stagePartial"),
     mutation_unary("gitManager.undoCommit"),
     mutation_unary("gitManager.unstagePartial"),

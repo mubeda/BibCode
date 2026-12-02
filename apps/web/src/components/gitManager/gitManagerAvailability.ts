@@ -21,6 +21,7 @@ export const GIT_MANAGER_MERGE_INTO_DISABLED_REASON =
   "Merging into a branch that is not checked out needs Git 2.38 or later and a current server on this environment.";
 export const GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON =
   "This environment does not support Git Manager live updates. Use Refresh to load new repository data.";
+export const GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON = "Requires a newer BiBCode server";
 
 export interface GitManagerCapabilityDisabledReasons {
   readonly branchSync: string | null;
@@ -30,6 +31,7 @@ export interface GitManagerCapabilityDisabledReasons {
   readonly pullRequests: string | null;
   readonly liveSignal: string | null;
   readonly mergeInto: string | null;
+  readonly commitSearch: string | null;
 }
 
 export function resolveGitManagerCapabilityDisabledReasons(
@@ -60,6 +62,10 @@ export function resolveGitManagerCapabilityDisabledReasons(
       capabilities?.gitManagerMergeIntoOperations === true
         ? null
         : GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
+    commitSearch:
+      capabilities?.gitManagerCommitSearch === true
+        ? null
+        : GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
   };
 }
 

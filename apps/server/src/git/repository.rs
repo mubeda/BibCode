@@ -759,15 +759,14 @@ impl GitRepository {
         .await
     }
 
-    pub(crate) async fn git_manager_log_page(
-        &self,
-        cwd: &Path,
+    fn git_manager_log_args(
+        filter_args: &[String],
         tips: &[String],
-        degraded_to_all_paging: bool,
+        all_refs: bool,
         offset: usize,
         limit: usize,
-        cancellation: &CancellationToken,
-    ) -> Result<ProcessOutput, GitCommandError> {
+        pathspecs: &[String],
+    ) -> Vec<String> {
         let format = concat!(
             "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
             "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
@@ -779,16 +778,33 @@ impl GitRepository {
             "-z".to_owned(),
             "--date=raw".to_owned(),
             "--name-only".to_owned(),
+            "--date-order".to_owned(),
             format!("--skip={offset}"),
             format!("--max-count={limit}"),
-            format.to_owned(),
         ];
-        if degraded_to_all_paging {
+        args.extend(filter_args.iter().cloned());
+        args.push(format.to_owned());
+        if all_refs {
             args.push("--all".to_owned());
         } else {
             args.extend(tips.iter().cloned());
         }
         args.push("--".to_owned());
+        args.extend(pathspecs.iter().cloned());
+        args
+    }
+
+    pub(crate) async fn git_manager_log_page(
+        &self,
+        cwd: &Path,
+        tips: &[String],
+        degraded_to_all_paging: bool,
+        offset: usize,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args =
+            Self::git_manager_log_args(&[], tips, degraded_to_all_paging, offset, limit, &[]);
         self.execute_with_environment(
             "GitManager.getCommits",
             cwd,
@@ -796,6 +812,183 @@ impl GitRepository {
             GitExecutionOptions {
                 allow_non_zero_exit: false,
                 max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn git_manager_search_log_query(
+        &self,
+        cwd: &Path,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        offset: usize,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args =
+            Self::git_manager_log_args(filter_args, tips, all_refs, offset, limit, pathspecs);
+        self.execute_with_environment(
+            "GitManager.searchCommits",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_search_no_walk(
+        &self,
+        cwd: &Path,
+        commit_shas: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let format = concat!(
+            "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
+            "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
+        );
+        let mut args = vec![
+            "log".to_owned(),
+            "--no-walk=sorted".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-z".to_owned(),
+            "--date=raw".to_owned(),
+            "--name-only".to_owned(),
+            "--date-order".to_owned(),
+            format.to_owned(),
+        ];
+        args.extend(commit_shas.iter().cloned());
+        args.push("--".to_owned());
+        self.execute_with_environment(
+            "GitManager.searchCommits.noWalk",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_disambiguate_prefix(
+        &self,
+        cwd: &Path,
+        prefix: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec!["rev-parse".to_owned(), format!("--disambiguate={prefix}")];
+        self.execute_with_environment(
+            "GitManager.searchCommits.disambiguate",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: true,
+                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_check_commit_objects(
+        &self,
+        cwd: &Path,
+        candidates: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let mut stdin = Vec::new();
+        for candidate in candidates {
+            stdin.extend_from_slice(candidate.as_bytes());
+            stdin.push(b'\n');
+        }
+        self.execute_with_environment_and_stdin(
+            "GitManager.searchCommits.checkObjects",
+            cwd,
+            &strings(&["cat-file", "--batch-check=%(objectname) %(objecttype)"]),
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            GitExecutionInput {
+                environment: git_read_environment(),
+                stdin: Some(stdin),
+                cleared: false,
+            },
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_any_ref_contains(
+        &self,
+        cwd: &Path,
+        sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let args = vec![
+            "for-each-ref".to_owned(),
+            "--count=1".to_owned(),
+            format!("--contains={sha}"),
+            "refs/heads".to_owned(),
+            "refs/remotes".to_owned(),
+            "refs/tags".to_owned(),
+        ];
+        let output = self
+            .execute_with_environment(
+                "GitManager.searchCommits.refContains",
+                cwd,
+                &args,
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && !output.stdout.trim().is_empty())
+    }
+
+    pub(crate) async fn git_manager_refs_with_peeled_types(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = strings(&[
+            "for-each-ref",
+            "--format=%(refname)%09%(refname:short)%09%(if)%(*objecttype)%(then)%(*objecttype)%09%(*objectname)%(else)%(objecttype)%09%(objectname)%(end)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ]);
+        self.execute_with_environment(
+            "GitManager.searchCommits.refs",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_TIPS_OUTPUT_LIMIT,
                 output_policy: OutputPolicy::Error,
             },
             git_read_environment(),

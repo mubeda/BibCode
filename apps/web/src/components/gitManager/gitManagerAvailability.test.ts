@@ -9,6 +9,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON,
+  GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
   GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON,
   GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
   GIT_MANAGER_PULL_REQUESTS_DISABLED_REASON,
@@ -123,6 +124,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       pullRequests: GIT_MANAGER_PULL_REQUESTS_DISABLED_REASON,
       liveSignal: GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON,
       mergeInto: GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
+      commitSearch: GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
     });
   });
 
@@ -134,6 +136,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
           gitManagerBranchSyncOperations: true,
           gitManagerLiveSignal: true,
           gitManagerMergeIntoOperations: true,
+          gitManagerCommitSearch: true,
         }),
       },
     } as ServerConfig;
@@ -146,6 +149,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
       pullRequests: GIT_MANAGER_PULL_REQUESTS_DISABLED_REASON,
       liveSignal: null,
       mergeInto: null,
+      commitSearch: null,
     });
   });
 });

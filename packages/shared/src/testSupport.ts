@@ -17,6 +17,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     worktreeCatalogRefreshReason: false,
     vcsStatusSummary: false,
     gitManagerReads: false,
+    gitManagerCommitSearch: false,
     gitManagerCommitOperations: false,
     gitManagerBranchSyncOperations: false,
     gitManagerStashMergeOperations: false,

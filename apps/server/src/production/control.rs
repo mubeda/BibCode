@@ -3734,6 +3734,7 @@ fn environment_descriptor(
         "threadDeleteOnlyIfUnused": true,
     });
     // Outside the literal above, which is at `json!`'s recursion limit.
+    capabilities["gitManagerCommitSearch"] = json!(true);
     capabilities["terminalUserInputClaim"] = json!(true);
     capabilities["terminalPasteAssembly"] = json!(true);
     capabilities["agentMessaging"] = json!(true);
@@ -10516,6 +10517,7 @@ done
         assert_eq!(descriptor["capabilities"]["vcsStatusSummary"], true);
         for capability in [
             "gitManagerReads",
+            "gitManagerCommitSearch",
             "gitManagerCommitOperations",
             "gitManagerBranchSyncOperations",
             "gitManagerStashMergeOperations",
