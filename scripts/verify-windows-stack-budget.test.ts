@@ -643,6 +643,67 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
     expect(inventory.async.has("desktop_e2e_prepare_for_exit")).toBe(false);
   });
 
+  it("evaluates #[cfg(...)] predicates on generate_handler! entries explicitly for shipped Windows", () => {
+    const writeSyntheticCommands = (handlerEntries: string): string => {
+      const dir = makeTempDir("cfg-inventory-");
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "lib.rs"),
+        `pub fn run() { let _ = builder.invoke_handler(tauri::generate_handler![\n${handlerEntries}\n]); }\n`,
+        "utf8",
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "bridge.rs"),
+        [
+          "#[tauri::command] fn cmd_sync() {}",
+          "#[tauri::command] async fn cmd_async() {}",
+          "#[tauri::command] fn cmd_windows_only() {}",
+          "#[tauri::command] async fn cmd_target_os_windows() {}",
+          "#[tauri::command] fn cmd_not_unix() {}",
+          "#[tauri::command] fn cmd_e2e_excluded() {}",
+          "#[tauri::command] fn cmd_linux_excluded() {}",
+          "#[tauri::command] fn cmd_unknown_cfg() {}",
+        ].join("\n"),
+        "utf8",
+      );
+      return dir;
+    };
+
+    const validDir = writeSyntheticCommands(
+      [
+        "bridge::cmd_sync,",
+        "bridge::cmd_async,",
+        "#[cfg(windows)] bridge::cmd_windows_only,",
+        '#[cfg(target_os = "windows")] bridge::cmd_target_os_windows,',
+        "#[cfg(not(unix))] bridge::cmd_not_unix,",
+        '#[cfg(all(feature = "desktop-e2e", not(test)))] bridge::cmd_e2e_excluded,',
+        '#[cfg(target_os = "linux")] bridge::cmd_linux_excluded,',
+      ].join("\n"),
+    );
+    const inv = extractDesktopCommandInventory(validDir);
+    expect(inv.sync.has("cmd_sync")).toBe(true);
+    expect(inv.sync.has("cmd_windows_only")).toBe(true);
+    expect(inv.sync.has("cmd_not_unix")).toBe(true);
+    expect(inv.async.has("cmd_async")).toBe(true);
+    expect(inv.async.has("cmd_target_os_windows")).toBe(true);
+    expect(inv.sync.has("cmd_e2e_excluded")).toBe(false);
+    expect(inv.sync.has("cmd_linux_excluded")).toBe(false);
+
+    const unknownDir = writeSyntheticCommands(
+      [
+        "bridge::cmd_sync,",
+        "bridge::cmd_async,",
+        '#[cfg(feature = "unknown-flag")] bridge::cmd_unknown_cfg,',
+      ].join("\n"),
+    );
+    expect(() => extractDesktopCommandInventory(unknownDir)).toThrow(WindowsStackBudgetError);
+    try {
+      extractDesktopCommandInventory(unknownDir);
+    } catch (error) {
+      expect(error).toBeInstanceOf(WindowsStackBudgetError);
+      expect((error as WindowsStackBudgetError).code).toBe("COMMAND_INVENTORY_PARSE_ERROR");
+    }
+  });
+
   it("streams .sym records across small chunks with PUBLIC, FUNC, INLINE_ORIGIN, and INLINE split mid-line", async () => {
     const dir = makeTempDir("sym-stream-");
     const symPath = NodePath.join(dir, "split.sym");
