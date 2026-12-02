@@ -812,6 +812,29 @@ function sumDistinctMeasurements(measurements: readonly PeFunctionStackMeasureme
   return total;
 }
 
+function pickWorstMeasurement(
+  measurements: readonly PeFunctionStackMeasurement[],
+  preferredExcludeBegins?: ReadonlySet<number>,
+): PeFunctionStackMeasurement | undefined {
+  if (measurements.length === 0) {
+    return undefined;
+  }
+  let candidates = measurements;
+  if (preferredExcludeBegins && preferredExcludeBegins.size > 0) {
+    const nonExcluded = measurements.filter((m) => !preferredExcludeBegins.has(m.beginAddress));
+    if (nonExcluded.length > 0) {
+      candidates = nonExcluded;
+    }
+  }
+  let worst = candidates[0]!;
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i]!.totalBytes > worst.totalBytes) {
+      worst = candidates[i]!;
+    }
+  }
+  return worst;
+}
+
 function containsAnchorName(symbolName: string, anchor: string): boolean {
   return extractSymbolSegments(symbolName).includes(anchor);
 }
@@ -1003,8 +1026,10 @@ export async function verifyWindowsStackBudget(
   });
   const dispatcherPrefix = `${stripTrailingParens(dispatcherFn.name)}::`;
 
-  // Index UI wrappers, UI spawns, and worker symbols per command and anchor.
+  // Index UI wrappers, UI resolvers, UI spawns, and worker symbols per command and anchor.
   const uiCmdFrames = new Map<string, PeFunctionStackMeasurement[]>();
+  const uiGenericResolverFrames: PeFunctionStackMeasurement[] = [];
+  const uiCmdResolverFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const uiGenericSpawnFrames: PeFunctionStackMeasurement[] = [];
   const uiCmdSpawnFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const unmappedDispatcherChildFrames: {
@@ -1029,7 +1054,26 @@ export async function verifyWindowsStackBudget(
   const isDesktopOrServerSymbol = (name: string): boolean =>
     name.includes("bibcode_desktop_lib::") || name.includes("bibcode_server::");
 
-  const recordUiAndWorkerSymbol = (rva: number, name: string, isInline: boolean): void => {
+  const appendToCommandMap = (
+    map: Map<string, PeFunctionStackMeasurement[]>,
+    cmd: string,
+    m: PeFunctionStackMeasurement,
+  ): void => {
+    let list = map.get(cmd);
+    if (!list) {
+      list = [];
+      map.set(cmd, list);
+    }
+    list.push(m);
+  };
+
+  const recordUiAndWorkerSymbol = (
+    rva: number,
+    name: string,
+    isInline: boolean,
+    parentFuncName?: string,
+    parentFuncRva?: number,
+  ): void => {
     const execPath = stripGenericArgs(name);
     const isWorker = isWorkerPollSymbolName(name);
     const matchedCmds = findMatchingCommandNames(name, allCommands);
@@ -1075,27 +1119,43 @@ export async function verifyWindowsStackBudget(
       return;
     }
 
-    // Non-worker UI-side symbols
-    if (
+    // Non-worker UI-side symbols split by call-chain role: resolver vs spawn
+    const isResolverRole = execPath.includes("InvokeResolver");
+    const isSpawnRole =
       execPath.includes("tauri::async_runtime::spawn") ||
-      execPath.includes("InvokeResolver") ||
-      execPath.includes("box_desktop_command")
+      execPath.includes("box_desktop_command");
+    if (
+      (isResolverRole || isSpawnRole) &&
+      !name.includes("startup_backend_task") &&
+      !name.includes("startup_update_checks_task")
     ) {
-      if (!name.includes("startup_backend_task") && !name.includes("startup_update_checks_task")) {
-        const m = measureAt(rva, name, "ui-ipc");
-        if (matchedCmds.length > 0) {
-          for (const cmd of matchedCmds) {
-            let list = uiCmdSpawnFrames.get(cmd);
-            if (!list) {
-              list = [];
-              uiCmdSpawnFrames.set(cmd, list);
-            }
-            list.push(m);
+      const m = measureAt(rva, name, "ui-ipc");
+      const cmdMap = isResolverRole ? uiCmdResolverFrames : uiCmdSpawnFrames;
+      const genericList = isResolverRole ? uiGenericResolverFrames : uiGenericSpawnFrames;
+      if (matchedCmds.length > 0) {
+        for (const cmd of matchedCmds) {
+          appendToCommandMap(cmdMap, cmd, m);
+        }
+      } else if (isInline && parentFuncName !== undefined) {
+        const parentCmds = findMatchingCommandNames(parentFuncName, allCommands);
+        if (parentCmds.length > 0) {
+          for (const cmd of parentCmds) {
+            appendToCommandMap(cmdMap, cmd, m);
           }
         } else {
-          uiGenericSpawnFrames.push(m);
+          const parentExec = stripGenericArgs(parentFuncName);
+          if (
+            parentFuncRva === dispatcherFn.rva ||
+            parentExec.includes("InvokeResolver") ||
+            parentExec.includes("box_desktop_command")
+          ) {
+            genericList.push(m);
+          }
         }
+      } else {
+        genericList.push(m);
       }
+      return;
     }
 
     const isDispatcherChild = !isInline && name.startsWith(dispatcherPrefix);
@@ -1103,12 +1163,7 @@ export async function verifyWindowsStackBudget(
       const m = measureAt(rva, name, "ui-ipc");
       if (matchedCmds.length > 0) {
         for (const cmd of matchedCmds) {
-          let list = uiCmdFrames.get(cmd);
-          if (!list) {
-            list = [];
-            uiCmdFrames.set(cmd, list);
-          }
-          list.push(m);
+          appendToCommandMap(uiCmdFrames, cmd, m);
         }
       } else {
         const childInlines = inlinesByParentRva.get(rva) ?? [];
@@ -1122,18 +1177,10 @@ export async function verifyWindowsStackBudget(
       return;
     }
 
-    if (
-      matchedCmds.length > 0 &&
-      (isDesktopOrServerSymbol(name) || name.includes("__cmd__"))
-    ) {
+    if (matchedCmds.length > 0 && (isDesktopOrServerSymbol(name) || name.includes("__cmd__"))) {
       const m = measureAt(rva, name, "ui-ipc");
       for (const cmd of matchedCmds) {
-        let list = uiCmdFrames.get(cmd);
-        if (!list) {
-          list = [];
-          uiCmdFrames.set(cmd, list);
-        }
-        list.push(m);
+        appendToCommandMap(uiCmdFrames, cmd, m);
       }
     }
   };
@@ -1143,7 +1190,7 @@ export async function verifyWindowsStackBudget(
   }
   for (const inl of sym.inlines) {
     if (inl.name) {
-      recordUiAndWorkerSymbol(inl.rva, inl.name, true);
+      recordUiAndWorkerSymbol(inl.rva, inl.name, true, inl.parentFuncName, inl.parentFuncRva);
     }
   }
 
@@ -1162,7 +1209,11 @@ export async function verifyWindowsStackBudget(
         message: `Sync desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const bytes = sumDistinctMeasurements([dispatcherMeasurement, ...frames]);
+    const worstWrapper = pickWorstMeasurement(frames, new Set([dispatcherMeasurement.beginAddress]));
+    const bytes = sumDistinctMeasurements([
+      dispatcherMeasurement,
+      ...(worstWrapper ? [worstWrapper] : []),
+    ]);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
@@ -1180,33 +1231,74 @@ export async function verifyWindowsStackBudget(
         message: `Async desktop command ${cmd} has no covered UI wrapper or inlined frame (${image.arch})`,
       });
     }
-    const spawnFrames = uiCmdSpawnFrames.get(cmd) ?? uiGenericSpawnFrames;
-    const bytes = sumDistinctMeasurements([dispatcherMeasurement, ...frames, ...spawnFrames]);
+    const worstWrapper = pickWorstMeasurement(frames, new Set([dispatcherMeasurement.beginAddress]));
+    const excludeAfterWrapper = new Set<number>([
+      dispatcherMeasurement.beginAddress,
+      ...(worstWrapper ? [worstWrapper.beginAddress] : []),
+    ]);
+
+    const cmdResolvers = uiCmdResolverFrames.get(cmd);
+    const resolverCandidates =
+      cmdResolvers && cmdResolvers.length > 0 ? cmdResolvers : uiGenericResolverFrames;
+    const worstResolver = pickWorstMeasurement(resolverCandidates, excludeAfterWrapper);
+    const excludeAfterResolver = new Set<number>([
+      ...excludeAfterWrapper,
+      ...(worstResolver ? [worstResolver.beginAddress] : []),
+    ]);
+
+    const cmdSpawns = uiCmdSpawnFrames.get(cmd);
+    const spawnCandidates =
+      cmdSpawns && cmdSpawns.length > 0 ? cmdSpawns : uiGenericSpawnFrames;
+    if (spawnCandidates.length === 0) {
+      throw new WindowsStackBudgetError({
+        code: "MISSING_ASYNC_COMMAND_SPAWN",
+        arch: image.arch,
+        category: "ui-ipc",
+        symbolName: cmd,
+        message: `Async desktop command ${cmd} has no UI spawn or submission evidence (${image.arch})`,
+      });
+    }
+    const worstSpawn = pickWorstMeasurement(spawnCandidates, excludeAfterResolver);
+
+    const bytes = sumDistinctMeasurements([
+      dispatcherMeasurement,
+      ...(worstWrapper ? [worstWrapper] : []),
+      ...(worstResolver ? [worstResolver] : []),
+      ...(worstSpawn ? [worstSpawn] : []),
+    ]);
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
     }
   }
 
-  for (const unmapped of unmappedDispatcherChildFrames) {
-    const allSubmissionFrames = [
-      ...uiGenericSpawnFrames,
-      ...[...uiCmdSpawnFrames.values()].flat(),
+  if (unmappedDispatcherChildFrames.length > 0) {
+    const allResolvers = [
+      ...uiGenericResolverFrames,
+      ...[...uiCmdResolverFrames.values()].flat(),
     ];
-    let worstSubmission: PeFunctionStackMeasurement | undefined;
-    for (const candidate of allSubmissionFrames) {
-      if (!worstSubmission || candidate.totalBytes > worstSubmission.totalBytes) {
-        worstSubmission = candidate;
+    const allSpawns = [...uiGenericSpawnFrames, ...[...uiCmdSpawnFrames.values()].flat()];
+    for (const unmapped of unmappedDispatcherChildFrames) {
+      const baseExcludes = new Set<number>([
+        dispatcherMeasurement.beginAddress,
+        unmapped.measurement.beginAddress,
+      ]);
+      const worstResolver = pickWorstMeasurement(allResolvers, baseExcludes);
+      const spawnExcludes = new Set<number>([
+        ...baseExcludes,
+        ...(worstResolver ? [worstResolver.beginAddress] : []),
+      ]);
+      const worstSpawn = pickWorstMeasurement(allSpawns, spawnExcludes);
+      const bytes = sumDistinctMeasurements([
+        dispatcherMeasurement,
+        unmapped.measurement,
+        ...(worstResolver ? [worstResolver] : []),
+        ...(worstSpawn ? [worstSpawn] : []),
+      ]);
+      if (bytes > worstUiBytes) {
+        worstUiBytes = bytes;
+        worstUiCommand = unmapped.symbol;
       }
-    }
-    const bytes = sumDistinctMeasurements([
-      dispatcherMeasurement,
-      unmapped.measurement,
-      ...(worstSubmission ? [worstSubmission] : []),
-    ]);
-    if (bytes > worstUiBytes) {
-      worstUiBytes = bytes;
-      worstUiCommand = unmapped.symbol;
     }
   }
 

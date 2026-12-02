@@ -2761,6 +2761,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             stackBytes: dispatcherStackBytes,
             inlines: [
               "tauri::ipc::CommandArg::from_command",
+              "tauri::async_runtime::spawn",
               ...[...inventory.sync, ...inventory.async].map(
                 (cmd) => `bibcode_desktop_lib::bridge::${cmd}`,
               ),
