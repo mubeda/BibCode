@@ -13,9 +13,17 @@ import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import * as NodeURL from "node:url";
 import { vi } from "vite-plus/test";
 
-import { syntheticElf, syntheticMachO } from "./lib/binary-fixtures.ts";
+import {
+  SYNTHETIC_PE_TEXT_RVA,
+  SYNTHETIC_PE_XDATA_RVA,
+  syntheticElf,
+  syntheticMachO,
+  syntheticPeX64,
+} from "./lib/binary-fixtures.ts";
+import { extractDesktopCommandInventory } from "./verify-windows-stack-budget.ts";
 
 import {
   copyTauriBundleArtifacts,
@@ -2335,6 +2343,45 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         ],
       );
       assert.isUndefined(win.symbols?.strip);
+      assert.isUndefined(linux.symbols?.verifyWindowsStackCommand);
+      assert.isUndefined(mac.symbols?.verifyWindowsStackCommand);
+      assert.deepStrictEqual(win.symbols?.verifyWindowsStackCommand, {
+        command: process.execPath,
+        cwd: repoRoot,
+        args: [
+          path.join(repoRoot, "scripts", "verify-windows-stack-budget.ts"),
+          "--binary",
+          path.join(winRelease, "bibcode-desktop.exe"),
+          "--symbols-store",
+          path.join(winRelease, "symbols"),
+          "--arch",
+          "x64",
+          "--commands-dir",
+          path.join(repoRoot, "apps", "desktop", "src-tauri", "src"),
+        ],
+      });
+      const winArm64 = yield* resolveTauriBuildPlan(
+        { platform: "win", arch: "arm64", symbols: true },
+        {},
+        { platform: "win32", arch: "arm64" },
+        repoRoot,
+      );
+      const winArm64Release = path.join(repoRoot, "target", "aarch64-pc-windows-msvc", "release");
+      assert.deepStrictEqual(winArm64.symbols?.verifyWindowsStackCommand, {
+        command: process.execPath,
+        cwd: repoRoot,
+        args: [
+          path.join(repoRoot, "scripts", "verify-windows-stack-budget.ts"),
+          "--binary",
+          path.join(winArm64Release, "bibcode-desktop.exe"),
+          "--symbols-store",
+          path.join(winArm64Release, "symbols"),
+          "--arch",
+          "arm64",
+          "--commands-dir",
+          path.join(repoRoot, "apps", "desktop", "src-tauri", "src"),
+        ],
+      });
 
       const error = yield* resolveTauriBuildPlan(
         { platform: "linux", arch: "x64", symbols: true, skipBuild: true },
@@ -2388,6 +2435,13 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     readonly unstripped: Buffer;
     readonly stripped: Buffer;
     readonly extracted?: Buffer;
+    readonly verifyWindowsStackExitCode?: number;
+    readonly useRealVerifyWindowsStack?: boolean;
+    readonly setupRepo?: (repoRoot: string) => Effect.Effect<void, PlatformError.PlatformError>;
+    readonly onDump?: (context: {
+      readonly symbolsStore: string;
+      readonly binary: string;
+    }) => Effect.Effect<void, PlatformError.PlatformError>;
     readonly onBundle?: (context: {
       readonly bundleDir: string;
       readonly binary: string;
@@ -2397,12 +2451,16 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
   }) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const repoRoot = yield* fs.makeTempDirectoryScoped({ prefix: "bibcode-build-symbols-run-" });
     yield* fs.makeDirectory(path.join(repoRoot, "apps", "desktop"), { recursive: true });
     yield* fs.writeFileString(
       path.join(repoRoot, "apps", "desktop", "package.json"),
       '{ "version": "1.2.3" }',
     );
+    if (options.setupRepo) {
+      yield* options.setupRepo(repoRoot);
+    }
     const host = {
       platform: ({ linux: "linux", mac: "darwin", win: "win32" } as const)[options.platform],
       arch: "x64",
@@ -2424,7 +2482,11 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     yield* fs.makeDirectory(path.dirname(cached), { recursive: true });
     yield* fs.writeFile(cached, options.unstripped);
     yield* fs.link(cached, binary);
-    const spawned: Array<{ step: string; env: Record<string, string | undefined> }> = [];
+    const spawned: Array<{
+      step: string;
+      args: ReadonlyArray<string>;
+      env: Record<string, string | undefined>;
+    }> = [];
     let bundleAttempts = 0;
     const spawnerLayer = Layer.succeed(
       ChildProcessSpawner.ChildProcessSpawner,
@@ -2437,13 +2499,32 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             ? "strip"
             : command.args[0]?.endsWith("dump-symbols.ts")
               ? "dump"
-              : command.args.includes("--appimage-extract")
-                ? "extract"
-                : (command.args.find((arg) => arg === "build" || arg === "bundle") ?? "unknown");
-        spawned.push({ step, env: { ...command.options.env } });
+              : command.args[0]?.endsWith("verify-windows-stack-budget.ts")
+                ? "verify-windows-stack"
+                : command.args.includes("--appimage-extract")
+                  ? "extract"
+                  : (command.args.find((arg) => arg === "build" || arg === "bundle") ?? "unknown");
+        spawned.push({ step, args: [...command.args], env: { ...command.options.env } });
         const done = Effect.as(processHandle(0));
         if (step === "dump") {
-          return fs.writeFileString(archive, "zip").pipe(done, Effect.orDie);
+          const writeArchive = fs.writeFileString(archive, "zip");
+          const afterDump = options.onDump
+            ? writeArchive.pipe(
+                Effect.andThen(
+                  options.onDump({
+                    symbolsStore: path.join(path.dirname(binary), "symbols"),
+                    binary,
+                  }),
+                ),
+              )
+            : writeArchive;
+          return afterDump.pipe(done, Effect.orDie);
+        }
+        if (step === "verify-windows-stack") {
+          if (options.useRealVerifyWindowsStack) {
+            return realSpawner.spawn(command);
+          }
+          return Effect.succeed(processHandle(options.verifyWindowsStackExitCode ?? 0));
         }
         if (step === "strip") {
           const output = command.args[command.args.indexOf("-o") + 1];
@@ -2581,7 +2662,18 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       });
       assert.equal(mac.result._tag, "Success");
 
-      // A Windows installer embeds the target binary itself, which nothing strips.
+      // Non-Windows symbol builds never run the Windows PE stack verifier.
+      assert.notInclude(
+        deb.spawned.map((entry) => entry.step),
+        "verify-windows-stack",
+      );
+      assert.notInclude(
+        mac.spawned.map((entry) => entry.step),
+        "verify-windows-stack",
+      );
+
+      // A Windows installer embeds the target binary itself, which nothing strips,
+      // and verifies PE stack budgets between symbol dumping and bundling.
       const win = yield* symbolsBuild({
         platform: "win",
         target: "nsis",
@@ -2590,10 +2682,233 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         stripped: Buffer.from("MZ pe image"),
       });
       assert.equal(win.result._tag, "Success");
+      assert.deepStrictEqual(
+        win.spawned.map((entry) => entry.step),
+        ["build", "dump", "verify-windows-stack", "bundle"],
+      );
       assert.notInclude(
         win.spawned.map((entry) => entry.step),
         "strip",
       );
+
+      // A failing Windows stack verifier aborts fail-closed before bundling or publishing,
+      // leaving the built binary and hard-linked deps/ artifact untouched.
+      const winBytes = Buffer.from("MZ pe image intact");
+      const failedWin = yield* symbolsBuild({
+        platform: "win",
+        target: "nsis",
+        bundleFile: "BiBCode_1.2.3_x64-setup.exe",
+        unstripped: winBytes,
+        stripped: winBytes,
+        verifyWindowsStackExitCode: 1,
+      });
+      assert.equal(failedWin.result._tag, "Failure");
+      assert.deepStrictEqual(
+        failedWin.spawned.map((entry) => entry.step),
+        ["build", "dump", "verify-windows-stack"],
+      );
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      assert.isFalse(yield* fs.exists(path.join(failedWin.repoRoot, "out")));
+      assert.isTrue(Buffer.from(yield* fs.readFile(failedWin.binary)).equals(winBytes));
+      assert.isTrue(Buffer.from(yield* fs.readFile(failedWin.cached)).equals(winBytes));
+    }),
+  );
+
+  it.effect("executes verify-windows-stack-budget CLI end-to-end on Windows --symbols builds", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const realRepoRoot = path.resolve(path.dirname(NodeURL.fileURLToPath(import.meta.url)), "..");
+      const realCommandsDir = path.join(realRepoRoot, "apps", "desktop", "src-tauri", "src");
+      const inventory = extractDesktopCommandInventory(realCommandsDir);
+
+      const buildPeAndSym = (dispatcherStackBytes: number) => {
+        const guidHex = "112233445566778899AABBCCDDEEFF00";
+        const age = 0x1a;
+        const debugId = `${guidHex}${age.toString(16)}`;
+        const pdbName = "bibcode_desktop.pdb";
+        const symNames: Array<{
+          readonly symName: string;
+          readonly stackBytes: number;
+          readonly inlines?: ReadonlyArray<string>;
+        }> = [
+          {
+            symName: "bibcode_desktop_lib::setup_desktop_app",
+            stackBytes: 8_192,
+            inlines: [
+              "bibcode_desktop_lib::startup_backend_task",
+              "bibcode_desktop_lib::startup_update_checks_task",
+            ],
+          },
+          { symName: "bibcode_desktop_lib::startup_backend_task::async_fn$0", stackBytes: 8_192 },
+          {
+            symName: "bibcode_desktop_lib::startup_update_checks_task::async_fn$0",
+            stackBytes: 8_192,
+          },
+          { symName: "bibcode_desktop_lib::handle_desktop_run_event", stackBytes: 4_096 },
+          {
+            symName:
+              "tauri::async_runtime::block_on<bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0>",
+            stackBytes: 2_048,
+          },
+          {
+            symName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+            stackBytes: 2_048,
+          },
+          {
+            symName: "bibcode_desktop_lib::run::closure$3",
+            stackBytes: dispatcherStackBytes,
+            inlines: [
+              "tauri::ipc::CommandArg::from_command",
+              "tauri::async_runtime::spawn",
+              ...[...inventory.sync, ...inventory.async].map(
+                (cmd) => `bibcode_desktop_lib::bridge::${cmd}`,
+              ),
+            ],
+          },
+          ...[...inventory.async].map((cmd) => ({
+            symName: `bibcode_desktop_lib::bridge::${cmd}::async_fn$0`,
+            stackBytes: 8_192,
+          })),
+          {
+            symName:
+              "tokio::runtime::task::raw::poll<core::pin::Pin<alloc::boxed::Box<dyn core::future::future::Future>>, alloc::sync::Arc<bibcode_desktop_lib::Runtime>>",
+            stackBytes: 8_192,
+          },
+          {
+            symName: "tokio::runtime::task::raw::shutdown<bibcode_desktop_lib::Task>",
+            stackBytes: 4_096,
+          },
+          {
+            symName:
+              "core::ptr::drop_in_place<tokio::runtime::task::core::Cell<bibcode_desktop_lib::Task>>",
+            stackBytes: 4_096,
+          },
+        ];
+
+        const text = Buffer.alloc(Math.max(symNames.length * 32 + 64, 0x200), 0xc3);
+        const pdataParts: Buffer[] = [];
+        const xdataParts: Buffer[] = [];
+        const inlineOrigins = new Map<string, number>();
+        let nextInlineId = 0;
+        let xdataCursor = 0;
+        const symLines = [`MODULE windows x86_64 ${debugId} ${pdbName}`, "FILE 0 src/lib.rs"];
+
+        for (const entry of symNames) {
+          for (const inl of entry.inlines ?? []) {
+            if (!inlineOrigins.has(inl)) {
+              inlineOrigins.set(inl, nextInlineId);
+              symLines.push(`INLINE_ORIGIN ${nextInlineId} ${inl}`);
+              nextInlineId += 1;
+            }
+          }
+        }
+
+        symNames.forEach((entry, index) => {
+          const fnRva = SYNTHETIC_PE_TEXT_RVA + 0x20 + index * 32;
+          const xdataRva = SYNTHETIC_PE_XDATA_RVA + xdataCursor;
+          const pdata = Buffer.alloc(12);
+          pdata.writeUInt32LE(fnRva >>> 0, 0);
+          pdata.writeUInt32LE((fnRva + 32) >>> 0, 4);
+          pdata.writeUInt32LE(xdataRva >>> 0, 8);
+          pdataParts.push(pdata);
+
+          // UWOP_ALLOC_LARGE (opInfo=1, 3 slots padded to 4) encodes exact stackBytes.
+          const ui = Buffer.alloc(12);
+          ui.writeUInt8(1, 0);
+          ui.writeUInt8(4, 1);
+          ui.writeUInt8(3, 2);
+          ui.writeUInt16LE(0x1104, 4);
+          ui.writeUInt32LE(entry.stackBytes >>> 0, 6);
+          xdataParts.push(ui);
+          xdataCursor += ui.length;
+
+          symLines.push(`FUNC ${fnRva.toString(16)} 20 0 ${entry.symName}`);
+          for (const inl of entry.inlines ?? []) {
+            const id = inlineOrigins.get(inl)!;
+            symLines.push(`INLINE 0 1 0 ${id} ${(fnRva + 4).toString(16)} 4`);
+          }
+        });
+
+        const pe = syntheticPeX64({
+          sizeOfStackReserve: 8_388_608n,
+          codeView: { pdbPath: `C:/build/${pdbName}`, guidHex, age },
+          text,
+          pdata: Buffer.concat(pdataParts),
+          xdata: Buffer.concat(xdataParts),
+        });
+        return {
+          pe,
+          symRelativePath: path.join(pdbName, debugId, "bibcode_desktop.sym"),
+          symContent: `${symLines.join("\n")}\n`,
+        };
+      };
+
+      const copyVerifierRuntimeInto = (repoRoot: string) =>
+        Effect.gen(function* () {
+          yield* fs.makeDirectory(path.join(repoRoot, "scripts", "lib"), { recursive: true });
+          yield* fs.makeDirectory(
+            path.join(repoRoot, "apps", "desktop", "src-tauri", "src", "preview"),
+            {
+              recursive: true,
+            },
+          );
+          for (const rel of [
+            path.join("scripts", "verify-windows-stack-budget.ts"),
+            path.join("scripts", "lib", "windows-pe-stack.ts"),
+            path.join("apps", "desktop", "src-tauri", "src", "lib.rs"),
+            path.join("apps", "desktop", "src-tauri", "src", "bridge.rs"),
+            path.join("apps", "desktop", "src-tauri", "src", "preview", "commands.rs"),
+          ]) {
+            yield* fs.copyFile(path.join(realRepoRoot, rel), path.join(repoRoot, rel));
+          }
+        });
+
+      const compliant = buildPeAndSym(32_768);
+      const passRun = yield* symbolsBuild({
+        platform: "win",
+        target: "nsis",
+        bundleFile: "BiBCode_1.2.3_x64-setup.exe",
+        unstripped: compliant.pe,
+        stripped: compliant.pe,
+        useRealVerifyWindowsStack: true,
+        setupRepo: copyVerifierRuntimeInto,
+        onDump: ({ symbolsStore }) =>
+          Effect.gen(function* () {
+            const dest = path.join(symbolsStore, compliant.symRelativePath);
+            yield* fs.makeDirectory(path.dirname(dest), { recursive: true });
+            yield* fs.writeFileString(dest, compliant.symContent);
+          }),
+      });
+      assert.equal(passRun.result._tag, "Success");
+      assert.deepStrictEqual(
+        passRun.spawned.map((entry) => entry.step),
+        ["build", "dump", "verify-windows-stack", "bundle"],
+      );
+
+      const overBudget = buildPeAndSym(300_000);
+      const failRun = yield* symbolsBuild({
+        platform: "win",
+        target: "nsis",
+        bundleFile: "BiBCode_1.2.3_x64-setup.exe",
+        unstripped: overBudget.pe,
+        stripped: overBudget.pe,
+        useRealVerifyWindowsStack: true,
+        setupRepo: copyVerifierRuntimeInto,
+        onDump: ({ symbolsStore }) =>
+          Effect.gen(function* () {
+            const dest = path.join(symbolsStore, overBudget.symRelativePath);
+            yield* fs.makeDirectory(path.dirname(dest), { recursive: true });
+            yield* fs.writeFileString(dest, overBudget.symContent);
+          }),
+      });
+      assert.equal(failRun.result._tag, "Failure");
+      assert.deepStrictEqual(
+        failRun.spawned.map((entry) => entry.step),
+        ["build", "dump", "verify-windows-stack"],
+      );
+      assert.isFalse(yield* fs.exists(path.join(failRun.repoRoot, "out")));
     }),
   );
 
