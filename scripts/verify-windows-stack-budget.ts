@@ -331,6 +331,215 @@ function resolveRustModuleFile(commandsDir: string, moduleSegments: readonly str
   return NodePath.join(commandsDir, ...moduleSegments, "mod.rs");
 }
 
+function splitTopLevelCfgArgs(body: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let inQuotes = false;
+  let current = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (ch === '"' && body[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "(") {
+        depth += 1;
+        current += ch;
+        continue;
+      }
+      if (ch === ")") {
+        depth -= 1;
+        if (depth < 0) {
+          throw new WindowsStackBudgetError({
+            code: "COMMAND_INVENTORY_PARSE_ERROR",
+            arch: "all",
+            category: "inventory",
+            message: `Unbalanced parentheses in #[cfg(...)] expression: ${body}`,
+          });
+        }
+        current += ch;
+        continue;
+      }
+      if (ch === "," && depth === 0) {
+        if (current.trim().length > 0) {
+          args.push(current.trim());
+        }
+        current = "";
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (inQuotes || depth !== 0) {
+    throw new WindowsStackBudgetError({
+      code: "COMMAND_INVENTORY_PARSE_ERROR",
+      arch: "all",
+      category: "inventory",
+      message: `Unterminated #[cfg(...)] expression: ${body}`,
+    });
+  }
+  if (current.trim().length > 0) {
+    args.push(current.trim());
+  }
+  return args;
+}
+
+function unwrapCfgCombinator(expr: string, name: "all" | "any" | "not"): string | undefined {
+  const prefixMatch = expr.match(new RegExp(`^${name}\\s*\\(`));
+  if (!prefixMatch || !expr.endsWith(")")) {
+    return undefined;
+  }
+  const openIndex = expr.indexOf("(");
+  let depth = 0;
+  let inQuotes = false;
+  for (let i = openIndex; i < expr.length; i += 1) {
+    const ch = expr[i]!;
+    if (ch === '"' && expr[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "(") {
+        depth += 1;
+      } else if (ch === ")") {
+        depth -= 1;
+        if (depth === 0) {
+          return i === expr.length - 1 ? expr.slice(openIndex + 1, i) : undefined;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function evalShippedWindowsCfgPredicate(rawExpr: string): boolean {
+  const expr = rawExpr.trim();
+  if (expr.length === 0) {
+    throw new WindowsStackBudgetError({
+      code: "COMMAND_INVENTORY_PARSE_ERROR",
+      arch: "all",
+      category: "inventory",
+      message: "Empty #[cfg(...)] predicate in tauri::generate_handler!",
+    });
+  }
+
+  const allInner = unwrapCfgCombinator(expr, "all");
+  if (allInner !== undefined) {
+    const args = splitTopLevelCfgArgs(allInner);
+    if (args.length === 0) {
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Empty #[cfg(all())] predicate in tauri::generate_handler!`,
+      });
+    }
+    // Evaluate every operand so unknown flags inside all(...) fail closed.
+    const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
+    return results.every(Boolean);
+  }
+
+  const anyInner = unwrapCfgCombinator(expr, "any");
+  if (anyInner !== undefined) {
+    const args = splitTopLevelCfgArgs(anyInner);
+    if (args.length === 0) {
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Empty #[cfg(any())] predicate in tauri::generate_handler!`,
+      });
+    }
+    const results = args.map((arg) => evalShippedWindowsCfgPredicate(arg));
+    return results.some(Boolean);
+  }
+
+  const notInner = unwrapCfgCombinator(expr, "not");
+  if (notInner !== undefined) {
+    const args = splitTopLevelCfgArgs(notInner);
+    if (args.length !== 1) {
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Invalid #[cfg(not(...))] arity (${args.length}) in tauri::generate_handler!`,
+      });
+    }
+    return !evalShippedWindowsCfgPredicate(args[0]!);
+  }
+
+  const normalized = expr.replace(/\s*=\s*/g, " = ");
+  switch (normalized) {
+    case "windows":
+    case 'target_os = "windows"':
+      return true;
+    case "test":
+    case "unix":
+    case 'target_os = "linux"':
+    case 'target_os = "macos"':
+    case 'feature = "desktop-e2e"':
+      return false;
+    default:
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Unrecognized #[cfg(${expr})] predicate in tauri::generate_handler!`,
+      });
+  }
+}
+
+function shouldIncludeHandlerItemForShippedWindows(rawItem: string): {
+  readonly include: boolean;
+  readonly commandPath: string;
+} {
+  let cursor = 0;
+  const attrs: string[] = [];
+  while (cursor < rawItem.length) {
+    while (cursor < rawItem.length && /\s/.test(rawItem[cursor]!)) {
+      cursor += 1;
+    }
+    if (!rawItem.startsWith("#[", cursor)) {
+      break;
+    }
+    const body = extractBalancedBrackets(rawItem, cursor + 1);
+    attrs.push(body.trim());
+    cursor += body.length + 3; // "#[" + body + "]"
+  }
+
+  let include = true;
+  for (const attr of attrs) {
+    if (attr.startsWith("cfg_attr")) {
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Unsupported #[${attr}] attribute in tauri::generate_handler!`,
+      });
+    }
+    const cfgMatch = attr.match(/^cfg\s*\(([\s\S]*)\)$/);
+    if (cfgMatch) {
+      if (!evalShippedWindowsCfgPredicate(cfgMatch[1]!)) {
+        include = false;
+      }
+    } else if (/^cfg\b/.test(attr)) {
+      throw new WindowsStackBudgetError({
+        code: "COMMAND_INVENTORY_PARSE_ERROR",
+        arch: "all",
+        category: "inventory",
+        message: `Malformed #[${attr}] attribute in tauri::generate_handler!`,
+      });
+    }
+  }
+
+  return {
+    include,
+    commandPath: rawItem.slice(cursor).trim(),
+  };
+}
+
 export function extractDesktopCommandInventory(commandsDir: string): DesktopCommandInventory {
   const libRsPath = NodePath.join(commandsDir, "lib.rs");
   if (!NodeFS.existsSync(libRsPath)) {
@@ -401,14 +610,11 @@ export function extractDesktopCommandInventory(commandsDir: string): DesktopComm
   const async = new Set<string>();
 
   for (const rawItem of items) {
-    if (/#\[cfg\b/.test(rawItem)) {
+    const { include, commandPath } = shouldIncludeHandlerItemForShippedWindows(rawItem);
+    if (!include || commandPath.length === 0) {
       continue;
     }
-    const strippedAttrs = rawItem.replace(/(?:#\[[^\]]*\]\s*)+/g, "").trim();
-    if (strippedAttrs.length === 0) {
-      continue;
-    }
-    const parts = strippedAttrs
+    const parts = commandPath
       .split("::")
       .map((part) => part.trim())
       .filter(Boolean);
@@ -424,8 +630,8 @@ export function extractDesktopCommandInventory(commandsDir: string): DesktopComm
         code: "COMMAND_DEFINITION_NOT_FOUND",
         arch: "all",
         category: "inventory",
-        symbolName: strippedAttrs,
-        message: `Command ${strippedAttrs} registered in generate_handler! has no #[tauri::command] definition in ${modulePath}`,
+        symbolName: commandPath,
+        message: `Command ${commandPath} registered in generate_handler! has no #[tauri::command] definition in ${modulePath}`,
       });
     }
     if (isAsync) {
