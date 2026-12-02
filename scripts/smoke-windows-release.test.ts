@@ -5311,7 +5311,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                   lockDir,
                   accountKey: "fix1-user",
                   pid: 303,
-                  isPidAlive: () => false,
+                  isPidAlive: (otherPid) => otherPid === 101,
                 });
                 contenderCError = new Error("Contender C unexpectedly acquired lock");
               } catch (err) {
@@ -5352,7 +5352,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 lockDir,
                 accountKey: "fix1-recover-excl",
                 pid: 505,
-                isPidAlive: () => false,
+                isPidAlive: (otherPid) => otherPid !== deadPid,
               });
               cDuringRecoverErr = new Error("Contender C bypassed .recover lock");
             } catch (err) {
@@ -6464,6 +6464,52 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect((liveErr as Error).message).toContain(liveRecoverPath);
       expect(NodeFS.readFileSync(liveLockPath, "utf8")).toBe(liveLockContent);
       expect(NodeFS.readFileSync(liveRecoverPath, "utf8")).toBe(liveRecoverContent);
+
+      // Case 4: Live .clean.empty guard blocks with recoverPath name; dead .clean.empty recovers once cleanly.
+      const cleanBlockLockPath = NodePath.join(
+        lockDir,
+        "bibcode-windows-release-smoke-r4-clean-block.lock",
+      );
+      const cleanBlockRecoverPath = `${cleanBlockLockPath}.recover`;
+      const cleanBlockCleanPath = `${cleanBlockRecoverPath}.clean.empty`;
+      NodeFS.writeFileSync(
+        cleanBlockLockPath,
+        `${JSON.stringify({ pid: deadPid, token: "dead-lock-token-4", createdAtMs: 1_000 })}\n`,
+        "utf8",
+      );
+      NodeFS.writeFileSync(cleanBlockRecoverPath, "", "utf8");
+      NodeFS.writeFileSync(
+        cleanBlockCleanPath,
+        `${JSON.stringify({ pid: 809, token: "live-clean-token", createdAtMs: 2_000 })}\n`,
+        "utf8",
+      );
+      let liveCleanErr: unknown;
+      try {
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: "r4-clean-block",
+          pid: 704,
+          isPidAlive: (pid) => pid === 809,
+        });
+      } catch (err) {
+        liveCleanErr = err;
+      }
+      expect(liveCleanErr).toBeInstanceOf(WindowsReleaseSmokeError);
+      expect((liveCleanErr as Error).message).toContain(cleanBlockRecoverPath);
+      expect(NodeFS.existsSync(cleanBlockCleanPath)).toBe(true);
+
+      const recoveredDeadClean = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "r4-clean-block",
+        pid: 705,
+        isPidAlive: () => false,
+      });
+      expect(NodeFS.existsSync(cleanBlockRecoverPath)).toBe(false);
+      expect(NodeFS.existsSync(cleanBlockCleanPath)).toBe(false);
+      expect(
+        (JSON.parse(NodeFS.readFileSync(cleanBlockLockPath, "utf8")) as { pid: number }).pid,
+      ).toBe(705);
+      recoveredDeadClean.release();
     });
 
     it("[R4 Finding 3] reserves explicit non-production BIBCODE_PORT distinct from 3773 and cdpPort", async () => {
