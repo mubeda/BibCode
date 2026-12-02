@@ -1150,25 +1150,28 @@ function readArm64X15ImmediateBeforeBl(
 function scanArm64ChkstkProbe(
   image: ParsedPeImage,
   beginAddress: number,
+  endAddress: number,
   prologByteLength: number,
   chkstkRvas: ReadonlySet<number>,
   symbolName: string,
-): number | undefined {
-  if (chkstkRvas.size === 0 || prologByteLength < 4) {
-    return undefined;
+): { readonly inPrologProbedBytes: number | undefined; readonly postPrologProbedBytes: number | undefined } {
+  const funcLenBytes = Math.max(0, endAddress - beginAddress);
+  if (chkstkRvas.size === 0 || funcLenBytes < 4) {
+    return { inPrologProbedBytes: undefined, postPrologProbedBytes: undefined };
   }
-  const prolog = image.sliceRva(beginAddress, prologByteLength);
-  if (!prolog) {
+  const funcBytes = image.sliceRva(beginAddress, funcLenBytes);
+  if (!funcBytes) {
     throw new PeStackDecodeError(
       "TRUNCATED_CODE_SECTION",
-      `ARM64 function prolog [0x${beginAddress.toString(16)}, +${prologByteLength}) is unreadable in ${symbolName}`,
+      `ARM64 function body [0x${beginAddress.toString(16)}, +${funcLenBytes}) is unreadable in ${symbolName}`,
       { symbolName, rva: beginAddress },
     );
   }
 
-  let probedBytes: number | undefined;
-  for (let off = 0; off <= prolog.length - 4; off += 4) {
-    const insn = prolog.readUInt32LE(off);
+  let inPrologProbedBytes: number | undefined;
+  let postPrologProbedBytes: number | undefined;
+  for (let off = 0; off <= funcBytes.length - 4; off += 4) {
+    const insn = funcBytes.readUInt32LE(off);
     if ((insn & 0xfc000000) >>> 0 !== 0x94000000) {
       continue;
     }
@@ -1178,18 +1181,23 @@ function scanArm64ChkstkProbe(
     if (!chkstkRvas.has(targetRva)) {
       continue;
     }
-    if (off + 8 > prolog.length || prolog.readUInt32LE(off + 4) !== 0xcb2f73ff) {
+    if (off + 8 > funcBytes.length || funcBytes.readUInt32LE(off + 4) !== 0xcb2f73ff) {
       throw new PeStackDecodeError(
         "INVALID_CHKSTK_PROLOGUE",
         `ARM64 bl __chkstk at RVA 0x${blRva.toString(16)} in ${symbolName} is not followed by sub sp, sp, x15, lsl #4`,
         { symbolName, rva: blRva },
       );
     }
-    const probe = readArm64X15ImmediateBeforeBl(prolog, off, symbolName, blRva);
-    probedBytes = (probedBytes ?? 0) + probe;
+    const probe = readArm64X15ImmediateBeforeBl(funcBytes, off, symbolName, blRva);
+    const subOffset = off + 4;
+    if (subOffset < prologByteLength) {
+      inPrologProbedBytes = (inPrologProbedBytes ?? 0) + probe;
+    } else {
+      postPrologProbedBytes = (postPrologProbedBytes ?? 0) + probe;
+    }
     off += 4;
   }
-  return probedBytes;
+  return { inPrologProbedBytes, postPrologProbedBytes };
 }
 
 export function measurePeFunctionStackBytes(
@@ -1235,25 +1243,30 @@ export function measurePeFunctionStackBytes(
   }
 
   const decoded = decodeArm64UnwindInfo(image, entry, symbolName);
-  const probedBytes = scanArm64ChkstkProbe(
+  const { inPrologProbedBytes, postPrologProbedBytes } = scanArm64ChkstkProbe(
     image,
     entry.beginAddress,
+    decoded.endAddress,
     decoded.prologByteLength,
     chkstkRvas,
     symbolName,
   );
   let resolvedAllocBytes = decoded.fixedAllocBytes;
-  if (probedBytes !== undefined) {
+  if (inPrologProbedBytes !== undefined) {
     if (decoded.fixedAllocBytes === 0) {
-      resolvedAllocBytes = probedBytes;
-    } else if (decoded.fixedAllocBytes !== probedBytes) {
+      resolvedAllocBytes = inPrologProbedBytes;
+    } else if (decoded.fixedAllocBytes !== inPrologProbedBytes) {
       throw new PeStackDecodeError(
         "CHKSTK_ALLOC_MISMATCH",
-        `ARM64 __chkstk probe (${probedBytes} bytes) disagrees with fixed unwind alloc (${decoded.fixedAllocBytes} bytes, preIndexedSaveBytes=${decoded.preIndexedSaveBytes}) in ${symbolName}`,
+        `ARM64 __chkstk probe (${inPrologProbedBytes} bytes) disagrees with fixed unwind alloc (${decoded.fixedAllocBytes} bytes, preIndexedSaveBytes=${decoded.preIndexedSaveBytes}) in ${symbolName}`,
         { symbolName, rva: functionRva },
       );
     }
   }
+  const probedBytes =
+    inPrologProbedBytes !== undefined || postPrologProbedBytes !== undefined
+      ? (inPrologProbedBytes ?? 0) + (postPrologProbedBytes ?? 0)
+      : undefined;
   return {
     symbolName,
     functionRva,
@@ -1262,7 +1275,7 @@ export function measurePeFunctionStackBytes(
     prologueSaveBytes: decoded.preIndexedSaveBytes,
     fixedAllocBytes: decoded.fixedAllocBytes,
     probedBytes,
-    totalBytes: decoded.preIndexedSaveBytes + resolvedAllocBytes,
+    totalBytes: decoded.preIndexedSaveBytes + resolvedAllocBytes + (postPrologProbedBytes ?? 0),
     hasChkstkProbe: probedBytes !== undefined,
   };
 }
