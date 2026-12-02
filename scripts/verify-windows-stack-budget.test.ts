@@ -1330,4 +1330,42 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       }),
     ).rejects.toThrow(/UI_EXIT_STACK_EXCEEDED|274096|262144/);
   });
+
+  it("requires prepare_desktop_runtime_for_exit in executing path and excludes unrelated block_on specializations from exit", async () => {
+    const dir = makeTempDir("exit-block-on-");
+
+    // (a) Omitting prepare_desktop_runtime_for_exit body MUST fail closed even when block_on<...prepare_desktop_runtime_for_exit...> exists
+    const missingPrepareBody = buildCompliantFixture({
+      workDir: NodePath.join(dir, "missing-prepare-body"),
+      arch: "x64",
+      omitAnchors: new Set(["prepare_desktop_runtime_for_exit"]),
+    });
+    await expect(
+      verifyWindowsStackBudget({
+        binary: missingPrepareBody.binaryPath,
+        symbolsStore: missingPrepareBody.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toThrow(/MISSING_EXIT_PREPARE|prepare_desktop_runtime_for_exit/);
+
+    // (b) Unrelated 258,000-byte block_on<crash_monitor::stop> must NOT be summed into compliant exit path
+    const unrelatedBlockOn = buildCompliantFixture({
+      workDir: NodePath.join(dir, "unrelated-block-on"),
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "tauri::async_runtime::block_on<bibcode_desktop_lib::crash_monitor::stop::async_fn$0>",
+          stackBytes: 258_000,
+        },
+      ],
+    });
+    const report = await verifyWindowsStackBudget({
+      binary: unrelatedBlockOn.binaryPath,
+      symbolsStore: unrelatedBlockOn.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiExit.totalBytes).toBe(8_192);
+  });
 });
