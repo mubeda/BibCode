@@ -3811,4 +3811,124 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     });
     expect(codex10Report.uiExit.totalBytes).toBe(8_192);
   });
+
+  it("accounts bare inline tauri::async_runtime::block_on inside a called exit helper calling prepare_desktop_runtime_for_exit (Codex #5)", async () => {
+    const dir = makeTempDir("bare-inline-block-on-exit-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["handle_desktop_run_event", "prepare_desktop_runtime_for_exit"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::handle_desktop_run_event",
+          stackBytes: 8_192,
+          callTargetSym: "bibcode_desktop_lib::exit_helper",
+        },
+        {
+          symName: "bibcode_desktop_lib::exit_helper",
+          stackBytes: 145_000,
+          inlines: [{ name: "tauri::async_runtime::block_on", offsetInFn: 4 }],
+          callTargetSym: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+        },
+        {
+          symName: "bibcode_desktop_lib::prepare_desktop_runtime_for_exit::async_fn$0",
+          stackBytes: 140_000,
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "UI_EXIT_STACK_EXCEEDED",
+      measuredBytes: 293_192,
+    });
+  });
+
+  it("rejects direct recursive re-entry of an active startup helper in startupCallerEntries (Codex #6)", async () => {
+    const dir = makeTempDir("recursive-startup-helper-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      omitAnchors: new Set(["setup_desktop_app"]),
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::setup_desktop_app",
+          stackBytes: 80_000,
+          inlines: [
+            { name: "bibcode_desktop_lib::startup_backend_task", offsetInFn: 4 },
+            { name: "bibcode_desktop_lib::startup_update_checks_task", offsetInFn: 8 },
+          ],
+          callTargetSym: "bibcode_desktop_lib::startup_backend_task",
+        },
+        {
+          symName: "bibcode_desktop_lib::startup_backend_task",
+          stackBytes: 100_000,
+          callTargetSym: "bibcode_desktop_lib::startup_backend_task",
+        },
+      ],
+    });
+
+    await expect(
+      verifyWindowsStackBudget({
+        binary: fixture.binaryPath,
+        symbolsStore: fixture.symbolsStore,
+        arch: "x64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "RECURSIVE_STARTUP_HELPER",
+      category: "ui-startup",
+    });
+  });
+
+  it("defers measureAt on allBlockOnRecords so uncalled functions with AVX-512 inside SizeOfProlog are never decoded (Codex #9)", async () => {
+    const dir = makeTempDir("defer-block-on-measure-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      extraSpecs: [
+        {
+          symName: "bibcode_desktop_lib::uncalled_avx512_prolog_fn",
+          stackBytes: 64,
+          inlines: [
+            {
+              name: "tauri::async_runtime::block_on<bibcode_desktop_lib::Other>",
+              offsetInFn: 4,
+            },
+          ],
+        },
+      ],
+    });
+    const pe = NodeFS.readFileSync(fixture.binaryPath);
+    const parsed = parsePeImage(pe);
+    const sym = await indexSymFunctionsStream(fixture.symPath);
+    const avxFn = sym.funcs.find(
+      (f) => f.name === "bibcode_desktop_lib::uncalled_avx512_prolog_fn",
+    )!;
+    const pdataEntry = parsed.pdataEntries.find((e) => e.beginAddress === avxFn.rva)!;
+    const unwindOff = parsed.rvaToFileOffset(pdataEntry.unwindInfo)!;
+    pe.writeUInt8(10, unwindOff + 1); // SizeOfProlog = 10 covering AVX-512 instruction
+    const avxOff = parsed.rvaToFileOffset(avxFn.rva)!;
+    Buffer.from([
+      0x48, 0x83, 0xec, 0x40, // sub rsp, 64
+      0x62, 0xf1, 0x7d, 0x48, 0xef, 0xc0, // vpxord zmm0, zmm0, zmm0 (inside SizeOfProlog)
+      0x48, 0x83, 0xc4, 0x40, // add rsp, 64
+      0xc3, // ret
+    ]).copy(pe, avxOff);
+    NodeFS.writeFileSync(fixture.binaryPath, pe);
+
+    const report = await verifyWindowsStackBudget({
+      binary: fixture.binaryPath,
+      symbolsStore: fixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.uiExit.totalBytes).toBe(8_192);
+  });
 });
