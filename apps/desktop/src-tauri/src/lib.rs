@@ -138,82 +138,8 @@ pub fn run() {
         .plugin(desktop_e2e_logging_plugin())
         .plugin(tauri_plugin_wdio::init())
         .plugin(tauri_plugin_wdio_webdriver::init());
-    let builder = builder.setup(move |app| {
-        // Setup runs only in the launch the single-instance plugin kept.
-        restart_handoff.release();
-        // Built here (not from config) so it can route new-window requests;
-        // first, so everything below still runs after the main window exists.
-        // The close guard comes before it: the window's close handler asks through it (R62).
-        app.manage(window::close_guard_for_app(app.handle()));
-        window::build_main_window(app.handle())?;
-        // Remote environments' preview tunnels (#69): each request goes to the renderer.
-        let tunnel_requests = app.handle().clone();
-        app.manage(preview::socks::PreviewTunnels::new(move |request| {
-            use tauri::Emitter;
-            if let Err(error) = tunnel_requests.emit(preview::socks::REQUEST_EVENT, request) {
-                tracing::warn!("failed to hand a preview tunnel request to the renderer: {error}");
-            }
-        }));
-        #[cfg(target_os = "linux")]
-        {
-            linux_text_rendering::apply_webview_hinting_override();
-            linux_theme::configure_theme(&app.state::<linux_theme::LinuxThemeState>());
-        }
-        shell_path_hydration.record();
-        window::configure_application_menu(app.handle())?;
-        window::restore_main_window_state(app.handle())?;
-
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            use tauri_plugin_deep_link::DeepLinkExt;
-            if let Err(error) = app.deep_link().register_all() {
-                tracing::warn!("failed to register bibcode:// deep-link handler: {error}");
-            }
-        }
-
-        let update_app = app.handle().clone();
-        {
-            use tauri_plugin_updater::UpdaterExt as _;
-            let backend = app.state::<crate::backend::BackendSupervisor>();
-            backend.install_remote_update_integration(
-                crate::remote_update_delegate::DesktopRemoteUpdateDelegate::new(update_app.clone()),
-                crate::remote_update_delegate::derive_remote_update_support(
-                    update_app.updater().is_ok(),
-                ),
-            );
-            let recovery_app = update_app.clone();
-            backend.install_recovery_listener(std::sync::Arc::new(move || {
-                recovery_app
-                    .state::<updates::DesktopUpdateManager>()
-                    .emit_current_state(&recovery_app);
-            }));
-        }
-        tauri::async_runtime::spawn(updates::run_background_update_checks(update_app));
-
-        let app_handle = app.handle().clone();
-        let backend = app.state::<backend::BackendSupervisor>().inner().clone();
-        let exposure_coordinator = app
-            .state::<server_exposure::ServerExposureCoordinator>()
-            .inner()
-            .clone();
-        #[cfg(unix)]
-        backend::install_termination_signal_handler(app_handle.clone(), backend.clone());
-        tauri::async_runtime::spawn(async move {
-            let started = exposure_coordinator
-                .run_exclusive(backend.start_default(app_handle))
-                .await;
-            // A release build's log sink exists only once the in-process server tried to
-            // start; a failed start still logs these with the error below.
-            software_rendering::record_startup();
-            #[cfg(target_os = "linux")]
-            appdir_working_directory::record_startup();
-            if let Err(error) = started {
-                tracing::error!("failed to start Tauri desktop backend: {error}");
-                backend.record_error(error);
-            }
-        });
-        Ok(())
-    });
+    let builder =
+        builder.setup(move |app| setup_desktop_app(app, restart_handoff, shell_path_hydration));
     #[cfg(not(test))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         bridge::desktop_bridge_get_bridge_metadata,
@@ -294,31 +220,139 @@ pub fn run() {
     builder
         .build(desktop_context())
         .expect("error while building BiBCode Tauri application")
-        .run(|app_handle, event| {
-            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
-                #[cfg(windows)]
-                EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                // So a quit that never finishes shutting down says so on the next start.
-                bibcode_server::diagnostics::profiler::note_exit("quit", None);
-                if let Err(error) =
-                    tauri::async_runtime::block_on(prepare_desktop_runtime_for_exit(app_handle))
-                {
-                    tracing::warn!("failed to stop Tauri desktop runtime during exit: {error}");
-                }
-            }
-            if matches!(event, tauri::RunEvent::Exit) {
-                if crate::relaunch::exit_takes_mount_from_children() {
-                    crash_monitor::stop();
-                }
-                // Mark after backend shutdown, at the last callback before Tauri's relaunch spawn.
-                crate::relaunch::prepare_descriptors_for_relaunch();
-                crate::relaunch::relaunch_with_handoff(app_handle);
-                #[cfg(windows)]
-                if !EXIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
-                    end_session(app_handle);
-                }
-            }
-        });
+        .run(handle_desktop_run_event);
+}
+
+#[inline(never)]
+fn setup_desktop_app(
+    app: &mut tauri::App<bridge::DesktopRuntime>,
+    restart_handoff: windows_update_restart::ClaimedHandoff,
+    shell_path_hydration: shell_environment::PathHydrationReport,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Setup runs only in the launch the single-instance plugin kept.
+    restart_handoff.release();
+    // Built here (not from config) so it can route new-window requests;
+    // first, so everything below still runs after the main window exists.
+    // The close guard comes before it: the window's close handler asks through it (R62).
+    app.manage(window::close_guard_for_app(app.handle()));
+    window::build_main_window(app.handle())?;
+    // Remote environments' preview tunnels (#69): each request goes to the renderer.
+    let tunnel_requests = app.handle().clone();
+    app.manage(preview::socks::PreviewTunnels::new(move |request| {
+        use tauri::Emitter;
+        if let Err(error) = tunnel_requests.emit(preview::socks::REQUEST_EVENT, request) {
+            tracing::warn!("failed to hand a preview tunnel request to the renderer: {error}");
+        }
+    }));
+    #[cfg(target_os = "linux")]
+    {
+        linux_text_rendering::apply_webview_hinting_override();
+        linux_theme::configure_theme(&app.state::<linux_theme::LinuxThemeState>());
+    }
+    shell_path_hydration.record();
+    window::configure_application_menu(app.handle())?;
+    window::restore_main_window_state(app.handle())?;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        use tauri_plugin_deep_link::DeepLinkExt;
+        if let Err(error) = app.deep_link().register_all() {
+            tracing::warn!("failed to register bibcode:// deep-link handler: {error}");
+        }
+    }
+
+    let update_app = app.handle().clone();
+    {
+        use tauri_plugin_updater::UpdaterExt as _;
+        let backend = app.state::<crate::backend::BackendSupervisor>();
+        backend.install_remote_update_integration(
+            crate::remote_update_delegate::DesktopRemoteUpdateDelegate::new(update_app.clone()),
+            crate::remote_update_delegate::derive_remote_update_support(
+                update_app.updater().is_ok(),
+            ),
+        );
+        let recovery_app = update_app.clone();
+        backend.install_recovery_listener(std::sync::Arc::new(move || {
+            recovery_app
+                .state::<updates::DesktopUpdateManager>()
+                .emit_current_state(&recovery_app);
+        }));
+    }
+    tauri::async_runtime::spawn(startup_update_checks_task(update_app));
+
+    let app_handle = app.handle().clone();
+    let backend = app.state::<backend::BackendSupervisor>().inner().clone();
+    let exposure_coordinator = app
+        .state::<server_exposure::ServerExposureCoordinator>()
+        .inner()
+        .clone();
+    #[cfg(unix)]
+    backend::install_termination_signal_handler(app_handle.clone(), backend.clone());
+    tauri::async_runtime::spawn(startup_backend_task(
+        app_handle,
+        backend,
+        exposure_coordinator,
+    ));
+    Ok(())
+}
+
+async fn startup_update_checks_task<R: tauri::Runtime>(update_app: tauri::AppHandle<R>) {
+    box_desktop_command(async move {
+        updates::run_background_update_checks(update_app).await;
+    })
+    .await;
+}
+
+async fn startup_backend_task<R: tauri::Runtime>(
+    app_handle: tauri::AppHandle<R>,
+    backend: backend::BackendSupervisor,
+    exposure_coordinator: server_exposure::ServerExposureCoordinator,
+) {
+    box_desktop_command(async move {
+        let started = exposure_coordinator
+            .run_exclusive(backend.start_default(app_handle))
+            .await;
+        // A release build's log sink exists only once the in-process server tried to
+        // start; a failed start still logs these with the error below.
+        software_rendering::record_startup();
+        #[cfg(target_os = "linux")]
+        appdir_working_directory::record_startup();
+        if let Err(error) = started {
+            tracing::error!("failed to start Tauri desktop backend: {error}");
+            backend.record_error(error);
+        }
+    })
+    .await;
+}
+
+#[inline(never)]
+fn handle_desktop_run_event<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    event: tauri::RunEvent,
+) {
+    if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+        #[cfg(windows)]
+        EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // So a quit that never finishes shutting down says so on the next start.
+        bibcode_server::diagnostics::profiler::note_exit("quit", None);
+        if let Err(error) =
+            tauri::async_runtime::block_on(prepare_desktop_runtime_for_exit(app_handle))
+        {
+            tracing::warn!("failed to stop Tauri desktop runtime during exit: {error}");
+        }
+    }
+    if matches!(event, tauri::RunEvent::Exit) {
+        if crate::relaunch::exit_takes_mount_from_children() {
+            crash_monitor::stop();
+        }
+        // Mark after backend shutdown, at the last callback before Tauri's relaunch spawn.
+        crate::relaunch::prepare_descriptors_for_relaunch();
+        crate::relaunch::relaunch_with_handoff(app_handle);
+        #[cfg(windows)]
+        if !EXIT_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            end_session(app_handle);
+        }
+    }
 }
 
 /// Set once Tauri asks to exit: a quit, the last window closing, or an update's restart. Every
@@ -1273,6 +1307,42 @@ pub async fn sample_trailing_comma_boxed_async(app: AppHandle<Runtime>) -> Resul
         assert!(
             offenders.is_empty(),
             "unboxed async bridge commands: {offenders:?}"
+        );
+    }
+
+    #[test]
+    fn startup_tasks_keep_heavy_futures_off_ui_stack() {
+        use tauri::Manager as _;
+
+        let app = tauri::test::mock_builder()
+            .manage(super::backend::BackendSupervisor::new())
+            .manage(super::server_exposure::ServerExposureCoordinator::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock Tauri app");
+
+        let backend = app.state::<super::backend::BackendSupervisor>();
+        let exposure = app.state::<super::server_exposure::ServerExposureCoordinator>();
+
+        let backend_fut = super::startup_backend_task(
+            app.handle().clone(),
+            backend.inner().clone(),
+            exposure.inner().clone(),
+        );
+        let update_checks_fut = super::startup_update_checks_task(app.handle().clone());
+
+        let backend_size = std::mem::size_of_val(&backend_fut);
+        let update_checks_size = std::mem::size_of_val(&update_checks_fut);
+
+        drop(backend_fut);
+        drop(update_checks_fut);
+
+        assert!(
+            backend_size <= 2048,
+            "startup_backend_task future too large: {backend_size} bytes"
+        );
+        assert!(
+            update_checks_size <= 2048,
+            "startup_update_checks_task future too large: {update_checks_size} bytes"
         );
     }
 
