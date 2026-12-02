@@ -69,12 +69,21 @@ const DEFAULT_PROFILE_PATTERNS: ReadonlyArray<RegExp> = [
 ];
 
 function stripWin32LongPrefix(value: string): string {
-  return value.trim().replace(/^\\\\\?\\/, "");
+  const trimmed = value.trim();
+  if (/^\\\\\?\\UNC\\/iu.test(trimmed)) {
+    return `\\\\${trimmed.slice(8)}`;
+  }
+  return trimmed.replace(/^\\\\\?\\/, "");
 }
 
 function isWindowsDriveAbsolute(value: string): boolean {
   const cleaned = stripWin32LongPrefix(value).replaceAll("/", "\\");
   return /^[a-z]:\\/i.test(cleaned);
+}
+
+function isWindowsAbsoluteOrUnc(value: string): boolean {
+  const cleaned = stripWin32LongPrefix(value).replaceAll("/", "\\");
+  return /^[a-z]:\\/i.test(cleaned) || /^\\\\[^\\]+\\[^\\]+/u.test(cleaned);
 }
 
 function isSameOrDescendantPath(candidateNormalized: string, rootNormalized: string): boolean {
@@ -313,21 +322,6 @@ function tryReadLockHolder(lockPath: string): LockHolderInfo | null {
   }
 }
 
-function restoreClaimedLock(staleClaimPath: string, lockPath: string): void {
-  try {
-    NodeFS.linkSync(staleClaimPath, lockPath);
-  } catch (linkError) {
-    const linkCode = (linkError as NodeJS.ErrnoException | undefined)?.code;
-    if (linkCode !== "EEXIST" && !NodeFS.existsSync(lockPath)) {
-      try {
-        NodeFS.renameSync(staleClaimPath, lockPath);
-      } catch {
-        // Ignore if another contender already replaced lockPath.
-      }
-    }
-  }
-}
-
 export function acquireSmokeAccountLock(
   options: {
     readonly lockDir?: string;
@@ -350,6 +344,7 @@ export function acquireSmokeAccountLock(
       .replace(/[^a-z0-9_-]+/gu, "-")
       .replace(/^-+|-+$/gu, "") || "default";
   const lockPath = NodePath.join(lockDir, `bibcode-windows-release-smoke-${sanitizedAccount}.lock`);
+  const recoverPath = `${lockPath}.recover`;
   const isPidAlive = options.isPidAlive ?? isProcessAliveDefault;
   const openExclusive = () =>
     NodeFS.openSync(
@@ -367,53 +362,69 @@ export function acquireSmokeAccountLock(
     fd = openExclusive();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "EEXIST") {
-      const holder = tryReadLockHolder(lockPath);
-      if (holder !== null && !isPidAlive(holder.pid)) {
-        const staleClaimPath = `${lockPath}.stale-${String(options.pid ?? process.pid)}-${NodeCrypto.randomUUID()}`;
-        try {
-          NodeFS.renameSync(lockPath, staleClaimPath);
-        } catch (renameError) {
-          const renameCode = (renameError as NodeJS.ErrnoException | undefined)?.code;
-          if (renameCode === "ENOENT") {
-            throw lockHeldError();
-          }
-          throw new WindowsReleaseSmokeError(
-            `Failed to recover stale smoke account lock ${lockPath}: ${renameError instanceof Error ? renameError.message : String(renameError)}`,
-          );
-        }
-        try {
-          const claimed = tryReadLockHolder(staleClaimPath);
-          if (
-            claimed === null ||
-            claimed.pid !== holder.pid ||
-            claimed.token !== holder.token ||
-            isPidAlive(claimed.pid)
-          ) {
-            restoreClaimedLock(staleClaimPath, lockPath);
-            throw lockHeldError();
-          }
-        } finally {
-          NodeFS.rmSync(staleClaimPath, { force: true });
-        }
-        try {
-          fd = openExclusive();
-        } catch (retryError) {
-          const retryCode = (retryError as NodeJS.ErrnoException | undefined)?.code;
-          if (retryCode === "EEXIST") {
-            throw lockHeldError();
-          }
-          throw new WindowsReleaseSmokeError(
-            `Failed to acquire smoke account lock ${lockPath}: ${retryError instanceof Error ? retryError.message : String(retryError)}`,
-          );
-        }
-      } else {
-        throw lockHeldError();
-      }
-    } else {
+    if (code !== "EEXIST") {
       throw new WindowsReleaseSmokeError(
         `Failed to acquire smoke account lock ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
       );
+    }
+    const initialHolder = tryReadLockHolder(lockPath);
+    if (initialHolder === null || isPidAlive(initialHolder.pid)) {
+      throw lockHeldError();
+    }
+    let recoverFd: number;
+    try {
+      recoverFd = NodeFS.openSync(
+        recoverPath,
+        NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
+        0o600,
+      );
+    } catch (recoverError) {
+      const recoverCode = (recoverError as NodeJS.ErrnoException | undefined)?.code;
+      if (recoverCode === "EEXIST") {
+        throw lockHeldError();
+      }
+      throw new WindowsReleaseSmokeError(
+        `Failed to recover stale smoke account lock ${lockPath}: ${recoverError instanceof Error ? recoverError.message : String(recoverError)}`,
+      );
+    }
+    try {
+      const currentHolder = tryReadLockHolder(lockPath);
+      if (
+        currentHolder === null ||
+        isPidAlive(currentHolder.pid) ||
+        currentHolder.pid !== initialHolder.pid ||
+        currentHolder.token !== initialHolder.token
+      ) {
+        throw lockHeldError();
+      }
+      try {
+        NodeFS.unlinkSync(lockPath);
+      } catch (unlinkError) {
+        const unlinkCode = (unlinkError as NodeJS.ErrnoException | undefined)?.code;
+        if (unlinkCode === "ENOENT") {
+          throw lockHeldError();
+        }
+        throw new WindowsReleaseSmokeError(
+          `Failed to unlink stale smoke account lock ${lockPath}: ${unlinkError instanceof Error ? unlinkError.message : String(unlinkError)}`,
+        );
+      }
+      try {
+        fd = openExclusive();
+      } catch (retryError) {
+        const retryCode = (retryError as NodeJS.ErrnoException | undefined)?.code;
+        if (retryCode === "EEXIST") {
+          throw lockHeldError();
+        }
+        throw new WindowsReleaseSmokeError(
+          `Failed to acquire smoke account lock ${lockPath}: ${retryError instanceof Error ? retryError.message : String(retryError)}`,
+        );
+      }
+    } finally {
+      try {
+        NodeFS.closeSync(recoverFd);
+      } finally {
+        NodeFS.rmSync(recoverPath, { force: true });
+      }
     }
   }
 
@@ -634,7 +645,7 @@ export function validateWindowsSmokePaths(
   }
   const localAppDataRaw = env.LOCALAPPDATA?.trim();
   const expandWin32RootCandidates = (baseRaw: string, leaf: string): ReadonlyArray<string> => {
-    if (!isWindowsDriveAbsolute(baseRaw)) {
+    if (!isWindowsAbsoluteOrUnc(baseRaw)) {
       return [normalizeWindowsProgramPath(NodePath.win32.join(baseRaw, leaf))];
     }
     const logicalBase = NodePath.win32.resolve(stripWin32LongPrefix(baseRaw).replaceAll("/", "\\"));
@@ -642,8 +653,12 @@ export function validateWindowsSmokePaths(
     const results = new Set<string>();
     for (const base of [logicalBase, canonicalBase]) {
       const joined = NodePath.win32.join(base, leaf);
-      results.add(normalizeWindowsProgramPath(joined));
-      results.add(normalizeWindowsProgramPath(canonicalizeExistingPath(joined, fsOps, "win32")));
+      results.add(normalizeWindowsProgramPath(stripWin32LongPrefix(joined)));
+      results.add(
+        normalizeWindowsProgramPath(
+          stripWin32LongPrefix(canonicalizeExistingPath(joined, fsOps, "win32")),
+        ),
+      );
     }
     return [...results];
   };
