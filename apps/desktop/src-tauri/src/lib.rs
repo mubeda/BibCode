@@ -1080,8 +1080,8 @@ fn parse_build_atom<'a>(tokens: &mut &'a [RustToken]) -> Result<BuildConditionAt
 }
 
 #[cfg(test)]
-fn parse_build_comparison<'a>(
-    tokens: &mut &'a [RustToken],
+fn parse_build_comparison(
+    tokens: &mut &[RustToken],
     target_os: &str,
     target_env: &str,
 ) -> Result<bool, String> {
@@ -1117,8 +1117,8 @@ fn parse_build_comparison<'a>(
 }
 
 #[cfg(test)]
-fn parse_build_unary<'a>(
-    tokens: &mut &'a [RustToken],
+fn parse_build_unary(
+    tokens: &mut &[RustToken],
     target_os: &str,
     target_env: &str,
 ) -> Result<bool, String> {
@@ -1142,8 +1142,8 @@ fn parse_build_unary<'a>(
 }
 
 #[cfg(test)]
-fn parse_build_and<'a>(
-    tokens: &mut &'a [RustToken],
+fn parse_build_and(
+    tokens: &mut &[RustToken],
     target_os: &str,
     target_env: &str,
 ) -> Result<bool, String> {
@@ -1157,8 +1157,8 @@ fn parse_build_and<'a>(
 }
 
 #[cfg(test)]
-fn parse_build_or<'a>(
-    tokens: &mut &'a [RustToken],
+fn parse_build_or(
+    tokens: &mut &[RustToken],
     target_os: &str,
     target_env: &str,
 ) -> Result<bool, String> {
