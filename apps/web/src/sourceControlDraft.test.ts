@@ -142,7 +142,10 @@ describe("checkout-keyed co-authors and undo draft restoration", () => {
     });
 
     // Recovering the displaced draft puts both its message and co-authors back and preserves the undo draft.
-    useSourceControlPanelStore.getState().useCwdAlternateDraft(cwdKey, 0);
+    useSourceControlPanelStore.getState().useCwdAlternateDraft(cwdKey, {
+      message: "Original WIP summary\n\nOriginal WIP description",
+      coAuthors: [alice],
+    });
 
     expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toMatchObject({
       message: "Original WIP summary\n\nOriginal WIP description",
@@ -575,5 +578,167 @@ describe("SourceControlDraftConflict", () => {
       coAuthors: [alice],
       alternateDrafts: [{ message: "Undone commit", coAuthors: [bob] }],
     });
+  });
+
+  it("dismisses the clicked alternateDraft by content identity when another window prepended a newer alternate before storage events arrived", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const carol = { name: "Carol Example", email: "carol@example.test" };
+
+    // Window 2 (mounted component) and storage both start with Older WIP at index 0.
+    const store = useSourceControlPanelStore.getState();
+    store.setCwdMessage(repo, "Older WIP");
+    store.setCwdCoAuthors(repo, [alice]);
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(repo, "Active WIP", [bob]);
+
+    await act(async () =>
+      root?.render(
+        createElement(SourceControlDraftConflict, { environmentId: "env-a", cwd: "/repo" }),
+      ),
+    );
+    expect(container.textContent).toContain("Older WIP");
+
+    // Window 1 prepends Newer WIP at index 0 in storage before Window 2 hears the storage event.
+    const window1 = await openTab();
+    window1.store().setCwdMessage(repo, "Newer WIP");
+    window1.store().setCwdCoAuthors(repo, [carol]);
+    window1.store().restoreCwdUndoDraft(repo, "Active WIP", [bob]);
+    expect(saved(repo).alternateDrafts).toEqual([
+      { message: "Newer WIP", coAuthors: [carol] },
+      { message: "Older WIP", coAuthors: [alice] },
+    ]);
+
+    // Window 2 clicks Dismiss on Older WIP -> Older WIP is removed and Newer WIP stays intact.
+    const dismissBtn = [...container.querySelectorAll<HTMLButtonElement>("li button")].find(
+      (btn) => btn.textContent?.trim() === "Dismiss",
+    );
+    expect(dismissBtn).toBeDefined();
+    await act(async () => dismissBtn?.click());
+
+    expect(saved(repo)).toEqual({
+      message: "Active WIP",
+      coAuthors: [bob],
+      alternateDrafts: [{ message: "Newer WIP", coAuthors: [carol] }],
+    });
+  });
+
+  it("uses the clicked alternateDraft by content identity when another window prepended a newer alternate before storage events arrived", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const carol = { name: "Carol Example", email: "carol@example.test" };
+
+    const store = useSourceControlPanelStore.getState();
+    store.setCwdMessage(repo, "Older WIP");
+    store.setCwdCoAuthors(repo, [alice]);
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(repo, "Active WIP", [bob]);
+    await act(async () =>
+      root?.render(
+        createElement(SourceControlDraftConflict, { environmentId: "env-a", cwd: "/repo" }),
+      ),
+    );
+
+    const window1 = await openTab();
+    window1.store().setCwdMessage(repo, "Newer WIP");
+    window1.store().setCwdCoAuthors(repo, [carol]);
+    window1.store().restoreCwdUndoDraft(repo, "Active WIP", [bob]);
+
+    const useBtn = [...container.querySelectorAll<HTMLButtonElement>("li button")].find(
+      (btn) => btn.textContent?.trim() === "Use",
+    );
+    expect(useBtn).toBeDefined();
+    await act(async () => useBtn?.click());
+
+    expect(saved(repo)).toEqual({
+      message: "Older WIP",
+      coAuthors: [alice],
+      alternateDrafts: [
+        { message: "Active WIP", coAuthors: [bob] },
+        { message: "Newer WIP", coAuthors: [carol] },
+      ],
+    });
+  });
+
+  it("preserves an unsaved in-memory Undo draft and its co-authors when using the displaced alternate after storage recovers", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const store = useSourceControlPanelStore.getState();
+    store.setCwdMessage(repo, "Original WIP");
+    store.setCwdCoAuthors(repo, [alice]);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    refusing = true;
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(repo, "Undone commit", [bob]);
+    refusing = false;
+    warn.mockRestore();
+
+    await act(async () =>
+      root?.render(
+        createElement(SourceControlDraftConflict, { environmentId: "env-a", cwd: "/repo" }),
+      ),
+    );
+    const useBtn = [...container.querySelectorAll<HTMLButtonElement>("li button")].find(
+      (btn) => btn.textContent?.trim() === "Use",
+    );
+    expect(useBtn).toBeDefined();
+    await act(async () => useBtn?.click());
+
+    expect(useSourceControlPanelStore.getState().byCwdKey[repo]).toEqual({
+      message: "Original WIP",
+      coAuthors: [alice],
+      alternateDrafts: [{ message: "Undone commit", coAuthors: [bob] }],
+    });
+    expect(saved(repo)).toEqual({
+      message: "Original WIP",
+      coAuthors: [alice],
+      alternateDrafts: [{ message: "Undone commit", coAuthors: [bob] }],
+    });
+  });
+
+  it("preserves an unsaved in-memory Undo draft and its co-authors when dismissing the displaced alternate after storage recovers", () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const store = useSourceControlPanelStore.getState();
+    store.setCwdMessage(repo, "Original WIP");
+    store.setCwdCoAuthors(repo, [alice]);
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    refusing = true;
+    useSourceControlPanelStore.getState().restoreCwdUndoDraft(repo, "Undone commit", [bob]);
+    refusing = false;
+    warn.mockRestore();
+
+    useSourceControlPanelStore
+      .getState()
+      .dismissCwdAlternateDraft(repo, { message: "Original WIP", coAuthors: [alice] });
+    expect(useSourceControlPanelStore.getState().byCwdKey[repo]).toEqual({
+      message: "Undone commit",
+      coAuthors: [bob],
+    });
+    expect(saved(repo)).toEqual({
+      message: "Undone commit",
+      coAuthors: [bob],
+    });
+  });
+
+  it("no-ops cleanly when using or dismissing an alternateDraft already removed by another window", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const [a, b] = [await openTab(), await openTab()];
+
+    a.store().setCwdMessage(repo, "Older WIP");
+    a.store().setCwdCoAuthors(repo, [alice]);
+    a.store().restoreCwdUndoDraft(repo, "Active WIP", [bob]);
+    await act(async () => hearSaves());
+
+    a.store().dismissCwdAlternateDraft(repo, { message: "Older WIP", coAuthors: [alice] });
+    b.store().useCwdAlternateDraft(repo, { message: "Older WIP", coAuthors: [alice] });
+
+    expect(saved(repo)).toEqual({ message: "Active WIP", coAuthors: [bob] });
+    expect(b.store().byCwdKey[repo]).toEqual({ message: "Active WIP", coAuthors: [bob] });
   });
 });

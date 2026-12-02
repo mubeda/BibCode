@@ -40,7 +40,7 @@ export function SourceControlDraftConflict(props: {
             </Button>
           </li>
         ))}
-        {alternateDrafts?.map((entry, index) => {
+        {alternateDrafts?.map((entry) => {
           const firstLine = entry.message.trim().split("\n", 1)[0] ?? "";
           const coAuthorCount = entry.coAuthors?.length ?? 0;
           const coAuthorSummary =
@@ -68,10 +68,10 @@ export function SourceControlDraftConflict(props: {
               >
                 {label}
               </span>
-              <Button size="xs" variant="outline" onClick={() => useDraft(cwdKey, index)}>
+              <Button size="xs" variant="outline" onClick={() => useDraft(cwdKey, entry)}>
                 Use
               </Button>
-              <Button size="xs" variant="ghost" onClick={() => dismissDraft(cwdKey, index)}>
+              <Button size="xs" variant="ghost" onClick={() => dismissDraft(cwdKey, entry)}>
                 Dismiss
               </Button>
             </li>

@@ -89,8 +89,8 @@ interface SourceControlPanelStoreState {
   useCwdAlternate: (cwdKey: string, alternate: string) => void;
   dismissCwdAlternate: (cwdKey: string, alternate: string) => void;
   /** Puts a saved full draft alternate (message + co-authors) in the box, keeping the displaced draft. */
-  useCwdAlternateDraft: (cwdKey: string, index: number) => void;
-  dismissCwdAlternateDraft: (cwdKey: string, index: number) => void;
+  useCwdAlternateDraft: (cwdKey: string, alternate: SourceControlDraftAlternate) => void;
+  dismissCwdAlternateDraft: (cwdKey: string, alternate: SourceControlDraftAlternate) => void;
   promoteThreadDraft: (threadKey: string, cwdKey: string) => void;
   /**
    * A suggestion arrived. The thread's draft from before folder drafts (`legacyThreadKey`) is
@@ -214,6 +214,46 @@ function sameDraftContent(
   right: SourceControlDraftAlternate,
 ): boolean {
   return left.message === right.message && coAuthorsEqual(left.coAuthors, right.coAuthors);
+}
+
+function stringArraysEqual(left: readonly string[] = [], right: readonly string[] = []): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => entry === right[index]);
+}
+
+function alternateDraftArraysEqual(
+  left: readonly SourceControlDraftAlternate[] = [],
+  right: readonly SourceControlDraftAlternate[] = [],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => {
+    const other = right[index];
+    return other !== undefined && sameDraftContent(entry, other);
+  });
+}
+
+function draftsEqual(
+  left: SourceControlDraft | undefined,
+  right: SourceControlDraft | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.message === right.message &&
+    coAuthorsEqual(left.coAuthors, right.coAuthors) &&
+    stringArraysEqual(left.alternates, right.alternates) &&
+    alternateDraftArraysEqual(left.alternateDrafts, right.alternateDrafts)
+  );
+}
+
+function normalizeAlternateDraft(
+  alternate: SourceControlDraftAlternate,
+): SourceControlDraftAlternate {
+  const coAuthors = sanitizeCoAuthors(alternate.coAuthors);
+  return {
+    message: alternate.message,
+    ...(coAuthors.length > 0 ? { coAuthors } : {}),
+  };
 }
 
 function sanitizeAlternateDrafts(value: unknown): readonly SourceControlDraftAlternate[] {
@@ -551,6 +591,64 @@ function takeStored(
 }
 
 /**
+ * Reconciles unsaved in-memory draft state (for example a restored Undo draft whose storage
+ * write failed) with the latest draft persisted in storage.
+ */
+function reconcileDraftWithStorage(
+  cwdKey: string,
+  local: SourceControlDraft | undefined,
+): SourceControlDraft | undefined {
+  const stored = readDraft(cwdKey);
+  const known = knownStored.get(cwdKey);
+  if (draftsEqual(local, stored)) return stored;
+  if (local === undefined || draftsEqual(local, known)) return stored;
+  if (stored === undefined || draftsEqual(stored, known)) return local;
+
+  const storedActive: SourceControlDraftAlternate = {
+    message: stored.message,
+    ...((stored.coAuthors?.length ?? 0) > 0 ? { coAuthors: stored.coAuthors } : {}),
+  };
+  const localActive: SourceControlDraftAlternate = {
+    message: local.message,
+    ...((local.coAuthors?.length ?? 0) > 0 ? { coAuthors: local.coAuthors } : {}),
+  };
+  const storedChangedActive =
+    hasDraftContent(stored) &&
+    (stored.message !== (known?.message ?? "") ||
+      !coAuthorsEqual(stored.coAuthors, known?.coAuthors)) &&
+    !sameDraftContent(storedActive, localActive);
+  const storedHasCoAuthors = (stored.coAuthors?.length ?? 0) > 0;
+  const extraStoredDrafts = storedChangedActive && storedHasCoAuthors ? [storedActive] : [];
+  const extraStoredText =
+    storedChangedActive && !storedHasCoAuthors && stored.message.trim() !== ""
+      ? [stored.message]
+      : [];
+  return withAlternates(
+    local.message,
+    [...(local.alternates ?? []), ...extraStoredText, ...(stored.alternates ?? [])],
+    local.coAuthors ?? [],
+    [...(local.alternateDrafts ?? []), ...extraStoredDrafts, ...(stored.alternateDrafts ?? [])],
+  );
+}
+
+function keepReconciledWhenMissing(
+  state: Pick<SourceControlPanelStoreState, "byCwdKey">,
+  cwdKey: string,
+  reconciled: SourceControlDraft | undefined,
+): Record<string, SourceControlDraft> {
+  if (reconciled === undefined) {
+    const { [cwdKey]: _removed, ...others } = state.byCwdKey;
+    knownStored.set(cwdKey, undefined);
+    return others;
+  }
+  const stored = readDraft(cwdKey);
+  if (draftsEqual(reconciled, stored)) {
+    return takeStored(state, cwdKey);
+  }
+  return { ...state.byCwdKey, [cwdKey]: reconciled };
+}
+
+/**
  * The commit of `submitted` landed: its message goes from storage, and from memory only while
  * memory still holds it. Alternates and newer text stay, saved or not.
  */
@@ -663,47 +761,54 @@ const persistedStore = persist<SourceControlPanelStoreState>(
       set((state) => ({ byCwdKey: clearSubmitted(state, cwdKey, submitted) })),
     useCwdAlternate: (cwdKey, alternate) =>
       set((state) => {
-        const stored = readDraft(cwdKey);
-        if (stored?.alternates?.includes(alternate) !== true) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        if (current?.alternates?.includes(alternate) !== true) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = stored.alternates.filter((text) => text !== alternate);
+        const others = current.alternates.filter((text) => text !== alternate);
         return {
           byCwdKey: showWritten(
             state,
             cwdKey,
             withAlternates(
               alternate,
-              [stored.message, ...others],
-              stored.coAuthors,
-              stored.alternateDrafts ?? [],
+              [current.message, ...others],
+              current.coAuthors,
+              current.alternateDrafts ?? [],
             ),
           ),
         };
       }),
     dismissCwdAlternate: (cwdKey, alternate) =>
       set((state) => {
-        const stored = readDraft(cwdKey);
-        if (stored?.alternates?.includes(alternate) !== true) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        if (current?.alternates?.includes(alternate) !== true) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = stored.alternates.filter((text) => text !== alternate);
+        const others = current.alternates.filter((text) => text !== alternate);
         return {
           byCwdKey: showWritten(
             state,
             cwdKey,
-            withAlternates(stored.message, others, stored.coAuthors, stored.alternateDrafts ?? []),
+            withAlternates(
+              current.message,
+              others,
+              current.coAuthors,
+              current.alternateDrafts ?? [],
+            ),
           ),
         };
       }),
-    useCwdAlternateDraft: (cwdKey, index) =>
+    useCwdAlternateDraft: (cwdKey, alternate) =>
       set((state) => {
-        const current = readDraft(cwdKey) ?? state.byCwdKey[cwdKey];
-        const chosen = current?.alternateDrafts?.[index];
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        const target = normalizeAlternateDraft(alternate);
+        const existing = current?.alternateDrafts ?? [];
+        const chosen = existing.find((entry) => sameDraftContent(entry, target));
         if (current === undefined || chosen === undefined) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = (current.alternateDrafts ?? []).filter((_, idx) => idx !== index);
+        const others = existing.filter((entry) => !sameDraftContent(entry, chosen));
         const displaced: SourceControlDraftAlternate | undefined = hasDraftContent(current)
           ? {
               message: current.message,
@@ -723,19 +828,19 @@ const persistedStore = persist<SourceControlPanelStoreState>(
           ),
         };
       }),
-    dismissCwdAlternateDraft: (cwdKey, index) =>
+    dismissCwdAlternateDraft: (cwdKey, alternate) =>
       set((state) => {
-        const current = readDraft(cwdKey) ?? state.byCwdKey[cwdKey];
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        const target = normalizeAlternateDraft(alternate);
         const existing = current?.alternateDrafts;
         if (
           current === undefined ||
           existing === undefined ||
-          index < 0 ||
-          index >= existing.length
+          !existing.some((entry) => sameDraftContent(entry, target))
         ) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = existing.filter((_, idx) => idx !== index);
+        const others = existing.filter((entry) => !sameDraftContent(entry, target));
         const alternates = current.alternates ?? [];
         const coAuthors = current.coAuthors ?? [];
         const next =
