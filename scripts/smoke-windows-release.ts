@@ -430,6 +430,9 @@ export function resolveWindowsSmokeLockPath(
     if (userProfile) {
       return NodePath.win32.join(userProfile, "AppData", "Local", "Temp", lockFileName);
     }
+    throw new WindowsReleaseSmokeError(
+      `Cannot determine shared per-account Windows smoke lock path for ${lockFileName}: both LOCALAPPDATA and USERPROFILE are unset or empty.`,
+    );
   }
   return NodePath.join(NodeOS.tmpdir(), lockFileName);
 }
@@ -676,6 +679,11 @@ export interface IsolatedSmokePaths {
 
 export type SmokePathStyle = "win32" | "posix";
 
+export interface SmokePathStatIdentity {
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
 export interface SmokePathFs {
   readonly existsSync: (path: string) => boolean;
   readonly mkdirSync: (path: string, options: { readonly recursive: boolean }) => void;
@@ -689,6 +697,7 @@ export interface SmokePathFs {
     },
   ) => void;
   readonly realpathSync?: (path: string) => string;
+  readonly statSync?: (path: string, options: { readonly bigint: true }) => SmokePathStatIdentity;
 }
 
 const DEFAULT_SMOKE_PATH_FS: SmokePathFs = {
@@ -700,7 +709,97 @@ const DEFAULT_SMOKE_PATH_FS: SmokePathFs = {
     NodeFS.rmSync(target, opts);
   },
   realpathSync: (target) => NodeFS.realpathSync.native(target),
+  statSync: (target, opts) => NodeFS.statSync(target, opts),
 };
+
+function tryReadSmokeFileIdentity(
+  fsOps: SmokePathFs,
+  targetPath: string,
+): SmokePathStatIdentity | undefined {
+  if (!fsOps.statSync) {
+    return undefined;
+  }
+  try {
+    return fsOps.statSync(targetPath, { bigint: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return undefined;
+    }
+    throw new WindowsReleaseSmokeError(
+      `Failed to inspect file identity for ${targetPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function tryResolveSmokeLockCollisionTargets(options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly pathStyle: SmokePathStyle;
+  readonly lockDir?: string;
+  readonly tempDir?: string;
+  readonly accountKey?: string;
+  readonly platform?: NodeJS.Platform;
+}): readonly string[] {
+  const lockPlatform: NodeJS.Platform =
+    options.platform ?? (options.pathStyle === "win32" ? "win32" : "linux");
+  if (
+    lockPlatform === "win32" &&
+    !options.lockDir?.trim() &&
+    !options.tempDir?.trim() &&
+    !readCaseInsensitiveEnv(options.env, /^localappdata$/iu)?.trim() &&
+    !readCaseInsensitiveEnv(options.env, /^userprofile$/iu)?.trim()
+  ) {
+    return [];
+  }
+  const lockPath = resolveWindowsSmokeLockPath({
+    platform: lockPlatform,
+    env: options.env,
+    ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+    ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+    ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+  });
+  return [lockPath, `${lockPath}.recover`];
+}
+
+function writeTextFileAtomically(targetPath: string, content: string): void {
+  const targetDir = NodePath.dirname(targetPath);
+  const targetBase = NodePath.basename(targetPath);
+  NodeFS.mkdirSync(targetDir, { recursive: true });
+  const tmpPath = NodePath.join(targetDir, `.${targetBase}.tmp-${NodeCrypto.randomUUID()}`);
+  const fd = NodeFS.openSync(
+    tmpPath,
+    NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL | NodeFS.constants.O_WRONLY,
+    0o644,
+  );
+  let renamed = false;
+  try {
+    try {
+      const buffer = Buffer.from(content, "utf8");
+      let offset = 0;
+      while (offset < buffer.length) {
+        const written = NodeFS.writeSync(fd, buffer, offset, buffer.length - offset);
+        if (written <= 0) {
+          throw new WindowsReleaseSmokeError(
+            `Short write while writing temporary report file ${tmpPath}.`,
+          );
+        }
+        offset += written;
+      }
+    } finally {
+      NodeFS.closeSync(fd);
+    }
+    NodeFS.renameSync(tmpPath, targetPath);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        NodeFS.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup of temp file on error.
+      }
+    }
+  }
+}
 
 function canonicalizeExistingPath(
   resolvedPath: string,
@@ -768,6 +867,10 @@ export function validateWindowsSmokePaths(
     readonly cwd?: string;
     readonly fs?: SmokePathFs;
     readonly pathStyle?: SmokePathStyle;
+    readonly lockDir?: string;
+    readonly tempDir?: string;
+    readonly accountKey?: string;
+    readonly platform?: NodeJS.Platform;
   } = {},
 ): ValidatedSmokePaths {
   const env = options.env ?? process.env;
@@ -844,6 +947,46 @@ export function validateWindowsSmokePaths(
             );
           }
         }
+      }
+      const lockCollisionTargets = tryResolveSmokeLockCollisionTargets({
+        env,
+        pathStyle: "posix",
+        ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+        ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+        ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+        ...(options.platform ? { platform: options.platform } : {}),
+      });
+      for (const lockTarget of lockCollisionTargets) {
+        const resolvedLock = NodePath.posix.resolve(lockTarget);
+        const canonicalLock = canonicalizeExistingPath(resolvedLock, fsOps, "posix");
+        for (const jsonCand of [resolvedJsonOut, canonicalJsonOut]) {
+          for (const lockCand of [resolvedLock, canonicalLock]) {
+            if (
+              isSameOrDescendantPosixPath(jsonCand, lockCand) ||
+              isSameOrDescendantPosixPath(lockCand, jsonCand)
+            ) {
+              throw new WindowsReleaseSmokeError(
+                `Refusing --json-out ${jsonOutRaw} that collides with smoke account lock path ${lockTarget}.`,
+              );
+            }
+          }
+        }
+      }
+      const exeIdentity =
+        tryReadSmokeFileIdentity(fsOps, canonicalExe) ??
+        tryReadSmokeFileIdentity(fsOps, resolvedExe);
+      const jsonIdentity =
+        tryReadSmokeFileIdentity(fsOps, canonicalJsonOut) ??
+        tryReadSmokeFileIdentity(fsOps, resolvedJsonOut);
+      if (
+        exeIdentity &&
+        jsonIdentity &&
+        exeIdentity.dev === jsonIdentity.dev &&
+        exeIdentity.ino === jsonIdentity.ino
+      ) {
+        throw new WindowsReleaseSmokeError(
+          `Refusing --json-out ${jsonOutRaw} that shares file identity (hard link) with --executable ${executableRaw}.`,
+        );
       }
     }
     const runRoot = NodePath.posix.join(canonicalParent, `bibcode-smoke-${runId}`);
@@ -1073,6 +1216,50 @@ export function validateWindowsSmokePaths(
         }
       }
     }
+    const lockCollisionTargets = tryResolveSmokeLockCollisionTargets({
+      env,
+      pathStyle: "win32",
+      ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+      ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+      ...(options.accountKey ? { accountKey: options.accountKey } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    });
+    for (const lockTarget of lockCollisionTargets) {
+      const cleanedLock = stripWin32LongPrefix(lockTarget).replaceAll("/", "\\");
+      const resolvedLock = NodePath.win32.resolve(cleanedLock);
+      const canonicalLock = canonicalizeExistingPath(resolvedLock, fsOps, "win32");
+      const lockCandidates = [
+        normalizeWindowsProgramPath(stripWin32LongPrefix(resolvedLock)),
+        normalizeWindowsProgramPath(stripWin32LongPrefix(canonicalLock)),
+      ];
+      for (const jsonCand of jsonOutCandidates) {
+        for (const lockCand of lockCandidates) {
+          if (
+            isSameOrDescendantPath(jsonCand, lockCand) ||
+            isSameOrDescendantPath(lockCand, jsonCand)
+          ) {
+            throw new WindowsReleaseSmokeError(
+              `Refusing --json-out ${jsonOutRaw} that collides with smoke account lock path ${lockTarget}.`,
+            );
+          }
+        }
+      }
+    }
+    const exeIdentity =
+      tryReadSmokeFileIdentity(fsOps, canonicalExe) ?? tryReadSmokeFileIdentity(fsOps, resolvedExe);
+    const jsonIdentity =
+      tryReadSmokeFileIdentity(fsOps, canonicalJsonOut) ??
+      tryReadSmokeFileIdentity(fsOps, resolvedJsonOut);
+    if (
+      exeIdentity &&
+      jsonIdentity &&
+      exeIdentity.dev === jsonIdentity.dev &&
+      exeIdentity.ino === jsonIdentity.ino
+    ) {
+      throw new WindowsReleaseSmokeError(
+        `Refusing --json-out ${jsonOutRaw} that shares file identity (hard link) with --executable ${executableRaw}.`,
+      );
+    }
   }
 
   const runRoot = NodePath.win32.join(canonicalParent, `bibcode-smoke-${runId}`);
@@ -1100,6 +1287,10 @@ export function assertSafeIsolatedSmokePaths(
     readonly cwd?: string;
     readonly fs?: SmokePathFs;
     readonly pathStyle?: SmokePathStyle;
+    readonly lockDir?: string;
+    readonly tempDir?: string;
+    readonly accountKey?: string;
+    readonly platform?: NodeJS.Platform;
   } = {},
 ): IsolatedSmokePaths {
   const fsOps = options.fs ?? DEFAULT_SMOKE_PATH_FS;
@@ -5321,8 +5512,12 @@ export async function runWindowsReleaseSmoke(
     },
     {
       env: normalizedBaseEnv,
+      platform,
       ...(options.fs ? { fs: options.fs } : {}),
       ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
+      ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+      ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+      ...(options.accountKey ? { accountKey: options.accountKey } : {}),
     },
   );
 
@@ -5445,8 +5640,12 @@ export async function runWindowsReleaseSmoke(
       },
       {
         env: normalizedBaseEnv,
+        platform,
         ...(options.fs ? { fs: options.fs } : {}),
         ...(options.pathStyle ? { pathStyle: options.pathStyle } : {}),
+        ...(options.lockDir ? { lockDir: options.lockDir } : {}),
+        ...(options.tempDir ? { tempDir: options.tempDir } : {}),
+        ...(options.accountKey ? { accountKey: options.accountKey } : {}),
       },
     );
     shaResult = verifyExecutableSha256(isolated.executable, args.expectedSha256);
@@ -5808,8 +6007,7 @@ export async function runWindowsReleaseSmoke(
     const jsonOutTarget = isolated.jsonOut ?? args.jsonOut;
     if (jsonOutTarget) {
       try {
-        NodeFS.mkdirSync(NodePath.dirname(jsonOutTarget), { recursive: true });
-        NodeFS.writeFileSync(jsonOutTarget, `${JSON.stringify(finalReport, null, 2)}\n`, "utf8");
+        writeTextFileAtomically(jsonOutTarget, `${JSON.stringify(finalReport, null, 2)}\n`);
       } catch (jsonOutError) {
         teardownErrors.push(`jsonOut: ${formatErrorMessage(jsonOutError)}`);
         finalReport = {

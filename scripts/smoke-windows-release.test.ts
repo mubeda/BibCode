@@ -14765,7 +14765,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
           }
           throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
         },
-      } as SmokePathFs;
+      };
       const winEnv = normalizeWindowsEnv({
         LOCALAPPDATA: String.raw`D:\Env\Local`,
         USERPROFILE: String.raw`D:\Env\User`,
