@@ -21,6 +21,7 @@ import {
   useState,
 } from "react";
 
+import { Button } from "~/components/ui/button";
 import { DraftId } from "~/composerDraftStore";
 import { useTheme } from "~/hooks/useTheme";
 import { diffChangeShortcutLabel } from "~/keybindings";
@@ -219,6 +220,10 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
     ),
   );
 
+  const [largeDiffOptInKey, setLargeDiffOptInKey] = useState<string | null>(null);
+  const requestScopeKey = `${cwd}\u0000${activeArea}\u0000${path}`;
+  const largeDiffAllowed = largeDiffOptInKey === requestScopeKey;
+
   const diffAtom = useMemo(
     () =>
       gitManagerEnvironment.getDiff?.({
@@ -226,9 +231,10 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
         input: {
           cwd,
           source: { _tag: "working-tree", path, staged: activeArea === "staged" },
+          ...(largeDiffAllowed ? { allowLargeText: true } : {}),
         },
       }) ?? null,
-    [activeArea, cwd, environmentId, path],
+    [activeArea, cwd, environmentId, largeDiffAllowed, path],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
   // Stale selections and finished partial mutations re-read automatically; no explicit Retry here.
@@ -249,14 +255,17 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
     if (
       patch === null ||
       diffClassification === "unrenderable" ||
-      diffClassification === "large-text"
+      (diffClassification === "large-text" && !largeDiffAllowed)
     ) {
       return null;
     }
     return getRenderablePatch(patch, "git-manager-staging", {
       compactPartialHunkOffsets: true,
     });
-  }, [diffClassification, patch]);
+  }, [diffClassification, largeDiffAllowed, patch]);
+  const showLargeDiff = useCallback(() => {
+    setLargeDiffOptInKey(requestScopeKey);
+  }, [requestScopeKey]);
   const fileDiff = renderablePatch?.kind === "files" ? (renderablePatch.files[0] ?? null) : null;
   const selectable = useMemo(
     () =>
@@ -472,7 +481,9 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
       ? "Applying the selected lines."
       : whitespaceHidden
         ? "Show whitespace to select individual lines."
-        : (partialStagingDisabledReason ?? splitModeDisabledReason);
+        : diffClassification === "large-text"
+          ? "This diff is too large for partial staging; use whole-file staging."
+          : (partialStagingDisabledReason ?? splitModeDisabledReason);
   const handleRendererSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
       if (range === null || fileDiff === null || disabledReason !== null) return;
@@ -578,9 +589,18 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
           </p>
         ) : diffQuery.error !== null && diff === null ? (
           <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
-        ) : diffClassification === "large-text" ? (
-          <p className="p-3 text-xs text-muted-foreground">
-            This diff is too large for partial staging; use whole-file staging.
+        ) : diffClassification === "large-text" && !largeDiffAllowed ? (
+          <div className="space-y-2 p-3">
+            <p className="text-xs text-muted-foreground">
+              This diff is too large for partial staging; use whole-file staging.
+            </p>
+            <Button size="sm" type="button" variant="outline" onClick={showLargeDiff}>
+              Show diff anyway
+            </Button>
+          </div>
+        ) : diff?._tag === "large-text" && largeDiffAllowed ? (
+          <p className="p-3 text-xs text-muted-foreground" role="status">
+            Loading full diff…
           </p>
         ) : diffClassification === "unrenderable" ? (
           <p className="p-3 text-xs text-muted-foreground">This diff cannot be rendered safely.</p>

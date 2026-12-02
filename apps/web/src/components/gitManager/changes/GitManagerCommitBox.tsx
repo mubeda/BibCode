@@ -10,6 +10,8 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useCallback,
+  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -110,9 +112,32 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   const [allowEmpty, setAllowEmpty] = useState(false);
   const [isAmending, setIsAmending] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const scopeKey = `${scope.environmentId}\u0000${scope.cwd}`;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(scopeKey);
   const [isGeneratingMessage, setIsGeneratingMessage] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
+  if (trackedScopeKey !== scopeKey) {
+    setTrackedScopeKey(scopeKey);
+    setIsGeneratingMessage(false);
+    setGenerateError(null);
+  }
   const submittingRef = useRef(false);
+  const generateTokenRef = useRef(0);
+  const draftRevisionRef = useRef(0);
+  const latestScopeKeyRef = useRef(scopeKey);
+  const latestMessageRef = useRef(message);
+  useLayoutEffect(() => {
+    if (latestScopeKeyRef.current !== scopeKey) {
+      generateTokenRef.current += 1;
+    }
+    latestScopeKeyRef.current = scopeKey;
+    latestMessageRef.current = message;
+  });
+  useEffect(() => {
+    return () => {
+      generateTokenRef.current += 1;
+    };
+  }, []);
   const { summary, description } = splitDraftMessage(message);
   const placeholderSummary = buildPlaceholderSummary(includedPaths);
   const busy = isBusy || isSubmitting;
@@ -128,9 +153,10 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     reviewDisabledReason ??
     (reviewLauncher === null || reviewLauncher === undefined
       ? "Open a project thread to run an AI review."
-      : reviewLauncher.threadCwd !== scope.cwd
-        ? `Switch to the thread worktree (${reviewLauncher.threadCwd}) to review this checkout.`
-        : null);
+      : (reviewLauncher.disabledReason ??
+        (reviewLauncher.threadCwd !== scope.cwd
+          ? `Switch to the thread worktree (${reviewLauncher.threadCwd}) to review this checkout.`
+          : null)));
   const enabled =
     disabledReason === null &&
     isCommitEnabled({
@@ -143,12 +169,14 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
 
   const handleSummaryChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
+      draftRevisionRef.current += 1;
       setMessage(formatCommitDraftMessage(event.target.value, description));
     },
     [description, setMessage],
   );
   const handleDescriptionChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
+      draftRevisionRef.current += 1;
       setMessage(formatCommitDraftMessage(summary, event.target.value));
     },
     [setMessage, summary],
@@ -251,21 +279,45 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   }, [onUndo, restoreUndo]);
   const handleGenerateCommitMessage = useCallback(async () => {
     if (onGenerateCommitMessage === undefined || effectiveGenerateDisabledReason !== null) return;
+    const requestToken = generateTokenRef.current + 1;
+    generateTokenRef.current = requestToken;
+    const capturedScopeKey = latestScopeKeyRef.current;
+    const draftSnapshot = latestMessageRef.current;
+    const capturedDraftRevision = draftRevisionRef.current;
     setGenerateError(null);
     setIsGeneratingMessage(true);
     try {
       const generated = await onGenerateCommitMessage();
+      if (
+        requestToken !== generateTokenRef.current ||
+        capturedScopeKey !== latestScopeKeyRef.current ||
+        draftRevisionRef.current !== capturedDraftRevision ||
+        latestMessageRef.current !== draftSnapshot
+      ) {
+        return;
+      }
       if (generated !== null && generated.trim().length > 0) {
         setMessage(generated);
       }
     } catch (error) {
+      if (
+        requestToken !== generateTokenRef.current ||
+        capturedScopeKey !== latestScopeKeyRef.current
+      ) {
+        return;
+      }
       setGenerateError(
         error instanceof Error && error.message.trim().length > 0
           ? error.message
           : "Could not generate a commit message.",
       );
     } finally {
-      setIsGeneratingMessage(false);
+      if (
+        requestToken === generateTokenRef.current &&
+        capturedScopeKey === latestScopeKeyRef.current
+      ) {
+        setIsGeneratingMessage(false);
+      }
     }
   }, [effectiveGenerateDisabledReason, onGenerateCommitMessage, setMessage]);
   const handleStartReview = useCallback(() => {
@@ -303,7 +355,7 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
               <GitManagerDisabledReasonButton
                 className="h-6 gap-1 px-2 text-xs sm:text-xs"
                 disabledReason={effectiveGenerateDisabledReason}
-                enabledTitle="Generate commit message with AI"
+                enabledTitle="Generate commit message"
                 size="xs"
                 type="button"
                 variant="outline"

@@ -3704,6 +3704,13 @@ function ChatViewContent(props: ChatViewProps) {
     },
     [availableEditors.length, gitCwd, openFileSurface, openInPreferredEditor],
   );
+  const gitManagerOpenCheckoutFileDisabledReason = useCallback(
+    (checkoutCwd: string): string | null =>
+      checkoutCwd === gitCwd || availableEditors.length > 0
+        ? null
+        : "Configure an editor in Settings to open files from another checkout.",
+    [availableEditors.length, gitCwd],
+  );
   const togglePreviewPanel = useCallback(() => {
     if (!activeThreadRef || !isPreviewSupportedInRuntime()) return;
     if (previewPanelOpen) {
@@ -5684,7 +5691,9 @@ function ChatViewContent(props: ChatViewProps) {
         ? {
             threadId: activeThreadRef.threadId,
             threadCwd: gitCwd,
+            disabledReason: codeReviewUnavailableReason,
             onStartReview: () => {
+              if (codeReviewUnavailableReason !== null) return;
               const status = gitStatusQuery.data ?? null;
               const scope = resolveCodeReviewScope(status) ?? {
                 kind: "uncommitted",
@@ -5694,7 +5703,13 @@ function ChatViewContent(props: ChatViewProps) {
             },
           }
         : undefined,
-    [activeThreadRef, gitCwd, gitStatusQuery.data, handleStartCodeReview],
+    [
+      activeThreadRef,
+      codeReviewUnavailableReason,
+      gitCwd,
+      gitStatusQuery.data,
+      handleStartCodeReview,
+    ],
   );
   // Send to agent (R101 to R106, R119): a person's request to another agent. The older servers
   // do not know its methods, so nothing subscribes or sends without the capability.
@@ -8647,6 +8662,7 @@ function ChatViewContent(props: ChatViewProps) {
         <GitManagerPanel
           projectRef={activeProjectRef}
           reviewLauncher={gitManagerReviewLauncher}
+          openCheckoutFileDisabledReason={gitManagerOpenCheckoutFileDisabledReason}
           onOpenCheckoutFile={openGitManagerCheckoutFile}
           onOpenPullRequest={openEmbeddedGitManagerPullRequest}
         />

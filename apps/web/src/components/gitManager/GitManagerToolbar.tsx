@@ -51,7 +51,11 @@ import { GitSignInPrompt } from "../gitSignIn/GitSignInPrompt";
 import { newBranchDialog } from "./toolbar/branchCreateBase";
 import { GitManagerBranchDropdown } from "./toolbar/GitManagerBranchDropdown";
 import { GitManagerOperationBanner } from "./toolbar/GitManagerOperationBanner";
-import { resolveUpstreamRemote, splitRemoteBranchRef } from "./toolbar/remoteBranchRef";
+import {
+  resolveRemoteBranchName,
+  resolveUpstreamRemote,
+  splitRemoteBranchRef,
+} from "./toolbar/remoteBranchRef";
 import {
   GitManagerSyncButton,
   type SyncOperationKind,
@@ -147,14 +151,6 @@ function remoteForBranch(
   remotes: ReadonlyArray<string>,
 ): string {
   return resolveUpstreamRemote(branch, remotes) ?? "origin";
-}
-
-function remoteBranchName(branch: GitManagerRefEntry, remote: string): string | null {
-  if (branch.upstream === null) return null;
-  const prefix = `${remote}/`;
-  return branch.upstream.startsWith(prefix)
-    ? branch.upstream.slice(prefix.length)
-    : branch.upstream;
 }
 
 function guardedOperation(kind: SyncState["kind"]): string | null {
@@ -802,7 +798,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         ...base,
         remote,
         localBranch: currentBranch.name,
-        remoteBranch: remoteBranchName(currentBranch, remote),
+        remoteBranch: resolveRemoteBranchName(currentBranch, remote),
       };
       void executeOperation({
         _tag: kind,

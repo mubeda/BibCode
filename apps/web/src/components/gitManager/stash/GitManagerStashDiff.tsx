@@ -109,6 +109,7 @@ export interface GitManagerStashDiffProps {
   readonly onSelectPath: (path: string) => void;
   readonly onRefreshStashes: () => void;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+  readonly openFileDisabledReason?: string | null | undefined;
 }
 
 export const GitManagerStashDiff = memo(function GitManagerStashDiff({
@@ -122,6 +123,7 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   onSelectPath,
   onRefreshStashes,
   onOpenCheckoutFile,
+  openFileDisabledReason = null,
 }: GitManagerStashDiffProps) {
   const { environmentId, cwd } = scope;
   const { resolvedTheme } = useTheme();
@@ -138,6 +140,11 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
       : selectedEntry.files.some((file) => file.path === selectedPath)
         ? selectedPath
         : (selectedEntry.files[0]?.path ?? null);
+  const requestScopeKey =
+    selectedStashSha === null || activePath === null
+      ? null
+      : `${selectedStashSha}\u0000${activePath}`;
+  const largeDiffAllowed = requestScopeKey !== null && largeDiffOverrideKey === requestScopeKey;
   const diffAtom = useMemo(
     () =>
       selectedStashSha === null || selectedEntry === null || activePath === null
@@ -147,9 +154,10 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
             input: {
               cwd,
               source: { _tag: "stash", sha: selectedStashSha, path: activePath },
+              ...(largeDiffAllowed ? { allowLargeText: true } : {}),
             },
           }),
-    [activePath, cwd, environmentId, selectedEntry, selectedStashSha],
+    [activePath, cwd, environmentId, largeDiffAllowed, selectedEntry, selectedStashSha],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
   const missingFromList = selectedStashSha !== null && selectedEntry === null && !stashesPending;
@@ -171,7 +179,6 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
 
   const diff = diffQuery.data;
   const diffTag = diff?._tag ?? null;
-  const diffGeneration = diff?.generation ?? null;
   const diffByteLength = diff?.byteLength ?? 0;
   const diffLongestLineLength = diff?.longestLineLength ?? 0;
   const patch = diff?._tag === "patch" ? diff.patch : null;
@@ -185,11 +192,6 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
       ...(diffTag === "image" ? { kind: "image" as const } : {}),
     });
   }, [diff, diffByteLength, diffLongestLineLength, diffTag]);
-  const currentDiffKey =
-    activePath === null || selectedStashSha === null || diffGeneration === null
-      ? null
-      : `${selectedStashSha}\u0000${activePath}\u0000${diffGeneration}`;
-  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
   const renderablePatch = useMemo(() => {
     if (
       patch === null ||
@@ -201,8 +203,8 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
     return getRenderablePatch(patch, "git-manager-stash");
   }, [diffClassification, largeDiffAllowed, patch]);
   const showLargeDiff = useCallback(() => {
-    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
-  }, [currentDiffKey]);
+    if (requestScopeKey !== null) setLargeDiffOverrideKey(requestScopeKey);
+  }, [requestScopeKey]);
   const codeViewFiles = useMemo(
     () =>
       renderablePatch?.kind === "files"
@@ -295,7 +297,9 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
           <GitManagerDiffToolbar
             diffStyle={diffStyle}
             diffWrap={diffWrap}
-            openFileDisabledReason={activePath === null ? "Select a changed file first." : null}
+            openFileDisabledReason={
+              activePath === null ? "Select a changed file first." : openFileDisabledReason
+            }
             onDiffStyleChange={setDiffStyle}
             onDiffWrapChange={setDiffWrap}
             {...(onOpenCheckoutFile !== undefined
@@ -326,16 +330,18 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
                 <p className="text-xs text-muted-foreground">
                   This stash diff is too large to render inline.
                 </p>
-                {patch !== null ? (
-                  <button
-                    className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-                    type="button"
-                    onClick={showLargeDiff}
-                  >
-                    Show diff anyway
-                  </button>
-                ) : null}
+                <button
+                  className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+                  type="button"
+                  onClick={showLargeDiff}
+                >
+                  Show diff anyway
+                </button>
               </div>
+            ) : diffTag === "large-text" && largeDiffAllowed ? (
+              <p className="p-3 text-xs text-muted-foreground" role="status">
+                Loading full stash diff…
+              </p>
             ) : diff?._tag === "image" ? (
               <p className="p-3 text-xs text-muted-foreground">
                 Image stash diffs are not available yet.

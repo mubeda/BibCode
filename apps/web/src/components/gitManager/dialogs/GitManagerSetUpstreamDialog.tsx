@@ -12,7 +12,11 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
+import { GUARD_PUBLISH_BRANCH, GUARD_PUSH, GUARD_SET_UPSTREAM } from "../gitManagerGuardOperations";
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
+
+const ACCESSIBLE_PRIMARY_BUTTON_CLASS =
+  "border-foreground bg-foreground text-background hover:bg-foreground/90 hover:text-background [&_svg:not([class*='text-'])]:text-background";
 
 export interface GitManagerSetUpstreamDialogProps {
   readonly open: boolean;
@@ -74,7 +78,7 @@ export function GitManagerSetUpstreamDialog({
   const [selectedUpstream, setSelectedUpstream] = useState(defaultUpstream);
   const [selectedRemote, setSelectedRemote] = useState(remotes[0] ?? "");
   const [remoteBranchName, setRemoteBranchName] = useState(branch?.name ?? "");
-  const [publishConfirmed, setPublishConfirmed] = useState(false);
+  const [confirmedDestination, setConfirmedDestination] = useState<string | null>(null);
 
   if (sessionKey !== activeSessionKey) {
     setActiveSessionKey(sessionKey);
@@ -83,19 +87,31 @@ export function GitManagerSetUpstreamDialog({
       setSelectedUpstream(defaultUpstream);
       setSelectedRemote(remotes[0] ?? "");
       setRemoteBranchName(branch.name);
-      setPublishConfirmed(false);
+      setConfirmedDestination(null);
     }
   }
 
   const effectiveOpen = open && branch !== null;
+  const serverSetUpstreamGuard =
+    branch?.blocked.find((entry) => entry.operation === GUARD_SET_UPSTREAM)?.message ?? null;
+  const serverPublishGuard =
+    branch?.blocked.find(
+      (entry) =>
+        entry.operation === GUARD_PUBLISH_BRANCH ||
+        (entry.operation === GUARD_PUSH && entry.code !== "no-upstream"),
+    )?.message ?? null;
+  const effectiveSetUpstreamReason = serverSetUpstreamGuard ?? setUpstreamDisabledReason;
+  const effectivePublishSyncReason = serverPublishGuard ?? branchSyncDisabledReason;
   const linkDisabledReason =
-    setUpstreamDisabledReason ??
+    effectiveSetUpstreamReason ??
     (remoteBranches.length === 0
       ? "No fetched remote-tracking branches are available to link."
       : null);
   const publishDisabledReason =
-    branchSyncDisabledReason ??
+    effectivePublishSyncReason ??
     (remotes.length === 0 ? "Add a Git remote before publishing." : null);
+  const currentPublishDestination = `${selectedRemote}:${remoteBranchName.trim()}`;
+  const publishConfirmed = confirmedDestination === currentPublishDestination;
 
   const handleLinkSubmit = async () => {
     if (!branch || !selectedUpstream || busy || linkDisabledReason !== null) return;
@@ -142,21 +158,23 @@ export function GitManagerSetUpstreamDialog({
         <div className="mt-3 flex gap-1.5">
           <Button
             aria-pressed={mode === "link"}
+            className={mode === "link" ? ACCESSIBLE_PRIMARY_BUTTON_CLASS : undefined}
             size="sm"
             type="button"
-            variant={mode === "link" ? "default" : "outline"}
+            variant={mode === "link" ? "ghost" : "outline"}
             onClick={() => {
               setMode("link");
-              setPublishConfirmed(false);
+              setConfirmedDestination(null);
             }}
           >
             Link existing remote
           </Button>
           <Button
             aria-pressed={mode === "publish"}
+            className={mode === "publish" ? ACCESSIBLE_PRIMARY_BUTTON_CLASS : undefined}
             size="sm"
             type="button"
-            variant={mode === "publish" ? "default" : "outline"}
+            variant={mode === "publish" ? "ghost" : "outline"}
             onClick={() => setMode("publish")}
           >
             Publish to remote
@@ -165,9 +183,9 @@ export function GitManagerSetUpstreamDialog({
 
         {mode === "link" ? (
           <div className="mt-3 grid gap-2.5">
-            {setUpstreamDisabledReason !== null ? (
+            {effectiveSetUpstreamReason !== null ? (
               <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-foreground">
-                {setUpstreamDisabledReason}
+                {effectiveSetUpstreamReason}
               </p>
             ) : null}
             <label className="grid gap-1">
@@ -175,7 +193,9 @@ export function GitManagerSetUpstreamDialog({
               <select
                 aria-label="Remote-tracking branch"
                 className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
-                disabled={busy || remoteBranches.length === 0 || setUpstreamDisabledReason !== null}
+                disabled={
+                  busy || remoteBranches.length === 0 || effectiveSetUpstreamReason !== null
+                }
                 value={selectedUpstream}
                 onChange={(event) => setSelectedUpstream(event.target.value)}
               >
@@ -203,9 +223,12 @@ export function GitManagerSetUpstreamDialog({
               <select
                 aria-label="Remote"
                 className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
-                disabled={busy || remotes.length === 0 || branchSyncDisabledReason !== null}
+                disabled={busy || remotes.length === 0 || publishDisabledReason !== null}
                 value={selectedRemote}
-                onChange={(event) => setSelectedRemote(event.target.value)}
+                onChange={(event) => {
+                  setSelectedRemote(event.target.value);
+                  setConfirmedDestination(null);
+                }}
               >
                 {remotes.length === 0 ? (
                   <option value="">No remotes configured</option>
@@ -221,9 +244,12 @@ export function GitManagerSetUpstreamDialog({
             <label className="grid gap-1">
               <span className="text-xs font-medium text-foreground">Remote branch name</span>
               <Input
-                disabled={busy || branchSyncDisabledReason !== null}
+                disabled={busy || publishDisabledReason !== null}
                 value={remoteBranchName}
-                onChange={(event) => setRemoteBranchName(event.target.value)}
+                onChange={(event) => {
+                  setRemoteBranchName(event.target.value);
+                  setConfirmedDestination(null);
+                }}
               />
             </label>
             <label className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-xs text-foreground">
@@ -231,7 +257,9 @@ export function GitManagerSetUpstreamDialog({
                 checked={publishConfirmed}
                 data-publish-confirm="true"
                 disabled={busy || publishDisabledReason !== null}
-                onCheckedChange={(checked) => setPublishConfirmed(checked === true)}
+                onCheckedChange={(checked) =>
+                  setConfirmedDestination(checked === true ? currentPublishDestination : null)
+                }
               />
               <span>
                 Confirm network push to {selectedRemote || "remote"}/
@@ -258,17 +286,19 @@ export function GitManagerSetUpstreamDialog({
           </Button>
           {mode === "link" ? (
             <GitManagerDisabledReasonButton
+              className={ACCESSIBLE_PRIMARY_BUTTON_CLASS}
               disabled={busy || linkDisabledReason !== null || !selectedUpstream}
               disabledReason={linkDisabledReason}
               size="sm"
               type="button"
-              variant="default"
+              variant="ghost"
               onClick={() => void handleLinkSubmit()}
             >
               {busy ? "Setting upstream..." : "Set upstream"}
             </GitManagerDisabledReasonButton>
           ) : (
             <GitManagerDisabledReasonButton
+              className={ACCESSIBLE_PRIMARY_BUTTON_CLASS}
               disabled={
                 busy ||
                 publishDisabledReason !== null ||
@@ -284,7 +314,7 @@ export function GitManagerSetUpstreamDialog({
               }
               size="sm"
               type="button"
-              variant="default"
+              variant="ghost"
               onClick={() => void handlePublishSubmit()}
             >
               {busy ? "Publishing..." : "Confirm and publish"}

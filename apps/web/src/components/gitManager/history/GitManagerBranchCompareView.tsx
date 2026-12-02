@@ -5,8 +5,8 @@ import type {
 } from "@bibcode/contracts";
 import { LegendList } from "@legendapp/list/react";
 import { FileDiff } from "@pierre/diffs/react";
-import { ArrowLeftIcon, GitCompareArrowsIcon } from "lucide-react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { ArrowLeftIcon, GitCompareArrowsIcon, RefreshCwIcon } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { useTheme } from "../../../hooks/useTheme";
@@ -24,8 +24,12 @@ export interface GitManagerBranchCompareViewProps {
   };
   readonly projectRef: ScopedProjectRef;
   readonly baseBranch: string | null;
+  readonly baseBranchRef?: string | null | undefined;
   readonly targetBranch: string;
+  readonly targetBranchRef?: string | undefined;
   readonly branchCompareDisabledReason: string | null;
+  readonly refreshEpoch?: number | undefined;
+  readonly openFileDisabledReason?: string | null | undefined;
   readonly onClose: () => void;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
 }
@@ -59,8 +63,12 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
   scope,
   projectRef,
   baseBranch,
+  baseBranchRef,
   targetBranch,
+  targetBranchRef,
   branchCompareDisabledReason,
+  refreshEpoch,
+  openFileDisabledReason = null,
   onClose,
   onOpenCheckoutFile,
 }: GitManagerBranchCompareViewProps) {
@@ -70,38 +78,59 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
 
+  const effectiveBaseRef = baseBranchRef ?? baseBranch;
+  const effectiveTargetRef = targetBranchRef ?? targetBranch;
   const canQueryCompare =
-    branchCompareDisabledReason === null && baseBranch !== null && targetBranch.trim().length > 0;
+    branchCompareDisabledReason === null &&
+    effectiveBaseRef !== null &&
+    effectiveTargetRef.trim().length > 0;
 
   const compareAtom = useMemo(
     () =>
-      !canQueryCompare || baseBranch === null
+      !canQueryCompare || effectiveBaseRef === null
         ? null
         : gitManagerEnvironment.compareBranch({
             environmentId: scope.environmentId,
             input: {
               cwd: scope.cwd,
-              baseBranch,
-              targetBranch,
+              baseBranch: effectiveBaseRef,
+              targetBranch: effectiveTargetRef,
               commitLimit: 200,
             },
           }),
-    [baseBranch, canQueryCompare, scope.cwd, scope.environmentId, targetBranch],
+    [canQueryCompare, effectiveBaseRef, effectiveTargetRef, scope.cwd, scope.environmentId],
   );
   const compareQuery = useEnvironmentQuery(compareAtom);
   const compareResult = compareQuery.data;
 
-  const files = compareResult?.status === "ok" ? compareResult.files : [];
-  const effectiveSelectedPath = useMemo(() => {
-    if (selectedPath !== null && files.some((file) => file.path === selectedPath)) {
-      return selectedPath;
+  const files = useMemo(
+    () => (compareResult?.status === "ok" ? compareResult.files : []),
+    [compareResult],
+  );
+  const effectiveSelectedFile = useMemo(() => {
+    if (selectedPath !== null) {
+      const match = files.find((file) => file.path === selectedPath);
+      if (match) return match;
     }
-    return files[0]?.path ?? null;
+    return files[0] ?? null;
   }, [files, selectedPath]);
+  const effectiveSelectedPath = effectiveSelectedFile?.path ?? null;
+  const diffBaseRef =
+    compareResult?.status === "ok" ? (compareResult.baseTipSha ?? effectiveBaseRef) : null;
+  const diffHeadRef =
+    compareResult?.status === "ok" ? (compareResult.headTipSha ?? effectiveTargetRef) : null;
+  const largeDiffScopeKey =
+    effectiveSelectedFile === null || diffBaseRef === null || diffHeadRef === null
+      ? null
+      : `${diffBaseRef}\u0000${diffHeadRef}\u0000${effectiveSelectedFile.path}`;
+  const largeDiffAllowed = largeDiffScopeKey !== null && largeDiffOverrideKey === largeDiffScopeKey;
 
   const diffAtom = useMemo(
     () =>
-      !canQueryCompare || baseBranch === null || effectiveSelectedPath === null
+      !canQueryCompare ||
+      diffBaseRef === null ||
+      diffHeadRef === null ||
+      effectiveSelectedFile === null
         ? null
         : gitManagerEnvironment.getDiff({
             environmentId: scope.environmentId,
@@ -109,25 +138,46 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
               cwd: scope.cwd,
               source: {
                 _tag: "range",
-                baseRef: baseBranch,
-                headRef: targetBranch,
-                path: effectiveSelectedPath,
+                baseRef: diffBaseRef,
+                headRef: diffHeadRef,
+                path: effectiveSelectedFile.path,
+                ...(effectiveSelectedFile.oldPath
+                  ? { oldPath: effectiveSelectedFile.oldPath }
+                  : {}),
               },
+              ...(largeDiffAllowed ? { allowLargeText: true } : {}),
             },
           }),
     [
-      baseBranch,
       canQueryCompare,
-      effectiveSelectedPath,
+      diffBaseRef,
+      diffHeadRef,
+      effectiveSelectedFile,
+      largeDiffAllowed,
       scope.cwd,
       scope.environmentId,
-      targetBranch,
     ],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
+  const revalidateCompare = compareQuery.revalidate;
+  const revalidateDiff = diffQuery.revalidate;
+  const refreshCompare = compareQuery.refresh;
+  const refreshDiff = diffQuery.refresh;
+  const previousRefreshEpochRef = useRef(refreshEpoch);
+  useEffect(() => {
+    if (refreshEpoch === undefined) return;
+    if (previousRefreshEpochRef.current === refreshEpoch) return;
+    previousRefreshEpochRef.current = refreshEpoch;
+    revalidateCompare();
+    revalidateDiff();
+  }, [refreshEpoch, revalidateCompare, revalidateDiff]);
+  const handleManualRefresh = useCallback(() => {
+    refreshCompare();
+    refreshDiff();
+  }, [refreshCompare, refreshDiff]);
+
   const diff = diffQuery.data;
   const diffTag = diff?._tag ?? null;
-  const diffGeneration = diff?.generation ?? null;
   const diffByteLength = diff?.byteLength ?? 0;
   const diffLongestLineLength = diff?.longestLineLength ?? 0;
   const diffPatch = diff?._tag === "patch" ? diff.patch : null;
@@ -142,12 +192,6 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
       ...(diffTag === "image" ? { kind: "image" as const } : {}),
     });
   }, [diff, diffByteLength, diffLongestLineLength, diffTag]);
-
-  const currentDiffKey =
-    effectiveSelectedPath === null || diffGeneration === null
-      ? null
-      : `${baseBranch ?? ""}\u0000${targetBranch}\u0000${effectiveSelectedPath}\u0000${diffGeneration}`;
-  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
 
   const renderablePatch = useMemo(() => {
     if (
@@ -174,8 +218,8 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
   );
 
   const showLargeDiff = useCallback(() => {
-    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
-  }, [currentDiffKey]);
+    if (largeDiffScopeKey !== null) setLargeDiffOverrideKey(largeDiffScopeKey);
+  }, [largeDiffScopeKey]);
 
   const renderCommitRow = useCallback(
     ({ item }: { item: GitManagerCommitEntry }) => (
@@ -232,18 +276,32 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
             <span className="font-medium text-foreground">{baseBranch ?? "No default branch"}</span>
           </div>
         </div>
-        {compareResult?.status === "ok" ? (
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-mono">
-              +{compareResult.aheadCount} ahead / -{compareResult.behindCount} behind
-            </span>
-            {compareResult.aheadTruncated || compareResult.behindTruncated ? (
-              <span className="rounded border border-border px-1.5 py-0.5 text-xs text-foreground">
-                Capped at 200 commits per side
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          {compareResult?.status === "ok" ? (
+            <>
+              <span className="font-mono">
+                +{compareResult.aheadCount} ahead / -{compareResult.behindCount} behind
               </span>
-            ) : null}
-          </div>
-        ) : null}
+              {compareResult.aheadTruncated || compareResult.behindTruncated ? (
+                <span className="rounded border border-border px-1.5 py-0.5 text-xs text-foreground">
+                  Capped at 200 commits per side
+                </span>
+              ) : null}
+            </>
+          ) : null}
+          {canQueryCompare ? (
+            <Button
+              aria-label="Refresh comparison"
+              size="xs"
+              type="button"
+              variant="outline"
+              onClick={handleManualRefresh}
+            >
+              <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+              <span>Refresh</span>
+            </Button>
+          ) : null}
+        </div>
       </header>
 
       {branchCompareDisabledReason !== null ? (
@@ -323,7 +381,9 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
               diffStyle={diffStyle}
               diffWrap={diffWrap}
               openFileDisabledReason={
-                effectiveSelectedPath === null ? "Select a changed file first." : null
+                effectiveSelectedPath === null
+                  ? "Select a changed file first."
+                  : openFileDisabledReason
               }
               onDiffStyleChange={setDiffStyle}
               onDiffWrapChange={setDiffWrap}
@@ -360,11 +420,13 @@ export const GitManagerBranchCompareView = memo(function GitManagerBranchCompare
                   Diff for {effectiveSelectedPath} ({formatBytes(diffByteLength)}) is too large for
                   automatic inline syntax highlighting.
                 </p>
-                {diffPatch !== null ? (
-                  <Button size="sm" type="button" variant="outline" onClick={showLargeDiff}>
-                    Show diff anyway
-                  </Button>
-                ) : null}
+                <Button size="sm" type="button" variant="outline" onClick={showLargeDiff}>
+                  Show diff anyway
+                </Button>
+              </div>
+            ) : diffTag === "large-text" && largeDiffAllowed ? (
+              <div className="p-4 text-xs text-muted-foreground" role="status">
+                Loading full diff for {effectiveSelectedPath}...
               </div>
             ) : diff?._tag === "image" ? (
               <div className="p-4 text-xs text-muted-foreground">

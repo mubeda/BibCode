@@ -83,6 +83,7 @@ vi.mock("../staging/GitManagerStagingGutter", () => ({
   ),
 }));
 
+import { gitManagerEnvironment } from "../../../state/gitManager";
 import { GitManagerDiffPane } from "./GitManagerDiffPane";
 
 const projectRef = {
@@ -214,5 +215,69 @@ describe("GitManagerDiffPane", () => {
 
     expect(h.parserCalls).toHaveLength(0);
     expect(container.textContent).toContain("too large");
+  });
+
+  it("refetches with allowLargeText when Show diff anyway is clicked on a large-text server response", async () => {
+    const getDiffMock = vi.mocked(gitManagerEnvironment.getDiff);
+    getDiffMock.mockClear();
+    h.diff = {
+      _tag: "large-text",
+      generation: 3,
+      source: { _tag: "working-tree", path: "src/huge.ts", staged: false },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+    };
+
+    const renderPane = () =>
+      root?.render(
+        <GitManagerDiffPane
+          availableAreas={["unstaged"]}
+          mutationBusy={false}
+          openFileDisabledReason="Configure an editor in Settings."
+          partialStagingDisabledReason={null}
+          path="src/huge.ts"
+          projectRef={projectRef}
+          scope={scope}
+          onOpenFile={vi.fn()}
+        />,
+      );
+
+    await act(async () => renderPane());
+    expect(h.parserCalls).toHaveLength(0);
+    expect(button("Open file").disabled).toBe(true);
+    const showBtn = button("Show diff anyway");
+    await act(async () => showBtn.click());
+
+    expect(getDiffMock).toHaveBeenLastCalledWith({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        source: { _tag: "working-tree", path: "src/huge.ts", staged: false },
+        allowLargeText: true,
+      },
+    });
+
+    h.diff = {
+      _tag: "patch",
+      generation: 3,
+      source: { _tag: "working-tree", path: "src/huge.ts", staged: false },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+      patch: [
+        "diff --git a/src/huge.ts b/src/huge.ts",
+        "--- a/src/huge.ts",
+        "+++ b/src/huge.ts",
+        "@@ -1 +1 @@",
+        "-old",
+        "+new",
+      ].join("\n"),
+    };
+    await act(async () => renderPane());
+
+    expect(h.parserCalls.length).toBeGreaterThan(0);
+    expect(
+      container.querySelector<HTMLElement>('[data-testid="staging-gutter"]')?.dataset
+        .gutterDisabled,
+    ).toBe("true");
   });
 });

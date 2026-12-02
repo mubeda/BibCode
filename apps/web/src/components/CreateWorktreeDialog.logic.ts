@@ -67,10 +67,17 @@ export function sanitizeBranchName(input: string): string {
 
 export interface RefLike {
   readonly name: string;
+  readonly fullName?: string | undefined;
   readonly isRemote?: boolean | undefined;
   readonly remoteName?: string | undefined;
   readonly current?: boolean | undefined;
+  readonly isDefault?: boolean | undefined;
   readonly worktreePath?: string | null | undefined;
+}
+
+/** Stable identity key distinguishing local vs remote refs even when short names collide. */
+export function refIdentityKey(ref: RefLike): string {
+  return ref.fullName ?? `${ref.isRemote === true ? "remote" : "local"}:${ref.name}`;
 }
 
 /** Orca parity: only a free local branch can be checked out as-is. */
@@ -250,6 +257,7 @@ export function resolveWorktreeCreateInput(input: {
   const selectedBranch = (): WorktreeCreateResolution | null => {
     if (!input.selectedBranchRefName) return null;
     if (input.selectedBranchRef === null) return null;
+    const baseTarget = input.selectedBranchRef?.fullName ?? input.selectedBranchRefName;
     // An occupied branch can't be checked out again: a Name of its own becomes the new
     // branch. Its own name is left to the server, which picks the next free suffix.
     if (
@@ -258,14 +266,14 @@ export function resolveWorktreeCreateInput(input: {
       namedBranch.length > 0 &&
       namedBranch !== input.selectedBranchRefName
     ) {
-      return newBranch(namedBranch, input.selectedBranchRefName);
+      return newBranch(namedBranch, baseTarget);
     }
     if (
       input.selectedBranchRef &&
       !isOccupiedLocalBranch(input.selectedBranchRef) &&
       !(canReuseBranch(input.selectedBranchRef) && input.reuseSelectedBranch === true)
     ) {
-      return namedBranch.length > 0 ? newBranch(namedBranch, input.selectedBranchRefName) : null;
+      return namedBranch.length > 0 ? newBranch(namedBranch, baseTarget) : null;
     }
     return existingRef(input.selectedBranchRefName);
   };

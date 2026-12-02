@@ -513,4 +513,143 @@ describe("GitManagerBranchContextMenu", () => {
     });
     expect(onAction).toHaveBeenCalledWith("review-with-ai", checkedOutBranch);
   });
+
+  it("disables Review with AI when reviewLauncher carries a disabledReason", async () => {
+    const checkedOutBranch = makeBranch("feature/review", { current: true });
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchContextMenu
+          branch={checkedOutBranch}
+          context={{
+            currentBranchName: "feature/review",
+            defaultBranchName: "main",
+            remotes: ["origin"],
+            branchSyncDisabledReason: null,
+            stashMergeDisabledReason: null,
+            rewriteDisabledReason: null,
+            setUpstreamDisabledReason: null,
+            branchCompareDisabledReason: null,
+            pullRequestsDisabledReason: null,
+            codeReviewDisabledReason: null,
+            reviewLauncher: {
+              threadId: "t-1",
+              threadCwd: "/repo/main",
+              disabledReason: "Save or send a message before starting a code review.",
+              onStartReview: vi.fn(),
+            },
+          }}
+          isRemote={false}
+          open
+          selectedWorktreeCwd="/repo/main"
+          onAction={vi.fn()}
+          onOpenChange={vi.fn()}
+        >
+          <button type="button">Trigger</button>
+        </GitManagerBranchContextMenu>,
+      ),
+    );
+    const item = document.querySelector<HTMLElement>('[data-branch-menu-action="review-with-ai"]');
+    expect(item?.getAttribute("aria-disabled")).toBe("true");
+    expect(item?.dataset.disabledReason).toBe(
+      "Save or send a message before starting a code review.",
+    );
+  });
+
+  it("wires server in-progress and mutation block reasons while keeping Set-upstream prompt on no-upstream Push", async () => {
+    const inProgressMsg = "Blocked: a merge is in progress; resolve or abort it first.";
+    const guardedBranch = makeBranch("feature/guarded", {
+      blocked: [
+        { operation: "checkout", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "merge", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "rebase", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "branch-create", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "push", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "set-upstream", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "publish-branch", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "rename-branch", code: "merge-in-progress", message: inProgressMsg },
+        { operation: "delete-branch", code: "merge-in-progress", message: inProgressMsg },
+      ],
+    });
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchContextMenu
+          branch={guardedBranch}
+          context={{
+            currentBranchName: "main",
+            defaultBranchName: "main",
+            remotes: ["origin"],
+            branchSyncDisabledReason: null,
+            stashMergeDisabledReason: null,
+            rewriteDisabledReason: null,
+            setUpstreamDisabledReason: null,
+            branchCompareDisabledReason: null,
+            pullRequestsDisabledReason: null,
+            codeReviewDisabledReason: null,
+            reviewLauncher: null,
+          }}
+          isRemote={false}
+          open
+          selectedWorktreeCwd="/repo/main"
+          onAction={vi.fn()}
+          onOpenChange={vi.fn()}
+        >
+          <button type="button">Trigger</button>
+        </GitManagerBranchContextMenu>,
+      ),
+    );
+    for (const action of [
+      "checkout",
+      "merge-into-current",
+      "rebase",
+      "new-branch",
+      "push",
+      "set-upstream",
+      "rename",
+      "delete",
+    ]) {
+      const el = document.querySelector<HTMLElement>(`[data-branch-menu-action="${action}"]`);
+      expect(el?.getAttribute("aria-disabled")).toBe("true");
+      expect(el?.dataset.disabledReason).toBe(inProgressMsg);
+    }
+
+    // No-upstream alone must keep Push enabled so users can trigger the Set upstream prompt.
+    const unpushedBranch = makeBranch("feature/unpushed", {
+      blocked: [
+        {
+          operation: "push",
+          code: "no-upstream",
+          message: "Push is blocked: this branch has no upstream.",
+        },
+      ],
+    });
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchContextMenu
+          branch={unpushedBranch}
+          context={{
+            currentBranchName: "main",
+            defaultBranchName: "main",
+            remotes: ["origin"],
+            branchSyncDisabledReason: null,
+            stashMergeDisabledReason: null,
+            rewriteDisabledReason: null,
+            setUpstreamDisabledReason: null,
+            branchCompareDisabledReason: null,
+            pullRequestsDisabledReason: null,
+            codeReviewDisabledReason: null,
+            reviewLauncher: null,
+          }}
+          isRemote={false}
+          open
+          selectedWorktreeCwd="/repo/main"
+          onAction={vi.fn()}
+          onOpenChange={vi.fn()}
+        >
+          <button type="button">Trigger</button>
+        </GitManagerBranchContextMenu>,
+      ),
+    );
+    const pushItem = document.querySelector<HTMLElement>('[data-branch-menu-action="push"]');
+    expect(pushItem?.getAttribute("aria-disabled")).not.toBe("true");
+  });
 });

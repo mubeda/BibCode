@@ -101,6 +101,7 @@ export interface GitManagerChangesViewProps {
   readonly codeReviewDisabledReason?: string | null | undefined;
   readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+  readonly openCheckoutFileDisabledReason?: string | null | undefined;
 }
 
 type ChangeContextAction =
@@ -262,6 +263,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   codeReviewDisabledReason = null,
   reviewLauncher = null,
   onOpenCheckoutFile,
+  openCheckoutFileDisabledReason,
 }: GitManagerChangesViewProps) {
   const { environmentId, cwd } = scope;
   const { projectId } = projectRef;
@@ -685,8 +687,15 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         ? "Commit message generation is unavailable in this environment."
         : null;
 
+  const resolvedOpenFileDisabledReason =
+    openCheckoutFileDisabledReason !== undefined
+      ? openCheckoutFileDisabledReason
+      : onOpenCheckoutFile === undefined && availableEditors.length === 0
+        ? "No configured editor."
+        : null;
   const handleOpenExternal = useCallback(
     (path: string) => {
+      if (resolvedOpenFileDisabledReason !== null) return;
       if (onOpenCheckoutFile !== undefined) {
         onOpenCheckoutFile(cwd, path);
         return;
@@ -694,7 +703,13 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       if (availableEditors.length === 0) return;
       void openInPreferredEditor(joinWorkspacePath(cwd, path));
     },
-    [availableEditors.length, cwd, onOpenCheckoutFile, openInPreferredEditor],
+    [
+      availableEditors.length,
+      cwd,
+      onOpenCheckoutFile,
+      openInPreferredEditor,
+      resolvedOpenFileDisabledReason,
+    ],
   );
   const handleContextMenu = useCallback(
     (path: string, position: { x: number; y: number }) => {
@@ -924,11 +939,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
                   path={selectedRow.path}
                   projectRef={stableProjectRef}
                   scope={scope}
-                  openFileDisabledReason={
-                    onOpenCheckoutFile === undefined && availableEditors.length === 0
-                      ? "No configured editor."
-                      : null
-                  }
+                  openFileDisabledReason={resolvedOpenFileDisabledReason}
                   onOpenFile={() => handleOpenExternal(selectedRow.path)}
                 />
               )

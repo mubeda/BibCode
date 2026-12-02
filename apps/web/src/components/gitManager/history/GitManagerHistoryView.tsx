@@ -4,6 +4,7 @@ import type {
   GitManagerBlockedReason,
   GitManagerCommitEntry,
   GitManagerCommitPage,
+  GitManagerRefEntry,
   GitManagerRefsSnapshot,
   GitManagerSearchCommitsResult,
   ScopedProjectRef,
@@ -81,6 +82,56 @@ export type GitManagerHistoryAction =
   | { readonly _tag: "create-branch"; readonly sha: string }
   | { readonly _tag: "create-tag"; readonly sha: string };
 
+export interface GitManagerBranchRefTarget {
+  readonly name: string;
+  readonly fullName?: string | null | undefined;
+  readonly isRemote?: boolean | undefined;
+}
+
+function normalizeBranchTarget(
+  target: string | GitManagerBranchRefTarget | null | undefined,
+): GitManagerBranchRefTarget | null {
+  if (target === null || target === undefined) return null;
+  return typeof target === "string" ? { name: target } : target;
+}
+
+function findMatchingBranchEntry(
+  refsSnapshot: GitManagerRefsSnapshot,
+  target: GitManagerBranchRefTarget,
+): { readonly branch: GitManagerRefEntry; readonly isRemote: boolean } | null {
+  if (target.fullName) {
+    const localByFull = refsSnapshot.localBranches.find(
+      (branch) => branch.fullName === target.fullName,
+    );
+    if (localByFull) return { branch: localByFull, isRemote: false };
+    const remoteByFull = refsSnapshot.remoteBranches.find(
+      (branch) => branch.fullName === target.fullName,
+    );
+    if (remoteByFull) return { branch: remoteByFull, isRemote: true };
+  }
+  if (target.isRemote === true) {
+    const remote = refsSnapshot.remoteBranches.find((branch) => branch.name === target.name);
+    if (remote) return { branch: remote, isRemote: true };
+  }
+  if (target.isRemote === false) {
+    const local = refsSnapshot.localBranches.find((branch) => branch.name === target.name);
+    if (local) return { branch: local, isRemote: false };
+  }
+  const byFull =
+    refsSnapshot.localBranches.find((branch) => branch.fullName === target.name) ?? null;
+  if (byFull) return { branch: byFull, isRemote: false };
+  const remoteByFull =
+    refsSnapshot.remoteBranches.find((branch) => branch.fullName === target.name) ?? null;
+  if (remoteByFull) return { branch: remoteByFull, isRemote: true };
+  const localByName =
+    refsSnapshot.localBranches.find((branch) => branch.name === target.name) ?? null;
+  if (localByName) return { branch: localByName, isRemote: false };
+  const remoteByName =
+    refsSnapshot.remoteBranches.find((branch) => branch.name === target.name) ?? null;
+  if (remoteByName) return { branch: remoteByName, isRemote: true };
+  return null;
+}
+
 interface GitManagerHistoryViewProps {
   readonly scope: {
     readonly environmentId: ScopedProjectRef["environmentId"];
@@ -93,9 +144,11 @@ interface GitManagerHistoryViewProps {
   readonly tagDisabledReason: string | null;
   readonly commitSearchDisabledReason?: string | null | undefined;
   readonly refsSnapshot?: GitManagerRefsSnapshot | null | undefined;
-  readonly selectedBranchName?: string | null | undefined;
-  readonly compareTargetBranch?: string | null | undefined;
+  readonly selectedBranchName?: string | GitManagerBranchRefTarget | null | undefined;
+  readonly compareTargetBranch?: string | GitManagerBranchRefTarget | null | undefined;
   readonly branchCompareDisabledReason?: string | null | undefined;
+  readonly compareRefreshEpoch?: number | undefined;
+  readonly openCheckoutFileDisabledReason?: string | null | undefined;
   readonly onCloseCompare?: (() => void) | undefined;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
   /**
@@ -125,12 +178,13 @@ interface ResolvedHistoryScope {
   readonly includesNonHead: boolean;
   readonly headOid: string | null;
   readonly branchName: string | null;
+  readonly branchIdentity: string | null;
 }
 
 function resolveHistoryScopeTips(
   scope: GitManagerHistoryScope,
   refsSnapshot: GitManagerRefsSnapshot | null | undefined,
-  selectedBranchName: string | null | undefined,
+  selectedBranchName: string | GitManagerBranchRefTarget | null | undefined,
 ): ResolvedHistoryScope {
   if (refsSnapshot == null) {
     return {
@@ -139,6 +193,7 @@ function resolveHistoryScopeTips(
       includesNonHead: scope === "all",
       headOid: null,
       branchName: null,
+      branchIdentity: null,
     };
   }
   if (scope === "all") {
@@ -148,6 +203,7 @@ function resolveHistoryScopeTips(
       includesNonHead: true,
       headOid: null,
       branchName: null,
+      branchIdentity: null,
     };
   }
   const currentBranch = refsSnapshot.localBranches.find((branch) => branch.current) ?? null;
@@ -160,6 +216,7 @@ function resolveHistoryScopeTips(
           includesNonHead: false,
           headOid: null,
           branchName: refsSnapshot.headRef,
+          branchIdentity: refsSnapshot.headRef,
         }
       : {
           kind: "tips",
@@ -167,13 +224,14 @@ function resolveHistoryScopeTips(
           includesNonHead: false,
           headOid: headSha,
           branchName: currentBranch?.name ?? null,
+          branchIdentity: currentBranch?.fullName ?? currentBranch?.name ?? null,
         };
   }
-  const targetBranch =
-    (selectedBranchName != null
-      ? (refsSnapshot.localBranches.find((branch) => branch.name === selectedBranchName) ??
-        refsSnapshot.remoteBranches.find((branch) => branch.name === selectedBranchName))
-      : null) ?? currentBranch;
+  const normalizedTarget = normalizeBranchTarget(selectedBranchName);
+  const matchedTarget =
+    normalizedTarget !== null ? findMatchingBranchEntry(refsSnapshot, normalizedTarget) : null;
+  const targetBranch = matchedTarget?.branch ?? currentBranch;
+  const targetIsRemote = matchedTarget?.isRemote ?? false;
   if (targetBranch === null) {
     return refsSnapshot.detachedSha === null
       ? {
@@ -182,6 +240,7 @@ function resolveHistoryScopeTips(
           includesNonHead: false,
           headOid: null,
           branchName: refsSnapshot.headRef,
+          branchIdentity: refsSnapshot.headRef,
         }
       : {
           kind: "tips",
@@ -189,6 +248,7 @@ function resolveHistoryScopeTips(
           includesNonHead: false,
           headOid: refsSnapshot.detachedSha,
           branchName: null,
+          branchIdentity: null,
         };
   }
   const upstreamEntry =
@@ -202,6 +262,7 @@ function resolveHistoryScopeTips(
       ? [targetBranch.tipSha, upstreamEntry.tipSha]
       : [targetBranch.tipSha];
   const includesNonHead =
+    targetIsRemote ||
     !targetBranch.current ||
     refsSnapshot.headRef === null ||
     targetBranch.behind > 0 ||
@@ -214,6 +275,8 @@ function resolveHistoryScopeTips(
     includesNonHead,
     headOid: targetBranch.tipSha,
     branchName: targetBranch.name,
+    branchIdentity:
+      targetBranch.fullName ?? `${targetIsRemote ? "remote" : "local"}:${targetBranch.name}`,
   };
 }
 
@@ -373,6 +436,8 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   selectedBranchName = null,
   compareTargetBranch = null,
   branchCompareDisabledReason = null,
+  compareRefreshEpoch,
+  openCheckoutFileDisabledReason = null,
   onCloseCompare,
   onOpenCheckoutFile,
   repositoryGeneration,
@@ -470,7 +535,14 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   );
   const scopedPinnedTips = resolvedScope.pinnedTips;
   const pinnedTipsKey = scopedPinnedTips === undefined ? "all" : scopedPinnedTips.join(",");
-  const scopeBaseKey = `${cwd}\u0000${historyScope}\u0000${selectedBranchName ?? ""}`;
+  const selectedBranchKey =
+    typeof selectedBranchName === "string"
+      ? selectedBranchName
+      : selectedBranchName
+        ? (selectedBranchName.fullName ??
+          `${selectedBranchName.isRemote ? "remote" : "local"}:${selectedBranchName.name}`)
+        : "";
+  const scopeBaseKey = `${cwd}\u0000${historyScope}\u0000${selectedBranchKey}`;
   const isDetachedScope = resolvedScope.kind === "tips" && resolvedScope.branchName === null;
   const [activeCheckout, setActiveCheckout] = useState<{
     readonly scopeGroupKey: string;
@@ -486,8 +558,8 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           ? "all"
           : resolvedScope.kind === "empty"
             ? `unborn:${resolvedScope.branchName ?? ""}`
-            : resolvedScope.branchName !== null
-              ? `branch:${resolvedScope.branchName}`
+            : resolvedScope.branchIdentity !== null
+              ? `branch:${resolvedScope.branchIdentity}`
               : `detached:${initialDetachedAnchor ?? ""}`;
     return {
       scopeGroupKey: `${scopeBaseKey}\u0000${initialIdentity}`,
@@ -510,8 +582,8 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         ? "all"
         : resolvedScope.kind === "empty"
           ? `unborn:${resolvedScope.branchName ?? ""}`
-          : resolvedScope.branchName !== null
-            ? `branch:${resolvedScope.branchName}`
+          : resolvedScope.branchIdentity !== null
+            ? `branch:${resolvedScope.branchIdentity}`
             : `detached:${nextDetachedAnchor ?? ""}`;
   const scopeGroupKey = `${scopeBaseKey}\u0000${checkoutIdentity}`;
   const activeScopeGroupKey = activeCheckout.scopeGroupKey;
@@ -1413,13 +1485,29 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   }, [firstPage, firstPageQuery.error, firstPageQuery.isPending, resetForRefresh]);
 
   if (compareTargetBranch != null) {
+    const compareTarget = normalizeBranchTarget(compareTargetBranch)!;
+    const defaultBranchName = refsSnapshot?.defaultBranch ?? null;
+    const defaultLocal =
+      defaultBranchName !== null
+        ? refsSnapshot?.localBranches.find(
+            (branch) => branch.isDefault || branch.name === defaultBranchName,
+          )
+        : undefined;
+    const compareTargetMatch =
+      refsSnapshot != null ? findMatchingBranchEntry(refsSnapshot, compareTarget) : null;
+    const resolvedTargetRef =
+      compareTarget.fullName ?? compareTargetMatch?.branch.fullName ?? compareTarget.name;
     return (
       <GitManagerBranchCompareView
-        baseBranch={refsSnapshot?.defaultBranch ?? null}
+        baseBranch={defaultBranchName}
+        baseBranchRef={defaultLocal?.fullName ?? defaultBranchName}
         branchCompareDisabledReason={branchCompareDisabledReason}
+        openFileDisabledReason={openCheckoutFileDisabledReason}
         projectRef={projectRef}
+        refreshEpoch={compareRefreshEpoch}
         scope={scope}
-        targetBranch={compareTargetBranch}
+        targetBranch={compareTarget.name}
+        targetBranchRef={resolvedTargetRef}
         onClose={() => onCloseCompare?.()}
         onOpenCheckoutFile={onOpenCheckoutFile}
       />
@@ -1665,6 +1753,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
               cwd={cwd}
               projectRef={projectRef}
               commit={selectedCommit}
+              openFileDisabledReason={openCheckoutFileDisabledReason}
               selectedFilePath={effectiveSelectedFilePath}
               onOpenCheckoutFile={onOpenCheckoutFile}
               onSelectFile={handleSelectFile}

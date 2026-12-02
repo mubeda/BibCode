@@ -198,6 +198,51 @@ describe("GitManagerCommitBox", () => {
     expect(buttonWithText("Review with AI").disabled).toBe(true);
     expect(container.textContent).toContain("/repo/other-worktree");
   });
+
+  it("uses an accurate generate tooltip, ignores stale async completions after user edits, and honors reviewLauncher.disabledReason", async () => {
+    let resolveGenerate: ((value: string | null) => void) | undefined;
+    const onGenerateCommitMessage = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveGenerate = resolve;
+        }),
+    );
+    const onStartReview = vi.fn();
+
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      onGenerateCommitMessage,
+      generateCommitMessageDisabledReason: null,
+      reviewDisabledReason: null,
+      reviewLauncher: {
+        threadId: "t-1",
+        threadCwd: "/repo",
+        disabledReason: "Save or send a message before starting a code review.",
+        onStartReview,
+      },
+    });
+
+    const generateButton = buttonWithText("Generate commit message");
+    expect(generateButton.title).toBe("Generate commit message");
+    expect(buttonWithText("Review with AI").disabled).toBe(true);
+    await act(async () => buttonWithText("Review with AI").click());
+    expect(onStartReview).not.toHaveBeenCalled();
+
+    // Start commit message generation and type edits while the async request is in flight.
+    await act(async () => generateButton.click());
+    const summaryInput = container.querySelector<HTMLInputElement>("#git-manager-summary")!;
+    await changeInput(summaryInput, "wip: user typed summary");
+
+    await act(async () => {
+      resolveGenerate?.("feat: stale generated message");
+      await Promise.resolve();
+    });
+
+    expect(summaryInput.value).toBe("wip: user typed summary");
+    expect(useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message).toBe(
+      "wip: user typed summary",
+    );
+  });
 });
 
 describe("GitManagerUndoCommitStrip", () => {

@@ -23,6 +23,8 @@ const h = vi.hoisted(() => ({
   diffPending: false,
   compareCalls: [] as Array<unknown>,
   diffCalls: [] as Array<unknown>,
+  compareRefresh: vi.fn(),
+  diffRefresh: vi.fn(),
   parser: vi.fn(() => ({ kind: "raw" as const, text: "parsed", reason: "test" })),
 }));
 
@@ -63,8 +65,8 @@ vi.mock("../../../state/query", () => ({
         emission: { _tag: "Success" },
         error: h.compareError,
         isPending: h.comparePending,
-        refresh: vi.fn(),
-        revalidate: vi.fn(),
+        refresh: h.compareRefresh,
+        revalidate: h.compareRefresh,
       };
     }
     if (atom?.kind === "diff") {
@@ -73,8 +75,8 @@ vi.mock("../../../state/query", () => ({
         emission: { _tag: "Success" },
         error: h.diffError,
         isPending: h.diffPending,
-        refresh: vi.fn(),
-        revalidate: vi.fn(),
+        refresh: h.diffRefresh,
+        revalidate: h.diffRefresh,
       };
     }
     return {
@@ -147,6 +149,8 @@ beforeEach(() => {
   h.diffPending = false;
   h.compareCalls.length = 0;
   h.diffCalls.length = 0;
+  h.compareRefresh.mockReset();
+  h.diffRefresh.mockReset();
   h.parser.mockClear();
   container = document.createElement("div");
   document.body.append(container);
@@ -363,5 +367,123 @@ describe("GitManagerBranchCompareView", () => {
     expect(splitBtn).toBeDefined();
     await act(async () => openBtn?.click());
     expect(onOpenCheckoutFile).toHaveBeenCalledWith("/repo/main", "src/feature.ts");
+  });
+
+  it("pins range diffs to resolved SHAs, passes rename oldPath, supports allowLargeText opt-in, refreshes together, and honors openFileDisabledReason", async () => {
+    const baseTipSha = "1".repeat(40);
+    const headTipSha = "2".repeat(40);
+    h.compareResult = {
+      status: "ok",
+      mergeBaseSha: "0".repeat(40),
+      baseTipSha,
+      headTipSha,
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [makeCommit("2".repeat(40), "Rename huge file")],
+      behindCommits: [],
+      files: [
+        {
+          path: "src/new-name.ts",
+          oldPath: "src/old-name.ts",
+          status: "renamed",
+          insertions: 0,
+          deletions: 0,
+        },
+      ],
+    };
+    h.diffResult = {
+      _tag: "large-text",
+      generation: 7,
+      source: {
+        _tag: "range",
+        baseRef: baseTipSha,
+        headRef: headTipSha,
+        path: "src/new-name.ts",
+        oldPath: "src/old-name.ts",
+      },
+      byteLength: 5_000_000,
+      longestLineLength: 100,
+    };
+
+    const renderCompare = () =>
+      root?.render(
+        <GitManagerBranchCompareView
+          baseBranch="main"
+          baseBranchRef="refs/heads/main"
+          branchCompareDisabledReason={null}
+          openFileDisabledReason="Configure an editor in Settings."
+          projectRef={projectRef}
+          scope={scope}
+          targetBranch="origin/topic"
+          targetBranchRef="refs/remotes/origin/topic"
+          onClose={vi.fn()}
+          onOpenCheckoutFile={vi.fn()}
+        />,
+      );
+
+    await act(async () => renderCompare());
+
+    // Qualified refs sent to compareBranch while UI keeps human-readable display names.
+    expect(h.compareCalls.at(-1)).toEqual({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        baseBranch: "refs/heads/main",
+        targetBranch: "refs/remotes/origin/topic",
+        commitLimit: 200,
+      },
+    });
+    expect(container.textContent).toContain("origin/topic");
+
+    // Range diff uses immutable baseTipSha/headTipSha + oldPath and keeps parser uncalled initially.
+    expect(h.diffCalls.at(-1)).toEqual({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        source: {
+          _tag: "range",
+          baseRef: baseTipSha,
+          headRef: headTipSha,
+          path: "src/new-name.ts",
+          oldPath: "src/old-name.ts",
+        },
+      },
+    });
+    expect(h.parser).not.toHaveBeenCalled();
+
+    const openBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Open file"),
+    );
+    expect(openBtn?.disabled).toBe(true);
+
+    const refreshBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh comparison"]',
+    );
+    await act(async () => refreshBtn?.click());
+    expect(h.compareRefresh).toHaveBeenCalledOnce();
+    expect(h.diffRefresh).toHaveBeenCalledOnce();
+
+    const showAnywayBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Show diff anyway"),
+    );
+    expect(showAnywayBtn).toBeDefined();
+    await act(async () => showAnywayBtn?.click());
+
+    expect(h.diffCalls.at(-1)).toEqual({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/main",
+        source: {
+          _tag: "range",
+          baseRef: baseTipSha,
+          headRef: headTipSha,
+          path: "src/new-name.ts",
+          oldPath: "src/old-name.ts",
+        },
+        allowLargeText: true,
+      },
+    });
   });
 });

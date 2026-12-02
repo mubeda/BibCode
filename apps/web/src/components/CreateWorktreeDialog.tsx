@@ -50,6 +50,7 @@ import {
   getCreateWorktreeDisabled,
   githubWorkItemBranchName,
   parseGitHubWorkItem,
+  refIdentityKey,
   resolveDefaultAgentChoice,
   resolveWorktreeCreateInput,
   type AgentServerConnection,
@@ -96,11 +97,12 @@ export interface CreateWorktreeDialogProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly defaultProjectRef?: ScopedProjectRef | null;
   readonly initialBranch?: string | null;
+  readonly initialBranchRef?: RefLike | null;
 }
 
 interface WorktreeProjectSelection {
   readonly projectRef: ScopedProjectRef | null;
-  readonly branchRefName: string | null;
+  readonly branchRefKey: string | null;
 }
 
 function sameProjectRef(left: ScopedProjectRef | null, right: ScopedProjectRef | null): boolean {
@@ -138,6 +140,7 @@ export function CreateWorktreeDialog({
   onOpenChange,
   defaultProjectRef = null,
   initialBranch = null,
+  initialBranchRef = null,
 }: CreateWorktreeDialogProps) {
   const navigate = useNavigate();
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -151,9 +154,10 @@ export function CreateWorktreeDialog({
 
   const [projectSelection, setProjectSelection] = useState<WorktreeProjectSelection>(() => ({
     projectRef: defaultProjectRef,
-    branchRefName: null,
+    branchRefKey: null,
   }));
-  const { projectRef, branchRefName } = projectSelection;
+  const { projectRef, branchRefKey } = projectSelection;
+  const [seededBranchRef, setSeededBranchRef] = useState<RefLike | null>(null);
   const [mode, setMode] = useState<WorktreeSourceMode>("smart");
   const [name, setName] = useState<WorktreeNameState>(EMPTY_WORKTREE_NAME);
   const nameText = name.text;
@@ -172,11 +176,14 @@ export function CreateWorktreeDialog({
     setProjectSelection((current) =>
       sameProjectRef(current.projectRef, nextProjectRef)
         ? current
-        : { projectRef: nextProjectRef, branchRefName: null },
+        : { projectRef: nextProjectRef, branchRefKey: null },
     );
   }, []);
   const selectBranchRef = useCallback((branchRef: RefLike | null) => {
-    setProjectSelection((current) => ({ ...current, branchRefName: branchRef?.name ?? null }));
+    setProjectSelection((current) => ({
+      ...current,
+      branchRefKey: branchRef ? refIdentityKey(branchRef) : null,
+    }));
   }, []);
 
   const clearBranchSelection = useCallback(() => {
@@ -255,10 +262,19 @@ export function CreateWorktreeDialog({
     if (!open) return;
     // Every opening starts a new creation (#346): the dialog stays mounted while closed, so the
     // last opening's input, including what Create more kept for its batch, is cleared here.
+    const nextSeededRef =
+      initialBranchRef ??
+      (initialBranch?.trim() ? ({ name: initialBranch.trim() } satisfies RefLike) : null);
     if (!wasOpen) {
-      const seededBranch = initialBranch?.trim() || null;
+      const seededBranch = nextSeededRef?.name.trim() || null;
+      const seededSuggestion = nextSeededRef ? suggestWorktreeNameFromRef(nextSeededRef) : null;
+      setSeededBranchRef(nextSeededRef);
       setMode(seededBranch ? "branch" : "smart");
-      setName(seededBranch ? { text: seededBranch, automatic: seededBranch } : EMPTY_WORKTREE_NAME);
+      setName(
+        seededSuggestion
+          ? { text: seededSuggestion, automatic: seededSuggestion }
+          : EMPTY_WORKTREE_NAME,
+      );
       setSourceText(seededBranch ?? "");
       setReuseSelectedBranch(false);
       setBaseBranchOverride("");
@@ -273,19 +289,22 @@ export function CreateWorktreeDialog({
       : null;
     setProjectSelection((current) => {
       if (!wasOpen) {
-        return { projectRef: defaultProjectRef ?? firstProjectRef, branchRefName: null };
+        return {
+          projectRef: defaultProjectRef ?? firstProjectRef,
+          branchRefKey: nextSeededRef ? refIdentityKey(nextSeededRef) : null,
+        };
       }
       const nextProjectRef = defaultProjectRef ?? current.projectRef ?? firstProjectRef;
       if (current.projectRef !== null) return current;
       return sameProjectRef(current.projectRef, nextProjectRef)
         ? current
-        : { projectRef: nextProjectRef, branchRefName: null };
+        : { projectRef: nextProjectRef, branchRefKey: null };
     });
     const frame = window.requestAnimationFrame(() => {
       nameInputRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [open, defaultProjectRef, initialBranch, projects]);
+  }, [open, defaultProjectRef, initialBranch, initialBranchRef, projects]);
 
   const project = useMemo(
     () =>
@@ -322,18 +341,38 @@ export function CreateWorktreeDialog({
     if (refsEnabled && !wasEnabled) revalidateRefs();
   }, [refsEnabled, revalidateRefs]);
   // TODO(orca-port): confirm VcsListRefsResult field name is `refs`.
-  const refs: ReadonlyArray<RefLike> = refsQuery.data?.refs ?? [];
-  const exactBranchRef = useMemo(() => findExactRefMatch(refs, sourceText), [refs, sourceText]);
+  const serverRefs: ReadonlyArray<RefLike> = refsQuery.data?.refs ?? [];
+  const refs = useMemo<ReadonlyArray<RefLike>>(() => {
+    if (seededBranchRef === null) return serverRefs;
+    const alreadyPresent = serverRefs.some((candidate) =>
+      candidate.fullName !== undefined && seededBranchRef.fullName !== undefined
+        ? candidate.fullName === seededBranchRef.fullName
+        : (candidate.isRemote === true) === (seededBranchRef.isRemote === true) &&
+          candidate.name === seededBranchRef.name,
+    );
+    return alreadyPresent ? serverRefs : [seededBranchRef, ...serverRefs];
+  }, [seededBranchRef, serverRefs]);
   const selectedBranchRef = useMemo(
-    () => refs.find((ref) => ref.name === branchRefName) ?? null,
-    [branchRefName, refs],
+    () => refs.find((ref) => refIdentityKey(ref) === branchRefKey) ?? null,
+    [branchRefKey, refs],
   );
+  const exactBranchRef = useMemo(() => {
+    const trimmed = sourceText.trim();
+    if (trimmed.length === 0) return null;
+    if (selectedBranchRef !== null && selectedBranchRef.name === trimmed) {
+      return selectedBranchRef;
+    }
+    if (seededBranchRef !== null && seededBranchRef.name === trimmed) {
+      return seededBranchRef;
+    }
+    return findExactRefMatch(refs, trimmed);
+  }, [refs, seededBranchRef, selectedBranchRef, sourceText]);
   const selectedBranchRefName = selectedBranchRef?.name ?? null;
   const canReuseSelectedBranch = canReuseBranch(selectedBranchRef);
   if (
     (mode === "branch" || mode === "smart") &&
     exactBranchRef !== null &&
-    branchRefName !== exactBranchRef.name
+    branchRefKey !== refIdentityKey(exactBranchRef)
   ) {
     handleBranchSelect(exactBranchRef);
   }
@@ -442,7 +481,7 @@ export function CreateWorktreeDialog({
         mode,
         nameText,
         sourceText,
-        selectedBranchRefName: branchRefName,
+        selectedBranchRefName,
         selectedBranchRef,
         reuseSelectedBranch,
         githubItem,
@@ -453,7 +492,7 @@ export function CreateWorktreeDialog({
       mode,
       nameText,
       sourceText,
-      branchRefName,
+      selectedBranchRefName,
       selectedBranchRef,
       reuseSelectedBranch,
       githubItem,
@@ -675,10 +714,12 @@ export function CreateWorktreeDialog({
 
             {mode === "smart" && smartRows.length > 0 ? (
               <div className="border-border/70 rounded-lg border">
-                {smartRows.map((row) => (
+                {smartRows.map((row, index) => (
                   <button
                     key={
-                      row.kind === "github" ? `github-${row.item.number}` : `branch-${row.refName}`
+                      row.kind === "github"
+                        ? `github-${row.item.number}`
+                        : `branch-${index}-${row.refName}`
                     }
                     type="button"
                     className={cn(
@@ -717,11 +758,12 @@ export function CreateWorktreeDialog({
               <div className="border-border/70 max-h-48 overflow-y-auto rounded-lg border">
                 {branchRows.map((ref) => (
                   <button
-                    key={ref.name}
+                    key={refIdentityKey(ref)}
                     type="button"
                     className={cn(
                       "hover:bg-accent flex w-full items-center px-3 py-1.5 text-left text-sm",
-                      ref.name === selectedBranchRefName && "bg-selected text-selected-foreground",
+                      refIdentityKey(ref) === branchRefKey &&
+                        "bg-selected text-selected-foreground",
                     )}
                     onClick={() => handleBranchRowPick(ref)}
                   >

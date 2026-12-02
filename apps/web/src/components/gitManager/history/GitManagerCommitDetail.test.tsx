@@ -55,6 +55,7 @@ vi.mock("@pierre/diffs/react", () => ({
   FileDiff: () => <div data-testid="file-diff" />,
 }));
 
+import { gitManagerEnvironment } from "../../../state/gitManager";
 import { GitManagerCommitDetail } from "./GitManagerCommitDetail";
 import { useGitManagerStore } from "../../../gitManagerStore";
 
@@ -228,5 +229,64 @@ describe("GitManagerCommitDetail", () => {
 
     await act(async () => openBtn?.click());
     expect(onOpenCheckoutFile).toHaveBeenCalledWith("/repo/wt", "src/large.ts");
+  });
+
+  it("requests allowLargeText when Show diff anyway is clicked on a server large-text response and respects openFileDisabledReason", async () => {
+    const getDiffMock = vi.mocked(gitManagerEnvironment.getDiff);
+    getDiffMock.mockClear();
+    const onOpenCheckoutFile = vi.fn();
+    h.diff = {
+      _tag: "large-text",
+      generation: 9,
+      source: { _tag: "commit", sha: commit.sha, path: "src/large.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+    };
+
+    const renderDetail = () =>
+      root?.render(
+        <GitManagerCommitDetail
+          environmentId={"env-a" as EnvironmentId}
+          cwd="/repo/wt"
+          commit={commit}
+          openFileDisabledReason="No configured editor."
+          selectedFilePath="src/large.ts"
+          onOpenCheckoutFile={onOpenCheckoutFile}
+          onSelectFile={() => undefined}
+        />,
+      );
+
+    await act(async () => renderDetail());
+    const openBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Open file"),
+    );
+    expect(openBtn?.disabled).toBe(true);
+    expect(h.parser).not.toHaveBeenCalled();
+
+    const showBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Show diff anyway",
+    );
+    expect(showBtn).toBeDefined();
+    await act(async () => showBtn?.click());
+
+    expect(getDiffMock).toHaveBeenLastCalledWith({
+      environmentId: "env-a",
+      input: {
+        cwd: "/repo/wt",
+        source: { _tag: "commit", sha: commit.sha, path: "src/large.ts" },
+        allowLargeText: true,
+      },
+    });
+
+    h.diff = {
+      _tag: "patch",
+      generation: 9,
+      source: { _tag: "commit", sha: commit.sha, path: "src/large.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+      patch: "diff --git a/src/large.ts b/src/large.ts",
+    };
+    await act(async () => renderDetail());
+    expect(h.parser).toHaveBeenCalledTimes(1);
   });
 });

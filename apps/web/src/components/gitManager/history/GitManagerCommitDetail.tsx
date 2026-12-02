@@ -54,6 +54,7 @@ export interface GitManagerCommitDetailProps {
   readonly selectedFilePath: string | null;
   readonly onSelectFile: (path: string) => void;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+  readonly openFileDisabledReason?: string | null | undefined;
 }
 
 interface IdentityBadgeProps {
@@ -233,12 +234,16 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
   selectedFilePath,
   onSelectFile,
   onOpenCheckoutFile,
+  openFileDisabledReason = null,
 }: GitManagerCommitDetailProps) {
   const { resolvedTheme } = useTheme();
   const { diffStyle, diffWrap, setDiffStyle, setDiffWrap } =
     useGitManagerDiffPreferences(projectRef);
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
   const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
+  const requestScopeKey =
+    selectedFilePath === null ? null : `${commit.sha}\u0000${selectedFilePath}`;
+  const largeDiffAllowed = requestScopeKey !== null && largeDiffOverrideKey === requestScopeKey;
   const diffAtom = useMemo(
     () =>
       selectedFilePath === null
@@ -248,30 +253,29 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
             input: {
               cwd,
               source: { _tag: "commit", sha: commit.sha, path: selectedFilePath },
+              ...(largeDiffAllowed ? { allowLargeText: true } : {}),
             },
           }),
-    [commit.sha, cwd, environmentId, selectedFilePath],
+    [commit.sha, cwd, environmentId, largeDiffAllowed, selectedFilePath],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
   const diff = diffQuery.data;
   const diffTag = diff?._tag ?? null;
-  const diffGeneration = diff?.generation ?? null;
   const diffByteLength = diff?.byteLength ?? 0;
   const diffLongestLineLength = diff?.longestLineLength ?? 0;
   const diffPatch = diff?._tag === "patch" ? diff.patch : null;
   const diffClassification =
     diff === null
       ? null
-      : classifyDiffPayload({
-          byteLength: diffByteLength,
-          longestLineLength: diffLongestLineLength,
-          ...(diffTag === "image" ? { kind: "image" as const } : {}),
-        });
-  const currentDiffKey =
-    selectedFilePath === null || diffGeneration === null
-      ? null
-      : `${commit.sha}\u0000${selectedFilePath}\u0000${diffGeneration}`;
-  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
+      : diffTag === "unrenderable"
+        ? ("unrenderable" as const)
+        : diffTag === "large-text"
+          ? ("large-text" as const)
+          : classifyDiffPayload({
+              byteLength: diffByteLength,
+              longestLineLength: diffLongestLineLength,
+              ...(diffTag === "image" ? { kind: "image" as const } : {}),
+            });
   const renderablePatch = useMemo(() => {
     if (
       diffPatch === null ||
@@ -301,8 +305,8 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
     );
   }, [commit.sha]);
   const showLargeDiff = useCallback(() => {
-    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
-  }, [currentDiffKey]);
+    if (requestScopeKey !== null) setLargeDiffOverrideKey(requestScopeKey);
+  }, [requestScopeKey]);
 
   return (
     <section
@@ -388,7 +392,7 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
             diffStyle={diffStyle}
             diffWrap={diffWrap}
             openFileDisabledReason={
-              selectedFilePath === null ? "Select a changed file first." : null
+              selectedFilePath === null ? "Select a changed file first." : openFileDisabledReason
             }
             onDiffStyleChange={setDiffStyle}
             onDiffWrapChange={setDiffWrap}
@@ -417,7 +421,7 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
               <p className="p-3 text-xs text-muted-foreground">
                 This diff is too large to render safely.
               </p>
-            ) : diffClassification === "large-text" && diffPatch !== null && !largeDiffAllowed ? (
+            ) : diffClassification === "large-text" && !largeDiffAllowed ? (
               <div className="space-y-2 p-3">
                 <p className="text-xs text-muted-foreground">
                   This is a large text diff and may take time to render.
@@ -430,9 +434,9 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
                   Show diff anyway
                 </button>
               </div>
-            ) : diffTag === "large-text" ? (
-              <p className="p-3 text-xs text-muted-foreground">
-                This diff is too large to transfer for rendering.
+            ) : diffTag === "large-text" && largeDiffAllowed ? (
+              <p role="status" className="p-3 text-xs text-muted-foreground">
+                Loading full diff…
               </p>
             ) : diffClassification === "image" && diff?._tag === "image" ? (
               <GitManagerStoredImageDiff

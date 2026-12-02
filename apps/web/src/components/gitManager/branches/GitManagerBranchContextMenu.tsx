@@ -2,12 +2,18 @@ import type { GitManagerRefEntry, ScopedProjectRef } from "@bibcode/contracts";
 import { Fragment, memo, type ReactElement, useMemo } from "react";
 
 import { CreateWorktreeDialog } from "~/components/CreateWorktreeDialog";
+import type { RefLike } from "~/components/CreateWorktreeDialog.logic";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "~/components/ui/menu";
 import {
+  GUARD_BRANCH_CREATE,
   GUARD_CHECKOUT,
   GUARD_DELETE_BRANCH,
   GUARD_MERGE,
+  GUARD_PUBLISH_BRANCH,
+  GUARD_PUSH,
+  GUARD_REBASE,
   GUARD_RENAME_BRANCH,
+  GUARD_SET_UPSTREAM,
 } from "../gitManagerGuardOperations";
 import { remoteDeleteBlockedReason, splitRemoteBranchRef } from "../toolbar/remoteBranchRef";
 
@@ -33,6 +39,7 @@ export type BranchMenuActionId = (typeof BRANCH_MENU_ACTION_IDS)[number];
 export interface GitManagerReviewLauncher {
   readonly threadId: string;
   readonly threadCwd: string;
+  readonly disabledReason?: string | null;
   readonly onStartReview: () => void;
 }
 
@@ -50,6 +57,10 @@ export interface GitManagerBranchMenuContext {
   readonly reviewLauncher: GitManagerReviewLauncher | null;
   readonly checkoutDisabledReason?: string | null;
   readonly branchMutationDisabledReason?: string | null;
+  readonly inProgressBlockedReason?: string | null;
+  readonly mergeBlockedReason?: string | null;
+  readonly rebaseBlockedReason?: string | null;
+  readonly branchCreateBlockedReason?: string | null;
 }
 
 export interface BranchMenuItemDescriptor {
@@ -63,6 +74,13 @@ function blockedMessage(branch: GitManagerRefEntry, operation: string): string |
   return branch.blocked.find((entry) => entry.operation === operation)?.message ?? null;
 }
 
+function blockedPushMessage(branch: GitManagerRefEntry): string | null {
+  return (
+    branch.blocked.find((entry) => entry.operation === GUARD_PUSH && entry.code !== "no-upstream")
+      ?.message ?? null
+  );
+}
+
 function reviewWithAiDisabledReason(
   branch: GitManagerRefEntry,
   isRemote: boolean,
@@ -74,6 +92,9 @@ function reviewWithAiDisabledReason(
   }
   if (context.reviewLauncher === null) {
     return "Open a project thread to run an AI review.";
+  }
+  if (context.reviewLauncher.disabledReason != null) {
+    return context.reviewLauncher.disabledReason;
   }
   if (isRemote || !branch.current) {
     return "Check out this branch in the active worktree to run an AI review.";
@@ -98,24 +119,38 @@ export function buildBranchMenuItems({
   const checkoutReason =
     !isRemote && branch.current
       ? "Already checked out."
-      : (blockedMessage(branch, GUARD_CHECKOUT) ?? context.checkoutDisabledReason ?? null);
+      : (blockedMessage(branch, GUARD_CHECKOUT) ??
+        context.inProgressBlockedReason ??
+        context.checkoutDisabledReason ??
+        null);
 
   const mergeReason =
     !isRemote && branch.current
       ? "Already on the current branch."
       : context.currentBranchName === null
         ? "Check out a branch before merging."
-        : (blockedMessage(branch, GUARD_MERGE) ?? context.stashMergeDisabledReason);
+        : (blockedMessage(branch, GUARD_MERGE) ??
+          context.mergeBlockedReason ??
+          context.inProgressBlockedReason ??
+          context.stashMergeDisabledReason);
 
   const rebaseReason =
     !isRemote && branch.current
       ? "Already on this branch."
       : context.currentBranchName === null
         ? "Check out a branch before rebasing."
-        : context.rewriteDisabledReason;
+        : (context.rebaseBlockedReason ??
+          blockedMessage(branch, GUARD_REBASE) ??
+          context.inProgressBlockedReason ??
+          context.rewriteDisabledReason);
 
   const newBranchReason =
-    context.branchMutationDisabledReason ?? context.checkoutDisabledReason ?? null;
+    blockedMessage(branch, GUARD_BRANCH_CREATE) ??
+    context.branchCreateBlockedReason ??
+    context.inProgressBlockedReason ??
+    context.branchMutationDisabledReason ??
+    context.checkoutDisabledReason ??
+    null;
 
   const compareReason =
     context.branchCompareDisabledReason ??
@@ -127,26 +162,39 @@ export function buildBranchMenuItems({
 
   const pushReason = isRemote
     ? "Remote-tracking branches cannot be pushed directly."
-    : (context.branchSyncDisabledReason ??
+    : (blockedPushMessage(branch) ??
+      context.inProgressBlockedReason ??
+      context.branchSyncDisabledReason ??
       (context.remotes.length === 0 ? "Add a Git remote before pushing." : null));
 
+  const setUpstreamGuard =
+    blockedMessage(branch, GUARD_SET_UPSTREAM) ??
+    context.inProgressBlockedReason ??
+    context.setUpstreamDisabledReason;
+  const publishGuard =
+    blockedMessage(branch, GUARD_PUBLISH_BRANCH) ??
+    blockedPushMessage(branch) ??
+    context.inProgressBlockedReason ??
+    context.branchSyncDisabledReason;
   const setUpstreamReason = isRemote
     ? "Remote-tracking branches do not track an upstream."
     : context.remotes.length === 0
       ? "Add a Git remote first."
-      : context.setUpstreamDisabledReason !== null && context.branchSyncDisabledReason !== null
-        ? context.setUpstreamDisabledReason
+      : setUpstreamGuard !== null && publishGuard !== null
+        ? setUpstreamGuard
         : null;
 
   const renameReason = isRemote
     ? "Remote-tracking branches cannot be renamed here."
     : (blockedMessage(branch, GUARD_RENAME_BRANCH) ??
+      context.inProgressBlockedReason ??
       context.branchMutationDisabledReason ??
       context.checkoutDisabledReason ??
       null);
 
   const deleteReason =
     blockedMessage(branch, GUARD_DELETE_BRANCH) ??
+    context.inProgressBlockedReason ??
     (isRemote
       ? (remoteDeleteBlockedReason(branch, splitRemoteBranchRef(branch.name, context.remotes)) ??
         context.branchSyncDisabledReason)
@@ -286,21 +334,25 @@ export const GitManagerBranchContextMenu = memo(function GitManagerBranchContext
 
 export interface GitManagerBranchWorktreeDialogProps {
   readonly branchName: string | null;
+  readonly branchRef?: RefLike | null;
   readonly projectRef: ScopedProjectRef;
   readonly onClose: () => void;
 }
 
 export function GitManagerBranchWorktreeDialog({
   branchName,
+  branchRef = null,
   projectRef,
   onClose,
 }: GitManagerBranchWorktreeDialogProps) {
-  if (branchName === null) return null;
+  const effectiveName = branchRef?.name ?? branchName;
+  if (effectiveName === null) return null;
   return (
     <CreateWorktreeDialog
       open
       defaultProjectRef={projectRef}
-      initialBranch={branchName}
+      initialBranch={effectiveName}
+      initialBranchRef={branchRef}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) onClose();
       }}

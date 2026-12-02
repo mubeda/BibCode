@@ -83,6 +83,7 @@ vi.mock("../../diffs/AnnotatableCodeView", () => ({
   },
 }));
 
+import { gitManagerEnvironment } from "../../../state/gitManager";
 import { GitManagerStashDiff } from "./GitManagerStashDiff";
 
 const projectRef = {
@@ -200,5 +201,62 @@ describe("GitManagerStashDiff", () => {
 
     expect(h.parser).not.toHaveBeenCalled();
     expect(container.textContent).toContain("too large");
+  });
+
+  it("refetches with allowLargeText on Show diff anyway and respects openFileDisabledReason", async () => {
+    const getDiffMock = vi.mocked(gitManagerEnvironment.getDiff);
+    getDiffMock.mockClear();
+    h.diff = {
+      _tag: "large-text",
+      generation: 4,
+      source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+    };
+
+    const renderDiff = () =>
+      root?.render(
+        <GitManagerStashDiff
+          entries={[entry]}
+          openFileDisabledReason="Configure an editor in Settings."
+          projectRef={projectRef}
+          scope={scope}
+          selectedPath="src/stash.ts"
+          selectedStashSha={entry.sha}
+          stacked={false}
+          stashesPending={false}
+          onOpenCheckoutFile={vi.fn()}
+          onRefreshStashes={vi.fn()}
+          onSelectPath={vi.fn()}
+        />,
+      );
+
+    await act(async () => renderDiff());
+    expect(h.parser).not.toHaveBeenCalled();
+    expect(button("Open file").disabled).toBe(true);
+
+    await act(async () => button("Show diff anyway").click());
+    expect(getDiffMock).toHaveBeenLastCalledWith({
+      environmentId: "environment-1",
+      input: {
+        cwd: "/repo/wt",
+        source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+        allowLargeText: true,
+      },
+    });
+
+    h.diff = {
+      _tag: "patch",
+      generation: 4,
+      source: { _tag: "stash", sha: entry.sha, path: "src/stash.ts" },
+      byteLength: 5_000_000,
+      longestLineLength: 120,
+      patch: "diff --git a/src/stash.ts b/src/stash.ts",
+    };
+    await act(async () => renderDiff());
+    expect(h.parser).toHaveBeenCalledWith(
+      "diff --git a/src/stash.ts b/src/stash.ts",
+      "git-manager-stash",
+    );
   });
 });

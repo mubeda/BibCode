@@ -44,6 +44,9 @@ const h = vi.hoisted(() => ({
   },
   signal: { generation: 1 },
   remoteTags: { remote: "origin", status: "available", reason: null, tags: [] },
+  commitCalls: [] as Array<unknown>,
+  compareCalls: [] as Array<unknown>,
+  compareResult: null as unknown,
   noop: vi.fn(),
   runOperation: vi.fn(),
   runSignIn: vi.fn(),
@@ -205,8 +208,18 @@ vi.mock("../../state/gitManager", () => ({
       return { kind: "refs" };
     },
     signalWithDegradedFocusRefresh: () => ({ kind: "signal" }),
-    getCommits: () => ({ kind: "commits" }),
-    getHistoryFirstPage: () => ({ kind: "commits" }),
+    getCommits: (args: unknown) => {
+      h.commitCalls.push(args);
+      return { kind: "commits" };
+    },
+    getHistoryFirstPage: (args: unknown) => {
+      h.commitCalls.push(args);
+      return { kind: "commits" };
+    },
+    compareBranch: (args: unknown) => {
+      h.compareCalls.push(args);
+      return { kind: "compare" };
+    },
     getRetainedCommitPages: () => ({ kind: "retained" }),
     getStashes: () => ({ kind: "stashes" }),
     getRemoteTags: () => ({ kind: "remote-tags" }),
@@ -253,7 +266,9 @@ vi.mock("../../state/query", () => ({
                   ? h.commitPage
                   : kind === "remote-tags"
                     ? h.remoteTags
-                    : null;
+                    : kind === "compare"
+                      ? h.compareResult
+                      : null;
     return {
       data,
       emission: cachedEmission(data),
@@ -317,6 +332,9 @@ beforeEach(() => {
   useGitManagerStore.setState({ byProjectKey: {}, toolbarByProjectKey: {} });
   useSourceControlPanelStore.setState({ byThreadKey: {}, byCwdKey: {} });
   h.getRefsCalls = 0;
+  h.commitCalls = [];
+  h.compareCalls = [];
+  h.compareResult = null;
   h.refsSnapshot = {
     generation: 1,
     headRef: "main",
@@ -1113,5 +1131,194 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
 
     expect(document.body.textContent).not.toContain("Undo Latest Commit?");
     expect(h.undoCommit).not.toHaveBeenCalled();
+  });
+
+  it("wires branch-menu Push remoteBranch, Rebase force-push confirmation, ref identity disambiguation, PR initialSourceBranch, and Open file disablement", async () => {
+    setPanelWidth(1200);
+    const localCollidingSha = "1".repeat(40);
+    const remoteCollidingSha = "2".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      headRef: "main",
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          fullName: "refs/heads/main",
+          tipSha: "0".repeat(40),
+          upstream: "origin/main",
+          upstreamRemote: "origin",
+          worktreePath: "/opaque/main",
+        }),
+        makeRef("origin/topic", {
+          fullName: "refs/heads/origin/topic",
+          tipSha: localCollidingSha,
+          upstream: "origin/review/topic",
+          upstreamRemote: "origin",
+        }),
+      ],
+      remoteBranches: [
+        makeRef("origin/main", {
+          fullName: "refs/remotes/origin/main",
+          isDefault: true,
+          tipSha: "0".repeat(40),
+        }),
+        makeRef("origin/topic", {
+          fullName: "refs/remotes/origin/topic",
+          tipSha: remoteCollidingSha,
+        }),
+      ],
+    };
+
+    const openBranchMenu = async (branchName: string, remote = false) => {
+      if (remote && container.querySelector('ul[aria-label="Remote branches"]') === null) {
+        const remoteToggle = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+          (btn) =>
+            btn.getAttribute("aria-expanded") !== null && btn.textContent?.includes("Remote"),
+        );
+        expect(remoteToggle).toBeDefined();
+        await act(async () => remoteToggle?.click());
+      }
+      const list = container.querySelector(
+        remote ? 'ul[aria-label="Remote branches"]' : 'ul[aria-label="Local branches"]',
+      );
+      expect(list).not.toBeNull();
+      const target = list?.querySelector<HTMLButtonElement>(
+        `button[aria-label="Branch actions for ${branchName}"]`,
+      );
+      expect(target).not.toBeNull();
+      await act(async () => target?.click());
+    };
+    const clickMenuAction = async (actionId: string) => {
+      const item = document.body.querySelector<HTMLElement>(
+        `[data-branch-menu-action="${actionId}"]`,
+      );
+      expect(item).not.toBeNull();
+      await act(async () => item?.click());
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    // Finding 1: Branch-menu Push sends explicit remoteBranch parsed after <remote>/
+    await openBranchMenu("origin/topic", false);
+    await clickMenuAction("push");
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "push",
+          remote: "origin",
+          localBranch: "origin/topic",
+          remoteBranch: "review/topic",
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    // Finding 3: Branch-menu Rebase on pushed current branch stops at warn-force-push confirmation
+    h.runOperation.mockClear();
+    await openBranchMenu("origin/topic", false);
+    await clickMenuAction("rebase");
+    expect(h.runOperation).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Rewrite Rebase History?");
+    const confirmRewrite = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Rewrite History",
+    );
+    expect(confirmRewrite).toBeDefined();
+    await act(async () => confirmRewrite?.click());
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "rebase",
+          base: "origin/topic",
+          target: "main",
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    // Finding 4: Remote branch Show history pins remote tip (NOT colliding local branch)
+    await openBranchMenu("origin/topic", true);
+    await clickMenuAction("show-history");
+    expect(h.commitCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          pinnedTips: [remoteCollidingSha],
+        }),
+      }),
+    );
+
+    // Finding 4: Remote branch Compare with default passes qualified ref while displaying short name
+    await openBranchMenu("origin/topic", true);
+    await clickMenuAction("compare-with-default");
+    expect(h.compareCalls.at(-1)).toEqual(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          baseBranch: "refs/heads/main",
+          targetBranch: "refs/remotes/origin/topic",
+        }),
+      }),
+    );
+    expect(container.textContent).toContain("origin/topic");
+
+    // Finding 13: Branch-menu Merge request preselects the clicked branch
+    await openBranchMenu("origin/topic", false);
+    await clickMenuAction("merge-request");
+    expect(document.body.textContent).toContain("origin/topic");
+    const cancelPrDialog = findButton("Cancel");
+    if (cancelPrDialog !== undefined) {
+      await act(async () => cancelPrDialog.click());
+    }
+
+    // Finding 15: Open file exposes actionable disablement when no editor is available
+    await act(async () => findTab("Commit")?.click());
+    await act(async () => {
+      const option = container.querySelector<HTMLElement>('[data-path="src/app.ts"]');
+      if (option !== null) {
+        option.click();
+      } else {
+        useGitManagerStore.getState().setSelectedFile(projectRef, "src/app.ts");
+      }
+    });
+    const standaloneOpenBtn = findButton("Open file");
+    expect(standaloneOpenBtn).toBeDefined();
+    expect(standaloneOpenBtn?.disabled).toBe(true);
+    expect(standaloneOpenBtn?.parentElement?.getAttribute("title")).toBe(
+      "Configure an editor in Settings to open files in your editor.",
+    );
+    const standaloneReasonId = standaloneOpenBtn?.getAttribute("aria-describedby");
+    expect(standaloneReasonId).toBeTruthy();
+    expect(document.getElementById(standaloneReasonId!)?.textContent).toBe(
+      "Configure an editor in Settings to open files in your editor.",
+    );
+
+    const openCheckoutFile = vi.fn();
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={projectRef}
+          openCheckoutFileDisabledReason={() =>
+            "Configure an editor in Settings to open files from another checkout."
+          }
+          onOpenCheckoutFile={openCheckoutFile}
+        />,
+      ),
+    );
+    const checkoutOpenBtn = findButton("Open file");
+    expect(checkoutOpenBtn).toBeDefined();
+    expect(checkoutOpenBtn?.disabled).toBe(true);
+    expect(checkoutOpenBtn?.parentElement?.getAttribute("title")).toBe(
+      "Configure an editor in Settings to open files from another checkout.",
+    );
+    const checkoutReasonId = checkoutOpenBtn?.getAttribute("aria-describedby");
+    expect(checkoutReasonId).toBeTruthy();
+    expect(document.getElementById(checkoutReasonId!)?.textContent).toBe(
+      "Configure an editor in Settings to open files from another checkout.",
+    );
+    await act(async () => checkoutOpenBtn?.click());
+    expect(openCheckoutFile).not.toHaveBeenCalled();
   });
 });

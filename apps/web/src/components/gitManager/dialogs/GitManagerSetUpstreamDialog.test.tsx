@@ -157,4 +157,125 @@ describe("GitManagerSetUpstreamDialog", () => {
     expect(document.body.textContent).toContain("Requires a newer BiBCode server");
     expect(button("Set upstream").disabled).toBe(true);
   });
+
+  it("resets publish confirmation whenever the remote or remote branch name changes", async () => {
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={localBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin", "fork"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={vi.fn().mockResolvedValue(undefined)}
+          onPublishBranch={vi.fn().mockResolvedValue(undefined)}
+        />,
+      ),
+    );
+
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+    const checkbox = () =>
+      document.querySelector<HTMLElement>(
+        'input[type="checkbox"][data-publish-confirm="true"], [role="checkbox"][data-publish-confirm="true"]',
+      );
+    await act(async () => {
+      (checkbox()?.closest("label") ?? checkbox())?.click();
+    });
+    expect(button("Confirm and publish").disabled).toBe(false);
+
+    // Editing the destination branch name must invalidate confirmation.
+    const branchInput = document.querySelector<HTMLInputElement>('input[value="feature/upstream"]');
+    expect(branchInput).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        branchInput,
+        "review/topic",
+      );
+      branchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+      branchInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(button("Confirm and publish").disabled).toBe(true);
+
+    // Re-confirming for the edited branch enables publish, and changing remote invalidates again.
+    await act(async () => {
+      (checkbox()?.closest("label") ?? checkbox())?.click();
+    });
+    expect(button("Confirm and publish").disabled).toBe(false);
+    const remoteSelect = document.querySelector<HTMLSelectElement>('select[aria-label="Remote"]');
+    expect(remoteSelect).not.toBeNull();
+    await act(async () => {
+      if (remoteSelect) {
+        remoteSelect.value = "fork";
+        remoteSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    expect(button("Confirm and publish").disabled).toBe(true);
+  });
+
+  it("enforces server block reasons and avoids low-contrast bg-primary on dialog primary actions", async () => {
+    const blockedMsg = "Blocked: a merge is in progress; resolve or abort it first.";
+    const blockedBranch = makeBranch("feature/upstream", {
+      blocked: [
+        { operation: "set-upstream", code: "merge-in-progress", message: blockedMsg },
+        { operation: "publish-branch", code: "merge-in-progress", message: blockedMsg },
+      ],
+    });
+
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={localBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={vi.fn().mockResolvedValue(undefined)}
+          onPublishBranch={vi.fn().mockResolvedValue(undefined)}
+        />,
+      ),
+    );
+    expect(button("Set upstream").className).not.toContain("bg-primary");
+    expect(button("Set upstream").className).toContain("bg-foreground");
+    expect(button("Set upstream").className).toContain("text-background");
+
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={blockedBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={vi.fn().mockResolvedValue(undefined)}
+          onPublishBranch={vi.fn().mockResolvedValue(undefined)}
+        />,
+      ),
+    );
+    expect(document.body.textContent).toContain(blockedMsg);
+    expect(button("Set upstream").disabled).toBe(true);
+
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+    expect(document.querySelector<HTMLSelectElement>('select[aria-label="Remote"]')?.disabled).toBe(
+      true,
+    );
+    expect(button("Confirm and publish").disabled).toBe(true);
+    expect(button("Confirm and publish").className).not.toContain("bg-primary");
+    expect(button("Confirm and publish").className).toContain("bg-foreground");
+  });
 });

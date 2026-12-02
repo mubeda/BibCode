@@ -65,3 +65,15 @@ export function resolveUpstreamRemote(
   }
   return remotes[0] ?? null;
 }
+
+/**
+ * Extracts the branch path on `remote` from a local branch's tracking `upstream` ref
+ * (`<remote>/<remoteBranch>`). Returns `null` when the branch has no upstream.
+ */
+export function resolveRemoteBranchName(branch: GitManagerRefEntry, remote: string): string | null {
+  if (branch.upstream === null) return null;
+  const prefix = `${remote}/`;
+  return branch.upstream.startsWith(prefix)
+    ? branch.upstream.slice(prefix.length)
+    : branch.upstream;
+}

@@ -1440,4 +1440,17 @@ describe("GitManagerCreatePullRequestDialog", () => {
     expect(primary.title).toBe("A pull request already exists for this branch.");
     expect(h.runs).toEqual([]);
   });
+
+  it("preselects initialSourceBranch when opened from a branch row menu instead of HEAD", async () => {
+    h.status = status({ refName: "main" });
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      initialSourceBranch: "feature/other",
+    });
+
+    expect(input("git-manager-create-pr-head").value).toBe("feature/other");
+    await chooseTarget("main");
+    h.script = [{ outcome: "success", events: [finished("created")] }];
+    await act(async () => button("Publish and create pull request").click());
+    expect(h.runs.at(-1)?.pullRequestHeadBranch).toBe("feature/other");
+  });
 });
