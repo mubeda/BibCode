@@ -1627,18 +1627,203 @@ export async function connectBoundedCdpPage(
   };
 }
 
-const WM_CLOSE_SCRIPT = [
+export const WM_CLOSE_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
-  "$targetPid = [int]$env:BIBCODE_SHUTDOWN_PID",
+  "[uint32]$targetPid = 0",
+  "if (-not [uint32]::TryParse($env:BIBCODE_SHUTDOWN_PID, [ref]$targetPid) -or $targetPid -eq 0) {",
+  "  throw \"Invalid BIBCODE_SHUTDOWN_PID: '$($env:BIBCODE_SHUTDOWN_PID)'\"",
+  "}",
   "$proc = Get-Process -Id $targetPid -ErrorAction Stop",
-  'if ($proc.MainWindowHandle -eq [IntPtr]::Zero) { throw "MainWindowHandle is zero for PID $targetPid" }',
-  'if (-not $proc.CloseMainWindow()) { throw "CloseMainWindow returned false for PID $targetPid" }',
+  'if (-not ("BibCodeWinClose" -as [type])) {',
+  "  Add-Type -TypeDefinition @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "using System.Text;",
+  "",
+  "public static class BibCodeWinClose {",
+  "  private const uint WM_CLOSE = 0x0010;",
+  "  private const uint GW_OWNER = 4;",
+  "",
+  "  private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);",
+  "",
+  "  public struct WindowCandidate {",
+  "    public IntPtr Hwnd;",
+  "    public bool Visible;",
+  "    public bool Unowned;",
+  "    public string ClassName;",
+  "    public string Title;",
+  "",
+  "    public WindowCandidate(IntPtr hwnd, bool visible, bool unowned, string className, string title) {",
+  "      Hwnd = hwnd;",
+  "      Visible = visible;",
+  "      Unowned = unowned;",
+  "      ClassName = className;",
+  "      Title = title;",
+  "    }",
+  "  }",
+  "",
+  '  [DllImport("kernel32.dll")]',
+  "  private static extern void SetLastError(uint dwErrCode);",
+  "",
+  '  [DllImport("user32.dll", SetLastError = true)]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool IsWindowVisible(IntPtr hWnd);",
+  "",
+  '  [DllImport("user32.dll")]',
+  "  private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);",
+  "",
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
+  "  private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);",
+  "",
+  '  [DllImport("user32.dll", CharSet = CharSet.Unicode)]',
+  "  private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);",
+  "",
+  '  [DllImport("user32.dll", SetLastError = true)]',
+  "  [return: MarshalAs(UnmanagedType.Bool)]",
+  "  private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);",
+  "",
+  "  public static string GetWindowClassName(IntPtr hWnd) {",
+  "    if (hWnd == IntPtr.Zero) {",
+  "      return string.Empty;",
+  "    }",
+  "    StringBuilder classBuf = new StringBuilder(256);",
+  "    int classLen = GetClassName(hWnd, classBuf, classBuf.Capacity);",
+  "    return classLen > 0 ? classBuf.ToString(0, classLen) : string.Empty;",
+  "  }",
+  "",
+  "  public static bool IsExcludedFallbackClass(string className) {",
+  "    if (string.IsNullOrEmpty(className)) {",
+  "      return false;",
+  "    }",
+  '    return className.EndsWith("-sic", StringComparison.OrdinalIgnoreCase) ||',
+  '      string.Equals(className, "UAC_InputIndicatorOverlayWnd", StringComparison.OrdinalIgnoreCase);',
+  "  }",
+  "",
+  "  private static bool IsPrimaryTauriWindow(WindowCandidate candidate) {",
+  "    string title = candidate.Title != null ? candidate.Title.Trim() : string.Empty;",
+  "    return candidate.Hwnd != IntPtr.Zero &&",
+  "      candidate.Visible &&",
+  "      candidate.Unowned &&",
+  '      string.Equals(candidate.ClassName ?? string.Empty, "Tauri Window", StringComparison.Ordinal) &&',
+  "      title.Length > 0;",
+  "  }",
+  "",
+  "  public static IntPtr SelectTargetWindow(WindowCandidate[] candidates) {",
+  "    if (candidates == null || candidates.Length == 0) {",
+  "      return IntPtr.Zero;",
+  "    }",
+  "    IntPtr p1 = IntPtr.Zero;",
+  "    IntPtr p2 = IntPtr.Zero;",
+  "    IntPtr p3 = IntPtr.Zero;",
+  "    IntPtr p4 = IntPtr.Zero;",
+  "    for (int i = 0; i < candidates.Length; i++) {",
+  "      WindowCandidate candidate = candidates[i];",
+  "      if (candidate.Hwnd == IntPtr.Zero) {",
+  "        continue;",
+  "      }",
+  "      string className = candidate.ClassName ?? string.Empty;",
+  "      string title = candidate.Title != null ? candidate.Title.Trim() : string.Empty;",
+  "      bool hasTitle = title.Length > 0;",
+  '      bool isTauri = string.Equals(className, "Tauri Window", StringComparison.Ordinal);',
+  "      if (IsPrimaryTauriWindow(candidate)) {",
+  "        if (p1 == IntPtr.Zero) {",
+  "          p1 = candidate.Hwnd;",
+  "        }",
+  "        continue;",
+  "      }",
+  "      if (candidate.Visible && isTauri && p2 == IntPtr.Zero) {",
+  "        p2 = candidate.Hwnd;",
+  "      }",
+  "      if (!candidate.Visible && candidate.Unowned && isTauri && p3 == IntPtr.Zero) {",
+  "        p3 = candidate.Hwnd;",
+  "      }",
+  "      if (candidate.Visible && candidate.Unowned && hasTitle && !IsExcludedFallbackClass(className) && p4 == IntPtr.Zero) {",
+  "        p4 = candidate.Hwnd;",
+  "      }",
+  "    }",
+  "    return p1 != IntPtr.Zero ? p1 : (p2 != IntPtr.Zero ? p2 : (p3 != IntPtr.Zero ? p3 : p4));",
+  "  }",
+  "",
+  "  public static int CloseTauriMainWindow(uint pid) {",
+  "    if (pid == 0) {",
+  "      return 0;",
+  "    }",
+  "    bool stoppedEarly = false;",
+  "    int visitedCount = 0;",
+  "    System.Collections.Generic.List<WindowCandidate> candidates = new System.Collections.Generic.List<WindowCandidate>();",
+  "    EnumWindowsProc callback = delegate(IntPtr hWnd, IntPtr lParam) {",
+  "      visitedCount++;",
+  "      uint winPid = 0;",
+  "      GetWindowThreadProcessId(hWnd, out winPid);",
+  "      if (winPid == 0 || winPid != pid) {",
+  "        return true;",
+  "      }",
+  "      bool visible = IsWindowVisible(hWnd);",
+  "      bool unowned = GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;",
+  "      string className = GetWindowClassName(hWnd);",
+  "      StringBuilder titleBuf = new StringBuilder(512);",
+  "      int titleLen = GetWindowText(hWnd, titleBuf, titleBuf.Capacity);",
+  "      string title = titleLen > 0 ? titleBuf.ToString(0, titleLen).Trim() : string.Empty;",
+  "      WindowCandidate candidate = new WindowCandidate(hWnd, visible, unowned, className, title);",
+  "      candidates.Add(candidate);",
+  "      if (IsPrimaryTauriWindow(candidate)) {",
+  "        stoppedEarly = true;",
+  "        return false;",
+  "      }",
+  "      return true;",
+  "    };",
+  "    SetLastError(0);",
+  "    bool enumOk = EnumWindows(callback, IntPtr.Zero);",
+  "    int enumErr = Marshal.GetLastWin32Error();",
+  "    GC.KeepAlive(callback);",
+  "    // Note: Win32 EnumWindows returns FALSE with LastError=0 when a desktop has 0 top-level windows.",
+  "    if (!enumOk && !stoppedEarly && (enumErr != 0 || visitedCount > 0)) {",
+  '      throw new InvalidOperationException("EnumWindows failed for PID " + pid + " with Win32 error " + enumErr);',
+  "    }",
+  "    IntPtr target = SelectTargetWindow(candidates.ToArray());",
+  "    if (target == IntPtr.Zero) {",
+  "      return 0;",
+  "    }",
+  "    if (!PostMessage(target, WM_CLOSE, IntPtr.Zero, IntPtr.Zero)) {",
+  "      int win32Err = Marshal.GetLastWin32Error();",
+  '      throw new InvalidOperationException("PostMessage(WM_CLOSE) failed for PID " + pid + " HWND 0x" + target.ToInt64().ToString("x") + " (Win32 error " + win32Err + ")");',
+  "    }",
+  "    return 1;",
+  "  }",
+  "}",
+  "'@",
+  "}",
+  "$closeStatus = [BibCodeWinClose]::CloseTauriMainWindow($targetPid)",
+  "if ($closeStatus -eq 0) {",
+  "  $proc.Refresh()",
+  "  $mainHwnd = $proc.MainWindowHandle",
+  "  if ($mainHwnd -eq [IntPtr]::Zero) {",
+  '    throw "No Tauri main window found and MainWindowHandle is zero for PID $targetPid"',
+  "  }",
+  "  $mainClass = [BibCodeWinClose]::GetWindowClassName($mainHwnd)",
+  "  if ([BibCodeWinClose]::IsExcludedFallbackClass($mainClass)) {",
+  "    throw \"No Tauri main window found for PID $targetPid; MainWindowHandle belongs to excluded class '$mainClass'\"",
+  "  }",
+  "  if (-not $proc.CloseMainWindow()) {",
+  '    throw "Failed to post WM_CLOSE to main window for PID $targetPid"',
+  "  }",
+  "}",
 ].join("\n");
 
 export function sendWindowsWmClose(
   pid: number,
   powerShell: PowerShellRunner = runWindowsPowerShell,
 ): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffff_ffff) {
+    throw new WindowsReleaseSmokeError(`Invalid PID for WM_CLOSE: ${String(pid)}`);
+  }
   const result = powerShell(WM_CLOSE_SCRIPT, { BIBCODE_SHUTDOWN_PID: String(pid) });
   if (result.status !== 0) {
     throw new WindowsReleaseSmokeError(
@@ -3795,6 +3980,55 @@ export async function runWindowsReleaseSmokeScenarios(
   }
 
   // 3. Native SSH discovery and connection initiation via test-user@127.0.0.1:<refused-port>.
+  const IS_SSH_MODE_BUTTON_JS = `((b) => {
+    const txt = (b.textContent || "").trim();
+    return txt === "SSH" || (txt.startsWith("SSH") && txt.includes("Use local SSH"));
+  })`;
+  const FIND_ADD_SERVER_DIALOG_JS = `(() => {
+    const isDialogPopup = (el) => el.getAttribute("data-slot") === "dialog-popup";
+    const isRoleDialog = (el) => el.getAttribute("role") === "dialog";
+    const isExcluded = (el) => {
+      if (el.getAttribute("data-slot") === "popover-popup") return true;
+      for (let cur = el; cur; cur = cur.parentElement) {
+        if (
+          cur.hidden === true ||
+          cur.hasAttribute("hidden") ||
+          cur.getAttribute("aria-hidden") === "true" ||
+          cur.hasAttribute("data-closed") ||
+          cur.inert === true ||
+          cur.hasAttribute("inert")
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const candidates = Array.from(
+      document.querySelectorAll('[data-slot="dialog-popup"], [role="dialog"]'),
+    ).filter((el) => !isExcluded(el));
+    if (candidates.length === 0) return null;
+    const hasAddServerTitle = (el) =>
+      el.getAttribute("aria-label") === "Add Server" ||
+      Array.from(el.querySelectorAll('[data-slot="dialog-title"], h1, h2, h3')).some(
+        (node) => (node.textContent || "").trim() === "Add Server",
+      );
+    const isSshModeButton = ${IS_SSH_MODE_BUTTON_JS};
+    const hasAddServerSshControls = (el) =>
+      Array.from(el.querySelectorAll("label")).some((l) =>
+        (l.textContent || "").includes("SSH host or alias"),
+      ) ||
+      Array.from(el.querySelectorAll("button")).some(
+        (b) => (b.textContent || "").trim() === "Refresh" || isSshModeButton(b),
+      );
+    return (
+      candidates.find((el) => isDialogPopup(el) && hasAddServerTitle(el)) ||
+      candidates.find((el) => isDialogPopup(el) && hasAddServerSshControls(el)) ||
+      candidates.find((el) => isRoleDialog(el) && hasAddServerTitle(el)) ||
+      candidates.find((el) => isRoleDialog(el) && hasAddServerSshControls(el)) ||
+      null
+    );
+  })`;
+
   if (!processOrCdpDead && !capabilities.signal?.aborted) {
     try {
       throwIfAborted();
@@ -3805,6 +4039,8 @@ export async function runWindowsReleaseSmokeScenarios(
         `/* smokeStep:discoverSshHosts */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const findAddServerDialog = ${FIND_ADD_SERVER_DIALOG_JS};
+          const isSshModeButton = ${IS_SSH_MODE_BUTTON_JS};
           const connectTab = Array.from(document.querySelectorAll('[role="tab"]')).find((node) => (node.textContent || "").includes("Connect to a host"));
           if (connectTab) connectTab.click();
           while (Date.now() < deadline) {
@@ -3813,13 +4049,16 @@ export async function runWindowsReleaseSmokeScenarios(
             await sleep(50);
           }
           while (Date.now() < deadline) {
-            const dialog = document.querySelector('[role="dialog"]');
-            const sshBtn = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").includes("SSH"));
+            const dialog = findAddServerDialog();
+            const dialogButtons = dialog ? Array.from(dialog.querySelectorAll('button')) : [];
+            const sshBtn =
+              dialogButtons.find(isSshModeButton) ||
+              dialogButtons.find((b) => (b.textContent || "").includes("SSH"));
             if (sshBtn) { sshBtn.click(); break; }
             await sleep(50);
           }
           while (Date.now() < deadline) {
-            const dialog = document.querySelector('[role="dialog"]');
+            const dialog = findAddServerDialog();
             const refresh = dialog && Array.from(dialog.querySelectorAll('button')).find((b) => (b.textContent || "").trim() === "Refresh");
             if (refresh && !refresh.disabled) {
               const scope = refresh.closest('.overflow-hidden') || dialog;
@@ -3896,13 +4135,14 @@ export async function runWindowsReleaseSmokeScenarios(
         `/* smokeStep:submitManualSsh */ (async () => {
           const deadline = Date.now() + ${String(stepTimeoutMs)};
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const findAddServerDialog = ${FIND_ADD_SERVER_DIALOG_JS};
           const setReactInput = (input, value) => {
             const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
             setter.call(input, value);
             input.dispatchEvent(new Event("input", { bubbles: true }));
             input.dispatchEvent(new Event("change", { bubbles: true }));
           };
-          const dialog = document.querySelector('[role="dialog"]');
+          const dialog = findAddServerDialog();
           if (!dialog) throw new Error("Add Server dialog is not open.");
           const findInput = (labelText) => {
             const label = Array.from(dialog.querySelectorAll('label')).find((l) => (l.textContent || "").includes(labelText));

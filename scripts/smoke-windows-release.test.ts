@@ -36,6 +36,7 @@ import {
   runWindowsReleaseSmokeMain,
   runWindowsReleaseSmokeScenarios,
   runWslDefault,
+  sendWindowsWmClose,
   snapshotAndRestoreDeepLinkHandler,
   validateWindowsSmokePaths,
   verifyExecutableSha256,
@@ -124,12 +125,41 @@ class FakeDomNode {
 
   set textContent(next: string) {
     this.ownText = next;
+    for (const prev of this.children) {
+      prev.parentElement = null;
+    }
     this.children = [];
     this.onMutate();
   }
 
   get innerText(): string {
     return this.textContent;
+  }
+
+  get hidden(): boolean {
+    return Object.hasOwn(this.attrs, "hidden");
+  }
+
+  set hidden(next: boolean) {
+    if (next) {
+      this.attrs.hidden = "";
+    } else {
+      delete this.attrs.hidden;
+    }
+    this.onMutate();
+  }
+
+  get inert(): boolean {
+    return Object.hasOwn(this.attrs, "inert");
+  }
+
+  set inert(next: boolean) {
+    if (next) {
+      this.attrs.inert = "";
+    } else {
+      delete this.attrs.inert;
+    }
+    this.onMutate();
   }
 
   appendChild(child: FakeDomNode): void {
@@ -139,6 +169,9 @@ class FakeDomNode {
   }
 
   replaceChildren(...next: FakeDomNode[]): void {
+    for (const prev of this.children) {
+      prev.parentElement = null;
+    }
     this.children = [];
     for (const child of next) {
       child.parentElement = this;
@@ -13173,6 +13206,1010 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(validCrashes).toHaveLength(1);
       expect(validCrashes[0]?.timeCreatedIso).toBe(validIso7);
       expect(validCrashes[0]?.timeCreatedMs).toBe(Date.UTC(2026, 11, 1, 12, 0, 0, 123));
+    });
+  });
+
+  describe("Phase 3 live Windows bug fixes (Add Server dialog & WM_CLOSE HWND targeting)", () => {
+    function makeShareAndWslStubForSshTests(expr: string): unknown | undefined {
+      if (expr.includes("openShareThisHost")) {
+        return {
+          settled: true,
+          addressOptions: ["192.168.1.50"],
+          exposureText: "Limited to this machine.",
+        };
+      }
+      if (expr.includes("inspectWslSettings")) {
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        };
+      }
+      return undefined;
+    }
+
+    function buildPreMountedPopover(
+      dom: ReturnType<typeof createFakeDomHarness>,
+      title: string,
+      onButtonClick: () => void,
+      options: { readonly open?: boolean; readonly heading?: string } = {},
+    ) {
+      return dom.el({
+        tag: "div",
+        attrs: {
+          role: "dialog",
+          "data-slot": "popover-popup",
+          ...(options.open ? { "data-open": "" } : { "data-closed": "" }),
+        },
+        children: [
+          ...(options.heading ? [dom.el({ tag: "h2", text: options.heading })] : []),
+          dom.el({ tag: "span", text: title }),
+          dom.el({ tag: "button", text: "Host dashboard", onClick: onButtonClick }),
+          dom.el({ tag: "button", text: "Refresh", onClick: onButtonClick }),
+          dom.el({ tag: "button", text: "SSH", onClick: onButtonClick }),
+          dom.el({
+            tag: "label",
+            text: "SSH host or alias",
+            children: [dom.el({ tag: "input" })],
+          }),
+          dom.el({
+            tag: "button",
+            className: "w-full",
+            text: "Add environment",
+            onClick: onButtonClick,
+          }),
+        ],
+      });
+    }
+
+    function buildAddServerModal(
+      dom: ReturnType<typeof createFakeDomHarness>,
+      refusedPort: number,
+      attrs: Record<string, string>,
+      options: {
+        readonly titleText?: string;
+        readonly startInSshMode?: boolean;
+        readonly preSshButtons?: FakeDomNode[];
+      } = {},
+    ) {
+      const titleText = options.titleText ?? "Add Server";
+      const sshModeContainer = dom.el({ tag: "div" });
+      let modalClicks = 0;
+
+      const buildSshModeNodes = () => {
+        const listBody = dom.el({ tag: "div" });
+        const errBanner = dom.el({ tag: "div", className: "text-destructive" });
+        const hostInput = dom.el({ tag: "input" });
+        const userInput = dom.el({ tag: "input" });
+        const portInput = dom.el({ tag: "input" });
+        const refreshBtn = dom.el({
+          tag: "button",
+          text: "Refresh",
+          onClick: (btn) => {
+            modalClicks += 1;
+            btn.disabled = true;
+            dom.notify();
+            setTimeout(() => {
+              btn.disabled = false;
+              listBody.replaceChildren(
+                dom.el({ tag: "p", text: "No new SSH hosts were discovered." }),
+              );
+            }, 15);
+          },
+        });
+        const submitBtn = dom.el({
+          tag: "button",
+          className: "w-full",
+          text: "Add environment",
+          onClick: (btn) => {
+            modalClicks += 1;
+            setTimeout(() => {
+              btn.disabled = true;
+              btn.textContent = "Adding…";
+              errBanner.textContent = "";
+              setTimeout(() => {
+                btn.disabled = false;
+                btn.textContent = "Add environment";
+                errBanner.textContent = `Could not prepare the SSH environment: SSH launch command failed with status exit code: 255: ssh: connect to host ${hostInput.value} port ${String(refusedPort)}: Connection refused`;
+              }, 15);
+            }, 10);
+          },
+        });
+        return [
+          dom.el({ tag: "label", text: "SSH host or alias", children: [hostInput] }),
+          dom.el({ tag: "label", text: "Username", children: [userInput] }),
+          dom.el({ tag: "label", text: "Port", children: [portInput] }),
+          errBanner,
+          submitBtn,
+          dom.el({
+            tag: "div",
+            className: "overflow-hidden",
+            children: [
+              dom.el({
+                tag: "div",
+                children: [dom.el({ tag: "p", text: "Suggested hosts" }), refreshBtn],
+              }),
+              listBody,
+            ],
+          }),
+        ];
+      };
+
+      if (options.startInSshMode) {
+        sshModeContainer.replaceChildren(...buildSshModeNodes());
+      }
+
+      const sshModeButton = dom.el({
+        tag: "button",
+        text: "SSH Use local SSH config, agent, and tunnels for the backend.",
+        onClick: () => {
+          modalClicks += 1;
+          sshModeContainer.replaceChildren(...buildSshModeNodes());
+        },
+      });
+
+      const dialogNode = dom.el({
+        tag: "div",
+        attrs,
+        children: [
+          ...(titleText ? [dom.el({ tag: "h2", text: titleText })] : []),
+          ...(options.preSshButtons ?? []),
+          sshModeButton,
+          sshModeContainer,
+        ],
+      });
+
+      return { dialogNode, getModalClicks: () => modalClicks };
+    }
+
+    it("ignores pre-mounted popover-popup dialogs before Add Server dialog-popup in both discoverSshHosts and submitManualSsh", async () => {
+      const dom = createFakeDomHarness();
+      let popoverClicks = 0;
+      const refusedPort = 54341;
+
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Resource Manager", () => {
+          popoverClicks += 1;
+        }),
+      );
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Claude usage", () => {
+          popoverClicks += 1;
+        }),
+      );
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Codex usage", () => {
+          popoverClicks += 1;
+        }),
+      );
+      // Include an OPEN popover-popup WITHOUT data-closed or hidden so removing popover-popup exclusion fails this test.
+      dom.body.appendChild(
+        buildPreMountedPopover(
+          dom,
+          "Open resource popover",
+          () => {
+            popoverClicks += 1;
+          },
+          { open: true, heading: "Add Server" },
+        ),
+      );
+
+      const modal = buildAddServerModal(dom, refusedPort, {
+        role: "dialog",
+        "data-slot": "dialog-popup",
+        "data-open": "",
+      });
+
+      dom.body.appendChild(
+        dom.el({
+          tag: "button",
+          attrs: { "aria-label": "Add Server" },
+          onClick: () => {
+            dom.body.appendChild(modal.dialogNode);
+          },
+        }),
+      );
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 400,
+        reserveRefusedPort: async () => refusedPort,
+      });
+
+      const sshScenario = result.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(sshScenario?.status).toBe("passed");
+      expect(sshScenario?.detail).toContain(`127.0.0.1 port ${String(refusedPort)}`);
+      expect(popoverClicks).toBe(0);
+      expect(modal.getModalClicks()).toBe(3);
+    });
+
+    it("fails closed when only popover-popup dialogs exist without clicking inside popovers", async () => {
+      const dom = createFakeDomHarness();
+      let popoverClicks = 0;
+
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Resource Manager Add Server", () => {
+          popoverClicks += 1;
+        }),
+      );
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Claude usage", () => {
+          popoverClicks += 1;
+        }),
+      );
+      dom.body.appendChild(
+        buildPreMountedPopover(dom, "Codex usage", () => {
+          popoverClicks += 1;
+        }),
+      );
+      // Include an OPEN popover-popup WITHOUT data-closed or hidden so removing popover-popup exclusion fails this test.
+      dom.body.appendChild(
+        buildPreMountedPopover(
+          dom,
+          "Open popover decoy",
+          () => {
+            popoverClicks += 1;
+          },
+          { open: true, heading: "Add Server" },
+        ),
+      );
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+
+      const discoverOnlyDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const discoverFailResult = await runWindowsReleaseSmokeScenarios(discoverOnlyDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54342,
+      });
+
+      const discoverSsh = discoverFailResult.scenarios.find(
+        (s) => s.id === "native-ssh-initiation",
+      );
+      expect(discoverSsh?.status).toBe("failed");
+      expect(popoverClicks).toBe(0);
+
+      const submitOnlyDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        if (expr.includes("discoverSshHosts")) {
+          return { settled: true, hostCount: 0 } as T;
+        }
+        return await dom.evaluate<T>(expr);
+      });
+
+      const submitFailResult = await runWindowsReleaseSmokeScenarios(submitOnlyDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54343,
+      });
+
+      const submitSsh = submitFailResult.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(submitSsh?.status).toBe("failed");
+      expect(submitSsh?.error).toContain("Add Server dialog is not open.");
+      expect(popoverClicks).toBe(0);
+    });
+
+    it("selects the open Add Server dialog-popup when preceded by hidden, closed, or unrelated dialog-popups", async () => {
+      const dom = createFakeDomHarness();
+      let decoyClicks = 0;
+      const refusedPort = 54344;
+
+      const closedDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-closed": "" },
+        { startInSshMode: true },
+      );
+      const hiddenDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", hidden: "" },
+        { startInSshMode: true },
+      );
+      const ariaHiddenDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "aria-hidden": "true" },
+        { startInSshMode: true },
+      );
+      const unrelatedOpenDialog = dom.el({
+        tag: "div",
+        attrs: { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        children: [
+          dom.el({ tag: "h2", text: "Rename Server" }),
+          dom.el({
+            tag: "button",
+            text: "Cancel",
+            onClick: () => {
+              decoyClicks += 1;
+            },
+          }),
+        ],
+      });
+
+      const realAddServer = buildAddServerModal(dom, refusedPort, {
+        role: "dialog",
+        "data-slot": "dialog-popup",
+        "data-open": "",
+      });
+
+      dom.body.appendChild(closedDecoy.dialogNode);
+      dom.body.appendChild(hiddenDecoy.dialogNode);
+      dom.body.appendChild(ariaHiddenDecoy.dialogNode);
+      dom.body.appendChild(unrelatedOpenDialog);
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      dom.body.appendChild(realAddServer.dialogNode);
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 400,
+        reserveRefusedPort: async () => refusedPort,
+      });
+
+      const sshScenario = result.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(sshScenario?.status).toBe("passed");
+      expect(closedDecoy.getModalClicks()).toBe(0);
+      expect(hiddenDecoy.getModalClicks()).toBe(0);
+      expect(ariaHiddenDecoy.getModalClicks()).toBe(0);
+      expect(decoyClicks).toBe(0);
+      expect(realAddServer.getModalClicks()).toBe(3);
+
+      // Also verify [data-slot="dialog-popup"] containing SSH controls is preferred over an earlier plain [role="dialog"].
+      const priorityDom = createFakeDomHarness();
+      const plainPort = 54345;
+      let plainClicks = 0;
+      priorityDom.body.appendChild(
+        priorityDom.el({
+          tag: "div",
+          attrs: { role: "dialog" },
+          children: [
+            priorityDom.el({ tag: "h2", text: "Other Dialog" }),
+            priorityDom.el({
+              tag: "button",
+              text: "SSH",
+              onClick: () => {
+                plainClicks += 1;
+              },
+            }),
+          ],
+        }),
+      );
+      const sshControlsDialogPopup = buildAddServerModal(
+        priorityDom,
+        plainPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { titleText: "" },
+      );
+      priorityDom.body.appendChild(
+        priorityDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }),
+      );
+      priorityDom.body.appendChild(sshControlsDialogPopup.dialogNode);
+
+      const priorityDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await priorityDom.evaluate<T>(expr);
+      });
+      const priorityRes = await runWindowsReleaseSmokeScenarios(priorityDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 400,
+        reserveRefusedPort: async () => plainPort,
+      });
+      expect(priorityRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe(
+        "passed",
+      );
+      expect(plainClicks).toBe(0);
+      expect(sshControlsDialogPopup.getModalClicks()).toBe(3);
+    });
+
+    it("[R1 | codex #1] excludes Add Server dialog candidates inside hidden, aria-hidden, data-closed, or inert ancestors", async () => {
+      const dom = createFakeDomHarness();
+      const refusedPort = 54346;
+
+      const hiddenAncestorDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { startInSshMode: true },
+      );
+      const ariaHiddenAncestorDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { startInSshMode: true },
+      );
+      const dataClosedAncestorDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { startInSshMode: true },
+      );
+      const inertAncestorDecoy = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { startInSshMode: true },
+      );
+      const realAddServer = buildAddServerModal(dom, refusedPort, {
+        role: "dialog",
+        "data-slot": "dialog-popup",
+        "data-open": "",
+      });
+
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          attrs: { hidden: "" },
+          children: [dom.el({ tag: "div", children: [hiddenAncestorDecoy.dialogNode] })],
+        }),
+      );
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          attrs: { "aria-hidden": "true" },
+          children: [dom.el({ tag: "div", children: [ariaHiddenAncestorDecoy.dialogNode] })],
+        }),
+      );
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          attrs: { "data-closed": "" },
+          children: [dom.el({ tag: "div", children: [dataClosedAncestorDecoy.dialogNode] })],
+        }),
+      );
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          attrs: { inert: "" },
+          children: [dom.el({ tag: "div", children: [inertAncestorDecoy.dialogNode] })],
+        }),
+      );
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      dom.body.appendChild(realAddServer.dialogNode);
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 400,
+        reserveRefusedPort: async () => refusedPort,
+      });
+
+      expect(result.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe("passed");
+      expect(hiddenAncestorDecoy.getModalClicks()).toBe(0);
+      expect(ariaHiddenAncestorDecoy.getModalClicks()).toBe(0);
+      expect(dataClosedAncestorDecoy.getModalClicks()).toBe(0);
+      expect(inertAncestorDecoy.getModalClicks()).toBe(0);
+      expect(realAddServer.getModalClicks()).toBe(3);
+
+      // Fail closed when only ancestor-hidden/inert Add Server dialogs exist.
+      const hiddenOnlyDom = createFakeDomHarness();
+      const hiddenOnlyModal = buildAddServerModal(
+        hiddenOnlyDom,
+        54347,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        { startInSshMode: true },
+      );
+      hiddenOnlyDom.body.appendChild(
+        hiddenOnlyDom.el({
+          tag: "div",
+          attrs: { "aria-hidden": "true" },
+          children: [hiddenOnlyModal.dialogNode],
+        }),
+      );
+      const hiddenOnlySubmitDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        return await hiddenOnlyDom.evaluate<T>(expr);
+      });
+      const hiddenOnlyRes = await runWindowsReleaseSmokeScenarios(hiddenOnlySubmitDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54347,
+      });
+      const hiddenOnlySsh = hiddenOnlyRes.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(hiddenOnlySsh?.status).toBe("failed");
+      expect(hiddenOnlySsh?.error).toContain("Add Server dialog is not open.");
+      expect(hiddenOnlyModal.getModalClicks()).toBe(0);
+    });
+
+    it("[R1 | codex #2] matches exact Add Server title/SSH controls, rejects loose body-text/help decoys, and prefers real SSH mode card", async () => {
+      const dom = createFakeDomHarness();
+      const refusedPort = 54348;
+      let decoyClicks = 0;
+      let unrelatedInsideModalClicks = 0;
+
+      const helpDecoyDialog = dom.el({
+        tag: "div",
+        attrs: { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        children: [
+          dom.el({ tag: "h2", attrs: { "data-slot": "dialog-title" }, text: "Connection help" }),
+          dom.el({ tag: "p", text: "Use Add Server to connect." }),
+          dom.el({
+            tag: "button",
+            text: "Show SSH help",
+            onClick: () => {
+              decoyClicks += 1;
+            },
+          }),
+        ],
+      });
+
+      const realAddServer = buildAddServerModal(
+        dom,
+        refusedPort,
+        { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+        {
+          preSshButtons: [
+            dom.el({
+              tag: "button",
+              text: "Show SSH help",
+              onClick: () => {
+                unrelatedInsideModalClicks += 1;
+              },
+            }),
+          ],
+        },
+      );
+
+      dom.body.appendChild(helpDecoyDialog);
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      dom.body.appendChild(realAddServer.dialogNode);
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await dom.evaluate<T>(expr);
+      });
+
+      const result = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 400,
+        reserveRefusedPort: async () => refusedPort,
+      });
+
+      expect(result.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe("passed");
+      expect(decoyClicks).toBe(0);
+      expect(unrelatedInsideModalClicks).toBe(0);
+      expect(realAddServer.getModalClicks()).toBe(3);
+
+      // Fail closed when ONLY the "Connection help" / "Use Add Server to connect." / "Show SSH help" decoy is open.
+      const decoyOnlyDom = createFakeDomHarness();
+      let decoyOnlyClicks = 0;
+      decoyOnlyDom.body.appendChild(
+        decoyOnlyDom.el({
+          tag: "div",
+          attrs: { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+          children: [
+            decoyOnlyDom.el({
+              tag: "h2",
+              attrs: { "data-slot": "dialog-title" },
+              text: "Connection help",
+            }),
+            decoyOnlyDom.el({ tag: "p", text: "Use Add Server to connect." }),
+            decoyOnlyDom.el({
+              tag: "button",
+              text: "Show SSH help",
+              onClick: () => {
+                decoyOnlyClicks += 1;
+              },
+            }),
+          ],
+        }),
+      );
+      decoyOnlyDom.body.appendChild(
+        decoyOnlyDom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }),
+      );
+
+      const decoyOnlyDiscoverDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        return await decoyOnlyDom.evaluate<T>(expr);
+      });
+      const decoyDiscoverRes = await runWindowsReleaseSmokeScenarios(decoyOnlyDiscoverDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54349,
+      });
+      expect(decoyDiscoverRes.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe(
+        "failed",
+      );
+      expect(decoyOnlyClicks).toBe(0);
+
+      const decoyOnlySubmitDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        return await decoyOnlyDom.evaluate<T>(expr);
+      });
+      const decoySubmitRes = await runWindowsReleaseSmokeScenarios(decoyOnlySubmitDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54350,
+      });
+      const decoySubmitSsh = decoySubmitRes.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(decoySubmitSsh?.status).toBe("failed");
+      expect(decoySubmitSsh?.error).toContain("Add Server dialog is not open.");
+      expect(decoyOnlyClicks).toBe(0);
+
+      // Fail closed when ONLY an unrelated open dialog-popup (e.g., Settings) is present (no unconstrained dialog fallback).
+      const settingsOnlyDom = createFakeDomHarness();
+      let settingsClicks = 0;
+      settingsOnlyDom.body.appendChild(
+        settingsOnlyDom.el({
+          tag: "div",
+          attrs: { role: "dialog", "data-slot": "dialog-popup", "data-open": "" },
+          children: [
+            settingsOnlyDom.el({
+              tag: "h2",
+              attrs: { "data-slot": "dialog-title" },
+              text: "Settings",
+            }),
+            settingsOnlyDom.el({
+              tag: "button",
+              text: "Close",
+              onClick: () => {
+                settingsClicks += 1;
+              },
+            }),
+          ],
+        }),
+      );
+      const settingsOnlySubmitDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        const stub = makeShareAndWslStubForSshTests(expr);
+        if (stub !== undefined) return stub as T;
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        return await settingsOnlyDom.evaluate<T>(expr);
+      });
+      const settingsOnlyRes = await runWindowsReleaseSmokeScenarios(settingsOnlySubmitDriver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 150,
+        reserveRefusedPort: async () => 54351,
+      });
+      const settingsSsh = settingsOnlyRes.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(settingsSsh?.status).toBe("failed");
+      expect(settingsSsh?.error).toContain("Add Server dialog is not open.");
+      expect(settingsClicks).toBe(0);
+    });
+
+    it("targets Tauri Window HWND via EnumWindows/PostMessage(WM_CLOSE) and validates PID strictly", () => {
+      let capturedScript = "";
+      let capturedEnv: Readonly<Record<string, string>> | undefined;
+
+      expect(
+        sendWindowsWmClose(4242, (script, env) => {
+          capturedScript = script;
+          capturedEnv = env;
+          return { status: 0, stdout: "", stderr: "" };
+        }),
+      ).toBe(true);
+      expect(capturedEnv).toEqual({ BIBCODE_SHUTDOWN_PID: "4242" });
+
+      // JS-side PID boundary validation.
+      for (const badPid of [0, -1, 1.5, Number.NaN]) {
+        expect(() =>
+          sendWindowsWmClose(badPid, () => ({ status: 0, stdout: "", stderr: "" })),
+        ).toThrow(WindowsReleaseSmokeError);
+      }
+
+      // PowerShell script contract checks.
+      expect(capturedScript).toContain(
+        "[uint32]::TryParse($env:BIBCODE_SHUTDOWN_PID, [ref]$targetPid)",
+      );
+      expect(capturedScript).toContain("$targetPid -eq 0");
+      expect(capturedScript).toContain("Get-Process -Id $targetPid -ErrorAction Stop");
+      expect(capturedScript).toContain('if (-not ("BibCodeWinClose" -as [type]))');
+      expect(capturedScript).toContain("CloseTauriMainWindow");
+
+      const usingLines = capturedScript
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => /^using\s+[^;]+;$/u.test(line));
+      expect(usingLines).toEqual([
+        "using System;",
+        "using System.Runtime.InteropServices;",
+        "using System.Text;",
+      ]);
+
+      for (const win32Api of [
+        "EnumWindows",
+        "GetWindowThreadProcessId",
+        "IsWindowVisible",
+        "GetWindow",
+        "GetWindowText",
+        "GetClassName",
+        "PostMessage",
+      ]) {
+        expect(capturedScript).toContain(win32Api);
+      }
+      expect(capturedScript).toContain("GW_OWNER = 4");
+      expect(capturedScript).toContain("CharSet = CharSet.Unicode");
+      expect(capturedScript).toContain("SetLastError = true");
+      expect(capturedScript).toContain("GC.KeepAlive(callback)");
+      expect(capturedScript).toContain('"Tauri Window"');
+      expect(capturedScript).toContain('"-sic"');
+      expect(capturedScript).toContain('"UAC_InputIndicatorOverlayWnd"');
+      expect(capturedScript).toContain("0x0010");
+      expect(capturedScript).toContain("Marshal.GetLastWin32Error()");
+
+      // PostMessage failure throws explicitly without falling back to CloseMainWindow.
+      const postFailBranch = capturedScript.slice(capturedScript.indexOf("if (!PostMessage("));
+      const closeMainWindowIndex = capturedScript.indexOf("CloseMainWindow");
+      expect(closeMainWindowIndex).toBeGreaterThan(-1);
+      const afterCSharp = capturedScript.slice(capturedScript.indexOf("'@"));
+      expect(afterCSharp).toContain("CloseTauriMainWindow($targetPid)");
+      expect(afterCSharp).toContain("$proc.Refresh()");
+      expect(afterCSharp).toContain("$proc.MainWindowHandle");
+      expect(afterCSharp).toContain("[BibCodeWinClose]::GetWindowClassName");
+      expect(afterCSharp).toContain("[BibCodeWinClose]::IsExcludedFallbackClass");
+      expect(afterCSharp).toContain(
+        "No Tauri main window found and MainWindowHandle is zero for PID $targetPid",
+      );
+      expect(afterCSharp).toContain(
+        "No Tauri main window found for PID $targetPid; MainWindowHandle belongs to excluded class '$mainClass'",
+      );
+      expect(afterCSharp).toContain("$proc.CloseMainWindow()");
+      expect(afterCSharp.indexOf("[BibCodeWinClose]::IsExcludedFallbackClass")).toBeLessThan(
+        afterCSharp.indexOf("$proc.CloseMainWindow()"),
+      );
+      expect(postFailBranch.slice(0, postFailBranch.indexOf("return 1;"))).toContain("throw ");
+      expect(postFailBranch.slice(0, postFailBranch.indexOf("return 1;"))).not.toContain(
+        "CloseMainWindow",
+      );
+
+      // [R1 | codex #3] EnumWindows Win32 failure is distinguished from deliberate early stop and throws without fallback.
+      expect(capturedScript).toContain("SetLastError(0);");
+      expect(capturedScript).toContain("bool stoppedEarly = false;");
+      expect(capturedScript).toContain("stoppedEarly = true;");
+      expect(capturedScript).toContain("bool enumOk = EnumWindows(callback, IntPtr.Zero);");
+      expect(capturedScript).toContain("int enumErr = Marshal.GetLastWin32Error();");
+      expect(capturedScript).toContain(
+        "if (!enumOk && !stoppedEarly && (enumErr != 0 || visitedCount > 0))",
+      );
+      expect(capturedScript).toContain(
+        'throw new InvalidOperationException("EnumWindows failed for PID " + pid + " with Win32 error " + enumErr);',
+      );
+      expect(capturedScript).toContain("SelectTargetWindow");
+      expect(capturedScript).toContain("WindowCandidate");
+
+      // On Windows, compile the real Add-Type C# definition via PowerShell and verify PID 0 rejection,
+      // fallback guards, IsExcludedFallbackClass, and SelectTargetWindow priority without touching any real window.
+      // oxlint-disable-next-line bibcode/no-global-process-runtime -- Native Windows verification runs PowerShell Add-Type compile check only on win32 hosts.
+      if (process.platform === "win32") {
+        const zeroResult = runWindowsPowerShell(capturedScript, { BIBCODE_SHUTDOWN_PID: "0" });
+        expect(zeroResult.status).not.toBe(0);
+        expect(`${zeroResult.stderr}\n${zeroResult.stdout}`).toMatch(
+          /Invalid BIBCODE_SHUTDOWN_PID/i,
+        );
+
+        const nonNumericResult = runWindowsPowerShell(capturedScript, {
+          BIBCODE_SHUTDOWN_PID: "not-a-pid",
+        });
+        expect(nonNumericResult.status).not.toBe(0);
+        expect(`${nonNumericResult.stderr}\n${nonNumericResult.stdout}`).toMatch(
+          /Invalid BIBCODE_SHUTDOWN_PID/i,
+        );
+
+        const addTypeMatch =
+          /if \(-not \("BibCodeWinClose" -as \[type\]\)\) \{[\s\S]*?\n'@\n\}/u.exec(capturedScript);
+        expect(addTypeMatch).not.toBeNull();
+        const compileProbeScript = [
+          "$ErrorActionPreference = 'Stop'",
+          addTypeMatch![0],
+          "$method = [BibCodeWinClose].GetMethod('CloseTauriMainWindow')",
+          "if ($null -eq $method) { throw 'CloseTauriMainWindow method missing' }",
+          "$classMethod = [BibCodeWinClose].GetMethod('GetWindowClassName')",
+          "if ($null -eq $classMethod) { throw 'GetWindowClassName method missing' }",
+          "$excludedMethod = [BibCodeWinClose].GetMethod('IsExcludedFallbackClass')",
+          "if ($null -eq $excludedMethod) { throw 'IsExcludedFallbackClass method missing' }",
+          "$selectMethod = [BibCodeWinClose].GetMethod('SelectTargetWindow')",
+          "if ($null -eq $selectMethod) { throw 'SelectTargetWindow method missing' }",
+          "$retZero = [BibCodeWinClose]::CloseTauriMainWindow([uint32]0)",
+          "$retUnused = [BibCodeWinClose]::CloseTauriMainWindow([uint32]4294967295)",
+          "$zeroClass = [BibCodeWinClose]::GetWindowClassName([IntPtr]::Zero)",
+          "if ($zeroClass -ne '') { throw \"Expected empty class for zero HWND, got '$zeroClass'\" }",
+          // [R1 | codex #4] IsExcludedFallbackClass checks
+          "if (-not [BibCodeWinClose]::IsExcludedFallbackClass('UAC_InputIndicatorOverlayWnd')) { throw 'Expected overlay excluded' }",
+          "if (-not [BibCodeWinClose]::IsExcludedFallbackClass('uac_inputindicatoroverlaywnd')) { throw 'Expected case-insensitive overlay excluded' }",
+          "if (-not [BibCodeWinClose]::IsExcludedFallbackClass('com.bibcode.desktop-sic')) { throw 'Expected -sic excluded' }",
+          "if (-not [BibCodeWinClose]::IsExcludedFallbackClass('COM.BIBCODE.DESKTOP-SIC')) { throw 'Expected case-insensitive -sic excluded' }",
+          "if ([BibCodeWinClose]::IsExcludedFallbackClass('Tauri Window')) { throw 'Tauri Window must not be excluded' }",
+          "if ([BibCodeWinClose]::IsExcludedFallbackClass('')) { throw 'Empty class must not be excluded' }",
+          "if ([BibCodeWinClose]::IsExcludedFallbackClass($null)) { throw 'Null class must not be excluded' }",
+          // [R1 | codex #4] SelectTargetWindow native priority tests
+          "function New-WinCand([long]$hwnd, [bool]$vis, [bool]$unowned, [string]$cls, [string]$title) {",
+          "  [BibCodeWinClose+WindowCandidate]::new([IntPtr]$hwnd, $vis, $unowned, $cls, $title)",
+          "}",
+          "$caseOverlayBeforeTauri = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 101 $true $true 'UAC_InputIndicatorOverlayWnd' ''),",
+          "  (New-WinCand 102 $true $true 'UAC_InputIndicatorOverlayWnd' 'BiBCode'),",
+          "  (New-WinCand 103 $true $true 'Tauri Window' 'BiBCode')",
+          ")",
+          "$sel1 = [BibCodeWinClose]::SelectTargetWindow($caseOverlayBeforeTauri)",
+          'if ($sel1 -ne [IntPtr]103) { throw "Expected 103 (Tauri Window), got $sel1" }',
+          "$caseExcludedOnly = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 201 $true $true 'UAC_InputIndicatorOverlayWnd' 'Overlay'),",
+          "  (New-WinCand 202 $true $true 'com.bibcode.desktop-sic' 'BiBCode')",
+          ")",
+          "$sel2 = [BibCodeWinClose]::SelectTargetWindow($caseExcludedOnly)",
+          'if ($sel2 -ne [IntPtr]::Zero) { throw "Expected Zero when only overlay/-sic exist, got $sel2" }',
+          "$caseP2BeatsP3P4 = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 401 $true $true 'Chrome_WidgetWin_1' 'Other'),",
+          "  (New-WinCand 301 $false $true 'Tauri Window' ''),",
+          "  (New-WinCand 201 $true $false 'Tauri Window' '')",
+          ")",
+          "$sel3 = [BibCodeWinClose]::SelectTargetWindow($caseP2BeatsP3P4)",
+          'if ($sel3 -ne [IntPtr]201) { throw "Expected p2 (201), got $sel3" }',
+          "$caseP3BeatsP4 = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 401 $true $true 'Chrome_WidgetWin_1' 'Other'),",
+          "  (New-WinCand 301 $false $true 'Tauri Window' '')",
+          ")",
+          "$sel4 = [BibCodeWinClose]::SelectTargetWindow($caseP3BeatsP4)",
+          'if ($sel4 -ne [IntPtr]301) { throw "Expected p3 (301), got $sel4" }',
+          "$caseP4Fallback = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 901 $true $true 'UAC_InputIndicatorOverlayWnd' 'BiBCode'),",
+          "  (New-WinCand 902 $true $true 'com.bibcode.desktop-sic' 'BiBCode'),",
+          "  (New-WinCand 903 $true $true 'CustomWnd' '   '),",
+          "  (New-WinCand 401 $true $true 'CustomWnd' 'BiBCode')",
+          ")",
+          "$sel5 = [BibCodeWinClose]::SelectTargetWindow($caseP4Fallback)",
+          'if ($sel5 -ne [IntPtr]401) { throw "Expected p4 (401), got $sel5" }',
+          "$caseP1BeatsAll = [BibCodeWinClose+WindowCandidate[]]@(",
+          "  (New-WinCand 201 $true $false 'Tauri Window' 'Owned'),",
+          "  (New-WinCand 301 $false $true 'Tauri Window' 'Hidden'),",
+          "  (New-WinCand 401 $true $true 'CustomWnd' 'Other'),",
+          "  (New-WinCand 101 $true $true 'Tauri Window' 'BiBCode')",
+          ")",
+          "$sel6 = [BibCodeWinClose]::SelectTargetWindow($caseP1BeatsAll)",
+          'if ($sel6 -ne [IntPtr]101) { throw "Expected p1 (101), got $sel6" }',
+          'Write-Output ("COMPILED:" + $method.ReturnType.FullName + ":" + $retZero + ":" + $retUnused + ":" + $classMethod.ReturnType.FullName)',
+        ].join("\n");
+        const compileResult = runWindowsPowerShell(compileProbeScript);
+        expect(compileResult.status, compileResult.stderr).toBe(0);
+        expect(compileResult.stdout).toContain("COMPILED:System.Int32:0:0:System.String");
+
+        // [R1 | claude #1] Test GetWindowClassName on a real hidden Win32 window and fallback guard branches.
+        const realWndAndFallbackScript = [
+          "$ErrorActionPreference = 'Stop'",
+          addTypeMatch![0],
+          "Add-Type -TypeDefinition @'",
+          "using System;",
+          "using System.Runtime.InteropServices;",
+          "public static class BibCodeSmokeTestWin32 {",
+          '  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
+          "  public static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);",
+          '  [DllImport("user32.dll", SetLastError = true)]',
+          "  [return: MarshalAs(UnmanagedType.Bool)]",
+          "  public static extern bool DestroyWindow(IntPtr hWnd);",
+          "}",
+          "'@",
+          "$staticHwnd = [BibCodeSmokeTestWin32]::CreateWindowEx(0, 'STATIC', 'probe', 0, 0, 0, 0, 0, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)",
+          "if ($staticHwnd -eq [IntPtr]::Zero) { throw 'CreateWindowEx failed for STATIC probe window' }",
+          "try {",
+          "  $cls = [BibCodeWinClose]::GetWindowClassName($staticHwnd)",
+          "  if ($cls -cne 'Static') { throw \"Expected 'Static', got '$cls'\" }",
+          "  $retWithWindows = [BibCodeWinClose]::CloseTauriMainWindow([uint32]4294967295)",
+          '  if ($retWithWindows -ne 0) { throw "Expected 0 for unused PID with desktop window present, got $retWithWindows" }',
+          '  Write-Output ("STATIC_CLASS:" + $cls + ":" + $retWithWindows)',
+          "} finally {",
+          "  [void][BibCodeSmokeTestWin32]::DestroyWindow($staticHwnd)",
+          "}",
+        ].join("\n");
+        const realWndResult = runWindowsPowerShell(realWndAndFallbackScript);
+        expect(realWndResult.status, realWndResult.stderr).toBe(0);
+        expect(realWndResult.stdout).toContain("STATIC_CLASS:Static:0");
+
+        // [R1 | claude #1] Fallback guard throws clearly when MainWindowHandle is zero or excluded without calling CloseMainWindow.
+        const fallbackBlock = afterCSharp.slice(afterCSharp.indexOf("if ($closeStatus -eq 0)"));
+        const zeroHandleFallbackScript = [
+          "$ErrorActionPreference = 'Stop'",
+          addTypeMatch![0],
+          "$targetPid = [uint32]4242",
+          "$closeStatus = 0",
+          "$closeMainCalled = $false",
+          "$proc = New-Object PSObject -Property @{ MainWindowHandle = [IntPtr]::Zero }",
+          "$proc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }",
+          "$proc | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { $script:closeMainCalled = $true; return $true }",
+          "try {",
+          fallbackBlock,
+          "  throw 'EXPECTED_ZERO_HANDLE_THROW'",
+          "} catch {",
+          "  if ($closeMainCalled) { throw 'CloseMainWindow must not be called for zero handle' }",
+          '  Write-Output ("FALLBACK_ZERO_ERR:" + $_.Exception.Message)',
+          "}",
+        ].join("\n");
+        const zeroHandleResult = runWindowsPowerShell(zeroHandleFallbackScript);
+        expect(zeroHandleResult.status, zeroHandleResult.stderr).toBe(0);
+        expect(zeroHandleResult.stdout).toContain(
+          "FALLBACK_ZERO_ERR:No Tauri main window found and MainWindowHandle is zero for PID 4242",
+        );
+
+        for (const excludedClass of ["UAC_InputIndicatorOverlayWnd", "com.bibcode.desktop-sic"]) {
+          const excludedFallbackBlock = fallbackBlock.replace(
+            "[BibCodeWinClose]::GetWindowClassName($mainHwnd)",
+            `'${excludedClass}'`,
+          );
+          const excludedFallbackScript = [
+            "$ErrorActionPreference = 'Stop'",
+            addTypeMatch![0],
+            "$targetPid = [uint32]4242",
+            "$closeStatus = 0",
+            "$closeMainCalled = $false",
+            "$proc = New-Object PSObject -Property @{ MainWindowHandle = [IntPtr]12345 }",
+            "$proc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }",
+            "$proc | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { $script:closeMainCalled = $true; return $true }",
+            "try {",
+            excludedFallbackBlock,
+            "  throw 'EXPECTED_EXCLUDED_CLASS_THROW'",
+            "} catch {",
+            "  if ($closeMainCalled) { throw 'CloseMainWindow must not be called for excluded class' }",
+            '  Write-Output ("FALLBACK_EXCLUDED_ERR:" + $_.Exception.Message)',
+            "}",
+          ].join("\n");
+          const excludedRes = runWindowsPowerShell(excludedFallbackScript);
+          expect(excludedRes.status, excludedRes.stderr).toBe(0);
+          expect(excludedRes.stdout).toContain(
+            `FALLBACK_EXCLUDED_ERR:No Tauri main window found for PID 4242; MainWindowHandle belongs to excluded class '${excludedClass}'`,
+          );
+        }
+      }
     });
   });
 });
