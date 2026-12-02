@@ -53,6 +53,8 @@ interface SyntheticFnSpec {
   readonly customRva?: number;
   readonly callTargetSym?: string;
   readonly tailCallTargetSym?: string;
+  readonly isMergedFunc?: boolean;
+  readonly publicAliasForSym?: string;
   /** Optional explicit shared RVA slot key so two symbols fold onto one physical .pdata RVA. */
   readonly foldGroup?: string | undefined;
 }
@@ -143,6 +145,7 @@ function buildCompliantFixture(options: {
   readonly omitUiCommands?: ReadonlySet<string>;
   readonly omitAnchors?: ReadonlySet<string>;
   readonly foldPairs?: ReadonlyMap<string, string>;
+  readonly publicAliasTargets?: ReadonlyMap<string, string>;
   readonly stackOverrides?: ReadonlyMap<string, number>;
   readonly chkstkFns?: ReadonlySet<string>;
   readonly probeOnlyChkstkFns?: ReadonlySet<string>;
@@ -249,15 +252,27 @@ function buildCompliantFixture(options: {
     if (options.omitUiCommands?.has(syncCmd)) {
       continue;
     }
+    const publicTargetCmd = options.publicAliasTargets?.get(syncCmd);
+    if (publicTargetCmd !== undefined) {
+      specs.push({
+        symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${syncCmd}`,
+        stackBytes: 0,
+        publicAliasForSym: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${publicTargetCmd}`,
+      });
+      continue;
+    }
+    const isMergedTarget = [...(options.publicAliasTargets?.values() ?? [])].includes(syncCmd);
     if (
       options.stackOverrides?.has(`ui:${syncCmd}`) ||
       options.foldPairs?.has(syncCmd) ||
-      options.framelessLeafCommands?.has(syncCmd)
+      options.framelessLeafCommands?.has(syncCmd) ||
+      isMergedTarget
     ) {
       specs.push({
         symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${syncCmd}`,
         stackBytes: stackOf(`ui:${syncCmd}`, 2_048),
         framelessLeaf: options.framelessLeafCommands?.has(syncCmd) ?? false,
+        isMergedFunc: isMergedTarget,
         inlines: [{ name: `bibcode_desktop_lib::bridge::${syncCmd}`, offsetInFn: 4 }],
         foldGroup: options.foldPairs?.get(syncCmd),
       });
@@ -267,21 +282,34 @@ function buildCompliantFixture(options: {
   }
   for (const asyncCmd of inventory.async) {
     if (!options.omitUiCommands?.has(asyncCmd)) {
-      const cmdInlines: { readonly name: string; readonly offsetInFn?: number }[] = [
-        { name: `bibcode_desktop_lib::bridge::${asyncCmd}`, offsetInFn: 4 },
-      ];
-      if (!options.omitAsyncSpawn && !options.noInlineSpawnCommands?.has(asyncCmd)) {
-        cmdInlines.push({
-          name: `tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::${asyncCmd}>`,
-          offsetInFn: 8,
+      const publicTargetCmd = options.publicAliasTargets?.get(asyncCmd);
+      if (publicTargetCmd !== undefined) {
+        specs.push({
+          symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${asyncCmd}`,
+          stackBytes: 0,
+          publicAliasForSym: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${publicTargetCmd}`,
+        });
+      } else {
+        const isMergedTarget = [...(options.publicAliasTargets?.values() ?? [])].includes(asyncCmd);
+        const cmdInlines: { readonly name: string; readonly offsetInFn?: number }[] = [
+          { name: `bibcode_desktop_lib::bridge::${asyncCmd}`, offsetInFn: 4 },
+        ];
+        if (!options.omitAsyncSpawn && !options.noInlineSpawnCommands?.has(asyncCmd)) {
+          cmdInlines.push({
+            name: isMergedTarget
+              ? "tauri::async_runtime::spawn"
+              : `tauri::async_runtime::spawn<bibcode_desktop_lib::bridge::${asyncCmd}>`,
+            offsetInFn: 8,
+          });
+        }
+        specs.push({
+          symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${asyncCmd}`,
+          stackBytes: stackOf(`ui:${asyncCmd}`, 2_048),
+          inlines: cmdInlines,
+          isMergedFunc: isMergedTarget,
+          foldGroup: options.foldPairs?.get(asyncCmd),
         });
       }
-      specs.push({
-        symName: `bibcode_desktop_lib::run::closure$${dispatcherOrd}::closure$${asyncCmd}`,
-        stackBytes: stackOf(`ui:${asyncCmd}`, 2_048),
-        inlines: cmdInlines,
-        foldGroup: options.foldPairs?.get(asyncCmd),
-      });
     }
     if (!options.omitWorkerCommands?.has(asyncCmd)) {
       const workerSym = `bibcode_desktop_lib::bridge::${asyncCmd}::async_fn$0`;
@@ -345,24 +373,31 @@ function buildCompliantFixture(options: {
 
   // Assign physical RVAs cleanly (grouping foldGroup onto one RVA, placing frameless leaves after .pdata entries).
   const orderedSpecs = [
-    ...specs.filter((s) => !s.framelessLeaf && s.customRva === undefined),
-    ...specs.filter((s) => s.framelessLeaf && s.customRva === undefined),
-    ...specs.filter((s) => s.customRva !== undefined),
+    ...specs.filter(
+      (s) => !s.framelessLeaf && s.customRva === undefined && s.publicAliasForSym === undefined,
+    ),
+    ...specs.filter(
+      (s) => s.framelessLeaf && s.customRva === undefined && s.publicAliasForSym === undefined,
+    ),
+    ...specs.filter((s) => s.customRva !== undefined && s.publicAliasForSym === undefined),
   ];
   const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
   let nextTextRva = SYNTHETIC_PE_TEXT_RVA + 0x20;
   const groupToRva = new Map<string, number>();
+  const symNameToRva = new Map<string, number>();
   const rvaToSpec = new Map<number, SyntheticFnSpec>();
   const placed: { readonly spec: SyntheticFnSpec; readonly rva: number; readonly size: number }[] =
     [];
 
   for (const spec of orderedSpecs) {
     if (spec.customRva !== undefined) {
+      symNameToRva.set(spec.symName, spec.customRva);
       placed.push({ spec, rva: spec.customRva, size: 16 });
       continue;
     }
     if (spec.foldGroup && groupToRva.has(spec.foldGroup)) {
       const existingRva = groupToRva.get(spec.foldGroup)!;
+      symNameToRva.set(spec.symName, existingRva);
       placed.push({ spec, rva: existingRva, size: 32 });
       continue;
     }
@@ -371,8 +406,18 @@ function buildCompliantFixture(options: {
     if (spec.foldGroup) {
       groupToRva.set(spec.foldGroup, rva);
     }
+    symNameToRva.set(spec.symName, rva);
     rvaToSpec.set(rva, spec);
     placed.push({ spec, rva, size: 32 });
+  }
+  for (const spec of specs) {
+    if (spec.publicAliasForSym !== undefined) {
+      const targetRva = symNameToRva.get(spec.publicAliasForSym);
+      if (targetRva === undefined) {
+        throw new Error(`Missing publicAliasForSym target: ${spec.publicAliasForSym}`);
+      }
+      placed.push({ spec, rva: targetRva, size: 0 });
+    }
   }
 
   const textSize = Math.max(nextTextRva - SYNTHETIC_PE_TEXT_RVA + 32, 0x100);
@@ -523,7 +568,14 @@ function buildCompliantFixture(options: {
     lines.push(`PUBLIC ${chkstkRva.toString(16)} 0 __chkstk`);
   }
   for (const item of placed) {
-    lines.push(`FUNC ${item.rva.toString(16)} ${item.size.toString(16)} 0 ${item.spec.symName}`);
+    if (item.spec.publicAliasForSym !== undefined) {
+      lines.push(`PUBLIC ${item.rva.toString(16)} 0 ${item.spec.symName}`);
+      continue;
+    }
+    const funcPrefix = item.spec.isMergedFunc ? "FUNC m" : "FUNC";
+    lines.push(
+      `${funcPrefix} ${item.rva.toString(16)} ${item.size.toString(16)} 0 ${item.spec.symName}`,
+    );
     for (const inl of item.spec.inlines ?? []) {
       const originId = inlineIds.get(inl.name)!;
       const inlRva = item.rva + (inl.offsetInFn ?? 4);
@@ -1427,5 +1479,32 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
         commandsDir: REAL_COMMANDS_DIR,
       }),
     ).rejects.toThrow(/startup_backend_task/);
+  });
+
+  it("covers single-record Breakpad FUNC m ICF folding via PUBLIC alias at the shared .pdata RVA", async () => {
+    const dir = makeTempDir("icf-public-alias-");
+    const fixture = buildCompliantFixture({
+      workDir: dir,
+      arch: "x64",
+      publicAliasTargets: new Map([["desktop_preview_go_forward", "desktop_preview_go_back"]]),
+      stackOverrides: new Map([
+        ["dispatcher", 20_000],
+        ["ui:desktop_preview_go_back", 40_000],
+      ]),
+    });
+
+    const symText = NodeFS.readFileSync(fixture.symPath, "utf8");
+    expect(symText).toMatch(/FUNC m [0-9a-f]+ 20 0 .*desktop_preview_go_back/);
+    expect(symText).toMatch(/PUBLIC [0-9a-f]+ 0 .*desktop_preview_go_forward/);
+    expect(symText).not.toMatch(/FUNC .*desktop_preview_go_forward/);
+
+    const report = await verifyWindowsStackBudget({
+      binary: fixture.binaryPath,
+      symbolsStore: fixture.symbolsStore,
+      arch: "x64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.asyncCommandsCovered).toBe(40);
+    expect(report.uiIpc.totalBytes).toBe(60_000);
   });
 });
