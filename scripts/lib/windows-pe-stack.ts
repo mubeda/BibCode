@@ -3024,6 +3024,22 @@ export function isVerifiedFramelessLeaf(
   return sawRet;
 }
 
+function isX64TrailingAlignPadding(code: Buffer, startPos: number): boolean {
+  let pos = startPos;
+  while (pos < code.length) {
+    if (code[pos] === 0xcc) {
+      pos += 1;
+      continue;
+    }
+    const decodedPad = decodeX64Instruction(code, pos);
+    if (!decodedPad.ok || decodedPad.kind !== "nop") {
+      return false;
+    }
+    pos = decodedPad.nextPos;
+  }
+  return true;
+}
+
 export function resolveVerifiedFramelessTailTargets(
   image: ParsedPeImage,
   rva: number,
@@ -3040,6 +3056,7 @@ export function resolveVerifiedFramelessTailTargets(
   if (image.arch === "x64") {
     const targets: number[] = [];
     const seen = new Set<number>();
+    const internalTargets = new Set<number>();
     let pos = 0;
     while (pos < code.length) {
       const decoded = decodeX64Instruction(code, pos);
@@ -3068,6 +3085,20 @@ export function resolveVerifiedFramelessTailTargets(
             seen.add(targetRva);
             targets.push(targetRva);
           }
+          if (decoded.kind === "jmp-rel32" || decoded.kind === "jmp-rel8") {
+            let hasInternalBranchIntoTail = false;
+            for (const internalOffset of internalTargets) {
+              if (internalOffset >= decoded.nextPos) {
+                hasInternalBranchIntoTail = true;
+                break;
+              }
+            }
+            if (!hasInternalBranchIntoTail && isX64TrailingAlignPadding(code, decoded.nextPos)) {
+              break;
+            }
+          }
+        } else {
+          internalTargets.add(targetRva - rva);
         }
       }
       pos = decoded.nextPos;
@@ -3124,16 +3155,10 @@ export function resolveVerifiedFramelessTailThunkTarget(
     let jmpEndPos: number | undefined;
     while (pos < code.length) {
       if (jmpEndPos !== undefined) {
-        if (code[pos] === 0xcc) {
-          pos += 1;
-          continue;
-        }
-        const decodedPad = decodeX64Instruction(code, pos);
-        if (!decodedPad.ok || decodedPad.kind !== "nop") {
+        if (!isX64TrailingAlignPadding(code, pos)) {
           return undefined;
         }
-        pos = decodedPad.nextPos;
-        continue;
+        break;
       }
       const decoded = decodeX64Instruction(code, pos);
       if (

@@ -932,8 +932,14 @@ export async function indexSymFunctionsStream(
       continue;
     }
     const resolvedName = inlineOrigins.get(pending.originId);
-    if (options?.isRelevantInlineOrigin && resolvedName === undefined) {
-      continue;
+    if (resolvedName === undefined) {
+      throw new WindowsStackBudgetError({
+        code: "CORRUPT_SYM_INLINE_ORIGIN",
+        arch: moduleHeader?.arch ?? "unknown",
+        category: "identity",
+        symbolName: pending.parentFuncName,
+        message: `Breakpad INLINE record in ${symPath} inside ${pending.parentFuncName} references undefined INLINE_ORIGIN ${pending.originId}`,
+      });
     }
     inlines.push({
       originId: pending.originId,
@@ -1727,8 +1733,15 @@ export async function verifyWindowsStackBudget(
             "zero-allocation tail-call",
           );
         }
-        measuredByBegin.set(res.beginAddress, res);
-        return res;
+        if (isVerifiedFramelessLeaf(image, res.beginAddress, pdataSize)) {
+          measuredByBegin.set(res.beginAddress, res);
+          return res;
+        }
+        throw new PeStackDecodeError(
+          "UNRESOLVED_TAIL_THUNK",
+          `Zero-allocation .pdata function at RVA 0x${res.beginAddress.toString(16)} in ${symbolName} is neither a verified frameless tail-call thunk nor a verified frameless leaf`,
+          { symbolName, rva: res.beginAddress },
+        );
       } catch (error) {
         if (error instanceof PeStackDecodeError && error.code === "MISSING_PDATA_ENTRY") {
           const covering = findCoveringFunc(curRva);
@@ -2152,7 +2165,8 @@ export async function verifyWindowsStackBudget(
         pollClass.kind === "untyped-generic" ||
         pollClass.kind === "erased-dyn-future" ||
         isDesktopOrServerExecPath(pollClass.headPath) ||
-        isDesktopTauriResponderFuture(pollClass.unwrappedType, dispatcherPrefix)
+        isDesktopTauriResponderFuture(pollClass.unwrappedType, dispatcherPrefix) ||
+        findMappedClosureCommands(pollClass.unwrappedType).length > 0
       ) {
         const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
