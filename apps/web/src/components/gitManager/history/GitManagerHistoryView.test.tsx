@@ -2871,19 +2871,34 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       exhausted: true,
       degradedToAllPaging: false,
     };
+    const detachedBParent = commit(59);
     const pageB1: GitManagerCommitPage = {
       generation: 2,
       pinnedTips: [detachedB.sha],
-      commits: [detachedB],
+      commits: [detachedB, detachedBParent],
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const pageB2: GitManagerCommitPage = {
+      generation: 2,
+      pinnedTips: [detachedB.sha],
+      commits: [commit(58)],
       nextOffset: null,
       exhausted: true,
       degradedToAllPaging: false,
     };
 
     h.firstPageResolver = ({ pinnedTips }) =>
-      pinnedTips?.[0] === detachedB.sha ? pageB1 : pageA1;
-    h.nextPageResult = ({ offset }) =>
-      offset === 2 ? { data: pageA2, error: null } : PENDING_NEXT_PAGE;
+      pinnedTips?.[0] === detachedB.sha || pinnedTips?.[0] === detachedBParent.sha
+        ? pageB1
+        : pageA1;
+    h.nextPageResult = ({ offset }) => {
+      const activeTip = h.nextPageInputs.at(-1)?.input.pinnedTips?.[0];
+      if (activeTip === detachedB.sha && offset === 2) return { data: pageB2, error: null };
+      if (offset === 2) return { data: pageA2, error: null };
+      return PENDING_NEXT_PAGE;
+    };
 
     const renderDetached = (refs: GitManagerRefsSnapshot, repoGen: number) =>
       act(async () =>
@@ -2924,5 +2939,90 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(
       useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
     ).toEqual([0]);
+
+    // Load page 2 on detached B, then check out detachedBParent which IS already in loaded history -> page 2 stays!
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    await act(async () => onViewableItemsChanged?.({ end: 1 }));
+    expect(container.querySelector(`button[data-commit-sha="${commit(58).sha}"]`)).not.toBeNull();
+    const refsBParent = makeRefs({
+      generation: 3,
+      headRef: null,
+      detachedSha: detachedBParent.sha,
+      localBranches: [],
+      remoteBranches: [],
+    });
+    await renderDetached(refsBParent, 3);
+    expect(container.querySelector(`button[data-commit-sha="${commit(58).sha}"]`)).not.toBeNull();
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
+  });
+
+  it("omits horizontal lane scroll strip when lanes fit within 96px and retries transient search errors in place", async () => {
+    const refs = makeRefs();
+    const match1 = commit(30);
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [commit(10).sha],
+      commits: [commit(10), commit(11)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.searchResolver = ({ cursor }) =>
+      cursor == null ? { commits: [match1], nextCursor: "cursor-page-2", exhausted: false } : null;
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={refs}
+          repositoryGeneration={null}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+        />,
+      ),
+    );
+    expect(container.querySelector("[data-lane-scroll-strip]")).toBeNull();
+
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search commits"]',
+    );
+    const form = searchInput?.closest("form");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "needle");
+      searchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    h.searchError = "Temporary transport error.";
+    h.searchFailure = new GitManagerOperationError({
+      operation: "gitManager.searchCommits",
+      code: "git-command-failed",
+      message: "Temporary transport error.",
+      blocked: null,
+    });
+    const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+      | ((info: { end: number }) => void)
+      | undefined;
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    await act(async () => onViewableItemsChanged?.({ end: 0 }));
+
+    const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    );
+    await act(async () => retryBtn?.click());
+    expect(h.retrySearch).toHaveBeenCalledOnce();
+    expect(h.searchInputs.at(-1)?.input.cursor).toBe("cursor-page-2");
   });
 });

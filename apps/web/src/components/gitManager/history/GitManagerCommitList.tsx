@@ -8,6 +8,7 @@ import {
   useInsertionEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
@@ -141,6 +142,7 @@ interface GitManagerCommitRowProps {
   readonly commit: GitManagerCommitEntry;
   readonly laneRow: CommitLaneRow | null;
   readonly maxLanes: number;
+  readonly laneScrollLeft: number;
   readonly remoteNames?: ReadonlyArray<string>;
   readonly selected: boolean;
   readonly tabbable: boolean;
@@ -164,6 +166,7 @@ function commitRowPropsEqual(
     decorationsEqual(previous.commit.decorations, next.commit.decorations) &&
     laneRowEqual(previous.laneRow, next.laneRow) &&
     previous.maxLanes === next.maxLanes &&
+    previous.laneScrollLeft === next.laneScrollLeft &&
     previous.remoteNames === next.remoteNames &&
     previous.selected === next.selected &&
     previous.tabbable === next.tabbable &&
@@ -178,6 +181,7 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
   commit,
   laneRow,
   maxLanes,
+  laneScrollLeft,
   remoteNames,
   selected,
   tabbable,
@@ -242,8 +246,8 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
         </span>
       ) : (
         <span
-          className="inline-flex h-[50px] max-w-[96px] shrink-0 items-center overflow-x-auto overflow-y-hidden"
-          data-commit-lane-track
+          className="inline-flex h-[50px] max-w-[96px] shrink-0 items-center overflow-hidden"
+          data-commit-lane-track=""
           style={{ width: Math.min(laneTrackWidth, MAX_VISIBLE_LANE_TRACK_WIDTH) }}
         >
           <svg
@@ -252,6 +256,7 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
             data-commit-lane={laneRow.lane}
             data-commit-lane-color={laneRow.colorIndex}
             height={COMMIT_ROW_HEIGHT}
+            style={{ transform: `translateX(-${laneScrollLeft}px)` }}
             viewBox={`0 0 ${laneTrackWidth} ${COMMIT_ROW_HEIGHT}`}
             width={laneTrackWidth}
           >
@@ -349,6 +354,23 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
     () => (renderLanes ? computeCommitLaneLayout(commits) : null),
     [commits, renderLanes],
   );
+  const maxLaneTrackWidth =
+    laneLayout === null ? 0 : Math.max(1, laneLayout.maxLanes) * LANE_COL_WIDTH + 6;
+  const visibleLaneTrackWidth = Math.min(maxLaneTrackWidth, MAX_VISIBLE_LANE_TRACK_WIDTH);
+  const maxLaneScrollLeft = Math.max(0, maxLaneTrackWidth - visibleLaneTrackWidth);
+  const [laneScrollLeft, setLaneScrollLeft] = useState(0);
+  const clampedLaneScrollLeft = Math.min(laneScrollLeft, maxLaneScrollLeft);
+  const laneScrollStripRef = useRef<HTMLDivElement | null>(null);
+  const updateLaneScrollLeft = useCallback(
+    (next: number) => {
+      const clamped = Math.min(maxLaneScrollLeft, Math.max(0, next));
+      setLaneScrollLeft(clamped);
+      if (laneScrollStripRef.current && laneScrollStripRef.current.scrollLeft !== clamped) {
+        laneScrollStripRef.current.scrollLeft = clamped;
+      }
+    },
+    [maxLaneScrollLeft],
+  );
   const listRef = useRef<LegendListRef | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const commitsRef = useRef(commits);
@@ -373,6 +395,7 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
         <GitManagerCommitRow
           commit={item}
           laneRow={laneLayout?.rows[index] ?? null}
+          laneScrollLeft={clampedLaneScrollLeft}
           maxLanes={laneLayout?.maxLanes ?? 0}
           selected={item.sha === selectedSha || multiCommitSelection?.includes(item.sha) === true}
           tabbable={hasSelectedCommit ? item.sha === selectedSha : index === 0}
@@ -385,6 +408,7 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
       </div>
     ),
     [
+      clampedLaneScrollLeft,
       effectiveRewriteDisabledReason,
       hasSelectedCommit,
       laneLayout,
@@ -529,6 +553,33 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
           {effectiveRewriteDisabledReason}
         </span>
       )}
+      {maxLaneTrackWidth > MAX_VISIBLE_LANE_TRACK_WIDTH ? (
+        <div className="flex shrink-0 items-center border-t border-border/60 px-3 py-1">
+          <div
+            ref={laneScrollStripRef}
+            aria-label="Scroll commit lanes horizontally"
+            className="h-3 overflow-x-auto overflow-y-hidden focus-visible:outline-2 focus-visible:outline-ring"
+            data-lane-scroll-strip=""
+            style={{ width: visibleLaneTrackWidth }}
+            tabIndex={0}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowRight") {
+                event.preventDefault();
+                updateLaneScrollLeft(clampedLaneScrollLeft + LANE_COL_WIDTH);
+              } else if (event.key === "ArrowLeft") {
+                event.preventDefault();
+                updateLaneScrollLeft(clampedLaneScrollLeft - LANE_COL_WIDTH);
+              }
+            }}
+            onScroll={(event) => {
+              const next = Math.min(maxLaneScrollLeft, Math.max(0, event.currentTarget.scrollLeft));
+              setLaneScrollLeft(next);
+            }}
+          >
+            <div style={{ height: 1, width: maxLaneTrackWidth }} />
+          </div>
+        </div>
+      ) : null}
       {isLoadingMore ? (
         <p aria-live="polite" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">
           Loading more commits…

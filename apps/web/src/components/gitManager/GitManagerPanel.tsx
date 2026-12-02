@@ -1536,6 +1536,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 rewriteDisabledReason={rewriteDisabledReason}
                 scope={scope}
                 tagDisabledReason={tagDisabledReason}
+                onRefreshRefs={refreshRefs}
                 onAction={handleHistoryAction}
               />
             ) : null}

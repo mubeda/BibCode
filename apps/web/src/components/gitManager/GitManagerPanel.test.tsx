@@ -629,6 +629,7 @@ describe("GitManagerPanel", () => {
       "Requires a newer BiBCode server",
     );
     expect(h.historyProps.at(-1)?.refsSnapshot).toEqual(h.refsSnapshot);
+    expect(h.historyProps.at(-1)?.onRefreshRefs).toBeTypeOf("function");
   });
 
   it("uses explicit reads without a live subscription or timer when live updates are unsupported", () => {
