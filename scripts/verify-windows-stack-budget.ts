@@ -16,6 +16,7 @@ import {
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
+  resolveVerifiedFramelessTailTargets,
 } from "./lib/windows-pe-stack.ts";
 
 export const UI_STACK_BUDGET_BYTES = 262_144;
@@ -716,6 +717,11 @@ function splitWhitespaceLimit(line: string, count: number): string[] {
   return tokens;
 }
 
+function isChkstkSymbolName(name: string): boolean {
+  const base = stripTrailingParens(name.trim());
+  return base === "__chkstk" || base === "_chkstk";
+}
+
 function isRelevantPublicSymbol(name: string): boolean {
   return (
     name.includes("bibcode_desktop_lib::") ||
@@ -727,6 +733,7 @@ function isRelevantPublicSymbol(name: string): boolean {
     name.includes("box_desktop_command") ||
     name.startsWith("tokio::runtime::task::raw::") ||
     name.includes("drop_in_place<tokio::runtime::task::core::Cell<") ||
+    (name.includes("drop_glue<") && name.includes("tokio::runtime::task::core::Cell<")) ||
     name.includes("setup_desktop_app") ||
     name.includes("handle_desktop_run_event") ||
     name.includes("prepare_desktop_runtime_for_exit") ||
@@ -736,7 +743,10 @@ function isRelevantPublicSymbol(name: string): boolean {
 
 export async function indexSymFunctionsStream(
   symPath: string,
-  options?: { readonly highWaterMark?: number },
+  options?: {
+    readonly highWaterMark?: number;
+    readonly isRelevantInlineOrigin?: (name: string) => boolean;
+  },
 ): Promise<IndexedSymSymbols> {
   if (!NodeFS.existsSync(symPath)) {
     throw new WindowsStackBudgetError({
@@ -752,6 +762,15 @@ export async function indexSymFunctionsStream(
   const funcs: SymFuncRecord[] = [];
   const publics: SymPublicRecord[] = [];
   const inlineOrigins = new Map<number, string>();
+  const droppedOriginIds = new Set<number>();
+  const pendingInlines: {
+    readonly originId: number;
+    readonly inlineDepth: number;
+    readonly rva: number;
+    readonly size: number;
+    readonly parentFuncRva: number;
+    readonly parentFuncName: string;
+  }[] = [];
   const inlines: SymInlineRecord[] = [];
   let currentFunc: SymFuncRecord | undefined;
 
@@ -774,7 +793,7 @@ export async function indexSymFunctionsStream(
       const rec: SymFuncRecord = { rva, size, name };
       funcs.push(rec);
       currentFunc = rec;
-      if (name === "__chkstk") {
+      if (Number.isFinite(rva) && isChkstkSymbolName(name)) {
         chkstkRvas.add(rva);
       }
       return;
@@ -793,6 +812,13 @@ export async function indexSymFunctionsStream(
         return;
       }
       const originId = Number.parseInt(parts[4]!, 10);
+      if (!Number.isFinite(originId)) {
+        return;
+      }
+      if (options?.isRelevantInlineOrigin && droppedOriginIds.has(originId)) {
+        return;
+      }
+      const hasOrigin = inlineOrigins.has(originId);
       const inlineName = inlineOrigins.get(originId);
       for (let i = 5; i + 1 < parts.length; i += 2) {
         const rva = Number.parseInt(parts[i]!, 16);
@@ -800,15 +826,27 @@ export async function indexSymFunctionsStream(
         if (!Number.isFinite(rva)) {
           continue;
         }
-        inlines.push({
-          originId,
-          inlineDepth,
-          name: inlineName,
-          rva,
-          size: Number.isFinite(size) ? size : 0,
-          parentFuncRva: currentFunc.rva,
-          parentFuncName: currentFunc.name,
-        });
+        const recSize = Number.isFinite(size) ? size : 0;
+        if (hasOrigin) {
+          inlines.push({
+            originId,
+            inlineDepth,
+            name: inlineName,
+            rva,
+            size: recSize,
+            parentFuncRva: currentFunc.rva,
+            parentFuncName: currentFunc.name,
+          });
+        } else {
+          pendingInlines.push({
+            originId,
+            inlineDepth,
+            rva,
+            size: recSize,
+            parentFuncRva: currentFunc.rva,
+            parentFuncName: currentFunc.name,
+          });
+        }
       }
       return;
     }
@@ -818,7 +856,12 @@ export async function indexSymFunctionsStream(
       if (parts.length >= 3) {
         const originId = Number.parseInt(parts[1]!, 10);
         if (Number.isFinite(originId)) {
-          inlineOrigins.set(originId, parts[2]!);
+          const originName = parts[2]!;
+          if (!options?.isRelevantInlineOrigin || options.isRelevantInlineOrigin(originName)) {
+            inlineOrigins.set(originId, originName);
+          } else {
+            droppedOriginIds.add(originId);
+          }
         }
       }
       return;
@@ -832,7 +875,7 @@ export async function indexSymFunctionsStream(
         const rva = Number.parseInt(parts[1 + offset]!, 16);
         const name = parts[3 + offset]!;
         if (Number.isFinite(rva)) {
-          if (name === "__chkstk") {
+          if (isChkstkSymbolName(name)) {
             chkstkRvas.add(rva);
           } else if (isRelevantPublicSymbol(name)) {
             publics.push({ rva, name });
@@ -882,6 +925,31 @@ export async function indexSymFunctionsStream(
   remainder += decoder.end();
   if (remainder.length > 0) {
     processLine(remainder);
+  }
+
+  for (const pending of pendingInlines) {
+    if (options?.isRelevantInlineOrigin && droppedOriginIds.has(pending.originId)) {
+      continue;
+    }
+    const resolvedName = inlineOrigins.get(pending.originId);
+    if (resolvedName === undefined) {
+      throw new WindowsStackBudgetError({
+        code: "CORRUPT_SYM_INLINE_ORIGIN",
+        arch: moduleHeader?.arch ?? "unknown",
+        category: "identity",
+        symbolName: pending.parentFuncName,
+        message: `Breakpad INLINE record in ${symPath} inside ${pending.parentFuncName} references undefined INLINE_ORIGIN ${pending.originId}`,
+      });
+    }
+    inlines.push({
+      originId: pending.originId,
+      inlineDepth: pending.inlineDepth,
+      name: resolvedName,
+      rva: pending.rva,
+      size: pending.size,
+      parentFuncRva: pending.parentFuncRva,
+      parentFuncName: pending.parentFuncName,
+    });
   }
 
   if (!moduleHeader) {
@@ -1096,7 +1164,10 @@ function isDropInPlaceCellSymbol(execPath: string, fullName: string): boolean {
   return (
     (isExactQualifiedFunctionPath(execPath, "core::ptr::drop_in_place") ||
       isExactQualifiedFunctionPath(execPath, "std::ptr::drop_in_place") ||
-      isExactQualifiedFunctionPath(execPath, "drop_in_place")) &&
+      isExactQualifiedFunctionPath(execPath, "drop_in_place") ||
+      isExactQualifiedFunctionPath(execPath, "core::ptr::drop_glue") ||
+      isExactQualifiedFunctionPath(execPath, "std::ptr::drop_glue") ||
+      isExactQualifiedFunctionPath(execPath, "drop_glue")) &&
     fullName.includes("tokio::runtime::task::core::Cell<")
   );
 }
@@ -1157,7 +1228,9 @@ export function classifyPollFutureArg(symbolName: string): PollFutureClassificat
       head === "Pin" ||
       head === "alloc::boxed::Box" ||
       head === "std::boxed::Box" ||
-      head === "Box"
+      head === "Box" ||
+      head === "enum2$" ||
+      head === "enum$"
     ) {
       const inner = extractFirstGenericArg(current);
       if (inner === undefined) {
@@ -1177,6 +1250,21 @@ export function classifyPollFutureArg(symbolName: string): PollFutureClassificat
     unwrappedType: current,
     headPath: stripGenericArgs(current),
   };
+}
+
+export function isDesktopTauriResponderFuture(typeStr: string, dispatcherPrefix: string): boolean {
+  const stripped = stripGenericArgs(typeStr);
+  if (
+    (stripped.includes("respond_async_serialized_inner::async_block_env") ||
+      stripped.includes("respond_async_serialized_inner::async_block")) &&
+    typeStr.includes(dispatcherPrefix)
+  ) {
+    return true;
+  }
+  return (
+    stripped.startsWith(dispatcherPrefix) &&
+    (stripped.includes("::async_block") || stripped.includes("::{async_block"))
+  );
 }
 
 function isTokioRuntimeTaskSymbol(symbolName: string): boolean {
@@ -1489,7 +1577,30 @@ export async function verifyWindowsStackBudget(
   }
 
   const matchedSymPath = resolveMatchingSymPath(image, input.symbolsStore, input.sym);
-  const sym = await indexSymFunctionsStream(matchedSymPath);
+  const inventory = extractDesktopCommandInventory(commandsDir);
+  const allCommands = new Set<string>([...inventory.sync, ...inventory.async]);
+  const allCommandList = [...allCommands];
+  const relevantInlineSubstrings = [
+    "bibcode_desktop_lib",
+    "bibcode_server",
+    "tauri::ipc",
+    "tauri::async_runtime",
+    "tokio::runtime::task",
+    "InvokeResolver",
+    "__cmd__",
+    "box_desktop_command",
+    "setup_desktop_app",
+    "handle_desktop_run_event",
+    "prepare_desktop_runtime_for_exit",
+    "startup_backend_task",
+    "startup_update_checks_task",
+    "tokio::runtime::task::core::Cell<",
+  ] as const;
+  const sym = await indexSymFunctionsStream(matchedSymPath, {
+    isRelevantInlineOrigin: (name) =>
+      relevantInlineSubstrings.some((sub) => name.includes(sub)) ||
+      allCommandList.some((cmd) => name.includes(cmd)),
+  });
   const codeView = image.codeView!;
 
   if (sym.module.os !== "windows" || sym.module.arch !== image.arch) {
@@ -1516,9 +1627,6 @@ export async function verifyWindowsStackBudget(
       message: `.sym module name ${sym.module.moduleName} does not match PE CodeView PDB ${codeView.pdbName}`,
     });
   }
-
-  const inventory = extractDesktopCommandInventory(commandsDir);
-  const allCommands = new Set<string>([...inventory.sync, ...inventory.async]);
 
   const seenFuncKeys = new Set<string>();
   const sortedFuncs = [...sym.funcs].sort((a, b) => a.rva - b.rva);
@@ -1557,17 +1665,107 @@ export async function verifyWindowsStackBudget(
     options?: { readonly allowFramelessLeaf?: boolean; readonly funcSizeBytes?: number },
   ): PeFunctionStackMeasurement => {
     const allowFramelessLeaf = options?.allowFramelessLeaf ?? true;
-    try {
-      const result = measurePeFunctionStackBytes(image, rva, symbolName, sym.chkstkRvas);
-      measuredByBegin.set(result.beginAddress, result);
-      return result;
-    } catch (error) {
-      if (error instanceof PeStackDecodeError) {
-        if (allowFramelessLeaf && error.code === "MISSING_PDATA_ENTRY") {
-          const covering = findCoveringFunc(rva);
-          const leafRva = covering ? covering.rva : rva;
-          const leafSize = covering ? covering.size : (options?.funcSizeBytes ?? 0);
-          if (isVerifiedFramelessLeaf(image, leafRva, leafSize)) {
+
+    const followTailTargets = (
+      originRva: number,
+      targets: readonly number[],
+      depth: number,
+      activeAncestors: ReadonlySet<number>,
+      cycleErrorCode: "UNRESOLVED_TAIL_THUNK" | "MISSING_PDATA_ENTRY",
+      kindLabel: string,
+    ): PeFunctionStackMeasurement => {
+      if (depth >= 4) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_TAIL_THUNK",
+          `${kindLabel} chain exceeded depth limit (4) at RVA 0x${originRva.toString(16)} in ${symbolName}`,
+          { symbolName, rva: originRva },
+        );
+      }
+      let best: PeFunctionStackMeasurement | undefined;
+      for (const targetRva of targets) {
+        if (activeAncestors.has(targetRva) || targetRva === originRva) {
+          throw new PeStackDecodeError(
+            cycleErrorCode,
+            `Cyclic ${kindLabel} at RVA 0x${targetRva.toString(16)} in ${symbolName}`,
+            { symbolName, rva: targetRva },
+          );
+        }
+        const nextCovering = findCoveringFunc(targetRva);
+        const nextSize = nextCovering ? nextCovering.rva + nextCovering.size - targetRva : 0;
+        const nextAncestors = new Set(activeAncestors);
+        nextAncestors.add(originRva);
+        nextAncestors.add(targetRva);
+        const candidate = measureTailChain(targetRva, nextSize, depth + 1, nextAncestors);
+        if (!best || candidate.totalBytes > best.totalBytes) {
+          best = candidate;
+        }
+      }
+      const resolved: PeFunctionStackMeasurement = {
+        ...best!,
+        symbolName,
+        functionRva: rva,
+      };
+      measuredByBegin.set(resolved.beginAddress, resolved);
+      return resolved;
+    };
+
+    const measureTailChain = (
+      curRva: number,
+      curSize: number,
+      depth: number,
+      activeAncestors: ReadonlySet<number>,
+    ): PeFunctionStackMeasurement => {
+      try {
+        const res = measurePeFunctionStackBytes(image, curRva, symbolName, sym.chkstkRvas);
+        if (res.totalBytes > 0) {
+          measuredByBegin.set(res.beginAddress, res);
+          return res;
+        }
+        const pdataSize = Math.max(0, res.endAddress - res.beginAddress);
+        const targets = resolveVerifiedFramelessTailTargets(image, res.beginAddress, pdataSize);
+        if (targets && targets.length > 0) {
+          return followTailTargets(
+            res.beginAddress,
+            targets,
+            depth,
+            activeAncestors,
+            "UNRESOLVED_TAIL_THUNK",
+            "zero-allocation tail-call",
+          );
+        }
+        if (isVerifiedFramelessLeaf(image, res.beginAddress, pdataSize)) {
+          measuredByBegin.set(res.beginAddress, res);
+          return res;
+        }
+        throw new PeStackDecodeError(
+          "UNRESOLVED_TAIL_THUNK",
+          `Zero-allocation .pdata function at RVA 0x${res.beginAddress.toString(16)} in ${symbolName} is neither a verified frameless tail-call thunk nor a verified frameless leaf`,
+          { symbolName, rva: res.beginAddress },
+        );
+      } catch (error) {
+        if (error instanceof PeStackDecodeError && error.code === "MISSING_PDATA_ENTRY") {
+          const covering = findCoveringFunc(curRva);
+          const leafRva = depth === 0 && covering ? covering.rva : curRva;
+          const leafSize =
+            depth === 0
+              ? covering
+                ? covering.size
+                : curSize
+              : covering
+                ? covering.rva + covering.size - curRva
+                : curSize;
+          const targets = resolveVerifiedFramelessTailTargets(image, leafRva, leafSize);
+          if (targets && targets.length > 0) {
+            return followTailTargets(
+              leafRva,
+              targets,
+              depth,
+              activeAncestors,
+              "MISSING_PDATA_ENTRY",
+              "frameless tail-call thunk",
+            );
+          }
+          if (allowFramelessLeaf && isVerifiedFramelessLeaf(image, leafRva, leafSize)) {
             const leaf: PeFunctionStackMeasurement = {
               symbolName,
               functionRva: rva,
@@ -1583,6 +1781,26 @@ export async function verifyWindowsStackBudget(
             return leaf;
           }
         }
+        throw error;
+      }
+    };
+
+    try {
+      const initialCovering = findCoveringFunc(rva);
+      const initialSize = initialCovering ? initialCovering.size : (options?.funcSizeBytes ?? 0);
+      const measured = measureTailChain(rva, initialSize, 0, new Set([rva]));
+      if (measured.functionRva !== rva || measured.symbolName !== symbolName) {
+        const normalized: PeFunctionStackMeasurement = {
+          ...measured,
+          symbolName,
+          functionRva: rva,
+        };
+        measuredByBegin.set(normalized.beginAddress, normalized);
+        return normalized;
+      }
+      return measured;
+    } catch (error) {
+      if (error instanceof PeStackDecodeError) {
         throw new WindowsStackBudgetError({
           code: error.code,
           arch: image.arch,
@@ -1680,6 +1898,81 @@ export async function verifyWindowsStackBudget(
     funcSizeBytes: dispatcherFn.size,
   });
   const dispatcherPrefix = `${stripTrailingParens(dispatcherFn.name)}::`;
+  const dispatcherClosureToAsyncCmds = new Map<string, Set<string>>();
+  const dispatcherClosureHasWorkerPollBody = new Set<string>();
+  const escapedDispatcherPrefix = dispatcherPrefix.replace(/[.*+?^${}()|[\]\\]/g, (c) => `\\${c}`);
+  const dispatcherClosureRe = new RegExp(`${escapedDispatcherPrefix}closure\\$\\d+`, "g");
+  const dispatcherOutOfLineAsyncBlockRe = new RegExp(
+    `^${escapedDispatcherPrefix}closure\\$\\d+::(?:async_block\\$|\\{async_block#)`,
+  );
+  for (const fn of sym.funcs) {
+    const strippedFn = stripGenericArgs(fn.name);
+    const isResponderFunc =
+      strippedFn.includes("respond_async_serialized_inner::async_block") ||
+      dispatcherOutOfLineAsyncBlockRe.test(strippedFn) ||
+      (strippedFn.includes("::Harness::poll") &&
+        fn.name.includes("respond_async_serialized_inner::async_block"));
+    if (!isResponderFunc) {
+      continue;
+    }
+    const closureKeys = fn.name.match(dispatcherClosureRe);
+    if (!closureKeys || closureKeys.length === 0) {
+      continue;
+    }
+    const matchedAsyncCmds = new Set<string>();
+    const matchedPollAsyncCmds = new Set<string>();
+    for (const inl of inlinesByParentRva.get(fn.rva) ?? []) {
+      if (!inl.name) {
+        continue;
+      }
+      const inlIsWorkerPoll = isWorkerPollSymbolName(inl.name);
+      for (const cmd of findExecutingCommandNames(inl.name, inventory.async)) {
+        matchedAsyncCmds.add(cmd);
+        if (inlIsWorkerPoll) {
+          matchedPollAsyncCmds.add(cmd);
+        }
+      }
+    }
+    if (matchedAsyncCmds.size === 0) {
+      continue;
+    }
+    for (const closureKey of closureKeys) {
+      let set = dispatcherClosureToAsyncCmds.get(closureKey);
+      if (!set) {
+        set = new Set();
+        dispatcherClosureToAsyncCmds.set(closureKey, set);
+      }
+      for (const cmd of matchedAsyncCmds) {
+        set.add(cmd);
+      }
+      for (const cmd of matchedPollAsyncCmds) {
+        dispatcherClosureHasWorkerPollBody.add(`${closureKey}\0${cmd}`);
+      }
+    }
+  }
+  const findMappedClosureCommands = (symbolName: string): string[] => {
+    const keys = symbolName.match(dispatcherClosureRe);
+    if (!keys || keys.length === 0) {
+      return [];
+    }
+    const mappedCmds = new Set<string>();
+    for (const key of keys) {
+      const cmds = dispatcherClosureToAsyncCmds.get(key);
+      if (cmds) {
+        for (const cmd of cmds) {
+          mappedCmds.add(cmd);
+        }
+      }
+    }
+    return [...mappedCmds];
+  };
+  const hasMappedClosureWorkerPollBody = (symbolName: string, cmd: string): boolean => {
+    const keys = symbolName.match(dispatcherClosureRe);
+    if (!keys || keys.length === 0) {
+      return false;
+    }
+    return keys.some((key) => dispatcherClosureHasWorkerPollBody.has(`${key}\0${cmd}`));
+  };
 
   // Index UI wrappers, UI resolvers, UI boxing wrappers, UI spawns, and worker symbols per command and anchor.
   const uiCmdFrames = new Map<string, PeFunctionStackMeasurement[]>();
@@ -1701,6 +1994,18 @@ export async function verifyWindowsStackBudget(
     readonly symbol: string;
     readonly measurement: PeFunctionStackMeasurement;
   }[] = [];
+  const workerSingleTargetKeys = new Set<string>();
+  const pushWorkerSingleTarget = (
+    symbol: string,
+    measurement: PeFunctionStackMeasurement,
+  ): void => {
+    const key = `${symbol}@${measurement.beginAddress}`;
+    if (workerSingleTargetKeys.has(key)) {
+      return;
+    }
+    workerSingleTargetKeys.add(key);
+    workerAllSingleTargets.push({ symbol, measurement });
+  };
   const workerPollFrames: {
     readonly symbol: string;
     readonly measurement: PeFunctionStackMeasurement;
@@ -1786,6 +2091,11 @@ export async function verifyWindowsStackBudget(
     for (const cmd of findExecutingCommandNames(fn.name, allCommands)) {
       addUiPhysicalCommand(fn.rva, cmd);
     }
+    if (stripGenericArgs(fn.name).startsWith(dispatcherPrefix)) {
+      for (const cmd of findMappedClosureCommands(fn.name)) {
+        addUiPhysicalCommand(fn.rva, cmd);
+      }
+    }
   }
   for (const pub of coveredPublicAliases) {
     if (isWorkerPollSymbolName(pub.name) || isTokioRuntimeTaskSymbol(pub.name)) {
@@ -1795,8 +2105,13 @@ export async function verifyWindowsStackBudget(
     if (workerPhysicalRvas.has(parentRva)) {
       continue;
     }
-    const cmds = findExecutingCommandNames(pub.name, allCommands);
-    if (cmds.length > 0) {
+    const cmds = new Set<string>(findExecutingCommandNames(pub.name, allCommands));
+    if (stripGenericArgs(pub.name).startsWith(dispatcherPrefix)) {
+      for (const cmd of findMappedClosureCommands(pub.name)) {
+        cmds.add(cmd);
+      }
+    }
+    if (cmds.size > 0) {
       let list = uiPublicCmdsByRva.get(pub.rva);
       if (!list) {
         list = [];
@@ -1849,11 +2164,13 @@ export async function verifyWindowsStackBudget(
       if (
         pollClass.kind === "untyped-generic" ||
         pollClass.kind === "erased-dyn-future" ||
-        isDesktopOrServerExecPath(pollClass.headPath)
+        isDesktopOrServerExecPath(pollClass.headPath) ||
+        isDesktopTauriResponderFuture(pollClass.unwrappedType, dispatcherPrefix) ||
+        findMappedClosureCommands(pollClass.unwrappedType).length > 0
       ) {
         const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
@@ -1867,7 +2184,7 @@ export async function verifyWindowsStackBudget(
       ) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerShutdownFrames.push(m);
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
@@ -1880,27 +2197,35 @@ export async function verifyWindowsStackBudget(
       ) {
         const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerDropCellFrames.push(m);
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
+        pushWorkerSingleTarget(name, m);
       }
       return;
     }
 
     if (isWorker) {
       const ufcsSelf = extractUfcsSelf(name);
+      const mappedWorkerCmds = findMappedClosureCommands(name);
+      const verifiedMappedWorkerCmds = mappedWorkerCmds.filter((cmd) =>
+        hasMappedClosureWorkerPollBody(name, cmd),
+      );
+      const isResponderWorker = isDesktopTauriResponderFuture(name, dispatcherPrefix);
       const isOwnedWorker =
         isDesktopOrServerExecPath(execPath) ||
         (ufcsSelf !== undefined && isDesktopOrServerExecPath(stripGenericArgs(ufcsSelf))) ||
-        execCmds.length > 0;
+        execCmds.length > 0 ||
+        mappedWorkerCmds.length > 0 ||
+        isResponderWorker;
       if (isOwnedWorker) {
+        const workerCmdSet = new Set<string>([...execCmds, ...verifiedMappedWorkerCmds]);
         const isRequiredWorker =
-          execCmds.some((cmd) => inventory.async.has(cmd)) ||
+          [...execCmds, ...mappedWorkerCmds].some((cmd) => inventory.async.has(cmd)) ||
           executingPathContainsAnchor(name, "startup_backend_task") ||
           executingPathContainsAnchor(name, "startup_update_checks_task");
         const m = measureAt(rva, name, "worker-single", {
           allowFramelessLeaf: !isRequiredWorker,
         });
-        workerAllSingleTargets.push({ symbol: name, measurement: m });
-        for (const cmd of execCmds) {
+        pushWorkerSingleTarget(name, m);
+        for (const cmd of workerCmdSet) {
           let list = workerCmdBodies.get(cmd);
           if (!list) {
             list = [];
@@ -1941,7 +2266,11 @@ export async function verifyWindowsStackBudget(
         isInline && parentFuncRva !== undefined && parentFuncRva !== dispatcherFn.rva
           ? [...(uiCommandsByPhysicalRva.get(parentFuncRva) ?? [])]
           : [];
-      const associatedCmds = new Set<string>([...matchedCmds, ...wrapperParentCmds]);
+      const associatedCmds = new Set<string>([
+        ...matchedCmds,
+        ...wrapperParentCmds,
+        ...findMappedClosureCommands(name),
+      ]);
       if (associatedCmds.size > 0) {
         for (const cmd of associatedCmds) {
           appendToCommandMap(cmdMap, cmd, m);
@@ -1971,11 +2300,23 @@ export async function verifyWindowsStackBudget(
       return;
     }
 
+    if (isInline && parentFuncRva === dispatcherFn.rva && execPath.startsWith(dispatcherPrefix)) {
+      const mappedInlineCmds = findMappedClosureCommands(name);
+      if (mappedInlineCmds.length > 0) {
+        const m = measureAt(rva, name, "ui-ipc");
+        for (const cmd of mappedInlineCmds) {
+          appendToCommandMap(uiCmdFrames, cmd, m);
+        }
+        return;
+      }
+    }
+
     const isDispatcherChild = !isInline && execPath.startsWith(dispatcherPrefix);
     if (isDispatcherChild) {
       const m = measureAt(rva, name, "ui-ipc");
-      if (execCmds.length > 0) {
-        for (const cmd of execCmds) {
+      const childCmds = new Set<string>([...execCmds, ...findMappedClosureCommands(name)]);
+      if (childCmds.size > 0) {
+        for (const cmd of childCmds) {
           appendToCommandMap(uiCmdFrames, cmd, m);
         }
       } else if (!isPublicAlias) {
@@ -2616,7 +2957,7 @@ export async function verifyWindowsStackBudget(
         if (executingPathContainsAnchor(name, anchorName)) {
           const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
           workerBodies.push(m);
-          workerAllSingleTargets.push({ symbol: name, measurement: m });
+          pushWorkerSingleTarget(name, m);
         }
         return;
       }
@@ -3324,7 +3665,14 @@ export async function verifyWindowsStackBudget(
       pollClass.kind === "untyped-generic" || pollClass.kind === "erased-dyn-future";
     const pollCmds =
       pollClass.kind === "concrete"
-        ? findExecutingCommandNames(pollClass.unwrappedType, allCommands)
+        ? [
+            ...new Set([
+              ...findExecutingCommandNames(pollClass.unwrappedType, allCommands),
+              ...(isDesktopTauriResponderFuture(pollClass.unwrappedType, dispatcherPrefix)
+                ? findMappedClosureCommands(pollClass.unwrappedType)
+                : []),
+            ]),
+          ]
         : [];
     const pollHasStartupBackend =
       pollClass.kind === "concrete" &&
@@ -3339,7 +3687,12 @@ export async function verifyWindowsStackBudget(
     }
 
     for (const bodyEntry of bodyTargets) {
-      const bodyExecCmds = findExecutingCommandNames(bodyEntry.symbol, allCommands);
+      const bodyExecCmds = [
+        ...new Set([
+          ...findExecutingCommandNames(bodyEntry.symbol, allCommands),
+          ...findMappedClosureCommands(bodyEntry.symbol),
+        ]),
+      ];
       const bodyHasStartupBackend = executingPathContainsAnchor(
         bodyEntry.symbol,
         "startup_backend_task",

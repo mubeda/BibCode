@@ -15,6 +15,8 @@ import {
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
   parsePeImage,
+  resolveVerifiedFramelessTailTargets,
+  resolveVerifiedFramelessTailThunkTarget,
 } from "./windows-pe-stack.ts";
 
 function packX64PdataEntry(begin: number, end: number, unwindInfo: number): Buffer {
@@ -925,6 +927,320 @@ describe("x64 PE stack decoding", () => {
     expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x20, 16)).toBe(false);
     expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x40, 16)).toBe(false);
     expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x60, 16)).toBe(false);
+  });
+
+  it("treats ud2 (0x0f 0x0b) and __fastfail int 0x29 (0xcd 0x29) as non-RSP-modifying in frameless leaves while rejecting int 0x80", () => {
+    const ud2 = decodeX64Instruction(Buffer.from([0x0f, 0x0b]), 0);
+    expect(ud2).toMatchObject({ ok: true, nextPos: 2, modifiesRsp: false });
+
+    const fastfail = decodeX64Instruction(Buffer.from([0xcd, 0x29]), 0);
+    expect(fastfail).toMatchObject({ ok: true, nextPos: 2, modifiesRsp: false });
+
+    const int80 = decodeX64Instruction(Buffer.from([0xcd, 0x80]), 0);
+    expect(int80).toMatchObject({ ok: true, nextPos: 2, modifiesRsp: true });
+
+    expect(decodeX64Instruction(Buffer.from([0xcd]), 0).ok).toBe(false);
+
+    const text = Buffer.alloc(0x80, 0x90);
+    // Arc::clone-style frameless leaf with overflow check jumping/falling to ud2 (0x0f 0x0b)
+    const arcCloneUd2 = Buffer.from([
+      0x48,
+      0x8b,
+      0x02, // mov rax, [rdx]
+      0xf0,
+      0x48,
+      0xff,
+      0x00, // lock inc qword ptr [rax]
+      0x7e,
+      0x01, // jle +1
+      0xc3, // ret
+      0x0f,
+      0x0b, // ud2
+    ]);
+    arcCloneUd2.copy(text, 0);
+
+    // Frameless leaf with __fastfail int 0x29 trap
+    const fastfailLeaf = Buffer.from([
+      0x48,
+      0x8b,
+      0x02, // mov rax, [rdx]
+      0x7e,
+      0x01, // jle +1
+      0xc3, // ret
+      0xcd,
+      0x29, // int 0x29
+    ]);
+    fastfailLeaf.copy(text, 0x20);
+
+    // Frameless leaf with generic software interrupt int 0x80 must still fail closed
+    const int80Leaf = Buffer.from([
+      0x33,
+      0xc0, // xor eax, eax
+      0xcd,
+      0x80, // int 0x80
+      0xc3, // ret
+    ]);
+    int80Leaf.copy(text, 0x40);
+
+    const img = parsePeImage(syntheticPeX64({ text }));
+    expect(isVerifiedFramelessLeaf(img, SYNTHETIC_PE_TEXT_RVA, arcCloneUd2.length)).toBe(true);
+    expect(isVerifiedFramelessLeaf(img, SYNTHETIC_PE_TEXT_RVA + 0x20, fastfailLeaf.length)).toBe(
+      true,
+    );
+    expect(isVerifiedFramelessLeaf(img, SYNTHETIC_PE_TEXT_RVA + 0x40, int80Leaf.length)).toBe(
+      false,
+    );
+  });
+
+  it("resolves straight-line x64 and ARM64 tail-call thunks and rejects SP-modifying, branching, multi-jump, internal, or trapping thunks", () => {
+    const x64TargetRva = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const x64Text = Buffer.alloc(0x420, 0x90);
+    const writeJmpRel32 = (buf: Buffer, atOff: number, fromRva: number, toRva: number): void => {
+      buf.writeUInt8(0xe9, atOff);
+      buf.writeInt32LE((toRva - (fromRva + 5)) | 0, atOff + 1);
+    };
+
+    // +0x00: 5-byte jmp rel32
+    writeJmpRel32(x64Text, 0x00, SYNTHETIC_PE_TEXT_RVA, x64TargetRva);
+    // +0x20: straight-line non-SP setup + jmp rel32 (13 bytes)
+    Buffer.from([0x4c, 0x8d, 0x0d, 0x10, 0x00, 0x00, 0x00, 0x45, 0x31, 0xc0]).copy(x64Text, 0x20);
+    writeJmpRel32(x64Text, 0x2a, SYNTHETIC_PE_TEXT_RVA + 0x2a, x64TargetRva);
+    // +0x40: short jmp rel8 external
+    const rel8Target = SYNTHETIC_PE_TEXT_RVA + 0x60;
+    x64Text.writeUInt8(0xeb, 0x40);
+    x64Text.writeInt8(rel8Target - (SYNTHETIC_PE_TEXT_RVA + 0x42), 0x41);
+    // +0x60: jmp rel32 + trailing int3 + nop padding
+    writeJmpRel32(x64Text, 0x60, SYNTHETIC_PE_TEXT_RVA + 0x60, x64TargetRva);
+    Buffer.from([0xcc, 0xcc, 0x90]).copy(x64Text, 0x65);
+    // +0x80: conditional branch 0x74 + jmp rel32 -> reject
+    x64Text.writeUInt8(0x74, 0x80);
+    x64Text.writeUInt8(0x02, 0x81);
+    writeJmpRel32(x64Text, 0x82, SYNTHETIC_PE_TEXT_RVA + 0x82, x64TargetRva);
+    // +0xa0: near conditional branch 0x0f 0x84 + jmp rel32 -> reject
+    Buffer.from([0x0f, 0x84, 0x02, 0x00, 0x00, 0x00]).copy(x64Text, 0xa0);
+    writeJmpRel32(x64Text, 0xa6, SYNTHETIC_PE_TEXT_RVA + 0xa6, x64TargetRva);
+    // +0xc0: sub rsp, 8 + jmp rel32 -> reject
+    Buffer.from([0x48, 0x83, 0xec, 0x08]).copy(x64Text, 0xc0);
+    writeJmpRel32(x64Text, 0xc4, SYNTHETIC_PE_TEXT_RVA + 0xc4, x64TargetRva);
+    // +0xe0: call rel32 + jmp rel32 -> reject
+    x64CallRel32(SYNTHETIC_PE_TEXT_RVA + 0xe0, x64TargetRva).copy(x64Text, 0xe0);
+    writeJmpRel32(x64Text, 0xe5, SYNTHETIC_PE_TEXT_RVA + 0xe5, x64TargetRva);
+    // +0x100: indirect jmp rax -> reject
+    Buffer.from([0xff, 0xe0]).copy(x64Text, 0x100);
+    // +0x120: xor eax, eax; ret -> reject (0 targets)
+    Buffer.from([0x33, 0xc0, 0xc3]).copy(x64Text, 0x120);
+    // +0x140: internal jmp rel8 + ret -> reject
+    Buffer.from([0xeb, 0x00, 0xc3]).copy(x64Text, 0x140);
+    // +0x160: two jumps -> reject
+    writeJmpRel32(x64Text, 0x160, SYNTHETIC_PE_TEXT_RVA + 0x160, x64TargetRva);
+    writeJmpRel32(x64Text, 0x165, SYNTHETIC_PE_TEXT_RVA + 0x165, x64TargetRva);
+    // +0x180: jmp rel32 + trailing non-nop/int3 instruction -> reject
+    writeJmpRel32(x64Text, 0x180, SYNTHETIC_PE_TEXT_RVA + 0x180, x64TargetRva);
+    Buffer.from([0x33, 0xc0]).copy(x64Text, 0x185);
+    // +0x1a0: int3 before jmp rel32 -> reject
+    x64Text.writeUInt8(0xcc, 0x1a0);
+    writeJmpRel32(x64Text, 0x1a1, SYNTHETIC_PE_TEXT_RVA + 0x1a1, x64TargetRva);
+    // +0x400: target ret
+    x64Text.writeUInt8(0xc3, 0x400);
+
+    const x64Img = parsePeImage(syntheticPeX64({ text: x64Text }));
+    expect(resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA, 5)).toBe(
+      x64TargetRva,
+    );
+    expect(resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x20, 15)).toBe(
+      x64TargetRva,
+    );
+    expect(resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x40, 2)).toBe(
+      rel8Target,
+    );
+    expect(resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x60, 8)).toBe(
+      x64TargetRva,
+    );
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x80, 7),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xa0, 11),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xc0, 9),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xe0, 10),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x100, 2),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x120, 3),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x140, 3),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x160, 10),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x180, 7),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x1a0, 6),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA, 0),
+    ).toBeUndefined();
+    expect(resolveVerifiedFramelessTailThunkTarget(x64Img, 0x90000, 5)).toBeUndefined();
+
+    // ARM64 tail-call thunks
+    const armTargetRva = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const armB = (insnRva: number, toRva: number): Buffer =>
+      arm64Insn((0x14000000 | (((toRva - insnRva) / 4) & 0x03ffffff)) >>> 0);
+    const armText = Buffer.alloc(0x420, 0);
+    for (let i = 0; i < armText.length; i += 4) {
+      ARM64_NOP.copy(armText, i);
+    }
+    // +0x00: 4-byte b rel26
+    armB(SYNTHETIC_PE_TEXT_RVA, armTargetRva).copy(armText, 0x00);
+    // +0x20: mov w0, #0; b rel26 (8 bytes)
+    arm64Insn(0x52800000).copy(armText, 0x20);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x24, armTargetRva).copy(armText, 0x24);
+    // +0x40: udf #0; b rel26 -> reject
+    arm64Insn(0x00000000).copy(armText, 0x40);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x44, armTargetRva).copy(armText, 0x44);
+    // +0x60: brk #0; b rel26 -> reject
+    arm64Insn(0xd4200000).copy(armText, 0x60);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x64, armTargetRva).copy(armText, 0x64);
+    // +0x80: hlt #0; b rel26 -> reject
+    arm64Insn(0xd4400000).copy(armText, 0x80);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x84, armTargetRva).copy(armText, 0x84);
+    // +0xa0: bl + b -> reject
+    arm64Bl(SYNTHETIC_PE_TEXT_RVA + 0xa0, armTargetRva).copy(armText, 0xa0);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0xa4, armTargetRva).copy(armText, 0xa4);
+    // +0xc0: blr x0; b -> reject
+    arm64Insn(0xd63f0000).copy(armText, 0xc0);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0xc4, armTargetRva).copy(armText, 0xc4);
+    // +0xe0: br x16 -> reject
+    arm64Insn(0xd61f0200).copy(armText, 0xe0);
+    // +0x100: b.eq; b -> reject
+    arm64Insn(0x54000040).copy(armText, 0x100);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x104, armTargetRva).copy(armText, 0x104);
+    // +0x120: cbz x0; b -> reject
+    arm64Insn(0xb4000040).copy(armText, 0x120);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x124, armTargetRva).copy(armText, 0x124);
+    // +0x140: tbz x0, #0; b -> reject
+    arm64Insn(0x36000040).copy(armText, 0x140);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x144, armTargetRva).copy(armText, 0x144);
+    // +0x160: sub sp, sp, #16; b -> reject
+    arm64Insn(0xd10043ff).copy(armText, 0x160);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x164, armTargetRva).copy(armText, 0x164);
+    // +0x180: b target; nop (not final instruction) -> reject
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x180, armTargetRva).copy(armText, 0x180);
+    ARM64_NOP.copy(armText, 0x184);
+    // +0x1a0: nop; b internal (+0x1a0) -> reject
+    ARM64_NOP.copy(armText, 0x1a0);
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x1a4, SYNTHETIC_PE_TEXT_RVA + 0x1a0).copy(armText, 0x1a4);
+    // +0x1c0: ret -> reject
+    ARM64_RET.copy(armText, 0x1c0);
+    ARM64_RET.copy(armText, 0x400);
+
+    const armImg = parsePeImage(syntheticPeArm64({ text: armText }));
+    expect(resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA, 4)).toBe(
+      armTargetRva,
+    );
+    expect(resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA + 0x20, 8)).toBe(
+      armTargetRva,
+    );
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA, 5),
+    ).toBeUndefined();
+    for (const badOff of [
+      0x40, 0x60, 0x80, 0xa0, 0xc0, 0xe0, 0x100, 0x120, 0x140, 0x160, 0x180, 0x1a0,
+    ]) {
+      expect(
+        resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA + badOff, 8),
+      ).toBeUndefined();
+    }
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA + 0x1c0, 4),
+    ).toBeUndefined();
+    expect(resolveVerifiedFramelessTailThunkTarget(armImg, 0x90000, 4)).toBeUndefined();
+  });
+
+  it("allows trailing INT3/NOP alignment padding after an unconditional terminal external jump while still rejecting reachable or non-padding bytes (R2 Codex #9)", () => {
+    const targetA = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const targetB = SYNTHETIC_PE_TEXT_RVA + 0x420;
+    const writeJmpRel32 = (buf: Buffer, atOff: number, fromRva: number, toRva: number): void => {
+      buf.writeUInt8(0xe9, atOff);
+      buf.writeInt32LE((toRva - (fromRva + 5)) | 0, atOff + 1);
+    };
+
+    const x64Text = Buffer.alloc(0x460, 0x90);
+    // +0x00: 8-byte frameless tail thunk with trailing INT3 alignment padding (e9 rel32 cc cc cc)
+    writeJmpRel32(x64Text, 0x00, SYNTHETIC_PE_TEXT_RVA + 0x00, targetA);
+    x64Text.writeUInt8(0xcc, 0x05);
+    x64Text.writeUInt8(0xcc, 0x06);
+    x64Text.writeUInt8(0xcc, 0x07);
+
+    // +0x20: short external jmp + mixed NOP/INT3 alignment padding (eb rel8 90 cc 90 cc)
+    const rel8Target = SYNTHETIC_PE_TEXT_RVA + 0x60;
+    x64Text.writeUInt8(0xeb, 0x20);
+    x64Text.writeInt8(rel8Target - (SYNTHETIC_PE_TEXT_RVA + 0x22), 0x21);
+    x64Text.writeUInt8(0x90, 0x22);
+    x64Text.writeUInt8(0xcc, 0x23);
+    x64Text.writeUInt8(0x90, 0x24);
+    x64Text.writeUInt8(0xcc, 0x25);
+
+    // +0x40: external jmp followed by INT3 then indirect jmp rax (NOT padding -> MUST reject)
+    writeJmpRel32(x64Text, 0x40, SYNTHETIC_PE_TEXT_RVA + 0x40, targetA);
+    x64Text.writeUInt8(0xcc, 0x45);
+    x64Text.writeUInt8(0xff, 0x46);
+    x64Text.writeUInt8(0xe0, 0x47);
+
+    // +0x60: internal jcc jumping over unconditional external jmp to trailing indirect jmp rax -> MUST reject
+    x64Text.writeUInt8(0x74, 0x60); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0x61);
+    writeJmpRel32(x64Text, 0x62, SYNTHETIC_PE_TEXT_RVA + 0x62, targetA);
+    x64Text.writeUInt8(0xff, 0x67); // jmp rax at offset 7
+    x64Text.writeUInt8(0xe0, 0x68);
+
+    // +0x80: internal jcc jumping over unconditional external jmp to second external jmp -> follows BOTH targets
+    x64Text.writeUInt8(0x74, 0x80); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0x81);
+    writeJmpRel32(x64Text, 0x82, SYNTHETIC_PE_TEXT_RVA + 0x82, targetA);
+    writeJmpRel32(x64Text, 0x87, SYNTHETIC_PE_TEXT_RVA + 0x87, targetB);
+    x64Text.writeUInt8(0xcc, 0x8c);
+    x64Text.writeUInt8(0xcc, 0x8d);
+
+    // +0xa0: internal jcc jumping into INT3 padding after external jmp -> MUST reject
+    x64Text.writeUInt8(0x74, 0xa0); // je +5 (offset 0x07 inside function)
+    x64Text.writeInt8(5, 0xa1);
+    writeJmpRel32(x64Text, 0xa2, SYNTHETIC_PE_TEXT_RVA + 0xa2, targetA);
+    x64Text.writeUInt8(0xcc, 0xa7);
+    x64Text.writeUInt8(0xcc, 0xa8);
+
+    x64Text.writeUInt8(0xc3, 0x400);
+    x64Text.writeUInt8(0xc3, 0x420);
+
+    const img = parsePeImage(syntheticPeX64({ text: x64Text }));
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x00, 8)).toEqual([
+      targetA,
+    ]);
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x20, 6)).toEqual([
+      rel8Target,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x40, 8),
+    ).toBeUndefined();
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x60, 9),
+    ).toBeUndefined();
+    expect(resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0x80, 14)).toEqual([
+      targetA,
+      targetB,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + 0xa0, 9),
+    ).toBeUndefined();
   });
 });
 
@@ -3893,5 +4209,231 @@ describe("ARM64 PE stack decoding", () => {
       measurePeFunctionStackBytes(image, fnPosLd1X0Rva, "pos_ld1_x0_before_fp_restore", chkstkSet)
         .totalBytes,
     ).toBe(16);
+  });
+
+  it("resolves generalized x64/ARM64 frameless tail targets across conditional branches, rejects SVE/unallocated/indirect/SP ops, and tightens isVerifiedFramelessLeaf to pure ret leaves (R1 Codex #1, Claude #2, Codex #4, Codex #7)", () => {
+    const x64TargetA = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const x64TargetB = SYNTHETIC_PE_TEXT_RVA + 0x420;
+    const writeJmpRel32 = (buf: Buffer, atOff: number, fromRva: number, toRva: number): void => {
+      buf.writeUInt8(0xe9, atOff);
+      buf.writeInt32LE((toRva - (fromRva + 5)) | 0, atOff + 1);
+    };
+    const writeJccRel32 = (
+      buf: Buffer,
+      atOff: number,
+      fromRva: number,
+      op2: number,
+      toRva: number,
+    ): void => {
+      buf.writeUInt8(0x0f, atOff);
+      buf.writeUInt8(op2, atOff + 1);
+      buf.writeInt32LE((toRva - (fromRva + 6)) | 0, atOff + 2);
+    };
+
+    const x64Text = Buffer.alloc(0x460, 0x90);
+    // +0x00: test rcx, rcx; je x64TargetA (near 0f 84); jmp x64TargetB (multi-branch dispatcher, 14 bytes)
+    Buffer.from([0x48, 0x85, 0xc9]).copy(x64Text, 0x00);
+    writeJccRel32(x64Text, 0x03, SYNTHETIC_PE_TEXT_RVA + 0x03, 0x84, x64TargetA);
+    writeJmpRel32(x64Text, 0x09, SYNTHETIC_PE_TEXT_RVA + 0x09, x64TargetB);
+
+    // +0x20: short external jcc + ret fast-path (test rcx, rcx; je +0x3de -> +0x400; xor eax, eax; ret)
+    // Use jcc rel8 jumping to +0x60 (outside [0x20, 0x20+8)!) + xor eax, eax; ret (8 bytes)
+    const x64Rel8External = SYNTHETIC_PE_TEXT_RVA + 0x60;
+    Buffer.from([
+      0x48,
+      0x85,
+      0xc9,
+      0x74,
+      x64Rel8External - (SYNTHETIC_PE_TEXT_RVA + 0x25),
+      0x33,
+      0xc0,
+      0xc3,
+    ]).copy(x64Text, 0x20);
+
+    // +0x40: duplicate targets + jrcxz/loop external branches -> deduplicated
+    const x64LoopTarget = SYNTHETIC_PE_TEXT_RVA + 0x80;
+    Buffer.from([
+      0xe3,
+      x64LoopTarget - (SYNTHETIC_PE_TEXT_RVA + 0x42), // jrcxz -> +0x80
+      0xe2,
+      x64LoopTarget - (SYNTHETIC_PE_TEXT_RVA + 0x44), // loop -> +0x80
+    ]).copy(x64Text, 0x40);
+    writeJmpRel32(x64Text, 0x44, SYNTHETIC_PE_TEXT_RVA + 0x44, x64TargetA);
+    writeJmpRel32(x64Text, 0x49, SYNTHETIC_PE_TEXT_RVA + 0x49, x64TargetA);
+
+    // +0x60: pure external jmp rel32 (must NOT satisfy isVerifiedFramelessLeaf!)
+    writeJmpRel32(x64Text, 0x60, SYNTHETIC_PE_TEXT_RVA + 0x60, x64TargetA);
+
+    // +0x80: pure external jmp rel8 (must NOT satisfy isVerifiedFramelessLeaf!)
+    x64Text.writeUInt8(0xeb, 0x80);
+    x64Text.writeInt8(x64Rel8External - (SYNTHETIC_PE_TEXT_RVA + 0x82), 0x81);
+
+    // +0xa0: indirect jmp rax (must NOT satisfy isVerifiedFramelessLeaf or resolveVerifiedFramelessTailTargets!)
+    Buffer.from([0xff, 0xe0]).copy(x64Text, 0xa0);
+
+    // +0xc0: internal jcc + ret (valid pure leaf, NO tail targets)
+    Buffer.from([0x48, 0x85, 0xc9, 0x74, 0x02, 0x33, 0xc0, 0xc3]).copy(x64Text, 0xc0);
+
+    // +0xe0: sub rsp, 8 + external jcc + ret -> rejected by both
+    Buffer.from([0x48, 0x83, 0xec, 0x08, 0x0f, 0x84, 0x00, 0x00, 0x00, 0x00, 0xc3]).copy(
+      x64Text,
+      0xe0,
+    );
+    writeJccRel32(x64Text, 0xe4, SYNTHETIC_PE_TEXT_RVA + 0xe4, 0x84, x64TargetA);
+
+    x64Text.writeUInt8(0xc3, 0x400);
+    x64Text.writeUInt8(0xc3, 0x420);
+
+    const x64Img = parsePeImage(syntheticPeX64({ text: x64Text }));
+    expect(resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x00, 14)).toEqual([
+      x64TargetA,
+      x64TargetB,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x00, 14),
+    ).toBeUndefined();
+
+    expect(resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x20, 8)).toEqual([
+      x64Rel8External,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x20, 8),
+    ).toBeUndefined();
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x20, 8)).toBe(false);
+
+    expect(resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x40, 14)).toEqual([
+      x64LoopTarget,
+      x64TargetA,
+    ]);
+
+    expect(resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x60, 5)).toEqual([
+      x64TargetA,
+    ]);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x60, 5)).toBe(false);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0x80, 2)).toBe(false);
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xa0, 2)).toBe(false);
+    expect(
+      resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xa0, 2),
+    ).toBeUndefined();
+
+    expect(
+      resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xc0, 8),
+    ).toBeUndefined();
+    expect(isVerifiedFramelessLeaf(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xc0, 8)).toBe(true);
+
+    expect(
+      resolveVerifiedFramelessTailTargets(x64Img, SYNTHETIC_PE_TEXT_RVA + 0xe0, 11),
+    ).toBeUndefined();
+
+    // ARM64: multi-target conditional branches, safe classes, SVE rejection, system/unallocated rejection, and pure ret leaf tightening
+    const armTargetA = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const armTargetB = SYNTHETIC_PE_TEXT_RVA + 0x420;
+    const armTargetC = SYNTHETIC_PE_TEXT_RVA + 0x440;
+    const armB = (insnRva: number, toRva: number): Buffer =>
+      arm64Insn((0x14000000 | (((toRva - insnRva) / 4) & 0x03ffffff)) >>> 0);
+    const armBCond = (insnRva: number, toRva: number, cond = 0): Buffer =>
+      arm64Insn((0x54000000 | ((((toRva - insnRva) / 4) & 0x7ffff) << 5) | (cond & 0xf)) >>> 0);
+    const armCbz = (insnRva: number, toRva: number, reg = 0): Buffer =>
+      arm64Insn((0xb4000000 | ((((toRva - insnRva) / 4) & 0x7ffff) << 5) | (reg & 0x1f)) >>> 0);
+    const armTbz = (insnRva: number, toRva: number, reg = 0): Buffer =>
+      arm64Insn((0x36000000 | ((((toRva - insnRva) / 4) & 0x3fff) << 5) | (reg & 0x1f)) >>> 0);
+
+    const armText = Buffer.alloc(0x460, 0);
+    for (let i = 0; i < armText.length; i += 4) {
+      ARM64_NOP.copy(armText, i);
+    }
+
+    // +0x00: bti c; ldr x0, [x1]; add x0, x0, x2; fadd d0, d0, d1; b.eq A; cbz x0, B; tbz x1, #0, C; b A (32 bytes)
+    Buffer.concat([
+      arm64Insn(0xd503245f), // bti c
+      arm64Insn(0xf9400020), // ldr x0, [x1]
+      arm64Insn(0x8b020000), // add x0, x0, x2
+      arm64Insn(0x1e612800), // fadd d0, d0, d1
+      armBCond(SYNTHETIC_PE_TEXT_RVA + 0x10, armTargetA),
+      armCbz(SYNTHETIC_PE_TEXT_RVA + 0x14, armTargetB),
+      armTbz(SYNTHETIC_PE_TEXT_RVA + 0x18, armTargetC, 1),
+      armB(SYNTHETIC_PE_TEXT_RVA + 0x1c, armTargetA),
+    ]).copy(armText, 0x00);
+
+    // +0x40: cbz x0, armTargetA; ret (8 bytes)
+    Buffer.concat([armCbz(SYNTHETIC_PE_TEXT_RVA + 0x40, armTargetA), ARM64_RET]).copy(
+      armText,
+      0x40,
+    );
+
+    // +0x60: SVE addvl sp, sp, #-1 (0x043f57ff); b armTargetA (8 bytes) -> MUST REJECT
+    Buffer.concat([arm64Insn(0x043f57ff), armB(SYNTHETIC_PE_TEXT_RVA + 0x64, armTargetA)]).copy(
+      armText,
+      0x60,
+    );
+
+    // +0x80: SVE addvl sp, sp, #-1 (0x043f57ff); ret (8 bytes) -> leaf MUST REJECT
+    Buffer.concat([arm64Insn(0x043f57ff), ARM64_RET]).copy(armText, 0x80);
+
+    // +0xa0: svc #0 (0xd4000001); b armTargetA (8 bytes) -> MUST REJECT
+    Buffer.concat([arm64Insn(0xd4000001), armB(SYNTHETIC_PE_TEXT_RVA + 0xa4, armTargetA)]).copy(
+      armText,
+      0xa0,
+    );
+
+    // +0xc0: mrs x0, tpidr_el0 (0xd53bd040); b armTargetA (8 bytes) -> MUST REJECT
+    Buffer.concat([arm64Insn(0xd53bd040), armB(SYNTHETIC_PE_TEXT_RVA + 0xc4, armTargetA)]).copy(
+      armText,
+      0xc0,
+    );
+
+    // +0xe0: unallocated op0=1 (0x02000000); b armTargetA (8 bytes) -> MUST REJECT
+    Buffer.concat([arm64Insn(0x02000000), armB(SYNTHETIC_PE_TEXT_RVA + 0xe4, armTargetA)]).copy(
+      armText,
+      0xe0,
+    );
+
+    // +0x100: pure external b armTargetA (4 bytes) -> leaf MUST REJECT
+    armB(SYNTHETIC_PE_TEXT_RVA + 0x100, armTargetA).copy(armText, 0x100);
+
+    // +0x120: indirect br x16 (4 bytes) -> leaf MUST REJECT
+    arm64Insn(0xd61f0200).copy(armText, 0x120);
+
+    // +0x140: internal b.eq +8 -> ret; nop; ret (12 bytes) -> valid pure leaf!
+    Buffer.concat([
+      armBCond(SYNTHETIC_PE_TEXT_RVA + 0x140, SYNTHETIC_PE_TEXT_RVA + 0x148),
+      ARM64_NOP,
+      ARM64_RET,
+    ]).copy(armText, 0x140);
+
+    ARM64_RET.copy(armText, 0x400);
+    ARM64_RET.copy(armText, 0x420);
+    ARM64_RET.copy(armText, 0x440);
+
+    const armImg = parsePeImage(syntheticPeArm64({ text: armText }));
+    expect(resolveVerifiedFramelessTailTargets(armImg, SYNTHETIC_PE_TEXT_RVA + 0x00, 32)).toEqual([
+      armTargetA,
+      armTargetB,
+      armTargetC,
+    ]);
+    expect(
+      resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA + 0x00, 32),
+    ).toBeUndefined();
+
+    expect(resolveVerifiedFramelessTailTargets(armImg, SYNTHETIC_PE_TEXT_RVA + 0x40, 8)).toEqual([
+      armTargetA,
+    ]);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x40, 8)).toBe(false);
+
+    for (const badOff of [0x60, 0xa0, 0xc0, 0xe0]) {
+      expect(
+        resolveVerifiedFramelessTailTargets(armImg, SYNTHETIC_PE_TEXT_RVA + badOff, 8),
+      ).toBeUndefined();
+      expect(
+        resolveVerifiedFramelessTailThunkTarget(armImg, SYNTHETIC_PE_TEXT_RVA + badOff, 8),
+      ).toBeUndefined();
+    }
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x80, 8)).toBe(false);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x100, 4)).toBe(false);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x120, 4)).toBe(false);
+    expect(isVerifiedFramelessLeaf(armImg, SYNTHETIC_PE_TEXT_RVA + 0x140, 12)).toBe(true);
+    expect(
+      resolveVerifiedFramelessTailTargets(armImg, SYNTHETIC_PE_TEXT_RVA + 0x140, 12),
+    ).toBeUndefined();
   });
 });
