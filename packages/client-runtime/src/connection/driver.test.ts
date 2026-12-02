@@ -1206,18 +1206,36 @@ describe("ConnectionDriver sliding renewal", () => {
           )
           .pipe(Effect.forkChild);
         yield* TestClock.adjust(0);
-        expect(nullProgress.map((p) => p.stage)).toEqual(["preparing", "opening", "configuring"]);
-        const nullConfiguring = nullProgress.find((p) => p.stage === "configuring");
+        expect(nullProgress.map((p) => p.stage)).toEqual([
+          "preparing",
+          "opening",
+          "configuring",
+          "configuring",
+        ]);
+        const nullConfiguringEvents = nullProgress.filter((p) => p.stage === "configuring");
+        const firstNullConfiguring = nullConfiguringEvents[0];
+        const lastNullConfiguring = nullConfiguringEvents[nullConfiguringEvents.length - 1];
         expect(
-          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null,
+          firstNullConfiguring && "session" in firstNullConfiguring
+            ? firstNullConfiguring.session
+            : undefined,
+        ).toBeNull();
+        expect(
+          lastNullConfiguring && "session" in lastNullConfiguring
+            ? lastNullConfiguring.session
+            : null,
         ).not.toBeNull();
         expect(
-          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : undefined,
+          lastNullConfiguring && "session" in lastNullConfiguring
+            ? lastNullConfiguring.session
+            : undefined,
         ).toBeDefined();
         yield* Deferred.succeed(nullReady, undefined);
         const nullLease = yield* Fiber.join(nullConnecting);
         expect(nullLease.session).toBe(
-          nullConfiguring && "session" in nullConfiguring ? nullConfiguring.session : null,
+          lastNullConfiguring && "session" in lastNullConfiguring
+            ? lastNullConfiguring.session
+            : null,
         );
 
         const nowMs = yield* Clock.currentTimeMillis;
@@ -1502,7 +1520,10 @@ describe("ConnectionDriver sliding renewal", () => {
           yield* Deferred.await(tabAConfirmStarted);
 
           const tabBLease = yield* Effect.scoped(
-            tabB.driver.connect({ target: bearerTarget, profile: Option.none() }, () => Effect.void),
+            tabB.driver.connect(
+              { target: bearerTarget, profile: Option.none() },
+              () => Effect.void,
+            ),
           );
           expect(tabBLease.renewalFailed).toBe(true);
           expect(sharedCredentialsMap.get(bearerTarget.connectionId)).toEqual(

@@ -400,6 +400,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     ) {
       yield* SubscriptionRef.set(subscriptionSession, Option.some(progress.session));
     }
+    const currentState = yield* SubscriptionRef.get(state);
+    if (
+      progress.stage === "configuring" &&
+      currentState.phase === "connecting" &&
+      currentState.stage === "configuring" &&
+      currentState.generation === generation &&
+      currentState.attempt === attempt
+    ) {
+      return;
+    }
     yield* setState(
       connectingState(yield* Ref.get(intent), generation, attempt, lastFailure, progress.stage),
     );
