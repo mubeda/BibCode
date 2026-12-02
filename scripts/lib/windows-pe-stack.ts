@@ -732,7 +732,7 @@ function scanX64ChkstkProbe(
   chkstkRvas: ReadonlySet<number>,
   symbolName: string,
 ): number | undefined {
-  if (chkstkRvas.size === 0 || sizeOfProlog === 0) {
+  if (sizeOfProlog === 0) {
     return undefined;
   }
   const prologLen = Math.min(sizeOfProlog, Math.max(0, endAddress - beginAddress));
@@ -756,15 +756,26 @@ function scanX64ChkstkProbe(
     const callRva = beginAddress + i;
     const rel32 = prolog.readInt32LE(i + 1);
     const targetRva = (callRva + 5 + rel32) >>> 0;
-    if (!chkstkRvas.has(targetRva)) {
-      continue;
-    }
-    if (!isX64SubRspRax(prolog, i + 5)) {
+    const isKnownChkstk = chkstkRvas.has(targetRva);
+    const hasSubRspRax = isX64SubRspRax(prolog, i + 5);
+    if (isKnownChkstk && !hasSubRspRax) {
       throw new PeStackDecodeError(
         "INVALID_CHKSTK_PROLOGUE",
         `x64 call __chkstk at RVA 0x${callRva.toString(16)} in ${symbolName} is not followed by sub rsp, rax within SizeOfProlog`,
         { symbolName, rva: callRva },
       );
+    }
+    if (!isKnownChkstk) {
+      if (!hasSubRspRax) {
+        continue;
+      }
+      if (chkstkRvas.size > 0) {
+        throw new PeStackDecodeError(
+          "UNRESOLVED_CHKSTK_PROBE",
+          `x64 call at RVA 0x${callRva.toString(16)} before sub rsp, rax targets 0x${targetRva.toString(16)} outside __chkstk in ${symbolName}`,
+          { symbolName, rva: callRva },
+        );
+      }
     }
     const currentProbe = readX64RaxImmediateBeforeCall(prolog, i, symbolName, callRva);
     probedBytes = (probedBytes ?? 0) + currentProbe;
@@ -1156,7 +1167,7 @@ function scanArm64ChkstkProbe(
   symbolName: string,
 ): { readonly inPrologProbedBytes: number | undefined; readonly postPrologProbedBytes: number | undefined } {
   const funcLenBytes = Math.max(0, endAddress - beginAddress);
-  if (chkstkRvas.size === 0 || funcLenBytes < 4) {
+  if (funcLenBytes < 4) {
     return { inPrologProbedBytes: undefined, postPrologProbedBytes: undefined };
   }
   const funcBytes = image.sliceRva(beginAddress, funcLenBytes);
@@ -1172,30 +1183,56 @@ function scanArm64ChkstkProbe(
   let postPrologProbedBytes: number | undefined;
   for (let off = 0; off <= funcBytes.length - 4; off += 4) {
     const insn = funcBytes.readUInt32LE(off);
-    if ((insn & 0xfc000000) >>> 0 !== 0x94000000) {
+    if ((insn & 0xfc000000) >>> 0 === 0x94000000) {
+      const blRva = beginAddress + off;
+      const imm26 = (insn << 6) >> 6;
+      const targetRva = (blRva + imm26 * 4) >>> 0;
+      if (chkstkRvas.has(targetRva)) {
+        if (off + 8 > funcBytes.length || funcBytes.readUInt32LE(off + 4) !== 0xcb2f73ff) {
+          throw new PeStackDecodeError(
+            "INVALID_CHKSTK_PROLOGUE",
+            `ARM64 bl __chkstk at RVA 0x${blRva.toString(16)} in ${symbolName} is not followed by sub sp, sp, x15, lsl #4`,
+            { symbolName, rva: blRva },
+          );
+        }
+      }
       continue;
     }
-    const blRva = beginAddress + off;
-    const imm26 = (insn << 6) >> 6;
-    const targetRva = (blRva + imm26 * 4) >>> 0;
-    if (!chkstkRvas.has(targetRva)) {
+    if (insn !== 0xcb2f73ff) {
       continue;
     }
-    if (off + 8 > funcBytes.length || funcBytes.readUInt32LE(off + 4) !== 0xcb2f73ff) {
+    if (off < 4) {
       throw new PeStackDecodeError(
-        "INVALID_CHKSTK_PROLOGUE",
-        `ARM64 bl __chkstk at RVA 0x${blRva.toString(16)} in ${symbolName} is not followed by sub sp, sp, x15, lsl #4`,
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 sub sp, sp, x15, lsl #4 at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} has no preceding bl instruction`,
+        { symbolName, rva: beginAddress + off },
+      );
+    }
+    const prev = funcBytes.readUInt32LE(off - 4);
+    if ((prev & 0xfc000000) >>> 0 !== 0x94000000) {
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 sub sp, sp, x15, lsl #4 at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName} is not preceded by a bl instruction`,
+        { symbolName, rva: beginAddress + off },
+      );
+    }
+    const blOffset = off - 4;
+    const blRva = beginAddress + blOffset;
+    const imm26 = (prev << 6) >> 6;
+    const targetRva = (blRva + imm26 * 4) >>> 0;
+    if (chkstkRvas.size > 0 && !chkstkRvas.has(targetRva)) {
+      throw new PeStackDecodeError(
+        "UNRESOLVED_CHKSTK_PROBE",
+        `ARM64 bl at RVA 0x${blRva.toString(16)} before sub sp, sp, x15, lsl #4 targets 0x${targetRva.toString(16)} outside __chkstk in ${symbolName}`,
         { symbolName, rva: blRva },
       );
     }
-    const probe = readArm64X15ImmediateBeforeBl(funcBytes, off, symbolName, blRva);
-    const subOffset = off + 4;
-    if (subOffset < prologByteLength) {
+    const probe = readArm64X15ImmediateBeforeBl(funcBytes, blOffset, symbolName, blRva);
+    if (off < prologByteLength) {
       inPrologProbedBytes = (inPrologProbedBytes ?? 0) + probe;
     } else {
       postPrologProbedBytes = (postPrologProbedBytes ?? 0) + probe;
     }
-    off += 4;
   }
   return { inPrologProbedBytes, postPrologProbedBytes };
 }
