@@ -11058,7 +11058,9 @@ done
         control.attach_provider_usage(usage.clone()).await;
 
         let initial = usage
-            .refresh(Some(vec![crate::provider_usage::ProviderUsageProvider::Claude]))
+            .refresh(Some(vec![
+                crate::provider_usage::ProviderUsageProvider::Claude,
+            ]))
             .await;
         assert_eq!(
             initial.providers[0].status,

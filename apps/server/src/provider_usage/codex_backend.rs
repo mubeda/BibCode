@@ -1632,9 +1632,7 @@ mod tests {
             let replacement_calls = replacement_calls.clone();
             move |_| {
                 replacement_calls.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async {
-                    Ok(br#"{"tokens":{"access_token":"allowed-token"}}"#.to_vec())
-                })
+                Box::pin(async { Ok(br#"{"tokens":{"access_token":"allowed-token"}}"#.to_vec()) })
             }
         });
         let replacement =

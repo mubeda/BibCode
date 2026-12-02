@@ -3628,7 +3628,11 @@ done"#,
 
         let reset_task = tokio::spawn({
             let service = service.clone();
-            async move { service.consume_codex_rate_limit_reset("req-in-flight").await }
+            async move {
+                service
+                    .consume_codex_rate_limit_reset("req-in-flight")
+                    .await
+            }
         });
         entered_rx.await.expect("reset consumer entered");
         assert_eq!(active.load(Ordering::SeqCst), 1);
