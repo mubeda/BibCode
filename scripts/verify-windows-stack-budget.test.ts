@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - These tests create temporary PE binaries and Breakpad symbol stores.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -1575,5 +1576,76 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
     });
     expect(report.asyncCommandsCovered).toBe(40);
     expect(report.uiIpc.totalBytes).toBe(60_000);
+  });
+
+  it("prints offending symbols, arch, measured bytes, and budget to CLI stderr on startup and exit budget failures", () => {
+    const dir = makeTempDir("cli-lifecycle-err-");
+    const cliPath = NodePath.join(REPO_ROOT, "scripts", "verify-windows-stack-budget.ts");
+
+    const badStartup = buildCompliantFixture({
+      workDir: NodePath.join(dir, "startup"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["outer_setup", 100_000],
+        ["setup_desktop_app", 100_000],
+        ["startup_backend_spawn", 70_000],
+      ]),
+    });
+    const startupCli = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "--binary",
+        badStartup.binaryPath,
+        "--symbols-store",
+        badStartup.symbolsStore,
+        "--arch",
+        "x64",
+        "--commands-dir",
+        REAL_COMMANDS_DIR,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(startupCli.status).toBe(1);
+    expect(startupCli.stderr).toMatch(/x64/);
+    expect(startupCli.stderr).toMatch(/UI_STARTUP_STACK_EXCEEDED/);
+    expect(startupCli.stderr).toMatch(/setup_desktop_app/);
+    expect(startupCli.stderr).toMatch(/startup_backend_task/);
+    expect(startupCli.stderr).toMatch(/run::closure\$1/);
+    expect(startupCli.stderr).toMatch(/270000/);
+    expect(startupCli.stderr).toMatch(/262144/);
+
+    const badExit = buildCompliantFixture({
+      workDir: NodePath.join(dir, "exit"),
+      arch: "x64",
+      stackOverrides: new Map([
+        ["handle_desktop_run_event", 100_000],
+        ["block_on", 100_000],
+        ["prepare_desktop_runtime_for_exit", 70_000],
+      ]),
+    });
+    const exitCli = NodeChildProcess.spawnSync(
+      process.execPath,
+      [
+        cliPath,
+        "--binary",
+        badExit.binaryPath,
+        "--symbols-store",
+        badExit.symbolsStore,
+        "--arch",
+        "x64",
+        "--commands-dir",
+        REAL_COMMANDS_DIR,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(exitCli.status).toBe(1);
+    expect(exitCli.stderr).toMatch(/x64/);
+    expect(exitCli.stderr).toMatch(/UI_EXIT_STACK_EXCEEDED/);
+    expect(exitCli.stderr).toMatch(/handle_desktop_run_event/);
+    expect(exitCli.stderr).toMatch(/block_on/);
+    expect(exitCli.stderr).toMatch(/prepare_desktop_runtime_for_exit/);
+    expect(exitCli.stderr).toMatch(/270000/);
+    expect(exitCli.stderr).toMatch(/262144/);
   });
 });
