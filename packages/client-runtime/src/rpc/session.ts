@@ -533,14 +533,19 @@ export const make = Effect.gen(function* () {
         Effect.asVoid,
       );
 
+    const completeAttempt = (session: EstablishingRpcSession, slot: "primary" | "fallback") =>
+      Effect.gen(function* () {
+        const authReply = yield* session.e2eeAuthenticated;
+        yield* Deferred.succeed(outerAuthenticatedSlot, slot);
+        yield* Deferred.succeed(outerE2eeAuthenticated, authReply);
+        yield* Deferred.succeed(outerConnected, undefined);
+        yield* forwardClosed(session);
+      });
+
     yield* Effect.gen(function* () {
       const attempt1Exit = yield* attempt1.session.connected.pipe(Effect.exit);
       if (attempt1Exit._tag === "Success") {
-        const authReply = yield* attempt1.session.e2eeAuthenticated;
-        yield* Deferred.succeed(outerAuthenticatedSlot, "primary");
-        yield* Deferred.succeed(outerE2eeAuthenticated, authReply);
-        yield* Deferred.succeed(outerConnected, undefined);
-        yield* forwardClosed(attempt1.session);
+        yield* completeAttempt(attempt1.session, "primary");
         return;
       }
 
@@ -579,11 +584,7 @@ export const make = Effect.gen(function* () {
 
       const attempt2Exit = yield* attempt2.session.connected.pipe(Effect.exit);
       if (attempt2Exit._tag === "Success") {
-        const authReply = yield* attempt2.session.e2eeAuthenticated;
-        yield* Deferred.succeed(outerAuthenticatedSlot, "fallback");
-        yield* Deferred.succeed(outerE2eeAuthenticated, authReply);
-        yield* Deferred.succeed(outerConnected, undefined);
-        yield* forwardClosed(attempt2.session);
+        yield* completeAttempt(attempt2.session, "fallback");
         return;
       }
 
@@ -593,6 +594,7 @@ export const make = Effect.gen(function* () {
           onSuccess: (neverValue) => neverValue,
         }),
       );
+      yield* closeActiveScope();
       if (
         stagedToken !== null &&
         ((attempt2Error._tag === "ConnectionBlockedError" &&
@@ -602,6 +604,54 @@ export const make = Effect.gen(function* () {
         (yield* hasNewerSavedBearerCredential(connection, stagedToken, fallbackBearerCredential))
       ) {
         yield* Deferred.fail(outerDisconnected, staleCredentialReconnectError());
+        return;
+      }
+      if (
+        disposition === "keep-staged-pending-delivery" &&
+        attempt2Error._tag === "ConnectionBlockedError" &&
+        attempt2Error.reason === "authentication" &&
+        (attempt2Error.rejectionReason === "revoked" ||
+          attempt2Error.rejectionReason === "unknown_session")
+      ) {
+        const attempt3Scope = yield* Scope.make();
+        yield* Ref.set(activeScopeRef, attempt3Scope);
+        const attempt3 = yield* Scope.provide(
+          connectSingle(connection, { suppressStaleCredentialOverride: true }),
+          attempt3Scope,
+        );
+        yield* Ref.set(activeSessionRef, attempt3.session);
+
+        const attempt3Exit = yield* attempt3.session.connected.pipe(Effect.exit);
+        if (attempt3Exit._tag === "Success") {
+          yield* completeAttempt(attempt3.session, "primary");
+          return;
+        }
+
+        const rawFailure3 = yield* Ref.get(attempt3.rawE2eeFailure);
+        const attempt3Error = yield* attempt3.session.closed.pipe(
+          Effect.match({
+            onFailure: (error) => error,
+            onSuccess: (neverValue) => neverValue,
+          }),
+        );
+        yield* closeActiveScope();
+
+        const disposition3 = resolveStagedTokenFailureDisposition(rawFailure3);
+        if (disposition3 === "host-identity-mismatch") {
+          yield* Deferred.fail(outerDisconnected, attempt3Error);
+          return;
+        }
+        if (disposition3 === "discard-staged" && stagedToken !== null) {
+          yield* discardStagedBearerToken(connection, stagedToken);
+        }
+        if (
+          stagedToken !== null &&
+          (yield* hasNewerSavedBearerCredential(connection, stagedToken, fallbackBearerCredential))
+        ) {
+          yield* Deferred.fail(outerDisconnected, staleCredentialReconnectError());
+          return;
+        }
+        yield* Deferred.fail(outerDisconnected, attempt2Error);
         return;
       }
       if (
