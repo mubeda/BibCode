@@ -808,9 +808,10 @@ impl NativeServerControl {
     }
 
     pub async fn attach_provider_usage(&self, usage: crate::provider_usage::ProviderUsageService) {
+        let settings = self.settings.read().await;
         *self.usage_access_handler.handler.write().await = Some(usage.clone());
         usage
-            .on_usage_access_changed(self.usage_access_settings().await)
+            .on_usage_access_changed(usage_access_settings_from_document(&settings))
             .await;
     }
 
@@ -964,7 +965,8 @@ impl NativeServerControl {
                     .as_ref()
                         == Some(target)
                 });
-            *commit_control.settings.write().await = next.clone();
+            let mut settings_guard = commit_control.settings.write().await;
+            *settings_guard = next.clone();
             #[cfg(test)]
             if let Some(pause) = commit_control
                 .next_usage_access_notify_pause
@@ -975,17 +977,18 @@ impl NativeServerControl {
                 pause.entered.notify_one();
                 pause.release.notified().await;
             }
-            if let Some(usage) = commit_control
+            let usage = commit_control
                 .usage_access_handler
                 .handler
                 .read()
                 .await
-                .clone()
-            {
+                .clone();
+            if let Some(usage) = usage {
                 usage
                     .on_usage_access_changed(usage_access_settings_from_document(&next))
                     .await;
             }
+            drop(settings_guard);
             let next_fetch_interval = automatic_git_fetch_interval(&next);
             commit_control
                 .automatic_git_fetch_interval
