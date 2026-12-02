@@ -11,6 +11,7 @@ import {
   type PeArchitecture,
   type PeFunctionStackMeasurement,
   PeStackDecodeError,
+  isExecutableCodeRva,
   measurePeFunctionStackBytes,
   parsePeImage,
 } from "./lib/windows-pe-stack.ts";
@@ -828,13 +829,34 @@ export async function verifyWindowsStackBudget(
     rva: number,
     symbolName: string,
     category: string,
+    options?: { readonly allowFramelessLeaf?: boolean },
   ): PeFunctionStackMeasurement => {
+    const allowFramelessLeaf = options?.allowFramelessLeaf ?? true;
     try {
       const result = measurePeFunctionStackBytes(image, rva, symbolName, sym.chkstkRvas);
       measuredByBegin.set(result.beginAddress, result);
       return result;
     } catch (error) {
       if (error instanceof PeStackDecodeError) {
+        if (
+          allowFramelessLeaf &&
+          error.code === "MISSING_PDATA_ENTRY" &&
+          isExecutableCodeRva(image, rva)
+        ) {
+          const leaf: PeFunctionStackMeasurement = {
+            symbolName,
+            functionRva: rva,
+            beginAddress: rva,
+            endAddress: rva,
+            prologueSaveBytes: 0,
+            fixedAllocBytes: 0,
+            probedBytes: undefined,
+            totalBytes: 0,
+            hasChkstkProbe: false,
+          };
+          measuredByBegin.set(leaf.beginAddress, leaf);
+          return leaf;
+        }
         throw new WindowsStackBudgetError({
           code: error.code,
           arch: image.arch,
@@ -903,7 +925,9 @@ export async function verifyWindowsStackBudget(
   }
 
   const dispatcherFn = dispatcherCandidates[0]!;
-  const dispatcherMeasurement = measureAt(dispatcherFn.rva, dispatcherFn.name, "ui-ipc");
+  const dispatcherMeasurement = measureAt(dispatcherFn.rva, dispatcherFn.name, "ui-ipc", {
+    allowFramelessLeaf: false,
+  });
   const dispatcherPrefix = `${stripTrailingParens(dispatcherFn.name)}::`;
 
   // Index UI wrappers, UI spawns, and worker symbols per command and anchor.
@@ -934,7 +958,7 @@ export async function verifyWindowsStackBudget(
 
     if (name.startsWith("tokio::runtime::task::raw::poll")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<") || !name.includes("<")) {
-        const m = measureAt(rva, name, "worker-pair");
+        const m = measureAt(rva, name, "worker-pair", { allowFramelessLeaf: false });
         workerPollFrames.push({ symbol: name, measurement: m });
         workerAllSingleTargets.push({ symbol: name, measurement: m });
       }
@@ -942,7 +966,7 @@ export async function verifyWindowsStackBudget(
     }
     if (name.startsWith("tokio::runtime::task::raw::shutdown")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<") || !name.includes("<")) {
-        const m = measureAt(rva, name, "worker-single");
+        const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerShutdownFrames.push(m);
         workerAllSingleTargets.push({ symbol: name, measurement: m });
       }
@@ -950,7 +974,7 @@ export async function verifyWindowsStackBudget(
     }
     if (name.includes("drop_in_place<tokio::runtime::task::core::Cell<")) {
       if (isDesktopOrServerSymbol(name) || name.includes("Box<")) {
-        const m = measureAt(rva, name, "worker-single");
+        const m = measureAt(rva, name, "worker-single", { allowFramelessLeaf: false });
         workerDropCellFrames.push(m);
         workerAllSingleTargets.push({ symbol: name, measurement: m });
       }
@@ -1090,7 +1114,9 @@ export async function verifyWindowsStackBudget(
   const setupAppFrames: PeFunctionStackMeasurement[] = [];
   for (const fn of sym.funcs) {
     if (!isWorkerPollSymbolName(fn.name) && containsAnchorName(fn.name, "setup_desktop_app")) {
-      setupAppFrames.push(measureAt(fn.rva, fn.name, "ui-startup"));
+      setupAppFrames.push(
+        measureAt(fn.rva, fn.name, "ui-startup", { allowFramelessLeaf: false }),
+      );
     }
   }
   for (const inl of sym.inlines) {
@@ -1099,7 +1125,9 @@ export async function verifyWindowsStackBudget(
       !isWorkerPollSymbolName(inl.name) &&
       containsAnchorName(inl.name, "setup_desktop_app")
     ) {
-      setupAppFrames.push(measureAt(inl.rva, inl.name, "ui-startup"));
+      setupAppFrames.push(
+        measureAt(inl.rva, inl.name, "ui-startup", { allowFramelessLeaf: false }),
+      );
     }
   }
   if (setupAppFrames.length === 0) {
@@ -1188,16 +1216,17 @@ export async function verifyWindowsStackBudget(
   const collectAnchorFrames = (
     anchorPredicate: (name: string) => boolean,
     category: string,
+    allowFramelessLeaf = true,
   ): PeFunctionStackMeasurement[] => {
     const out: PeFunctionStackMeasurement[] = [];
     for (const fn of sym.funcs) {
       if (anchorPredicate(fn.name)) {
-        out.push(measureAt(fn.rva, fn.name, category));
+        out.push(measureAt(fn.rva, fn.name, category, { allowFramelessLeaf }));
       }
     }
     for (const inl of sym.inlines) {
       if (inl.name && anchorPredicate(inl.name)) {
-        out.push(measureAt(inl.rva, inl.name, category));
+        out.push(measureAt(inl.rva, inl.name, category, { allowFramelessLeaf }));
       }
     }
     return out;
@@ -1206,6 +1235,7 @@ export async function verifyWindowsStackBudget(
   const runEventFrames = collectAnchorFrames(
     (name) => !isWorkerPollSymbolName(name) && containsAnchorName(name, "handle_desktop_run_event"),
     "ui-exit",
+    false,
   );
   if (runEventFrames.length === 0) {
     throw new WindowsStackBudgetError({
@@ -1251,6 +1281,7 @@ export async function verifyWindowsStackBudget(
   const prepareExitFrames = collectAnchorFrames(
     (name) => containsAnchorName(name, "prepare_desktop_runtime_for_exit"),
     "ui-exit",
+    false,
   );
   if (prepareExitFrames.length === 0) {
     throw new WindowsStackBudgetError({

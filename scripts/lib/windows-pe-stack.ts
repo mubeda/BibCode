@@ -72,6 +72,26 @@ const IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x020b;
 const IMAGE_DIRECTORY_ENTRY_EXCEPTION = 3;
 const IMAGE_DIRECTORY_ENTRY_DEBUG = 6;
 const IMAGE_DEBUG_TYPE_CODEVIEW = 2;
+const IMAGE_SCN_MEM_EXECUTE = 0x20000000;
+
+export function isExecutableCodeRva(image: ParsedPeImage, rva: number): boolean {
+  for (const section of image.sections) {
+    if ((section.characteristics & IMAGE_SCN_MEM_EXECUTE) === 0) {
+      continue;
+    }
+    const mappedSpan =
+      section.virtualSize > 0
+        ? Math.min(section.virtualSize, section.sizeOfRawData)
+        : section.sizeOfRawData;
+    if (mappedSpan === 0) {
+      continue;
+    }
+    if (rva >= section.virtualAddress && rva < section.virtualAddress + mappedSpan) {
+      return image.rvaToFileOffset(rva) !== undefined;
+    }
+  }
+  return false;
+}
 
 const MAX_X64_UNWIND_CHAIN_DEPTH = 32;
 const X64_UNW_FLAG_HANDLER_MASK = 0x03;
