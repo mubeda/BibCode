@@ -5,7 +5,7 @@ import type {
   ProviderUsageAccessSettings,
   ServerSettings,
 } from "@bibcode/contracts";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
 export type UsageConsentProvider = "claude" | "codex";
 
@@ -219,6 +219,45 @@ export function resolveEffectiveUsageAccess(
     return normalizeProviderUsageAccess(serverSettings?.usageAccess?.[provider]);
   }
   return normalizeProviderUsageAccess(fallbackConsent[provider]);
+}
+
+export function useInvalidateUsageOnConsentRevoke(
+  environmentId: EnvironmentId | null,
+  access: ProviderUsageAccessSettings,
+  invalidate: (() => void) | undefined,
+): void {
+  const previousRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly claude: ProviderUsageAccess;
+    readonly codex: ProviderUsageAccess;
+  } | null>(null);
+  const invalidateRef = useRef(invalidate);
+
+  useEffect(() => {
+    invalidateRef.current = invalidate;
+  }, [invalidate]);
+
+  useEffect(() => {
+    if (environmentId === null) {
+      previousRef.current = null;
+      return;
+    }
+    const previous = previousRef.current;
+    previousRef.current = {
+      environmentId,
+      claude: access.claude,
+      codex: access.codex,
+    };
+    if (previous === null || previous.environmentId !== environmentId) {
+      return;
+    }
+    const revoked =
+      (previous.claude === "allow" && access.claude !== "allow") ||
+      (previous.codex === "allow" && access.codex !== "allow");
+    if (revoked) {
+      invalidateRef.current?.();
+    }
+  }, [access.claude, access.codex, environmentId]);
 }
 
 export function __resetProviderUsageFallbackConsentForTests(): void {

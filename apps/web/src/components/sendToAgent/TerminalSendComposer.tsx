@@ -31,6 +31,7 @@ import { useEnvironment } from "~/state/environments";
 import {
   resolveEffectiveUsageAccess,
   useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
 } from "~/state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "~/state/query";
 import { useGetTerminalOutput, useSendRequest, useSendRequests } from "~/state/sendRequests";
@@ -183,8 +184,11 @@ function LiveTerminalInputsReader(props: {
     }),
     [capabilities, environmentId, fallbackConsent, serverSettings],
   );
-  const usage =
-    useEnvironmentQuery(serverEnvironment.providerUsage({ environmentId, input: {} })).data ?? null;
+  const usageQuery = useEnvironmentQuery(
+    serverEnvironment.providerUsage({ environmentId, input: {} }),
+  );
+  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, usageQuery.refresh);
+  const usage = usageQuery.data ?? null;
   const hintFor = useCallback(
     (row: AgentRow) =>
       resolveOutOfTokensHint({ row, usage, effectiveUsageAccess, now: new Date() }),

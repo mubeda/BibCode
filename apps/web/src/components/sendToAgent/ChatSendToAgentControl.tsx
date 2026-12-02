@@ -18,6 +18,7 @@ import { useEnvironment } from "~/state/environments";
 import {
   resolveEffectiveUsageAccess,
   useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
 } from "~/state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "~/state/query";
 import { useSendRequest } from "~/state/sendRequests";
@@ -72,8 +73,11 @@ function LiveSendInputsReader(props: {
     }),
     [capabilities, environmentId, fallbackConsent, serverSettings],
   );
-  const usage =
-    useEnvironmentQuery(serverEnvironment.providerUsage({ environmentId, input: {} })).data ?? null;
+  const usageQuery = useEnvironmentQuery(
+    serverEnvironment.providerUsage({ environmentId, input: {} }),
+  );
+  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, usageQuery.refresh);
+  const usage = usageQuery.data ?? null;
   const source = useMemo(() => ({ ...props.base, messages }), [messages, props.base]);
   const hintFor = useCallback(
     (row: AgentRow) =>

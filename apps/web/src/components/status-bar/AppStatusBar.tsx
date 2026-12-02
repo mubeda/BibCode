@@ -34,6 +34,7 @@ import {
   resolveEffectiveUsageAccess,
   setFallbackUsageAccess,
   useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
   type UsageConsentProvider,
 } from "../../state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "../../state/query";
@@ -1092,18 +1093,24 @@ export function AppStatusBar() {
     if (
       environmentId === null ||
       resetUsage === null ||
-      isProviderUsageResetCurrent(resetUsage, usage.emission)
+      (codexUsageAccess === "allow" && isProviderUsageResetCurrent(resetUsage, usage.emission))
     ) {
       return;
     }
     if (atomRegistry.get(resetUsageAtom) === resetUsage) {
       atomRegistry.set(resetUsageAtom, null);
     }
-  }, [atomRegistry, environmentId, resetUsage, resetUsageAtom, usage.emission]);
+  }, [atomRegistry, codexUsageAccess, environmentId, resetUsage, resetUsageAtom, usage.emission]);
 
   useEffect(() => {
     polledProvidersRef.current = polledProviders;
   }, [polledProviders]);
+
+  const effectiveUsageAccess = useMemo(
+    () => ({ claude: claudeUsageAccess, codex: codexUsageAccess }),
+    [claudeUsageAccess, codexUsageAccess],
+  );
+  useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, refreshUsageQuery);
 
   const isUsageRefreshing =
     polledProviders.length > 0 &&
