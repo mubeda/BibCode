@@ -935,6 +935,22 @@ impl GitRepository {
         commit_shas: &[String],
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, GitCommandError> {
+        self.git_manager_search_no_walk_with_limit(
+            cwd,
+            commit_shas,
+            GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_search_no_walk_with_limit(
+        &self,
+        cwd: &Path,
+        commit_shas: &[String],
+        max_output_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
         let format = concat!(
             "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
             "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
@@ -957,7 +973,7 @@ impl GitRepository {
             &args,
             GitExecutionOptions {
                 allow_non_zero_exit: false,
-                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                max_output_bytes,
                 output_policy: OutputPolicy::Error,
             },
             git_read_environment(),

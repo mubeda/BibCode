@@ -110,6 +110,7 @@ interface GitManagerHistoryViewProps {
    * arrived. The first read waits for it, so one read serves both triggers.
    */
   readonly signalPending: boolean;
+  readonly onRefreshRefs?: (() => void) | undefined;
   readonly onAction: (action: GitManagerHistoryAction) => void;
 }
 

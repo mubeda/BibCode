@@ -435,6 +435,33 @@ impl SearchSnapshotCache {
         }
     }
 
+    #[cfg(test)]
+    fn with_limits(capacity: usize, _max_bytes: usize, _max_matches: usize) -> Self {
+        Self::new(capacity)
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .iter()
+            .map(|(key, shas)| {
+                std::mem::size_of::<SearchSnapshotKey>()
+                    + key.repo_canonical_path.as_os_str().len()
+                    + key.query.len()
+                    + key.pinned_tips_key.len()
+                    + key.snapshot_id.len()
+                    + shas
+                        .iter()
+                        .map(|sha| std::mem::size_of::<String>() + sha.len())
+                        .sum::<usize>()
+            })
+            .sum()
+    }
+
     fn insert(&self, key: SearchSnapshotKey, ordered_shas: Arc<[String]>) {
         if self.capacity == 0 {
             return;
@@ -748,6 +775,15 @@ async fn load_full_commits_in_order(
     Ok(commits)
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct SearchLoadBudget {
+    chunk_size: usize,
+    page_target_bytes: usize,
+    headroom_bytes: usize,
+    git_output_limit_bytes: usize,
+}
+
 pub async fn search_commits(
     repository: &GitRepository,
     cwd: &Path,
@@ -768,6 +804,144 @@ pub async fn search_commits(
         default_search_snapshot_cache(),
     )
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn search_commits_with_budget(
+    repository: &GitRepository,
+    cwd: &Path,
+    query: &str,
+    pinned_tips: Option<&[String]>,
+    cursor: Option<&str>,
+    limit: usize,
+    cancellation: &CancellationToken,
+    cache: &SearchSnapshotCache,
+    budget: SearchLoadBudget,
+) -> Result<GitManagerSearchCommitsResult, GitManagerGraphError> {
+    let _ = (budget.chunk_size, budget.page_target_bytes, budget.headroom_bytes);
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(GitManagerSearchCommitsResult {
+            commits: Vec::new(),
+            next_cursor: None,
+            exhausted: true,
+        });
+    }
+    let limit = limit.clamp(1, COMMIT_PAGE_SIZE);
+    let repo_canonical_path = repository_key(cwd).await;
+    let pinned_tips_key = format_pinned_tips_key(pinned_tips);
+
+    if let Some(token) = cursor {
+        let cursor_state = decode_search_cursor(token)?;
+        let snapshot_key = SearchSnapshotKey {
+            repo_canonical_path,
+            query: query.to_owned(),
+            pinned_tips_key,
+            snapshot_id: cursor_state.snapshot_id.clone(),
+        };
+        let Some(ordered_shas) = cache.get(&snapshot_key) else {
+            return Err(GitManagerGraphError::SearchCursorExpired);
+        };
+        let page_end = cursor_state
+            .offset
+            .saturating_add(limit)
+            .min(ordered_shas.len());
+        let output = repository
+            .git_manager_search_no_walk_with_limit(
+                cwd,
+                &ordered_shas[cursor_state.offset..page_end],
+                budget.git_output_limit_bytes,
+                cancellation,
+            )
+            .await?;
+        let mut commits = parse_log_records(&output.stdout)?;
+        let kept = fit_page(&mut commits, true);
+        commits.truncate(kept);
+        let next_offset = cursor_state.offset.saturating_add(kept);
+        let has_more = next_offset < ordered_shas.len();
+        let next_cursor = if has_more && kept > 0 {
+            Some(encode_search_cursor(&SearchCursorState {
+                snapshot_id: cursor_state.snapshot_id,
+                offset: next_offset,
+            })?)
+        } else {
+            None
+        };
+        return Ok(GitManagerSearchCommitsResult {
+            commits,
+            next_cursor,
+            exhausted: !has_more,
+        });
+    }
+
+    let all_refs_scope = pinned_tips.is_none() || matches!(pinned_tips, Some([]));
+    let (selection, _) = resolve_tip_selection(repository, cwd, pinned_tips, cancellation).await?;
+    if selection.pinned_tips.is_empty() && !selection.degraded_to_all_paging {
+        return Ok(GitManagerSearchCommitsResult {
+            commits: Vec::new(),
+            next_cursor: None,
+            exhausted: true,
+        });
+    }
+    let ctx = SearchContext {
+        repository,
+        cwd,
+        query,
+        selection: &selection,
+        all_refs_scope,
+        cancellation,
+    };
+    let grep_args = [
+        "--fixed-strings".to_owned(),
+        "--regexp-ignore-case".to_owned(),
+        format!("--grep={query}"),
+    ];
+    let msg_shas = collect_rev_list_shas(&ctx, &grep_args, &[], false).await?;
+    let ordered = order_matched_shas_canonically(&ctx, msg_shas.into_iter().collect()).await?;
+    if ordered.is_empty() {
+        return Ok(GitManagerSearchCommitsResult {
+            commits: Vec::new(),
+            next_cursor: None,
+            exhausted: true,
+        });
+    }
+    let page_end = limit.min(ordered.len());
+    let output = repository
+        .git_manager_search_no_walk_with_limit(
+            cwd,
+            &ordered[..page_end],
+            budget.git_output_limit_bytes,
+            cancellation,
+        )
+        .await?;
+    let mut commits = parse_log_records(&output.stdout)?;
+    let kept = fit_page(&mut commits, true);
+    commits.truncate(kept);
+    let has_more = kept < ordered.len();
+    let next_cursor = if has_more && kept > 0 {
+        let snapshot_id = next_snapshot_id();
+        cache.insert(
+            SearchSnapshotKey {
+                repo_canonical_path,
+                query: query.to_owned(),
+                pinned_tips_key,
+                snapshot_id: snapshot_id.clone(),
+            },
+            ordered.into(),
+        );
+        Some(encode_search_cursor(&SearchCursorState {
+            snapshot_id,
+            offset: kept,
+        })?)
+    } else {
+        None
+    };
+    Ok(GitManagerSearchCommitsResult {
+        commits,
+        next_cursor,
+        exhausted: !has_more,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2240,5 +2414,288 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         assert_eq!(result.commits.len(), 1);
         assert_eq!(result.commits[0].sha, target_sha);
         assert_eq!(result.commits[0].changed_files, vec!["a.txt", "b.txt"]);
+    }
+
+    #[tokio::test]
+    async fn search_commits_loads_incrementally_halves_on_output_limit_and_advances_cursor() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        let mut expected_shas = Vec::new();
+        for index in 1..=5 {
+            if index == 3 {
+                // Commit 3 has many long paths so `--name-only` alone exceeds the test output cap.
+                for file_idx in 0..15 {
+                    let dir = repository
+                        .path()
+                        .join(format!("long-module-directory-{file_idx:02}/nested"));
+                    fs::create_dir_all(&dir).expect("nested dir");
+                    fs::write(dir.join(format!("item-{file_idx:02}.txt")), "x\n").expect("file");
+                }
+                git(repository.path(), &["add", "."]);
+            } else {
+                let file_name = format!("small-{index}.txt");
+                fs::write(repository.path().join(&file_name), format!("{index}\n"))
+                    .expect("small file");
+                git(repository.path(), &["add", &file_name]);
+            }
+            git_with_dates(
+                repository.path(),
+                &["commit", "-q", "-m", &format!("needle commit {index}")],
+                1_700_001_000 + index as u64,
+            );
+            expected_shas.push(
+                git_stdout(repository.path(), &["rev-parse", "HEAD"])
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        expected_shas.reverse();
+
+        let cache = SearchSnapshotCache::new(16);
+        let budget = SearchLoadBudget {
+            chunk_size: 4,
+            page_target_bytes: 1600,
+            headroom_bytes: 200,
+            git_output_limit_bytes: 700,
+        };
+
+        let mut cursor: Option<String> = None;
+        let mut collected = Vec::new();
+        let mut pages_seen = 0;
+        for _ in 0..10 {
+            let page = search_commits_with_budget(
+                &git_repository,
+                repository.path(),
+                "needle",
+                None,
+                cursor.as_deref(),
+                5,
+                &CancellationToken::new(),
+                &cache,
+                budget,
+            )
+            .await
+            .expect("incremental search page must not fail on output cap");
+            pages_seen += 1;
+            assert!(!page.commits.is_empty(), "page must not stall empty");
+            collected.extend(page.commits);
+            if page.exhausted {
+                assert_eq!(page.next_cursor, None);
+                break;
+            }
+            cursor = page.next_cursor;
+            assert!(cursor.is_some());
+        }
+
+        assert!(
+            pages_seen >= 2,
+            "expected multi-page pagination under tight page byte budget"
+        );
+        let collected_shas: Vec<String> = collected.iter().map(|c| c.sha.clone()).collect();
+        assert_eq!(collected_shas, expected_shas);
+
+        let oversized = collected
+            .iter()
+            .find(|c| c.sha == expected_shas[2])
+            .expect("oversized commit 3 returned");
+        assert!(
+            oversized.changed_files.is_empty(),
+            "oversized commit exceeding single-SHA output cap falls back to metadata without --name-only"
+        );
+        assert!(
+            oversized.changed_files_omitted >= 15,
+            "oversized commit must preserve omitted-file indicator, got {}",
+            oversized.changed_files_omitted
+        );
+    }
+
+    #[tokio::test]
+    async fn search_commits_matches_author_mapped_via_mailmap() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        fs::write(
+            repository.path().join(".mailmap"),
+            "Canonical Person <canonical@example.test> Alias Person <alias@example.test>\n",
+        )
+        .expect(".mailmap");
+        git(repository.path(), &["add", ".mailmap"]);
+        git(repository.path(), &["commit", "-q", "-m", "add mailmap"]);
+
+        git(
+            repository.path(),
+            &[
+                "-c",
+                "user.name=Alias Person",
+                "-c",
+                "user.email=alias@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "work by aliased author",
+            ],
+        );
+        let alias_commit_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let result = search_commits(
+            &git_repository,
+            repository.path(),
+            "Canonical Person",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("mailmap author search");
+        assert_eq!(
+            result
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
+            vec![alias_commit_sha.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_commits_matches_pre_rename_commit_when_log_follow_is_enabled() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        git(repository.path(), &["config", "log.follow", "true"]);
+        fs::write(repository.path().join("before-rename.txt"), "hello\n").expect("before");
+        git(repository.path(), &["add", "before-rename.txt"]);
+        git(
+            repository.path(),
+            &["commit", "-q", "-m", "initial creation"],
+        );
+        let original_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        git(
+            repository.path(),
+            &["mv", "before-rename.txt", "after-rename.txt"],
+        );
+        git(repository.path(), &["commit", "-q", "-m", "move file"]);
+        let rename_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let result = search_commits(
+            &git_repository,
+            repository.path(),
+            "after-rename.txt",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("log.follow path search");
+        assert_eq!(
+            result
+                .commits
+                .iter()
+                .map(|c| c.sha.as_str())
+                .collect::<Vec<_>>(),
+            vec![rename_sha.as_str(), original_sha.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_commits_includes_first_parent_changed_files_on_merge_commits() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        git(repository.path(), &["checkout", "-q", "-b", "topic"]);
+        fs::write(repository.path().join("merged.txt"), "from topic\n").expect("merged.txt");
+        git(repository.path(), &["add", "merged.txt"]);
+        git(
+            repository.path(),
+            &["commit", "-q", "-m", "add merged artifact"],
+        );
+
+        git(repository.path(), &["checkout", "-q", "main"]);
+        git(
+            repository.path(),
+            &["commit", "-q", "--allow-empty", "-m", "main progress"],
+        );
+        git(
+            repository.path(),
+            &["merge", "--no-ff", "--no-commit", "-q", "topic"],
+        );
+        fs::write(repository.path().join("merged.txt"), "resolved merge\n")
+            .expect("merged resolution");
+        git(repository.path(), &["add", "merged.txt"]);
+        git(repository.path(), &["commit", "-q", "-m", "integrate topic"]);
+        let merge_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let result = search_commits(
+            &git_repository,
+            repository.path(),
+            "merged.txt",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("merge commit path search");
+
+        let merge_entry = result
+            .commits
+            .iter()
+            .find(|c| c.sha == merge_sha)
+            .expect("merge commit matched by merged.txt");
+        assert!(
+            merge_entry
+                .changed_files
+                .iter()
+                .any(|path| path == "merged.txt"),
+            "expected merged.txt in merge commit changed_files, got {:?}",
+            merge_entry.changed_files
+        );
+    }
+
+    #[tokio::test]
+    async fn search_snapshot_cache_evicts_lru_entries_within_byte_budget() {
+        let cache = SearchSnapshotCache::with_limits(16, 600, 50_000);
+        let repo_path = PathBuf::from("/opaque/repo");
+        let make_key = |id: &str| SearchSnapshotKey {
+            repo_canonical_path: repo_path.clone(),
+            query: "q".to_owned(),
+            pinned_tips_key: "default".to_owned(),
+            snapshot_id: id.to_owned(),
+        };
+        let two_shas: Arc<[String]> = Arc::from(["a".repeat(40), "b".repeat(40)]);
+
+        let k1 = make_key("s1");
+        let k2 = make_key("s2");
+        let k3 = make_key("s3");
+        let k4 = make_key("s4");
+
+        cache.insert(k1.clone(), Arc::clone(&two_shas));
+        cache.insert(k2.clone(), Arc::clone(&two_shas));
+        assert!(cache.total_bytes() <= 600);
+        assert!(cache.get(&k1).is_some(), "touch k1 as MRU");
+
+        cache.insert(k3.clone(), Arc::clone(&two_shas));
+        cache.insert(k4.clone(), Arc::clone(&two_shas));
+
+        assert!(
+            cache.total_bytes() <= 600,
+            "cache total_bytes {} exceeded 600 byte cap",
+            cache.total_bytes()
+        );
+        assert!(cache.get(&k2).is_none(), "LRU entry k2 should be evicted");
+        assert!(cache.get(&k4).is_some(), "most recent k4 should remain");
     }
 }

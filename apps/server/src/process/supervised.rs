@@ -2572,4 +2572,50 @@ mod tests {
             }
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_lines_preserves_exit_code_and_stderr_when_child_exits_before_stop() {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf 'first-line\\n'; printf 'fatal error\\n' >&2; exit 42",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancellation = CancellationToken::new();
+        let callback = std::sync::Mutex::new(|_line: &str| {
+            std::thread::sleep(Duration::from_millis(80));
+            LineControl::Stop
+        });
+
+        let output = run_supervised_streaming_lines(
+            SupervisedRunRequest {
+                command,
+                stdin: None,
+                timeout: Duration::from_secs(5),
+                cleanup_timeout: PROCESS_CLEANUP_WAIT_TIMEOUT,
+                max_output_bytes: 16 * 1024,
+                overflow: SupervisedOverflow::Truncate,
+                stop_policy: StopPolicy::AskThenForce,
+            },
+            &cancellation,
+            &callback,
+        )
+        .await
+        .expect("streaming lines completes");
+
+        assert!(!output.stopped_early, "already-exited child is not stopped early");
+        assert_eq!(
+            output.status.and_then(|status| status.code()),
+            Some(42),
+            "must preserve exit code 42 instead of masking as stopped_early"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr.bytes).trim(),
+            "fatal error"
+        );
+    }
 }

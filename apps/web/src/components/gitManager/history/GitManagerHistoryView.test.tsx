@@ -80,6 +80,7 @@ const h = vi.hoisted(() => ({
     | null,
   searchPending: false,
   searchError: null as string | null,
+  searchFailure: null as GitManagerOperationError | null,
   retrySearch: vi.fn(),
   firstPageWaiting: false,
   firstPagePending: false,
@@ -228,19 +229,21 @@ vi.mock("../../../state/query", () => ({
               ? searchData
               : (next?.data ?? null),
       emission:
-        next?.failure === undefined
-          ? {
-              _tag: "Initial",
-              waiting:
-                atom?.kind === "commits"
-                  ? h.firstPageWaiting
-                  : atom?.kind === "retained"
-                    ? h.retainedWaiting
-                    : atom?.kind === "search"
-                      ? h.searchPending
-                      : false,
-            }
-          : { _tag: "Failure", cause: Cause.fail(next.failure), waiting: false },
+        atom?.kind === "search" && h.searchFailure !== null
+          ? { _tag: "Failure", cause: Cause.fail(h.searchFailure), waiting: h.searchPending }
+          : next?.failure === undefined
+            ? {
+                _tag: "Initial",
+                waiting:
+                  atom?.kind === "commits"
+                    ? h.firstPageWaiting
+                    : atom?.kind === "retained"
+                      ? h.retainedWaiting
+                      : atom?.kind === "search"
+                        ? h.searchPending
+                        : false,
+              }
+            : { _tag: "Failure", cause: Cause.fail(next.failure), waiting: false },
       error:
         atom?.kind === "retained"
           ? h.retainedError
@@ -327,6 +330,7 @@ beforeEach(() => {
   h.searchResolver = null;
   h.searchPending = false;
   h.searchError = null;
+  h.searchFailure = null;
   h.retrySearch.mockReset();
   h.firstPageWaiting = false;
   h.firstPagePending = false;
@@ -2504,10 +2508,421 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     const widthPx = Number.parseFloat(laneTrack?.style.width ?? "");
     expect(Number.isFinite(widthPx)).toBe(true);
     expect(widthPx).toBeLessThanOrEqual(120);
-    expect(laneTrack?.className).toContain("overflow-x-auto");
+    expect(laneTrack?.className).toContain("overflow-hidden");
+    expect(laneTrack?.className).not.toContain("overflow-x-auto");
     expect(row?.textContent).toContain("Octopus merge across sixteen topics");
     expect(row?.textContent).toContain("HEAD -> main");
     expect(row?.textContent).toContain(octopus.shortSha);
     expect(textSizesBelowTextXs(container.innerHTML)).toEqual([]);
+
+    const scrollStrip = container.querySelector<HTMLElement>("[data-lane-scroll-strip]");
+    expect(scrollStrip).not.toBeNull();
+    const laneSvgs = [...container.querySelectorAll<SVGSVGElement>("[data-commit-lane-track] svg")];
+    expect(laneSvgs.length).toBeGreaterThan(1);
+    for (const svg of laneSvgs) {
+      expect(svg.style.transform).toBe("translateX(-0px)");
+    }
+
+    await act(async () => {
+      if (scrollStrip !== null) {
+        scrollStrip.scrollLeft = 40;
+        scrollStrip.dispatchEvent(new Event("scroll", { bubbles: true }));
+      }
+    });
+    for (const svg of laneSvgs) {
+      expect(svg.style.transform).toBe("translateX(-40px)");
+    }
+  });
+
+  it("preserves loaded page 2 via generation splice when a new commit lands on the same branch", async () => {
+    const c1 = commit(10);
+    const c2 = commit(9);
+    const c3 = commit(8);
+    const cNew = commit(11);
+    const initialRefs = makeRefs({
+      generation: 1,
+      headRef: "main",
+      localBranches: [
+        {
+          name: "main",
+          tipSha: c1.sha,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    const updatedRefs = makeRefs({
+      generation: 2,
+      headRef: "main",
+      localBranches: [
+        {
+          name: "main",
+          tipSha: cNew.sha,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    const page1: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [c1.sha],
+      commits: [c1, c2],
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const page2: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [c1.sha],
+      commits: [c3],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    const page1AfterCommit: GitManagerCommitPage = {
+      generation: 2,
+      pinnedTips: [cNew.sha],
+      commits: [cNew, c1, c2],
+      nextOffset: 3,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+
+    h.firstPageResolver = ({ pinnedTips }) =>
+      pinnedTips?.[0] === cNew.sha ? page1AfterCommit : page1;
+    h.nextPageResult = ({ offset }) =>
+      offset === 2 ? { data: page2, error: null } : PENDING_NEXT_PAGE;
+
+    const renderMain = (refs: GitManagerRefsSnapshot, repoGen: number) =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={refs}
+            repositoryGeneration={repoGen}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderMain(initialRefs, 1);
+    const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+      | ((info: { end: number }) => void)
+      | undefined;
+    vi.spyOn(Date, "now").mockReturnValue(1_000);
+    await act(async () => onViewableItemsChanged?.({ end: 1 }));
+
+    expect(container.querySelector(`button[data-commit-sha="${c3.sha}"]`)).not.toBeNull();
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
+
+    await renderMain(updatedRefs, 2);
+
+    expect(container.querySelector(`button[data-commit-sha="${cNew.sha}"]`)).not.toBeNull();
+    expect(container.querySelector(`button[data-commit-sha="${c3.sha}"]`)).not.toBeNull();
+    expect(container.textContent).toContain("4 commits loaded");
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
+  });
+
+  it("preserves saved loadedPageCursors on cold remount from loading refs to resolved checkout", async () => {
+    const c1 = commit(10);
+    const c2 = commit(9);
+    const c3 = commit(8);
+    const refs = makeRefs({
+      generation: 1,
+      headRef: "main",
+      localBranches: [
+        {
+          name: "main",
+          tipSha: c1.sha,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    const page1: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [c1.sha],
+      commits: [c1, c2],
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const page2: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [c1.sha],
+      commits: [c3],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.commitPage = page1;
+    h.nextPageResult = ({ offset }) =>
+      offset === 2 ? { data: page2, error: null } : PENDING_NEXT_PAGE;
+    useGitManagerStore.getState().setLoadedPageCursors(scopeProjectRef, [0, 2]);
+
+    const renderWithRefs = (nextRefs: GitManagerRefsSnapshot | undefined) =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={nextRefs}
+            repositoryGeneration={nextRefs?.generation ?? null}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderWithRefs(undefined);
+    await renderWithRefs(refs);
+
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
+    expect(container.querySelector(`button[data-commit-sha="${c3.sha}"]`)).not.toBeNull();
+    expect(container.textContent).toContain("3 commits loaded");
+  });
+
+  it("restarts search from cursor undefined when retrying a search-cursor-expired error", async () => {
+    const refs = makeRefs();
+    const match1 = commit(30);
+    const match2 = commit(31);
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [commit(10).sha],
+      commits: [commit(10)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.searchResolver = ({ cursor }) =>
+      cursor == null
+        ? { commits: [match1], nextCursor: "expired-cursor-1", exhausted: false }
+        : { commits: [match2], nextCursor: null, exhausted: true };
+
+    const renderSearch = () =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={refs}
+            repositoryGeneration={null}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderSearch();
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search commits"]',
+    );
+    const form = searchInput?.closest("form");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "needle");
+      searchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    // Trigger page 2 with cursor, then surface search-cursor-expired.
+    h.searchError = "Search cursor expired; run the search again.";
+    h.searchFailure = new GitManagerOperationError({
+      operation: "gitManager.searchCommits",
+      code: "search-cursor-expired",
+      message: "Search cursor expired; run the search again.",
+      blocked: null,
+    });
+    const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+      | ((info: { end: number }) => void)
+      | undefined;
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    await act(async () => onViewableItemsChanged?.({ end: 0 }));
+
+    expect(h.searchInputs.at(-1)?.input.cursor).toBe("expired-cursor-1");
+    expect(container.textContent).toContain("Search cursor expired");
+
+    // Clicking Retry must clear the expired cursor and start a fresh page 1 search.
+    h.searchError = null;
+    h.searchFailure = null;
+    const retryBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => retryBtn?.click());
+
+    expect(h.searchInputs.at(-1)?.input.cursor).toBeUndefined();
+    expect(h.retrySearch).not.toHaveBeenCalled();
+  });
+
+  it("invokes onRefreshRefs when clicking Refresh on an empty unborn scope", async () => {
+    const unbornRefs = makeRefs({
+      headRef: "main",
+      detachedSha: null,
+      localBranches: [],
+      remoteBranches: [],
+    });
+    const onRefreshRefs = vi.fn();
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={unbornRefs}
+          repositoryGeneration={1}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onRefreshRefs={onRefreshRefs}
+          onAction={vi.fn()}
+        />,
+      ),
+    );
+
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Refresh history"]')?.click(),
+    );
+
+    expect(onRefreshRefs).toHaveBeenCalledOnce();
+  });
+
+  it("resets rows, offsets, and pinnedTips when detached HEAD switches to an unrelated commit not in loaded history", async () => {
+    const detachedA = commit(50);
+    const detachedParent = commit(49);
+    const detachedB = commit(60);
+    const refsA = makeRefs({
+      generation: 1,
+      headRef: null,
+      detachedSha: detachedA.sha,
+      localBranches: [],
+      remoteBranches: [],
+    });
+    const refsB = makeRefs({
+      generation: 2,
+      headRef: null,
+      detachedSha: detachedB.sha,
+      localBranches: [],
+      remoteBranches: [],
+    });
+    const pageA1: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [detachedA.sha],
+      commits: [detachedA, detachedParent],
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const pageA2: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [detachedA.sha],
+      commits: [commit(48)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    const pageB1: GitManagerCommitPage = {
+      generation: 2,
+      pinnedTips: [detachedB.sha],
+      commits: [detachedB],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+
+    h.firstPageResolver = ({ pinnedTips }) =>
+      pinnedTips?.[0] === detachedB.sha ? pageB1 : pageA1;
+    h.nextPageResult = ({ offset }) =>
+      offset === 2 ? { data: pageA2, error: null } : PENDING_NEXT_PAGE;
+
+    const renderDetached = (refs: GitManagerRefsSnapshot, repoGen: number) =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={refs}
+            repositoryGeneration={repoGen}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderDetached(refsA, 1);
+    const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+      | ((info: { end: number }) => void)
+      | undefined;
+    vi.spyOn(Date, "now").mockReturnValue(1_000);
+    await act(async () => onViewableItemsChanged?.({ end: 1 }));
+    expect(container.querySelector(`button[data-commit-sha="${commit(48).sha}"]`)).not.toBeNull();
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
+
+    await renderDetached(refsB, 2);
+
+    expect(container.querySelector(`button[data-commit-sha="${detachedA.sha}"]`)).toBeNull();
+    expect(container.querySelector(`button[data-commit-sha="${commit(48).sha}"]`)).toBeNull();
+    expect(container.querySelector(`button[data-commit-sha="${detachedB.sha}"]`)).not.toBeNull();
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0]);
   });
 });
