@@ -1010,4 +1010,105 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       expect.any(Function),
     );
   });
+
+  it("uses authoritative upstreamRemote when remotes include slash-prefixed names (origin vs origin/fork)", async () => {
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      remotes: ["origin", "origin/fork"],
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          upstream: "origin/fork/topic",
+          upstreamRemote: "origin",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Push")?.click());
+    const pushConfirmDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Also push tags"),
+    );
+    expect(pushConfirmDialog?.textContent).toContain("Push main to origin?");
+    const confirmPushBtn = [
+      ...(pushConfirmDialog?.querySelectorAll<HTMLButtonElement>("button") ?? []),
+    ].find((btn) => btn.textContent?.trim() === "Push");
+    await act(async () => confirmPushBtn?.click());
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "push",
+          remote: "origin",
+          remoteBranch: "fork/topic",
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    await act(async () => findTab("Tags")?.click());
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Push tag v1.0.0"]')?.click(),
+    );
+    const pushDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Push tag v1.0.0"),
+    );
+    expect(pushDialog?.textContent).toContain("to origin.");
+    expect(pushDialog?.textContent).not.toContain("origin/fork");
+  });
+
+  it("wraps GitManagerStashDiff section directly in an @container boundary so section and file list evaluate one container width", async () => {
+    setPanelWidth(800);
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    expect(container.querySelector('aside[aria-label="Branches"]')).not.toBeNull();
+
+    await act(async () => findTab("Stash")?.click());
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="Select stash stash@{0}"]')
+        ?.click(),
+    );
+    const diffSection = container.querySelector<HTMLElement>('section[aria-label="Stash 0 diff"]');
+    expect(diffSection).not.toBeNull();
+    expect(diffSection?.className).not.toContain("@container");
+    expect(diffSection?.parentElement?.className).toContain("@container");
+  });
+
+  it("closes header Undo confirmation in GitManagerPanel without calling undoCommit when branch switches at the same HEAD SHA", async () => {
+    const sharedSha = "abc1234".padEnd(40, "0");
+    const snapshotFor = (branchName: string): GitManagerRefsSnapshot => ({
+      ...h.refsSnapshot!,
+      headRef: branchName,
+      localBranches: [
+        makeRef("feature-a", {
+          current: branchName === "feature-a",
+          tipSha: sharedSha,
+          worktreePath: "/opaque/main",
+        }),
+        makeRef("feature-b", {
+          current: branchName === "feature-b",
+          tipSha: sharedSha,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    });
+    h.refsSnapshot = snapshotFor("feature-a");
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Undo")?.click());
+    expect(document.body.textContent).toContain("Undo Latest Commit?");
+    expect(document.body.textContent).toContain("feature-a");
+
+    h.refsSnapshot = snapshotFor("feature-b");
+    await act(async () => {
+      useGitManagerStore.getState().setSelectedRef(projectRef, "feature-b");
+    });
+
+    expect(document.body.textContent).not.toContain("Undo Latest Commit?");
+    expect(h.undoCommit).not.toHaveBeenCalled();
+  });
 });

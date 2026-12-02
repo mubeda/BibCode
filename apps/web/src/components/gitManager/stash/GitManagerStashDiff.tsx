@@ -224,80 +224,82 @@ export const GitManagerStashDiff = memo(function GitManagerStashDiff({
   if (selectedEntry === null) return null;
 
   return (
-    <section
-      aria-label={`Stash ${selectedEntry.index} diff`}
-      className={
-        stacked
-          ? "flex min-h-0 flex-1 flex-col"
-          : "@container flex min-h-0 flex-1 flex-col @[520px]:flex-row"
-      }
-    >
-      <div
+    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col">
+      <section
+        aria-label={`Stash ${selectedEntry.index} diff`}
         className={
           stacked
-            ? "min-h-24 max-h-40 shrink-0 border-b border-panel-separator"
-            : "min-h-24 max-h-40 shrink-0 border-b border-panel-separator @[520px]:max-h-none @[520px]:min-h-0 @[520px]:w-[min(18rem,35%)] @[520px]:border-r @[520px]:border-b-0"
+            ? "flex min-h-0 flex-1 flex-col"
+            : "flex min-h-0 flex-1 flex-col @[520px]:flex-row"
         }
-        role="listbox"
       >
-        {selectedEntry.files.length === 0 ? (
-          <p className="p-3 text-xs text-muted-foreground">No changed files in this stash.</p>
-        ) : (
-          <LegendList<GitManagerChangedFile>
-            className="size-full min-w-0 overflow-x-hidden overscroll-y-contain"
-            data={selectedEntry.files}
-            estimatedItemSize={STASH_FILE_ROW_HEIGHT}
-            getFixedItemSize={fixedFileSize}
-            keyExtractor={fileKey}
-            renderItem={renderFile}
-            style={FILE_LIST_STYLE}
-          />
-        )}
-      </div>
-      <div aria-live="polite" className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
-        {activePath === null ? (
-          <p className="p-3 text-xs text-muted-foreground">Select a changed file.</p>
-        ) : diffQuery.isPending && diffQuery.data === null ? (
-          <p className="p-3 text-xs text-muted-foreground" role="status">
-            Loading stash diff…
-          </p>
-        ) : diffQuery.error !== null && diffQuery.data === null ? (
-          <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
-        ) : diffQuery.data?._tag === "large-text" ? (
-          <p className="p-3 text-xs text-muted-foreground">
-            This stash diff is too large to render.
-          </p>
-        ) : diffQuery.data?._tag === "unrenderable" ? (
-          <p className="p-3 text-xs text-muted-foreground">This stash diff cannot be rendered.</p>
-        ) : diffQuery.data?._tag === "image" ? (
-          <p className="p-3 text-xs text-muted-foreground">
-            Image stash diffs are not available yet.
-          </p>
-        ) : renderablePatch?.kind === "files" ? (
-          <Suspense fallback={DIFF_PREPARING_FALLBACK}>
-            <DiffWorkerPoolProvider>
-              <AnnotatableCodeView
-                className="diff-render-surface h-full min-h-0 overflow-auto"
-                composerDraftTarget={composerDraftTarget}
-                files={codeViewFiles}
-                options={codeViewOptions}
-                renderHeaderPrefix={renderHeaderPrefix}
-                sectionId={`git-manager-stash:${selectedEntry.sha}`}
-                sectionTitle={`Stash ${selectedEntry.index}`}
-              />
-            </DiffWorkerPoolProvider>
-          </Suspense>
-        ) : renderablePatch?.kind === "raw" ? (
-          <div className="space-y-2">
-            <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
-            <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
-              {renderablePatch.text}
-            </pre>
-          </div>
-        ) : (
-          <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
-        )}
-      </div>
-    </section>
+        <div
+          className={
+            stacked
+              ? "min-h-24 max-h-40 shrink-0 border-b border-panel-separator"
+              : "min-h-24 max-h-40 shrink-0 border-b border-panel-separator @[520px]:max-h-none @[520px]:min-h-0 @[520px]:w-[min(18rem,35%)] @[520px]:border-r @[520px]:border-b-0"
+          }
+          role="listbox"
+        >
+          {selectedEntry.files.length === 0 ? (
+            <p className="p-3 text-xs text-muted-foreground">No changed files in this stash.</p>
+          ) : (
+            <LegendList<GitManagerChangedFile>
+              className="size-full min-w-0 overflow-x-hidden overscroll-y-contain"
+              data={selectedEntry.files}
+              estimatedItemSize={STASH_FILE_ROW_HEIGHT}
+              getFixedItemSize={fixedFileSize}
+              keyExtractor={fileKey}
+              renderItem={renderFile}
+              style={FILE_LIST_STYLE}
+            />
+          )}
+        </div>
+        <div aria-live="polite" className="min-h-0 min-w-0 flex-1 overflow-auto p-2">
+          {activePath === null ? (
+            <p className="p-3 text-xs text-muted-foreground">Select a changed file.</p>
+          ) : diffQuery.isPending && diffQuery.data === null ? (
+            <p className="p-3 text-xs text-muted-foreground" role="status">
+              Loading stash diff…
+            </p>
+          ) : diffQuery.error !== null && diffQuery.data === null ? (
+            <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+          ) : diffQuery.data?._tag === "large-text" ? (
+            <p className="p-3 text-xs text-muted-foreground">
+              This stash diff is too large to render.
+            </p>
+          ) : diffQuery.data?._tag === "unrenderable" ? (
+            <p className="p-3 text-xs text-muted-foreground">This stash diff cannot be rendered.</p>
+          ) : diffQuery.data?._tag === "image" ? (
+            <p className="p-3 text-xs text-muted-foreground">
+              Image stash diffs are not available yet.
+            </p>
+          ) : renderablePatch?.kind === "files" ? (
+            <Suspense fallback={DIFF_PREPARING_FALLBACK}>
+              <DiffWorkerPoolProvider>
+                <AnnotatableCodeView
+                  className="diff-render-surface h-full min-h-0 overflow-auto"
+                  composerDraftTarget={composerDraftTarget}
+                  files={codeViewFiles}
+                  options={codeViewOptions}
+                  renderHeaderPrefix={renderHeaderPrefix}
+                  sectionId={`git-manager-stash:${selectedEntry.sha}`}
+                  sectionTitle={`Stash ${selectedEntry.index}`}
+                />
+              </DiffWorkerPoolProvider>
+            </Suspense>
+          ) : renderablePatch?.kind === "raw" ? (
+            <div className="space-y-2">
+              <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
+              <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
+                {renderablePatch.text}
+              </pre>
+            </div>
+          ) : (
+            <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
+          )}
+        </div>
+      </section>
+    </div>
   );
 });
