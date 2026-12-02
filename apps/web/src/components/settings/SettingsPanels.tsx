@@ -61,7 +61,12 @@ import { isDesktopHost } from "../../env";
 import { buildHostedChannelSelectionUrl, type HostedAppChannel } from "../../hostedPairing";
 import { useTheme } from "../../hooks/useTheme";
 import { resetSlots, useThemeLibrary } from "../../themes/customThemes";
-import { usePrimarySettings, useUpdatePrimarySettings } from "../../hooks/useSettings";
+import {
+  getClientSettings,
+  isClientSettingsHydrated,
+  usePrimarySettings,
+  useUpdatePrimarySettings,
+} from "../../hooks/useSettings";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { WorktreeRemovalDialog, type WorktreeRemovalTarget } from "../WorktreeRemovalDialog";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
@@ -1723,6 +1728,9 @@ function EnvironmentScopedProviderSettingsPanel({
   const refreshProviderUsageQuery = providerUsage.refresh;
   const refreshClaudeUsage = useCallback(
     async (targetEnvironmentId: EnvironmentId) => {
+      if (!isClientSettingsHydrated() || !getClientSettings().statusBarItems.includes("claude")) {
+        return;
+      }
       const latestConfig = appAtomRegistry.get(
         serverEnvironment.configValueAtom(targetEnvironmentId),
       );

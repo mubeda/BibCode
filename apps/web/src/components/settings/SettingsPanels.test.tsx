@@ -2510,15 +2510,16 @@ describe("ProviderSettingsPanel", () => {
         settings: { ...settings, usageAccess: { claude: "allow", codex: "allow" } },
       },
     };
-    h.settings = {
+    const legacySettingsWithDisabledClaude = {
       ...settings,
-      usageAccess: { claude: "allow", codex: "allow" },
-      statusBarItems: ["codex"],
+      usageAccess: { claude: "allow" as const, codex: "allow" as const },
+      statusBarItems: ["codex"] as UnifiedSettings["statusBarItems"],
       providerInstances: {
         ...settings.providerInstances,
         [ProviderInstanceId.make("claudeAgent")]: disabledClaude,
       },
     };
+    h.settings = legacySettingsWithDisabledClaude;
     h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
     h.refreshProviderUsageCommand.mockClear();
 
@@ -2534,7 +2535,7 @@ describe("ProviderSettingsPanel", () => {
     // 3. Unhydrated client settings also skip refresh even when statusBarItems defaults to including "claude".
     h.clientSettingsHydrated = false;
     h.settings = {
-      ...h.settings,
+      ...legacySettingsWithDisabledClaude,
       statusBarItems: ["claude", "codex"],
     };
     h.updateSettings.mockReset().mockResolvedValue(AsyncResult.success(h.settings));
