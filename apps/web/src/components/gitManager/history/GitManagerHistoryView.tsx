@@ -114,8 +114,10 @@ interface GitManagerHistoryViewProps {
 }
 
 interface ResolvedHistoryScope {
+  readonly kind: "loading" | "all" | "tips" | "empty";
   readonly pinnedTips: ReadonlyArray<string> | undefined;
   readonly includesNonHead: boolean;
+  readonly headOid: string | null;
 }
 
 function resolveHistoryScopeTips(
@@ -125,33 +127,55 @@ function resolveHistoryScopeTips(
 ): ResolvedHistoryScope {
   if (refsSnapshot == null) {
     return {
+      kind: "loading",
       pinnedTips: undefined,
       includesNonHead: scope === "all",
+      headOid: null,
     };
   }
   if (scope === "all") {
     return {
+      kind: "all",
       pinnedTips: undefined,
       includesNonHead: true,
+      headOid: null,
     };
   }
   const currentBranch = refsSnapshot.localBranches.find((branch) => branch.current) ?? null;
   const headSha = currentBranch?.tipSha ?? refsSnapshot.detachedSha ?? null;
   if (scope === "head") {
-    return {
-      pinnedTips: headSha === null ? undefined : [headSha],
-      includesNonHead: false,
-    };
+    return headSha === null
+      ? {
+          kind: "empty",
+          pinnedTips: EMPTY_TIPS,
+          includesNonHead: false,
+          headOid: null,
+        }
+      : {
+          kind: "tips",
+          pinnedTips: [headSha],
+          includesNonHead: false,
+          headOid: headSha,
+        };
   }
   const targetBranch =
     (selectedBranchName != null
       ? refsSnapshot.localBranches.find((branch) => branch.name === selectedBranchName)
       : null) ?? currentBranch;
   if (targetBranch === null) {
-    return {
-      pinnedTips: refsSnapshot.detachedSha === null ? undefined : [refsSnapshot.detachedSha],
-      includesNonHead: false,
-    };
+    return refsSnapshot.detachedSha === null
+      ? {
+          kind: "empty",
+          pinnedTips: EMPTY_TIPS,
+          includesNonHead: false,
+          headOid: null,
+        }
+      : {
+          kind: "tips",
+          pinnedTips: [refsSnapshot.detachedSha],
+          includesNonHead: false,
+          headOid: refsSnapshot.detachedSha,
+        };
   }
   const upstreamEntry =
     targetBranch.upstream === null
@@ -170,11 +194,12 @@ function resolveHistoryScopeTips(
     (upstreamEntry !== null &&
       upstreamEntry.tipSha !== targetBranch.tipSha &&
       targetBranch.ahead === 0);
-  return { pinnedTips, includesNonHead };
+  return { kind: "tips", pinnedTips, includesNonHead, headOid: targetBranch.tipSha };
 }
 
 interface HistorySearchState {
   readonly sessionKey: string | null;
+  readonly refreshVersion: number;
   readonly commits: ReadonlyArray<GitManagerCommitEntry>;
   readonly nextCursor: string | null;
   readonly exhausted: boolean;
@@ -185,6 +210,7 @@ interface HistorySearchState {
 function emptySearchState(): HistorySearchState {
   return {
     sessionKey: null,
+    refreshVersion: 0,
     commits: EMPTY_COMMITS,
     nextCursor: null,
     exhausted: false,
@@ -331,6 +357,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const [committedQuery, setCommittedQuery] = useState("");
   const [searchCursor, setSearchCursor] = useState<string | null>(null);
   const [searchEpoch, setSearchEpoch] = useState(0);
+  const [searchRefreshVersion, setSearchRefreshVersion] = useState(0);
   const [searchState, setSearchState] = useState<HistorySearchState>(emptySearchState);
   const searchStateRef = useRef(searchState);
   const [pages, setPages] = useState<HistoryPagesState>(emptyHistoryPages);
@@ -407,20 +434,30 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   );
   const scopedPinnedTips = resolvedScope.pinnedTips;
   const pinnedTipsKey = scopedPinnedTips === undefined ? "all" : scopedPinnedTips.join(",");
-  const scopeGroupKey = `${cwd}\u0000${historyScope}\u0000${selectedBranchName ?? ""}`;
+  const checkoutIdentity =
+    historyScope === "all"
+      ? "all"
+      : refsSnapshot == null
+        ? "loading"
+        : `${refsSnapshot.headRef ?? ""}\u0000${resolvedScope.headOid ?? "unborn"}\u0000${pinnedTipsKey}`;
+  const scopeGroupKey = `${cwd}\u0000${historyScope}\u0000${selectedBranchName ?? ""}\u0000${checkoutIdentity}`;
   const [activeScopeGroupKey, setActiveScopeGroupKey] = useState(scopeGroupKey);
   const isSearchActive = commitSearchDisabledReason === null && committedQuery.length > 0;
   const nonHeadDragDisabledReason =
     historyScope === "branch" && resolvedScope.includesNonHead
       ? "History rewriting is disabled because this scope includes non-HEAD commits. Switch to HEAD to rewrite commits."
       : null;
+  const scopeDragDisabledReason =
+    resolvedScope.kind === "empty"
+      ? "History rewriting is disabled because this branch has no commits yet."
+      : nonHeadDragDisabledReason;
   const effectiveDragRewriteDisabledReason =
     rewriteDisabledReason ??
     (isSearchActive
       ? "History rewriting is disabled while commit search is active."
       : historyScope === "all"
         ? "History rewriting is disabled in All branches view."
-        : nonHeadDragDisabledReason);
+        : scopeDragDisabledReason);
 
   const loadedPageCursorsRef = useRef(loadedPageCursors);
   useLayoutEffect(() => {
@@ -450,14 +487,39 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     }
   }
   const syncedScopeGroupKeyRef = useRef(activeScopeGroupKey);
+  const resetCursorsAfterScopeChangeRef = useRef(false);
   useLayoutEffect(() => {
     if (syncedScopeGroupKeyRef.current === activeScopeGroupKey) return;
+    const previousKey = syncedScopeGroupKeyRef.current;
     syncedScopeGroupKeyRef.current = activeScopeGroupKey;
     pagesRef.current = pages;
     processedNextPageSignatureRef.current = null;
     handledTipsResetRequestRef.current = null;
     searchStateRef.current = searchState;
-  }, [activeScopeGroupKey, pages, searchState]);
+    const previousBase = previousKey.slice(0, previousKey.lastIndexOf("\u0000"));
+    const nextBase = activeScopeGroupKey.slice(0, activeScopeGroupKey.lastIndexOf("\u0000"));
+    const fromLoadingOnly = previousKey.endsWith("\u0000loading") && previousBase === nextBase;
+    if (!fromLoadingOnly) {
+      loadedPageCursorsRef.current = [];
+      resetCursorsAfterScopeChangeRef.current = true;
+      const currentProjectRef = {
+        environmentId: projectEnvironmentId,
+        projectId,
+      } as ScopedProjectRef;
+      setLoadedPageCursors(currentProjectRef, []);
+      setLoadedPageCount(currentProjectRef, 0);
+      setMultiCommitSelection(currentProjectRef, []);
+    }
+  }, [
+    activeScopeGroupKey,
+    pages,
+    projectEnvironmentId,
+    projectId,
+    searchState,
+    setLoadedPageCount,
+    setLoadedPageCursors,
+    setMultiCommitSelection,
+  ]);
   if (firstPageRefresh.sequence === null) {
     if (!signalPending) {
       firstPageRefresh = {
@@ -478,7 +540,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     () => ({
       scopeGroupKey,
       atom:
-        firstPageSequence === null
+        firstPageSequence === null || resolvedScope.kind === "empty"
           ? null
           : gitManagerEnvironment.getHistoryFirstPage({
               environmentId,
@@ -501,6 +563,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       firstPageSequence,
       historyScope,
       refsSnapshot,
+      resolvedScope.kind,
       scopeGroupKey,
       scopedPinnedTips,
       viewId,
@@ -528,9 +591,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const searchRequestMeta = useMemo(
     () => ({
       sessionKey: searchSessionKey,
-      cursorKey: searchCursor ?? "__initial__",
+      refreshVersion: searchRefreshVersion,
+      cursorKey: `${searchRefreshVersion}:${searchCursor ?? "__initial__"}`,
       atom:
-        searchSessionKey === null
+        searchSessionKey === null || resolvedScope.kind === "empty"
           ? null
           : gitManagerEnvironment.searchCommits({
               environmentId,
@@ -540,11 +604,21 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
                 ...(scopedPinnedTips === undefined ? {} : { pinnedTips: scopedPinnedTips }),
                 ...(searchCursor === null ? {} : { cursor: searchCursor }),
                 limit: HISTORY_PAGE_SIZE,
-                refreshCacheKey: `${viewId}:s:${searchSessionKey}:${searchCursor ?? "0"}`,
+                refreshCacheKey: `${viewId}:s:${searchSessionKey}:${searchRefreshVersion}:${searchCursor ?? "0"}`,
               },
             }),
     }),
-    [committedQuery, cwd, environmentId, scopedPinnedTips, searchCursor, searchSessionKey, viewId],
+    [
+      committedQuery,
+      cwd,
+      environmentId,
+      resolvedScope.kind,
+      scopedPinnedTips,
+      searchCursor,
+      searchRefreshVersion,
+      searchSessionKey,
+      viewId,
+    ],
   );
   const searchQuery = useEnvironmentQuery(searchRequestMeta.atom);
   const searchData = searchQuery.data;
@@ -559,26 +633,27 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     }
     const current = searchStateRef.current;
     const isSameSession = current.sessionKey === searchSessionKey;
+    const isFreshRefresh =
+      isSameSession && current.refreshVersion !== searchRequestMeta.refreshVersion;
     if (
       isSameSession &&
-      current.processedResult === searchData &&
+      !isFreshRefresh &&
       current.processedCursors.includes(searchRequestMeta.cursorKey)
     ) {
       return;
     }
-    if (isSameSession && current.processedCursors.includes(searchRequestMeta.cursorKey)) {
-      return;
-    }
     for (const commit of searchData.commits) commitLookup.set(commit);
-    const nextCommits = isSameSession
+    const shouldAppend = isSameSession && !isFreshRefresh;
+    const nextCommits = shouldAppend
       ? appendUniqueCommits(current.commits, searchData.commits)
       : searchData.commits;
     const nextState: HistorySearchState = {
       sessionKey: searchSessionKey,
+      refreshVersion: searchRequestMeta.refreshVersion,
       commits: nextCommits,
       nextCursor: searchData.nextCursor,
       exhausted: searchData.exhausted,
-      processedCursors: isSameSession
+      processedCursors: shouldAppend
         ? [...current.processedCursors, searchRequestMeta.cursorKey]
         : [searchRequestMeta.cursorKey],
       processedResult: searchData,
@@ -590,6 +665,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     searchData,
     searchQuery.isPending,
     searchRequestMeta.cursorKey,
+    searchRequestMeta.refreshVersion,
     searchRequestMeta.sessionKey,
     searchSessionKey,
   ]);
@@ -621,7 +697,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       : null;
   const pageLoadOffset = loadingOffset ?? persistedNextOffset;
   const nextPageAtom = useMemo(() => {
-    if (pageLoadOffset === null) return null;
+    if (pageLoadOffset === null || resolvedScope.kind === "empty") return null;
     const pinnedTips = pages.pinnedTips.length > 0 ? pages.pinnedTips : scopedPinnedTips;
     return gitManagerEnvironment.getCommits({
       environmentId,
@@ -634,7 +710,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         ...(pinnedTips !== undefined && pinnedTips.length > 0 ? { pinnedTips } : {}),
       },
     });
-  }, [cwd, environmentId, pageLoadOffset, pages.pinnedTips, scopedPinnedTips]);
+  }, [cwd, environmentId, pageLoadOffset, pages.pinnedTips, resolvedScope.kind, scopedPinnedTips]);
   const nextPageQuery = useEnvironmentQuery(nextPageAtom);
   const nextPage = nextPageQuery.data;
   const retryNextPage = nextPageQuery.refresh;
@@ -732,7 +808,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     if (explicitRefresh || current.generation === null || current.commits.length === 0) {
       next = historyFromFirstPage(page);
       resetCursors = true;
-      preserveStoredCursors = current.generation === null && !explicitRefresh;
+      preserveStoredCursors =
+        current.generation === null && !explicitRefresh && !resetCursorsAfterScopeChangeRef.current;
+      resetCursorsAfterScopeChangeRef.current = false;
     } else if (page.generation < current.generation) {
       // A first page that resolved behind the loaded generation is a stale
       // in-flight response (an older read completing after a newer one).
@@ -866,6 +944,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     () => new Map(activeCommits.map((commit) => [commit.sha, commit])),
     [activeCommits],
   );
+  const visibleMultiCommitSelection = useMemo(
+    () => multiCommitSelection.filter((sha) => loadedCommitIndex.has(sha)),
+    [loadedCommitIndex, multiCommitSelection],
+  );
   // A failed first page outranks a failed retained batch: its successful retry
   // captures a fresh batch. Retrying keeps the failure visible until it settles.
   const refreshFailure =
@@ -884,10 +966,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         : null;
   const selectedSha = selectedCommitSha ?? scrollAnchor;
   const selectedCommit =
-    (selectedSha === null ? null : loadedCommitIndex.get(selectedSha)) ??
-    (selectedSha === null ? null : commitLookup.get(selectedSha)) ??
-    activeCommits[0] ??
-    null;
+    (selectedSha === null ? null : loadedCommitIndex.get(selectedSha)) ?? activeCommits[0] ?? null;
   const effectiveSelectedSha = selectedCommit?.sha ?? null;
   const effectiveSelectedFilePath =
     selectedCommit === null
@@ -896,9 +975,36 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         ? selectedFilePath
         : (selectedCommit.changedFiles[0] ?? null);
 
+  // The retained pages are reread too: the line stays until both reads settle.
+  const rereading = isSearchActive
+    ? searchQuery.isPending
+    : firstPageQuery.isPending || retainedQuery.isPending;
+  const displayedListSettled = isSearchActive
+    ? !searchQuery.isPending && searchState.sessionKey === searchSessionKey
+    : !firstPageQuery.isPending && !retainedQuery.isPending && pages.processedFirstPage !== null;
+
+  useEffect(() => {
+    if (!displayedListSettled) return;
+    if (visibleMultiCommitSelection.length === multiCommitSelection.length) return;
+    setMultiCommitSelection(
+      {
+        environmentId: projectEnvironmentId,
+        projectId,
+      } as ScopedProjectRef,
+      visibleMultiCommitSelection,
+    );
+  }, [
+    displayedListSettled,
+    multiCommitSelection.length,
+    projectEnvironmentId,
+    projectId,
+    setMultiCommitSelection,
+    visibleMultiCommitSelection,
+  ]);
+
   const handleSelectCommit = useCallback(
     (sha: string) => {
-      const commit = commitLookup.get(sha);
+      const commit = loadedCommitIndex.get(sha) ?? commitLookup.get(sha);
       const currentProjectRef = {
         environmentId: projectEnvironmentId,
         projectId,
@@ -910,6 +1016,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     },
     [
       commitLookup,
+      loadedCommitIndex,
       projectEnvironmentId,
       projectId,
       setScrollAnchor,
@@ -926,23 +1033,25 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       } as ScopedProjectRef;
       let nextSelection: ReadonlyArray<string>;
       if (mode === "toggle") {
-        nextSelection = multiCommitSelection.includes(sha)
-          ? multiCommitSelection.filter((selectedSha) => selectedSha !== sha)
-          : [...multiCommitSelection, sha];
+        nextSelection = visibleMultiCommitSelection.includes(sha)
+          ? visibleMultiCommitSelection.filter((selectedSha) => selectedSha !== sha)
+          : [...visibleMultiCommitSelection, sha];
       } else {
-        const anchorSha = selectedCommitSha ?? pagesRef.current.commits[0]?.sha ?? sha;
-        const anchorIndex = pagesRef.current.commits.findIndex(
-          (commit) => commit.sha === anchorSha,
-        );
-        const selectedIndex = pagesRef.current.commits.findIndex((commit) => commit.sha === sha);
+        const anchorSha =
+          (selectedCommitSha !== null && loadedCommitIndex.has(selectedCommitSha)
+            ? selectedCommitSha
+            : null) ??
+          effectiveSelectedSha ??
+          activeCommits[0]?.sha ??
+          sha;
+        const anchorIndex = activeCommits.findIndex((commit) => commit.sha === anchorSha);
+        const selectedIndex = activeCommits.findIndex((commit) => commit.sha === sha);
         if (anchorIndex < 0 || selectedIndex < 0) {
           nextSelection = [sha];
         } else {
           const start = Math.min(anchorIndex, selectedIndex);
           const end = Math.max(anchorIndex, selectedIndex);
-          nextSelection = pagesRef.current.commits
-            .slice(start, end + 1)
-            .map((commit) => commit.sha);
+          nextSelection = activeCommits.slice(start, end + 1).map((commit) => commit.sha);
         }
       }
       setMultiCommitSelection(currentProjectRef, nextSelection);
@@ -950,29 +1059,36 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       setScrollAnchor(currentProjectRef, sha);
     },
     [
-      multiCommitSelection,
+      activeCommits,
+      effectiveSelectedSha,
+      loadedCommitIndex,
       projectEnvironmentId,
       projectId,
       selectedCommitSha,
       setMultiCommitSelection,
       setScrollAnchor,
       setSelectedCommit,
+      visibleMultiCommitSelection,
     ],
   );
-  const orderedSelection = useCallback((shas: ReadonlyArray<string>): ReadonlyArray<string> => {
-    const selected = new Set(shas);
-    return pagesRef.current.commits.flatMap((commit) =>
-      selected.has(commit.sha) ? [commit.sha] : [],
-    );
-  }, []);
-  const squashMessage = useCallback((shas: ReadonlyArray<string>): string => {
-    const selected = new Set(shas);
-    const subjects = pagesRef.current.commits.flatMap((commit) => {
-      const subject = commit.subject.trim();
-      return selected.has(commit.sha) && subject.length > 0 ? [subject] : [];
-    });
-    return subjects.join("\n\n") || `Squash ${shas.length} commits`;
-  }, []);
+  const orderedSelection = useCallback(
+    (shas: ReadonlyArray<string>): ReadonlyArray<string> => {
+      const selected = new Set(shas);
+      return activeCommits.flatMap((commit) => (selected.has(commit.sha) ? [commit.sha] : []));
+    },
+    [activeCommits],
+  );
+  const squashMessage = useCallback(
+    (shas: ReadonlyArray<string>): string => {
+      const selected = new Set(shas);
+      const subjects = activeCommits.flatMap((commit) => {
+        const subject = commit.subject.trim();
+        return selected.has(commit.sha) && subject.length > 0 ? [subject] : [];
+      });
+      return subjects.join("\n\n") || `Squash ${shas.length} commits`;
+    },
+    [activeCommits],
+  );
   const emitMenuAction = useCallback(
     (id: GitManagerCommitMenuItemId, selection: ReadonlyArray<string>) => {
       const sha = selection[0];
@@ -1016,8 +1132,10 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const handleContextMenu = useCallback(
     (sha: string, event: MouseEvent<HTMLButtonElement>) => {
       event.preventDefault();
-      const selection = multiCommitSelection.includes(sha) ? multiCommitSelection : [sha];
-      if (!multiCommitSelection.includes(sha)) {
+      const selection = visibleMultiCommitSelection.includes(sha)
+        ? visibleMultiCommitSelection
+        : [sha];
+      if (!visibleMultiCommitSelection.includes(sha)) {
         setMultiCommitSelection(projectRef, selection);
       }
       const api = readLocalApi();
@@ -1056,11 +1174,11 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
       blockedReasons,
       branchSyncDisabledReason,
       emitMenuAction,
-      multiCommitSelection,
       projectRef,
       rewriteDisabledReason,
       setMultiCommitSelection,
       tagDisabledReason,
+      visibleMultiCommitSelection,
     ],
   );
   const handleCommitDrop = useCallback(
@@ -1186,12 +1304,13 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   const refreshFromRef = useRef<{ readonly page: unknown } | null>(null);
   const handleRefresh = useCallback(() => {
     if (isSearchActive) {
-      searchQuery.refresh();
+      setSearchCursor(null);
+      setSearchRefreshVersion((version) => version + 1);
       return;
     }
     refreshFromRef.current = { page: firstPage };
     refreshFirstPage();
-  }, [firstPage, isSearchActive, refreshFirstPage, searchQuery]);
+  }, [firstPage, isSearchActive, refreshFirstPage]);
   useEffect(() => {
     const from = refreshFromRef.current;
     if (from === null || firstPageQuery.isPending || firstPageQuery.error !== null) return;
@@ -1202,7 +1321,9 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
 
   // A settled empty history is a result, not a first load: Refresh keeps it on screen.
   const firstLoad = pages.commits.length === 0 && pages.processedFirstPage === null;
-  if (!isSearchActive && (firstPageAtom === null || firstPageQuery.isPending) && firstLoad) {
+  const awaitingFirstPage =
+    resolvedScope.kind !== "empty" && (firstPageAtom === null || firstPageQuery.isPending);
+  if (!isSearchActive && awaitingFirstPage && firstLoad) {
     return (
       <LoadingState label="Loading commit history…">
         <Skeleton className="h-8 w-full" />
@@ -1222,10 +1343,6 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     );
   }
 
-  // The retained pages are reread too: the line stays until both reads settle.
-  const rereading = isSearchActive
-    ? searchQuery.isPending
-    : firstPageQuery.isPending || retainedQuery.isPending;
   const searchLoadingMore = isSearchActive && activeCommits.length > 0 && searchQuery.isPending;
   return (
     <section aria-label="Repository history" className="flex min-h-0 flex-1 flex-col">
@@ -1394,7 +1511,11 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
         </div>
       ) : activeCommits.length === 0 ? (
         <RefreshRegion refreshing={rereading} status={REFRESH_STATUS}>
-          <p className="p-4 text-sm text-muted-foreground">This repository has no commits yet.</p>
+          <p className="p-4 text-sm text-muted-foreground">
+            {resolvedScope.kind === "empty"
+              ? "This branch has no commits yet."
+              : "This repository has no commits yet."}
+          </p>
         </RefreshRegion>
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(220px,34%)_minmax(0,1fr)] overflow-hidden rounded-lg border border-border/70">
@@ -1407,11 +1528,11 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
             >
               <GitManagerCommitList
                 commits={activeCommits}
-                dragRewriteDisabledReason={nonHeadDragDisabledReason}
+                dragRewriteDisabledReason={scopeDragDisabledReason}
                 historyScope={historyScope}
                 isLoadingMore={isSearchActive ? searchLoadingMore : isLoadingMore}
                 isSearchActive={isSearchActive}
-                multiCommitSelection={multiCommitSelection}
+                multiCommitSelection={visibleMultiCommitSelection}
                 rewriteDisabledReason={rewriteDisabledReason}
                 selectedSha={effectiveSelectedSha}
                 {...(refsSnapshot?.remotes === undefined

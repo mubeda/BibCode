@@ -37,6 +37,7 @@ export type GitManagerHistoryScope = "branch" | "all" | "head";
 
 const COMMIT_ROW_HEIGHT = 50;
 const LANE_COL_WIDTH = 14;
+const MAX_VISIBLE_LANE_TRACK_WIDTH = 96;
 const LANE_ROW_CENTER_Y = COMMIT_ROW_HEIGHT / 2;
 const getCommitRowSize = () => COMMIT_ROW_HEIGHT;
 const getCommitKey = (commit: GitManagerCommitEntry) => commit.sha;
@@ -240,46 +241,52 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
           {author.initials}
         </span>
       ) : (
-        <svg
-          aria-hidden="true"
-          className="shrink-0 overflow-visible"
-          data-commit-lane={laneRow.lane}
-          data-commit-lane-color={laneRow.colorIndex}
-          height={COMMIT_ROW_HEIGHT}
-          viewBox={`0 0 ${laneTrackWidth} ${COMMIT_ROW_HEIGHT}`}
-          width={laneTrackWidth}
+        <span
+          className="inline-flex h-[50px] max-w-[96px] shrink-0 items-center overflow-x-auto overflow-y-hidden"
+          data-commit-lane-track
+          style={{ width: Math.min(laneTrackWidth, MAX_VISIBLE_LANE_TRACK_WIDTH) }}
         >
-          {laneRow.incomingSegments.map((seg) => (
-            <path
-              key={`in-${seg.fromCol}-${seg.toCol}-${seg.colorIndex}`}
-              d={laneSegmentPath(seg, 0, LANE_ROW_CENTER_Y)}
-              fill="none"
-              stroke={`var(--git-lane-${seg.colorIndex})`}
-              strokeLinecap="round"
-              strokeWidth={2}
+          <svg
+            aria-hidden="true"
+            className="shrink-0"
+            data-commit-lane={laneRow.lane}
+            data-commit-lane-color={laneRow.colorIndex}
+            height={COMMIT_ROW_HEIGHT}
+            viewBox={`0 0 ${laneTrackWidth} ${COMMIT_ROW_HEIGHT}`}
+            width={laneTrackWidth}
+          >
+            {laneRow.incomingSegments.map((seg) => (
+              <path
+                key={`in-${seg.fromCol}-${seg.toCol}-${seg.colorIndex}`}
+                d={laneSegmentPath(seg, 0, LANE_ROW_CENTER_Y)}
+                fill="none"
+                stroke={`var(--git-lane-${seg.colorIndex})`}
+                strokeLinecap="round"
+                strokeWidth={2}
+              />
+            ))}
+            {laneRow.outgoingSegments.map((seg) => (
+              <path
+                key={`out-${seg.fromCol}-${seg.toCol}-${seg.colorIndex}`}
+                d={laneSegmentPath(seg, LANE_ROW_CENTER_Y, COMMIT_ROW_HEIGHT)}
+                fill="none"
+                stroke={`var(--git-lane-${seg.colorIndex})`}
+                strokeLinecap="round"
+                strokeWidth={2}
+              />
+            ))}
+            <circle
+              cx={laneX(laneRow.lane)}
+              cy={LANE_ROW_CENTER_Y}
+              fill={`var(--git-lane-${laneRow.colorIndex})`}
+              r={4}
+              stroke="var(--background)"
+              strokeWidth={1.5}
             />
-          ))}
-          {laneRow.outgoingSegments.map((seg) => (
-            <path
-              key={`out-${seg.fromCol}-${seg.toCol}-${seg.colorIndex}`}
-              d={laneSegmentPath(seg, LANE_ROW_CENTER_Y, COMMIT_ROW_HEIGHT)}
-              fill="none"
-              stroke={`var(--git-lane-${seg.colorIndex})`}
-              strokeLinecap="round"
-              strokeWidth={2}
-            />
-          ))}
-          <circle
-            cx={laneX(laneRow.lane)}
-            cy={LANE_ROW_CENTER_Y}
-            fill={`var(--git-lane-${laneRow.colorIndex})`}
-            r={4}
-            stroke="var(--background)"
-            strokeWidth={1.5}
-          />
-        </svg>
+          </svg>
+        </span>
       )}
-      <span className="min-w-0 flex-1">
+      <span className="min-w-[48px] flex-1">
         <span className="block truncate text-xs font-medium">
           {commit.subject || "(no subject)"}
         </span>
@@ -289,7 +296,7 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
         </span>
       </span>
       {parsedDecorations.length > 0 ? (
-        <span className="flex max-w-[46%] shrink-0 items-center gap-1 overflow-x-auto">
+        <span className="flex max-w-[40%] min-w-0 shrink items-center gap-1 overflow-x-auto">
           {parsedDecorations.map((decoration) => (
             <span
               key={decoration.raw}
@@ -356,6 +363,8 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
     isLoadingMoreRef.current = isLoadingMore;
   }, [commits, isLoadingMore, onReachEnd]);
   const commitShas = useMemo(() => commits.map((commit) => commit.sha), [commits]);
+  const commitShaSet = useMemo(() => new Set(commitShas), [commitShas]);
+  const hasSelectedCommit = selectedSha !== null && commitShaSet.has(selectedSha);
 
   const renderCommit = useCallback(
     ({ item, index }: { item: GitManagerCommitEntry; index: number }) => (
@@ -366,7 +375,7 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
           laneRow={laneLayout?.rows[index] ?? null}
           maxLanes={laneLayout?.maxLanes ?? 0}
           selected={item.sha === selectedSha || multiCommitSelection?.includes(item.sha) === true}
-          tabbable={item.sha === selectedSha || (selectedSha === null && index === 0)}
+          tabbable={hasSelectedCommit ? item.sha === selectedSha : index === 0}
           onSelect={onSelect}
           rewriteDisabledReason={effectiveRewriteDisabledReason}
           {...(remoteNames === undefined ? {} : { remoteNames })}
@@ -377,6 +386,7 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
     ),
     [
       effectiveRewriteDisabledReason,
+      hasSelectedCommit,
       laneLayout,
       multiCommitSelection,
       onContextMenu,

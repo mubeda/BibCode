@@ -2082,9 +2082,9 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     await reachEnd();
     expect(h.nextPageInputs.at(-1)?.input.pinnedTips).toEqual([branchATip]);
     expect(container.textContent).toContain("3 commits loaded");
-    expect(useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors).toEqual([
-      0, 2,
-    ]);
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0, 2]);
 
     // Switch to diverged branch B in the same worktree while HEAD scope stays active.
     const nextCallsBeforeSwitch = h.nextPageInputs.length;
@@ -2097,9 +2097,9 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(container.querySelector(`button[data-commit-sha="${branchBTip}"]`)).not.toBeNull();
     expect(container.textContent).toContain("2 commits loaded");
     expect(h.nextPageInputs.length).toBe(nextCallsBeforeSwitch);
-    expect(useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors).toEqual([
-      0,
-    ]);
+    expect(
+      useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors,
+    ).toEqual([0]);
 
     // Loading page 2 on branch B must use branch B's pinnedTips.
     deliverNextPage = true;
@@ -2165,7 +2165,22 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       ),
     );
 
-    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    // Pre-existing range selection [A, B, C] from unfiltered history must prune hidden B on search.
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitA.sha}"]`)
+        ?.click(),
+    );
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitC.sha}"]`)
+        ?.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })),
+    );
+    expect(h.dndProps?.multiCommitSelection).toEqual([commitA.sha, commitB.sha, commitC.sha]);
+
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search commits"]',
+    );
     const form = searchInput?.closest("form");
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -2176,9 +2191,14 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
 
-    const rowA = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitA.sha}"]`);
-    const rowC = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitC.sha}"]`);
+    const rowA = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${commitA.sha}"]`,
+    );
+    const rowC = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${commitC.sha}"]`,
+    );
     expect(container.querySelector(`button[data-commit-sha="${commitB.sha}"]`)).toBeNull();
+    expect(h.dndProps?.multiCommitSelection).toEqual([commitA.sha, commitC.sha]);
     expect(rowA).not.toBeNull();
     expect(rowC).not.toBeNull();
 
@@ -2335,7 +2355,9 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       );
 
     await renderView();
-    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search commits"]',
+    );
     const form = searchInput?.closest("form");
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -2423,11 +2445,15 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       ),
     );
 
-    const rowX = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitX.sha}"]`);
+    const rowX = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${commitX.sha}"]`,
+    );
     await act(async () => rowX?.click());
     expect(rowX?.getAttribute("tabindex")).toBe("0");
 
-    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    const searchInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Search commits"]',
+    );
     const form = searchInput?.closest("form");
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -2438,12 +2464,14 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
       form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     });
 
-    const rowY = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitY.sha}"]`);
+    const rowY = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${commitY.sha}"]`,
+    );
     expect(rowY).not.toBeNull();
     expect(rowY?.getAttribute("tabindex")).toBe("0");
     expect(rowY?.getAttribute("aria-selected")).toBe("true");
-    expect(container.textContent).toContain(commitY.shortSha);
-    expect(container.textContent).not.toContain(commitX.shortSha);
+    expect(container.textContent).toContain(commitY.subject);
+    expect(container.textContent).not.toContain(commitX.subject);
   });
 
   it("clamps wide 16-lane octopus merge tracks so commit metadata remains unclipped", async () => {
