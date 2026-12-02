@@ -14015,11 +14015,14 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       );
 
       // [R1 | codex #3] EnumWindows Win32 failure is distinguished from deliberate early stop and throws without fallback.
+      expect(capturedScript).toContain("SetLastError(0);");
       expect(capturedScript).toContain("bool stoppedEarly = false;");
       expect(capturedScript).toContain("stoppedEarly = true;");
       expect(capturedScript).toContain("bool enumOk = EnumWindows(callback, IntPtr.Zero);");
       expect(capturedScript).toContain("int enumErr = Marshal.GetLastWin32Error();");
-      expect(capturedScript).toContain("if (!enumOk && !stoppedEarly)");
+      expect(capturedScript).toContain(
+        "if (!enumOk && !stoppedEarly && (enumErr != 0 || visitedCount > 0))",
+      );
       expect(capturedScript).toContain(
         'throw new InvalidOperationException("EnumWindows failed for PID " + pid + " with Win32 error " + enumErr);',
       );
@@ -14122,7 +14125,38 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         expect(compileResult.status, compileResult.stderr).toBe(0);
         expect(compileResult.stdout).toContain("COMPILED:System.Int32:0:0:System.String");
 
-        // [R1 | claude #1] Fallback guard throws clearly when MainWindowHandle is zero without calling CloseMainWindow.
+        // [R1 | claude #1] Test GetWindowClassName on a real hidden Win32 window and fallback guard branches.
+        const realWndAndFallbackScript = [
+          "$ErrorActionPreference = 'Stop'",
+          addTypeMatch![0],
+          "Add-Type -TypeDefinition @'",
+          "using System;",
+          "using System.Runtime.InteropServices;",
+          "public static class BibCodeSmokeTestWin32 {",
+          '  [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]',
+          "  public static extern IntPtr CreateWindowEx(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);",
+          '  [DllImport("user32.dll", SetLastError = true)]',
+          "  [return: MarshalAs(UnmanagedType.Bool)]",
+          "  public static extern bool DestroyWindow(IntPtr hWnd);",
+          "}",
+          "'@",
+          "$staticHwnd = [BibCodeSmokeTestWin32]::CreateWindowEx(0, 'STATIC', 'probe', 0, 0, 0, 0, 0, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)",
+          "if ($staticHwnd -eq [IntPtr]::Zero) { throw 'CreateWindowEx failed for STATIC probe window' }",
+          "try {",
+          "  $cls = [BibCodeWinClose]::GetWindowClassName($staticHwnd)",
+          "  if ($cls -cne 'Static') { throw \"Expected 'Static', got '$cls'\" }",
+          "  $retWithWindows = [BibCodeWinClose]::CloseTauriMainWindow([uint32]4294967295)",
+          '  if ($retWithWindows -ne 0) { throw "Expected 0 for unused PID with desktop window present, got $retWithWindows" }',
+          '  Write-Output ("STATIC_CLASS:" + $cls + ":" + $retWithWindows)',
+          "} finally {",
+          "  [void][BibCodeSmokeTestWin32]::DestroyWindow($staticHwnd)",
+          "}",
+        ].join("\n");
+        const realWndResult = runWindowsPowerShell(realWndAndFallbackScript);
+        expect(realWndResult.status, realWndResult.stderr).toBe(0);
+        expect(realWndResult.stdout).toContain("STATIC_CLASS:Static:0");
+
+        // [R1 | claude #1] Fallback guard throws clearly when MainWindowHandle is zero or excluded without calling CloseMainWindow.
         const fallbackBlock = afterCSharp.slice(afterCSharp.indexOf("if ($closeStatus -eq 0)"));
         const zeroHandleFallbackScript = [
           "$ErrorActionPreference = 'Stop'",
@@ -14146,6 +14180,35 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         expect(zeroHandleResult.stdout).toContain(
           "FALLBACK_ZERO_ERR:No Tauri main window found and MainWindowHandle is zero for PID 4242",
         );
+
+        for (const excludedClass of ["UAC_InputIndicatorOverlayWnd", "com.bibcode.desktop-sic"]) {
+          const excludedFallbackBlock = fallbackBlock.replace(
+            "[BibCodeWinClose]::GetWindowClassName($mainHwnd)",
+            `'${excludedClass}'`,
+          );
+          const excludedFallbackScript = [
+            "$ErrorActionPreference = 'Stop'",
+            addTypeMatch![0],
+            "$targetPid = [uint32]4242",
+            "$closeStatus = 0",
+            "$closeMainCalled = $false",
+            "$proc = New-Object PSObject -Property @{ MainWindowHandle = [IntPtr]12345 }",
+            "$proc | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }",
+            "$proc | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { $script:closeMainCalled = $true; return $true }",
+            "try {",
+            excludedFallbackBlock,
+            "  throw 'EXPECTED_EXCLUDED_CLASS_THROW'",
+            "} catch {",
+            "  if ($closeMainCalled) { throw 'CloseMainWindow must not be called for excluded class' }",
+            '  Write-Output ("FALLBACK_EXCLUDED_ERR:" + $_.Exception.Message)',
+            "}",
+          ].join("\n");
+          const excludedRes = runWindowsPowerShell(excludedFallbackScript);
+          expect(excludedRes.status, excludedRes.stderr).toBe(0);
+          expect(excludedRes.stdout).toContain(
+            `FALLBACK_EXCLUDED_ERR:No Tauri main window found for PID 4242; MainWindowHandle belongs to excluded class '${excludedClass}'`,
+          );
+        }
       }
     });
   });
