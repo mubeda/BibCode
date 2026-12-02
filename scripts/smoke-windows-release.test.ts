@@ -6838,6 +6838,77 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(report.event1000Crashes[0]?.exceptionCode).toBe("0xc00000fd");
       expect(report.event1000QueryError).toMatch(/transient EventLog RPC failure/);
       expect(report.passed).toBe(false);
+
+      // Even when retry returns 0 crashes, earlier query error must still keep passed=false.
+      const zeroJsonOut = NodePath.join(parentDir, "r4-ev1000-zero-report.json");
+      let zeroCalls = 0;
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 5_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            jsonOut: zeroJsonOut,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "r4-ev1000-zero-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            launchDesktop: async () => {
+              let exited = false;
+              return {
+                pid: 9414,
+                cdpPort: 9494,
+                startedAtMs: 1_000,
+                target: {
+                  id: "main",
+                  type: "page",
+                  title: "BiBCode",
+                  url: "http://tauri.localhost/",
+                  webSocketDebuggerUrl: "ws://127.0.0.1:9494/devtools/page/main",
+                },
+                driver: okDriver,
+                getExitInfo: () => ({
+                  exited,
+                  code: exited ? 0 : null,
+                  signal: null,
+                  exitedAtMs: exited ? 2_000 : null,
+                }),
+                waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+                shutdown: async () => {
+                  exited = true;
+                  return { exitCode: 0, exitedAtMs: 2_000 };
+                },
+                dispose: async () => undefined,
+              };
+            },
+            queryEvent1000: async () => {
+              zeroCalls += 1;
+              if (zeroCalls === 1) {
+                throw new WindowsReleaseSmokeError("initial EventLog read failed");
+              }
+              return [];
+            },
+          },
+        ),
+      ).rejects.toThrow(/Windows release smoke failed/i);
+
+      const zeroReport = JSON.parse(NodeFS.readFileSync(zeroJsonOut, "utf8")) as {
+        passed: boolean;
+        event1000QueryCompleted: boolean;
+        event1000QueryError?: string;
+        event1000CanonicalCrashCount: number | null;
+      };
+      expect(zeroReport.event1000QueryCompleted).toBe(true);
+      expect(zeroReport.event1000CanonicalCrashCount).toBe(0);
+      expect(zeroReport.event1000QueryError).toMatch(/initial EventLog read failed/);
+      expect(zeroReport.passed).toBe(false);
     });
 
     it("[R4 Finding 5] matches extended \\\\?\\UNC\\... paths in Event 1000 crash queries in both directions", async () => {

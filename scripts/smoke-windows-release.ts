@@ -4120,7 +4120,7 @@ export async function runWindowsReleaseSmoke(
 
   let finalReport: WindowsReleaseSmokeReport | undefined;
   if (launchedMeta !== undefined && isolated && shaResult) {
-    const event1000QueryCompleted = event1000Queried && event1000Error === undefined;
+    const event1000QueryCompleted = event1000Queried;
     const event1000QueryErrorMessage =
       event1000Error !== undefined ? formatErrorMessage(event1000Error) : undefined;
     finalReport = {
@@ -4143,6 +4143,7 @@ export async function runWindowsReleaseSmoke(
         scenarioUnexpectedError === undefined &&
         shutdownError === undefined &&
         event1000QueryCompleted &&
+        event1000Error === undefined &&
         teardownErrors.length === 0 &&
         teardownInterruptSignal === undefined &&
         !scenarioRun.hasFailures &&
