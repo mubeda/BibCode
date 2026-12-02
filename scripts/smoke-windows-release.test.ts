@@ -5263,4 +5263,856 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       }
     });
   });
+
+  describe("Phase 3 surgical pass regression tests (Fixes 1-9)", () => {
+    it("[Fix 1] uses exclusive .recover guard so 3-contender interleaving leaves only one live holder", () => {
+      const lockDir = makeTempDir("bibcode-fix1-lock-");
+      const deadPid = 999_992;
+      const stale = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "fix1-user",
+        pid: deadPid,
+      });
+      const lockPath = stale.lockPath;
+      const recoverPath = `${lockPath}.recover`;
+
+      let contenderB: ReturnType<typeof acquireSmokeAccountLock> | undefined;
+      let contenderBError: unknown;
+      let contenderCError: unknown;
+      let sawRecoverOnDiskDuringA = false;
+      let aChecks = 0;
+
+      expect(() =>
+        acquireSmokeAccountLock({
+          lockDir,
+          accountKey: "fix1-user",
+          pid: 101,
+          isPidAlive: (pid) => {
+            aChecks += 1;
+            if (aChecks === 1) {
+              // A pauses right after initial read of stale deadPid; B acquires cleanly.
+              try {
+                contenderB = acquireSmokeAccountLock({
+                  lockDir,
+                  accountKey: "fix1-user",
+                  pid: 202,
+                  isPidAlive: (otherPid) => otherPid !== deadPid,
+                });
+              } catch (err) {
+                contenderBError = err;
+              }
+              return false;
+            }
+            if (aChecks === 2) {
+              // A holds .recover while re-reading lockPath; C attempts during A's recovery.
+              sawRecoverOnDiskDuringA = NodeFS.existsSync(recoverPath);
+              try {
+                acquireSmokeAccountLock({
+                  lockDir,
+                  accountKey: "fix1-user",
+                  pid: 303,
+                  isPidAlive: () => false,
+                });
+                contenderCError = new Error("Contender C unexpectedly acquired lock");
+              } catch (err) {
+                contenderCError = err;
+              }
+              return pid !== deadPid;
+            }
+            return pid !== deadPid;
+          },
+        }),
+      ).toThrow(/holds lock/i);
+
+      expect(contenderBError).toBeUndefined();
+      expect(contenderB).toBeDefined();
+      expect(sawRecoverOnDiskDuringA).toBe(true);
+      expect(contenderCError).toBeInstanceOf(WindowsReleaseSmokeError);
+      expect(NodeFS.existsSync(recoverPath)).toBe(false);
+      expect(NodeFS.existsSync(lockPath)).toBe(true);
+      const holder = JSON.parse(NodeFS.readFileSync(lockPath, "utf8")) as { pid: number };
+      expect(holder.pid).toBe(202);
+
+      contenderB!.release();
+      expect(NodeFS.existsSync(lockPath)).toBe(false);
+
+      // Also verify that when A already holds .recover while lockPath still holds deadPid, C fails closed immediately.
+      acquireSmokeAccountLock({ lockDir, accountKey: "fix1-recover-excl", pid: deadPid });
+      let cDuringRecoverErr: unknown;
+      let a2Checks = 0;
+      const a2 = acquireSmokeAccountLock({
+        lockDir,
+        accountKey: "fix1-recover-excl",
+        pid: 404,
+        isPidAlive: () => {
+          a2Checks += 1;
+          if (a2Checks === 2) {
+            try {
+              acquireSmokeAccountLock({
+                lockDir,
+                accountKey: "fix1-recover-excl",
+                pid: 505,
+                isPidAlive: () => false,
+              });
+              cDuringRecoverErr = new Error("Contender C bypassed .recover lock");
+            } catch (err) {
+              cDuringRecoverErr = err;
+            }
+          }
+          return false;
+        },
+      });
+      expect(cDuringRecoverErr).toBeInstanceOf(WindowsReleaseSmokeError);
+      expect((JSON.parse(NodeFS.readFileSync(a2.lockPath, "utf8")) as { pid: number }).pid).toBe(
+        404,
+      );
+      expect(NodeFS.existsSync(`${a2.lockPath}.recover`)).toBe(false);
+      a2.release();
+    });
+
+    it("[Fix 2] does not delete pre-existing same-executable firewall rule when second preflight refuses before elevated Generate", async () => {
+      const parentDir = makeTempDir("bibcode-fix2-parent-");
+      const lockDir = makeTempDir("bibcode-fix2-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+      const canonicalExe =
+        HOST_PATH_STYLE === "win32"
+          ? NodeFS.realpathSync.native(exePath)
+          : NodeFS.realpathSync(exePath);
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        return {
+          settled: true,
+          available: false,
+          selectedValue: "unavailable",
+          statusText: "WSL is unavailable.",
+          errorText: "",
+        } as T;
+      });
+      let queryCalls = 0;
+      const removeCalls: string[] = [];
+      let liveRules: Array<Record<string, unknown>> = [];
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 10_000,
+            allowElevatedFirewall: true,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "fix2-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            runWhoamiGroups: () => ({ status: 0, stdout: "S-1-16-12288", stderr: "" }),
+            powerShell: (script, env = {}) => {
+              if (script.includes("Remove-NetFirewallRule")) {
+                const names = new Set((env.BIBCODE_FIREWALL_RULE_NAMES ?? "").split("|"));
+                for (const name of names) {
+                  if (name) removeCalls.push(name);
+                }
+                liveRules = liveRules.filter((r) => !names.has(String(r.name)));
+                return { status: 0, stdout: "", stderr: "" };
+              }
+              queryCalls += 1;
+              if (queryCalls === 2) {
+                liveRules = [
+                  {
+                    name: "{preexisting-same-exe}",
+                    displayName: "BiBCode Remote Access",
+                    direction: "Inbound",
+                    action: "Allow",
+                    enabled: "True",
+                    profile: "Domain, Private",
+                    protocol: "TCP",
+                    program: canonicalExe,
+                  },
+                ];
+              }
+              return {
+                status: 0,
+                stdout: JSON.stringify(liveRules),
+                stderr: "",
+              };
+            },
+            launchDesktop: async () => ({
+              pid: 9102,
+              cdpPort: 9472,
+              startedAtMs: 1_000,
+              target: {
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: "ws://127.0.0.1:9472/devtools/page/main",
+              },
+              driver,
+              getExitInfo: () => ({ exited: false, code: null, signal: null, exitedAtMs: null }),
+              waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
+              shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+              dispose: async () => undefined,
+            }),
+            queryEvent1000: async () => [],
+          },
+        ),
+      ).rejects.toThrow(/already exists/i);
+
+      expect(queryCalls).toBe(2);
+      expect(removeCalls).toEqual([]);
+      expect(liveRules).toHaveLength(1);
+    });
+
+    it("[Fix 3] keeps SIGINT/SIGTERM listeners through teardown, finishes restoreDeepLink and lock release on teardown SIGINT, and exits 130", async () => {
+      const parentDir = makeTempDir("bibcode-fix3-parent-");
+      const lockDir = makeTempDir("bibcode-fix3-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+      const signals = new NodeEvents.EventEmitter();
+      const lockPath = NodePath.join(lockDir, "bibcode-windows-release-smoke-fix3-user.lock");
+
+      let listenerCountDuringQuery = 0;
+      let listenerCountDuringRestore = 0;
+      let restoreFinished = false;
+      let lockExistedDuringRestore = false;
+      let caughtError: unknown;
+
+      try {
+        await runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 5_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "fix3-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => {
+              listenerCountDuringRestore = signals.listenerCount("SIGINT");
+              lockExistedDuringRestore = NodeFS.existsSync(lockPath);
+              signals.emit("SIGINT");
+              restoreFinished = true;
+            },
+            signalSource: signals,
+            launchDesktop: async (paths, launchOpts) =>
+              await launchIsolatedShippedDesktop(
+                {
+                  executable: paths.executable,
+                  bibcodeHome: paths.bibcodeHome,
+                  webview2UserDataDir: paths.webview2UserDataDir,
+                  timeoutMs: 1_000,
+                },
+                {
+                  ...launchOpts,
+                  discoverTarget: (discoverOpts) =>
+                    discoverOwnedWebView2CdpTarget({
+                      ...discoverOpts,
+                      pollIntervalMs: 5,
+                      queryOwnership: () => ({ listeningPids: [], processes: [] }),
+                    }),
+                  spawn: () => {
+                    const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                      pid: number;
+                      exitCode: number | null;
+                      signalCode: NodeJS.Signals | null;
+                      stdout: null;
+                      stderr: null;
+                    };
+                    child.pid = 9103;
+                    child.exitCode = null;
+                    child.signalCode = null;
+                    child.stdout = null;
+                    child.stderr = null;
+                    setTimeout(() => {
+                      child.exitCode = -1073741571;
+                      child.emit("exit", -1073741571, null);
+                    }, 10);
+                    return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+                  },
+                },
+              ),
+            queryEvent1000: async () => {
+              listenerCountDuringQuery = signals.listenerCount("SIGINT");
+              return [];
+            },
+          },
+        );
+      } catch (err) {
+        caughtError = err;
+      }
+
+      expect(listenerCountDuringQuery).toBeGreaterThan(0);
+      expect(listenerCountDuringRestore).toBeGreaterThan(0);
+      expect(lockExistedDuringRestore).toBe(true);
+      expect(restoreFinished).toBe(true);
+      expect(NodeFS.existsSync(lockPath)).toBe(false);
+      expect(signals.listenerCount("SIGINT")).toBe(0);
+      expect(signals.listenerCount("SIGTERM")).toBe(0);
+      expect(caughtError).toBeInstanceOf(SmokeInterruptedError);
+      expect((caughtError as SmokeInterruptedError).signal).toBe("SIGINT");
+
+      const prevExitCode = process.exitCode;
+      try {
+        process.exitCode = undefined;
+        await runWindowsReleaseSmokeMain(true, ["--executable", VALID_EXE], {
+          runSmoke: async () => {
+            throw caughtError;
+          },
+        });
+        expect(process.exitCode).toBe(130);
+      } finally {
+        process.exitCode = prevExitCode;
+      }
+    });
+
+    it("[Fix 4] canonicalizes UNC APPDATA/LOCALAPPDATA/USERPROFILE protected roots against mapped drives", () => {
+      const uncEnv = {
+        USERPROFILE: String.raw`\\fileserver\profiles\test-user`,
+        LOCALAPPDATA: String.raw`\\fileserver\profiles\test-user\AppData\Local`,
+        APPDATA: String.raw`\\fileserver\profiles\test-user\AppData\Roaming`,
+      };
+      const uncFs = makeInMemorySmokeFs({
+        existingPaths: new Set([
+          String.raw`\\fileserver\profiles\test-user\AppData\Roaming\BiBCode`,
+          String.raw`\\fileserver\profiles\test-user\AppData\Local\BiBCode`,
+          String.raw`\\fileserver\profiles\test-user\.bibcode`,
+        ]),
+        realpaths: new Map([
+          [
+            String.raw`\\fileserver\profiles\test-user\AppData\Roaming\BiBCode`,
+            String.raw`Z:\current-data`,
+          ],
+          [
+            String.raw`\\fileserver\profiles\test-user\AppData\Local\BiBCode`,
+            String.raw`Z:\local-data`,
+          ],
+          [String.raw`\\fileserver\profiles\test-user\.bibcode`, String.raw`Z:\user-dot-bibcode`],
+        ]),
+      });
+
+      for (const badHome of [
+        String.raw`Z:\current-data`,
+        String.raw`Z:\current-data\sub`,
+        String.raw`Z:\local-data`,
+        String.raw`Z:\user-dot-bibcode`,
+      ]) {
+        expect(() =>
+          assertSafeIsolatedSmokePaths(
+            { executable: VALID_EXE, bibcodeHomeParent: badHome },
+            { env: uncEnv, homedir: uncEnv.USERPROFILE, fs: uncFs },
+          ),
+        ).toThrow(WindowsReleaseSmokeError);
+      }
+
+      expect(() =>
+        assertSafeIsolatedSmokePaths(
+          {
+            executable: String.raw`Z:\local-data\bibcode-desktop.exe`,
+            bibcodeHomeParent: String.raw`C:\smoke-parent`,
+          },
+          { env: uncEnv, homedir: uncEnv.USERPROFILE, fs: uncFs },
+        ),
+      ).toThrow(WindowsReleaseSmokeError);
+    });
+
+    it("[Fix 5] preserves SmokeInterruptedError and exits 130/143 when SIGINT or SIGTERM aborts connectCdp", async () => {
+      const parentDir = makeTempDir("bibcode-fix5-parent-");
+      const lockDir = makeTempDir("bibcode-fix5-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+
+      for (const [sig, expectedCode] of [
+        ["SIGINT", 130],
+        ["SIGTERM", 143],
+      ] as const) {
+        const controller = new AbortController();
+        let killedTree = false;
+        let connectSignalAborted = false;
+
+        let directChild:
+          | (NodeEvents.EventEmitter & {
+              pid: number;
+              exitCode: number | null;
+              signalCode: NodeJS.Signals | null;
+              stdout: null;
+              stderr: null;
+            })
+          | undefined;
+        let caughtDirect: unknown;
+        try {
+          await launchIsolatedShippedDesktop(
+            {
+              executable: VALID_EXE,
+              bibcodeHome: String.raw`C:\smoke\fix5\bibcode-home`,
+              webview2UserDataDir: String.raw`C:\smoke\fix5\webview2`,
+              timeoutMs: 5_000,
+            },
+            {
+              signal: controller.signal,
+              spawn: () => {
+                const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                  pid: number;
+                  exitCode: number | null;
+                  signalCode: NodeJS.Signals | null;
+                  stdout: null;
+                  stderr: null;
+                };
+                child.pid = 9105;
+                child.exitCode = null;
+                child.signalCode = null;
+                child.stdout = null;
+                child.stderr = null;
+                directChild = child;
+                return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+              },
+              discoverTarget: async ({ cdpPort }) => ({
+                id: "main",
+                type: "page",
+                title: "BiBCode",
+                url: "http://tauri.localhost/",
+                webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+              }),
+              connectCdp: async (_url, opts) =>
+                await new Promise((_resolve, reject) => {
+                  (opts as { signal?: AbortSignal } | undefined)?.signal?.addEventListener(
+                    "abort",
+                    () => {
+                      connectSignalAborted = true;
+                    },
+                  );
+                  setTimeout(() => {
+                    controller.abort(new SmokeInterruptedError(sig));
+                    reject(new Error("CDP connection closed"));
+                  }, 10);
+                }),
+              killProcessTree: () => {
+                killedTree = true;
+                if (directChild && directChild.exitCode === null) {
+                  directChild.exitCode = 0;
+                  directChild.emit("exit", 0, null);
+                }
+              },
+            },
+          );
+        } catch (err) {
+          caughtDirect = err;
+        }
+
+        expect(caughtDirect).toBeInstanceOf(SmokeInterruptedError);
+        expect((caughtDirect as SmokeInterruptedError).signal).toBe(sig);
+        expect(killedTree).toBe(true);
+        expect(connectSignalAborted).toBe(true);
+
+        const signals = new NodeEvents.EventEmitter();
+        let liveChild: typeof directChild;
+        let caughtSmoke: unknown;
+        try {
+          await runWindowsReleaseSmoke(
+            {
+              executable: exePath,
+              expectedSha256: sha,
+              bibcodeHomeParent: parentDir,
+              timeoutMs: 5_000,
+              allowElevatedFirewall: false,
+              allowLiveWsl: false,
+            },
+            {
+              platform: "win32",
+              pathStyle: HOST_PATH_STYLE,
+              lockDir,
+              accountKey: `fix5-${sig.toLowerCase()}`,
+              assertNoRunning: () => undefined,
+              snapshotDeepLink: () => () => undefined,
+              signalSource: signals,
+              launchDesktop: async (paths, launchOpts) =>
+                await launchIsolatedShippedDesktop(
+                  {
+                    executable: paths.executable,
+                    bibcodeHome: paths.bibcodeHome,
+                    webview2UserDataDir: paths.webview2UserDataDir,
+                    timeoutMs: 5_000,
+                  },
+                  {
+                    ...launchOpts,
+                    spawn: () => {
+                      const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                        pid: number;
+                        exitCode: number | null;
+                        signalCode: NodeJS.Signals | null;
+                        stdout: null;
+                        stderr: null;
+                      };
+                      child.pid = 9106;
+                      child.exitCode = null;
+                      child.signalCode = null;
+                      child.stdout = null;
+                      child.stderr = null;
+                      liveChild = child;
+                      return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+                    },
+                    discoverTarget: async ({ cdpPort }) => ({
+                      id: "main",
+                      type: "page",
+                      title: "BiBCode",
+                      url: "http://tauri.localhost/",
+                      webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+                    }),
+                    connectCdp: async () =>
+                      await new Promise((_resolve, reject) => {
+                        setTimeout(() => {
+                          signals.emit(sig);
+                          reject(new Error("CDP connection closed"));
+                        }, 10);
+                      }),
+                    killProcessTree: () => {
+                      if (liveChild && liveChild.exitCode === null) {
+                        liveChild.exitCode = 0;
+                        liveChild.emit("exit", 0, null);
+                      }
+                    },
+                  },
+                ),
+            },
+          );
+        } catch (err) {
+          caughtSmoke = err;
+        }
+        expect(caughtSmoke).toBeInstanceOf(SmokeInterruptedError);
+        expect((caughtSmoke as SmokeInterruptedError).signal).toBe(sig);
+
+        const prevExitCode = process.exitCode;
+        try {
+          process.exitCode = undefined;
+          await runWindowsReleaseSmokeMain(true, ["--executable", VALID_EXE], {
+            runSmoke: async () => {
+              throw caughtSmoke;
+            },
+          });
+          expect(process.exitCode).toBe(expectedCode);
+        } finally {
+          process.exitCode = prevExitCode;
+        }
+      }
+    });
+
+    it("[Fix 6] strips UI wrapper prefixes before checking native SSH failure details", async () => {
+      for (const wrappedNonSpecificErr of [
+        "Could not prepare the SSH environment: request timed out",
+        "Failed to connect SSH host: request timed out",
+      ]) {
+        const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+          if (expr.includes("openShareThisHost")) {
+            return {
+              settled: true,
+              addressOptions: ["192.168.1.50"],
+              exposureText: "Limited to this machine.",
+            } as T;
+          }
+          if (expr.includes("discoverSshHosts")) return { settled: true, hostCount: 0 } as T;
+          if (expr.includes("submitManualSsh")) {
+            return { errorText: wrappedNonSpecificErr, dialogClosed: true } as T;
+          }
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        });
+
+        const res = await runWindowsReleaseSmokeScenarios(driver, {
+          executable: VALID_EXE,
+          executableSha256: "a".repeat(64),
+          allowElevatedFirewall: false,
+          allowLiveWsl: false,
+          reserveRefusedPort: async () => 54325,
+        });
+        expect(res.scenarios.find((s) => s.id === "native-ssh-initiation")?.status).toBe("failed");
+      }
+    });
+
+    it("[Fix 7] records observed early-crash exitCode and explicit Event 1000 failure/null count in JSON report", async () => {
+      const parentDir = makeTempDir("bibcode-fix7-parent-");
+      const lockDir = makeTempDir("bibcode-fix7-lock-");
+      const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
+      NodeFS.writeFileSync(exePath, "release-exe-fixture");
+      const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
+      const jsonOut = NodePath.join(parentDir, "fix7-early-crash-report.json");
+
+      await expect(
+        runWindowsReleaseSmoke(
+          {
+            executable: exePath,
+            expectedSha256: sha,
+            bibcodeHomeParent: parentDir,
+            timeoutMs: 5_000,
+            allowElevatedFirewall: false,
+            allowLiveWsl: false,
+            jsonOut,
+          },
+          {
+            platform: "win32",
+            pathStyle: HOST_PATH_STYLE,
+            lockDir,
+            accountKey: "fix7-user",
+            assertNoRunning: () => undefined,
+            snapshotDeepLink: () => () => undefined,
+            launchDesktop: async (paths, launchOpts) =>
+              await launchIsolatedShippedDesktop(
+                {
+                  executable: paths.executable,
+                  bibcodeHome: paths.bibcodeHome,
+                  webview2UserDataDir: paths.webview2UserDataDir,
+                  timeoutMs: 1_000,
+                },
+                {
+                  ...launchOpts,
+                  discoverTarget: (discoverOpts) =>
+                    discoverOwnedWebView2CdpTarget({
+                      ...discoverOpts,
+                      pollIntervalMs: 5,
+                      queryOwnership: () => ({ listeningPids: [], processes: [] }),
+                    }),
+                  spawn: () => {
+                    const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                      pid: number;
+                      exitCode: number | null;
+                      signalCode: NodeJS.Signals | null;
+                      stdout: null;
+                      stderr: null;
+                    };
+                    child.pid = 9107;
+                    child.exitCode = null;
+                    child.signalCode = null;
+                    child.stdout = null;
+                    child.stderr = null;
+                    setTimeout(() => {
+                      child.exitCode = -1073741571;
+                      child.emit("exit", -1073741571, null);
+                    }, 10);
+                    return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+                  },
+                },
+              ),
+            queryEvent1000: async () => {
+              throw new WindowsReleaseSmokeError("Get-WinEvent access denied");
+            },
+          },
+        ),
+      ).rejects.toThrow(/exited before exposing WebView2 CDP/i);
+
+      expect(NodeFS.existsSync(jsonOut)).toBe(true);
+      const report = JSON.parse(NodeFS.readFileSync(jsonOut, "utf8")) as {
+        passed: boolean;
+        cleanShutdown: {
+          method: string;
+          attempted?: boolean;
+          exitCode: number | null;
+          passed: boolean;
+        };
+        event1000QueryCompleted?: boolean;
+        event1000QueryError?: string;
+        event1000CanonicalCrashCount: number | null;
+      };
+      expect(report.passed).toBe(false);
+      expect(report.cleanShutdown).toEqual({
+        method: "WM_CLOSE",
+        attempted: false,
+        exitCode: -1073741571,
+        passed: false,
+      });
+      expect(report.event1000QueryCompleted).toBe(false);
+      expect(report.event1000CanonicalCrashCount).toBeNull();
+      expect(report.event1000QueryError).toMatch(/Get-WinEvent access denied/);
+    });
+
+    it("[Fix 8] strips all inherited BIBCODE_HOME entries from WSLENV before appending BIBCODE_HOME/p", async () => {
+      let capturedEnv: NodeJS.ProcessEnv | undefined;
+      const fakeChild = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+        pid: number;
+        exitCode: number | null;
+        signalCode: NodeJS.Signals | null;
+        stdout: null;
+        stderr: null;
+      };
+      fakeChild.pid = 9108;
+      fakeChild.exitCode = null;
+      fakeChild.signalCode = null;
+      fakeChild.stdout = null;
+      fakeChild.stderr = null;
+
+      const session = await launchIsolatedShippedDesktop(
+        {
+          executable: VALID_EXE,
+          bibcodeHome: String.raw`C:\smoke\fix8\bibcode-home`,
+          webview2UserDataDir: String.raw`C:\smoke\fix8\webview2`,
+          timeoutMs: 500,
+        },
+        {
+          baseEnv: { WSLENV: "FOO/u:BIBCODE_HOME:BIBCODE_HOME/p:BAR" },
+          spawn: (_exe, _args, spawnOpts) => {
+            capturedEnv = spawnOpts.env;
+            return fakeChild as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+          },
+          discoverTarget: async ({ cdpPort }) => ({
+            id: "main",
+            type: "page",
+            title: "BiBCode",
+            url: "http://tauri.localhost/",
+            webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+          }),
+          connectCdp: async () => ({
+            page: {} as never,
+            send: vi.fn(),
+            evaluate: vi.fn(),
+            waitFor: vi.fn(),
+            click: vi.fn(),
+            typeCharacter: vi.fn(),
+            pressKey: vi.fn(),
+            close: vi.fn(),
+          }),
+          killProcessTree: () => {
+            fakeChild.exitCode = 0;
+            fakeChild.emit("exit", 0, null);
+          },
+        },
+      );
+
+      expect(capturedEnv?.WSLENV).toBe("FOO/u:BAR:BIBCODE_HOME/p");
+      expect(session.childEnv?.WSLENV).toBe("FOO/u:BAR:BIBCODE_HOME/p");
+
+      const linuxBin = String.raw`C:\ci-build\target\x86_64-unknown-linux-gnu\release\bibcode`;
+      const prereq = verifyLiveWslPrerequisites({
+        cwd: String.raw`C:\ci-build`,
+        env: session.childEnv ?? {},
+        fileExists: (candidate) => candidate === linuxBin,
+        wslRunner: (args) => {
+          if (args[0] === "-l") {
+            return { status: 0, stdout: "  NAME STATE VERSION\n* Ubuntu Running 2\n", stderr: "" };
+          }
+          if (args.includes("wslpath")) {
+            const targetArg = args[args.length - 1] ?? "";
+            return {
+              status: 0,
+              stdout: targetArg.includes("fix8")
+                ? "/mnt/c/smoke/fix8/bibcode-home\n"
+                : "/mnt/c/ci-build/target/x86_64-unknown-linux-gnu/release/bibcode\n",
+              stderr: "",
+            };
+          }
+          if (args.includes("test")) return { status: 0, stdout: "", stderr: "" };
+          if (args.includes("env")) {
+            return {
+              status: 0,
+              stdout: "HOME=/home/test-user\nBIBCODE_HOME=/mnt/c/smoke/fix8/bibcode-home\n",
+              stderr: "",
+            };
+          }
+          return { status: 1, stdout: "", stderr: "unexpected" };
+        },
+      });
+      expect(prereq.ok).toBe(true);
+      await session.dispose();
+    });
+
+    it("[Fix 9] fails no-op SSH Refresh even when a discovered host alias contains 'Loading'", async () => {
+      const dom = createFakeDomHarness();
+      const noopRefresh = dom.el({ tag: "button", text: "Refresh" });
+      dom.body.appendChild(dom.el({ tag: "button", attrs: { "aria-label": "Add Server" } }));
+      dom.body.appendChild(
+        dom.el({
+          tag: "div",
+          attrs: { role: "dialog" },
+          children: [
+            dom.el({ tag: "button", text: "SSH" }),
+            dom.el({
+              tag: "div",
+              className: "overflow-hidden",
+              children: [
+                dom.el({
+                  tag: "div",
+                  children: [dom.el({ tag: "p", text: "Suggested hosts" }), noopRefresh],
+                }),
+                dom.el({
+                  tag: "div",
+                  children: [
+                    dom.el({ tag: "h3", text: "LoadingStation" }),
+                    dom.el({ tag: "button", text: "Add environment" }),
+                  ],
+                }),
+              ],
+            }),
+          ],
+        }),
+      );
+
+      const driver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
+        if (expr.includes("openShareThisHost")) {
+          return {
+            settled: true,
+            addressOptions: ["192.168.1.50"],
+            exposureText: "Limited to this machine.",
+          } as T;
+        }
+        if (expr.includes("submitManualSsh")) {
+          return {
+            errorText: "Failed to connect SSH host: Connection refused (os error 10061)",
+            dialogClosed: true,
+          } as T;
+        }
+        if (expr.includes("inspectWslSettings")) {
+          return {
+            settled: true,
+            available: false,
+            selectedValue: "unavailable",
+            statusText: "WSL is unavailable.",
+            errorText: "",
+          } as T;
+        }
+        return await dom.evaluate<T>(expr);
+      });
+
+      const res = await runWindowsReleaseSmokeScenarios(driver, {
+        executable: VALID_EXE,
+        executableSha256: "a".repeat(64),
+        allowElevatedFirewall: false,
+        allowLiveWsl: false,
+        stepTimeoutMs: 250,
+        reserveRefusedPort: async () => 54334,
+      });
+
+      const sshScenario = res.scenarios.find((s) => s.id === "native-ssh-initiation");
+      expect(sshScenario?.status).toBe("failed");
+      expect(sshScenario?.error).toMatch(/Refresh/i);
+    });
+  });
 });
