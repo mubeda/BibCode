@@ -1766,7 +1766,12 @@ export async function queryWindowsEvent1000Crashes(options: {
   }
 }
 
-export async function reserveFreeLoopbackPort(requestedPort?: number): Promise<number> {
+const PRODUCTION_BACKEND_PORT = 3773;
+
+export async function reserveFreeLoopbackPort(
+  requestedPort?: number,
+  portLabel = "--cdp-port",
+): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const server = NodeNet.createServer();
     server.unref();
@@ -1774,7 +1779,7 @@ export async function reserveFreeLoopbackPort(requestedPort?: number): Promise<n
       reject(
         new WindowsReleaseSmokeError(
           requestedPort !== undefined
-            ? `Requested --cdp-port ${String(requestedPort)} is unavailable: ${error.message}`
+            ? `Requested ${portLabel} ${String(requestedPort)} is unavailable: ${error.message}`
             : `Failed to reserve an ephemeral loopback port: ${error.message}`,
         ),
       );
@@ -1800,6 +1805,7 @@ export async function reserveFreeLoopbackPort(requestedPort?: number): Promise<n
 export interface IsolatedDesktopSession {
   readonly pid: number;
   readonly cdpPort: number;
+  readonly backendPort?: number;
   readonly startedAtMs: number;
   readonly target: CdpTargetDescriptor;
   readonly driver: BoundedCdpDriver;
@@ -1822,10 +1828,19 @@ export interface IsolatedDesktopSession {
 export interface SpawnedDesktopMetadata {
   readonly pid: number;
   readonly cdpPort: number;
+  readonly backendPort?: number;
   readonly startedAtMs: number;
   readonly getExitInfo: IsolatedDesktopSession["getExitInfo"];
   readonly dispose: () => Promise<void>;
 }
+
+const MANAGED_DESKTOP_ENV_KEYS: ReadonlySet<string> = new Set([
+  "WSLENV",
+  "BIBCODE_PORT",
+  "BIBCODE_HOME",
+  "WEBVIEW2_USER_DATA_FOLDER",
+  "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+]);
 
 export async function launchIsolatedShippedDesktop(
   input: {
@@ -1833,6 +1848,7 @@ export async function launchIsolatedShippedDesktop(
     readonly bibcodeHome: string;
     readonly webview2UserDataDir: string;
     readonly cdpPort?: number;
+    readonly backendPort?: number;
     readonly timeoutMs: number;
   },
   options: {
@@ -1857,18 +1873,62 @@ export async function launchIsolatedShippedDesktop(
       ? reason
       : new WindowsReleaseSmokeError("Smoke run interrupted before desktop launch.");
   }
-  const cdpPort = await reserveFreeLoopbackPort(input.cdpPort);
-  const baseEnv: Record<string, string | undefined> = { ...(options.baseEnv ?? process.env) };
-  delete baseEnv.BIBCODE_PORT;
-  const preservedWslEnv = (baseEnv.WSLENV ?? "")
-    .split(":")
+  const cdpPort = await reserveFreeLoopbackPort(input.cdpPort, "--cdp-port");
+  let backendPort: number;
+  if (input.backendPort !== undefined) {
+    if (
+      !Number.isSafeInteger(input.backendPort) ||
+      input.backendPort < 1 ||
+      input.backendPort > 65_535 ||
+      input.backendPort === PRODUCTION_BACKEND_PORT ||
+      input.backendPort === cdpPort
+    ) {
+      throw new WindowsReleaseSmokeError(
+        `Requested backendPort ${String(input.backendPort)} must be a valid port distinct from ${String(PRODUCTION_BACKEND_PORT)} and CDP port ${String(cdpPort)}.`,
+      );
+    }
+    backendPort = await reserveFreeLoopbackPort(input.backendPort, "backendPort");
+  } else {
+    let reservedBackendPort: number | undefined;
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      const candidate = await reserveFreeLoopbackPort();
+      if (candidate !== PRODUCTION_BACKEND_PORT && candidate !== cdpPort) {
+        reservedBackendPort = candidate;
+        break;
+      }
+    }
+    if (reservedBackendPort === undefined) {
+      throw new WindowsReleaseSmokeError(
+        `Failed to reserve an isolated BIBCODE_PORT distinct from ${String(PRODUCTION_BACKEND_PORT)} and CDP port ${String(cdpPort)}.`,
+      );
+    }
+    backendPort = reservedBackendPort;
+  }
+
+  const rawBaseEnv = options.baseEnv ?? process.env;
+  const baseEnv: Record<string, string | undefined> = {};
+  const rawWslEnvParts: string[] = [];
+  for (const [key, value] of Object.entries(rawBaseEnv)) {
+    const upperKey = key.toUpperCase();
+    if (upperKey === "WSLENV") {
+      if (typeof value === "string" && value.trim().length > 0) {
+        rawWslEnvParts.push(value);
+      }
+      continue;
+    }
+    if (MANAGED_DESKTOP_ENV_KEYS.has(upperKey)) {
+      continue;
+    }
+    baseEnv[key] = value;
+  }
+  const preservedWslEnv = rawWslEnvParts
+    .flatMap((part) => part.split(":"))
     .map((entry) => entry.trim())
-    .filter(
-      (entry) => entry.length > 0 && entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
-    );
+    .filter((entry) => entry.length > 0 && !/^BIBCODE_HOME(?:\/|$)/iu.test(entry));
   const childWslEnv = [...preservedWslEnv, "BIBCODE_HOME/p"].join(":");
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
+    BIBCODE_PORT: String(backendPort),
     BIBCODE_HOME: input.bibcodeHome,
     WSLENV: childWslEnv,
     WEBVIEW2_USER_DATA_FOLDER: input.webview2UserDataDir,
@@ -1937,13 +1997,28 @@ export async function launchIsolatedShippedDesktop(
     exitedAtMs,
   });
 
+  let killRequested = false;
+  let killRequestError: unknown;
+  const requestKillProcessTreeOnce = () => {
+    if (exitedAtMs !== null || killRequested) return;
+    killRequested = true;
+    try {
+      killProcessTree(pid);
+    } catch (error) {
+      killRequestError = error;
+    }
+  };
+
   let disposePromise: Promise<void> | undefined;
   const dispose = (): Promise<void> => {
     if (disposePromise) return disposePromise;
     disposePromise = (async () => {
       driver?.close();
       if (exitedAtMs !== null) return;
-      killProcessTree(pid);
+      requestKillProcessTreeOnce();
+      if (killRequestError !== undefined && exitedAtMs === null) {
+        throw killRequestError;
+      }
       if (exitedAtMs !== null) return;
       const disposeTimeoutMs = options.disposeTimeoutMs ?? 5_000;
       let timer: NodeJS.Timeout | undefined;
@@ -1973,6 +2048,7 @@ export async function launchIsolatedShippedDesktop(
   options.onSpawned?.({
     pid,
     cdpPort,
+    backendPort,
     startedAtMs,
     getExitInfo,
     dispose,
@@ -1981,13 +2057,7 @@ export async function launchIsolatedShippedDesktop(
   let target: CdpTargetDescriptor;
   const onAbort = () => {
     driver?.close();
-    if (exitedAtMs === null) {
-      try {
-        killProcessTree(pid);
-      } catch {
-        // Termination errors are reported through dispose().
-      }
-    }
+    requestKillProcessTreeOnce();
   };
   options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -2021,12 +2091,8 @@ export async function launchIsolatedShippedDesktop(
       options.signal?.aborted && options.signal.reason instanceof SmokeInterruptedError
         ? options.signal.reason
         : error;
-    if (effectiveError instanceof SmokeInterruptedError && exitedAtMs === null) {
-      try {
-        killProcessTree(pid);
-      } catch {
-        // Termination errors are reported through dispose().
-      }
+    if (effectiveError instanceof SmokeInterruptedError) {
+      requestKillProcessTreeOnce();
     }
     if (!options.onSpawned) {
       try {
@@ -2053,6 +2119,7 @@ export async function launchIsolatedShippedDesktop(
   return {
     pid,
     cdpPort,
+    backendPort,
     startedAtMs,
     target,
     driver,
@@ -3832,6 +3899,7 @@ export async function runWindowsReleaseSmoke(
     launchedMeta ??= {
       pid: session.pid,
       cdpPort: session.cdpPort,
+      ...(session.backendPort !== undefined ? { backendPort: session.backendPort } : {}),
       startedAtMs: session.startedAtMs,
       getExitInfo: session.getExitInfo,
       dispose: session.dispose,

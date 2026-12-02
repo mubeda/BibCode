@@ -24,6 +24,7 @@ import {
   parseWindowsReleaseSmokeArgs,
   queryWindowsEvent1000Crashes,
   requestCleanDesktopShutdown,
+  reserveFreeLoopbackPort,
   runWhoamiGroupsDefault,
   runWindowsPowerShell,
   runWindowsReg,
@@ -6704,8 +6705,22 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         expect(portNum).not.toBe(3773);
         expect(portNum).not.toBe(session.cdpPort);
         expect("bibcode_port" in (capturedEnv ?? {})).toBe(false);
-        expect((session as { backendPort?: number }).backendPort).toBe(portNum);
+        expect(session.backendPort).toBe(portNum);
         await session.dispose();
+      }
+
+      const cdpReservedPort = await reserveFreeLoopbackPort();
+      for (const badBackendPort of [3773, cdpReservedPort]) {
+        await expect(
+          launchIsolatedShippedDesktop({
+            executable: VALID_EXE,
+            bibcodeHome: String.raw`C:\smoke\r4-fix3\bibcode-home`,
+            webview2UserDataDir: String.raw`C:\smoke\r4-fix3\webview2`,
+            cdpPort: cdpReservedPort,
+            backendPort: badBackendPort,
+            timeoutMs: 500,
+          }),
+        ).rejects.toThrow(WindowsReleaseSmokeError);
       }
     });
 
@@ -6951,6 +6966,62 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       expect(caught).toBeInstanceOf(SmokeInterruptedError);
       expect((caught as SmokeInterruptedError).signal).toBe("SIGINT");
       expect(killCount).toBe(1);
+
+      // Also verify when killProcessTree throws synchronously during onAbort, dispose still calls it only once and reports the error.
+      const errController = new AbortController();
+      let syncErrKills = 0;
+      let errCaught: unknown;
+      try {
+        await launchIsolatedShippedDesktop(
+          {
+            executable: VALID_EXE,
+            bibcodeHome: String.raw`C:\smoke\r4-fix6-err\bibcode-home`,
+            webview2UserDataDir: String.raw`C:\smoke\r4-fix6-err\webview2`,
+            timeoutMs: 5_000,
+          },
+          {
+            signal: errController.signal,
+            spawn: () => {
+              const child = new NodeEvents.EventEmitter() as NodeEvents.EventEmitter & {
+                pid: number;
+                exitCode: number | null;
+                signalCode: NodeJS.Signals | null;
+                stdout: null;
+                stderr: null;
+              };
+              child.pid = 9416;
+              child.exitCode = null;
+              child.signalCode = null;
+              child.stdout = null;
+              child.stderr = null;
+              return child as unknown as ReturnType<typeof NodeChildProcess.spawn>;
+            },
+            discoverTarget: async ({ cdpPort }) => ({
+              id: "main",
+              type: "page",
+              title: "BiBCode",
+              url: "http://tauri.localhost/",
+              webSocketDebuggerUrl: `ws://127.0.0.1:${String(cdpPort)}/devtools/page/main`,
+            }),
+            connectCdp: async () =>
+              await new Promise((_resolve, reject) => {
+                setTimeout(() => {
+                  errController.abort(new SmokeInterruptedError("SIGTERM"));
+                  reject(new Error("CDP connection closed"));
+                }, 10);
+              }),
+            killProcessTree: () => {
+              syncErrKills += 1;
+              throw new WindowsReleaseSmokeError("taskkill denied");
+            },
+          },
+        );
+      } catch (err) {
+        errCaught = err;
+      }
+      expect(errCaught).toBeInstanceOf(SmokeInterruptedError);
+      expect((errCaught as Error).message).toContain("taskkill denied");
+      expect(syncErrKills).toBe(1);
     });
 
     it("[R4 Finding 7] merges mixed-case Windows environment keys case-insensitively on launch", async () => {
