@@ -117,6 +117,7 @@ function packArm64XdataAlloc(options: {
   readonly probedBytes?: number;
   readonly useChkstk: boolean;
   readonly corruptAllocZ: boolean;
+  readonly saveLinkReg?: boolean;
 }): Buffer {
   const opcodes: number[] = [];
   if (options.corruptAllocZ) {
@@ -143,6 +144,9 @@ function packArm64XdataAlloc(options: {
     if (loBytes > 0) {
       pushArm64AllocOpcode(opcodes, loBytes);
     }
+  }
+  if (!options.corruptAllocZ && options.saveLinkReg) {
+    opcodes.push(0x81); // save_fplr_x 16 (stp x29, x30, [sp, #-16]!) in reverse prolog order
   }
   opcodes.push(0xe4);
   const codeWords = Math.ceil(opcodes.length / 4);
@@ -446,6 +450,7 @@ function buildCompliantFixture(options: {
   const placed: { readonly spec: SyntheticFnSpec; readonly rva: number; readonly size: number }[] =
     [];
 
+  const rvaToSize = new Map<number, number>();
   for (const spec of orderedSpecs) {
     if (spec.customRva !== undefined) {
       symNameToRva.set(spec.symName, spec.customRva);
@@ -455,17 +460,20 @@ function buildCompliantFixture(options: {
     if (spec.foldGroup && groupToRva.has(spec.foldGroup)) {
       const existingRva = groupToRva.get(spec.foldGroup)!;
       symNameToRva.set(spec.symName, existingRva);
-      placed.push({ spec, rva: existingRva, size: 32 });
+      placed.push({ spec, rva: existingRva, size: rvaToSize.get(existingRva) ?? 32 });
       continue;
     }
+    const slotSize =
+      options.arch === "arm64" && spec.useChkstk && spec.callTargetSym !== undefined ? 64 : 32;
     const rva = nextTextRva;
-    nextTextRva += 32;
+    nextTextRva += slotSize;
     if (spec.foldGroup) {
       groupToRva.set(spec.foldGroup, rva);
     }
     symNameToRva.set(spec.symName, rva);
     rvaToSpec.set(rva, spec);
-    placed.push({ spec, rva, size: 32 });
+    rvaToSize.set(rva, slotSize);
+    placed.push({ spec, rva, size: slotSize });
   }
   for (const spec of specs) {
     if (spec.publicAliasForSym !== undefined) {
@@ -596,10 +604,20 @@ function buildCompliantFixture(options: {
       xdataList.push(xdata);
       xdataCursor += xdata.length;
     } else {
+      const slotSize = rvaToSize.get(rva) ?? 32;
       const alignedBytes = Math.ceil(spec.stackBytes / 16) * 16;
+      const saveLinkReg = Boolean(spec.callTargetSym && targetRva !== undefined);
+      const localBytes =
+        saveLinkReg && !spec.probeOnlyChkstk
+          ? Math.max(0, Math.max(16, alignedBytes) - 16)
+          : alignedBytes;
       let cursor = textOff;
+      if (saveLinkReg) {
+        text.writeUInt32LE(0xa9bf7bfd, cursor); // stp x29, x30, [sp, #-16]!
+        cursor += 4;
+      }
       if (spec.useChkstk) {
-        const units = alignedBytes / 16;
+        const units = localBytes / 16;
         if (units <= 0xffff) {
           text.writeUInt32LE((0xd280000f | (units << 5)) >>> 0, cursor);
           cursor += 4;
@@ -615,8 +633,8 @@ function buildCompliantFixture(options: {
         cursor += 4;
         text.writeUInt32LE(0xcb2f73ff, cursor);
         cursor += 4;
-      } else if (alignedBytes > 0) {
-        cursor += writeArm64SpAdjust(text, cursor, true, alignedBytes);
+      } else if (localBytes > 0) {
+        cursor += writeArm64SpAdjust(text, cursor, true, localBytes);
       }
       if (spec.callTargetSym && targetRva !== undefined) {
         const insnRva = rva + (cursor - textOff);
@@ -624,21 +642,26 @@ function buildCompliantFixture(options: {
         text.writeUInt32LE((0x94000000 | (delta & 0x03ffffff)) >>> 0, cursor);
         cursor += 4;
       }
-      cursor += writeArm64SpAdjust(text, cursor, false, alignedBytes);
+      cursor += writeArm64SpAdjust(text, cursor, false, localBytes);
+      if (saveLinkReg) {
+        text.writeUInt32LE(0xa8c17bfd, cursor); // ldp x29, x30, [sp], #16
+        cursor += 4;
+      }
       if (spec.tailCallTargetSym && targetRva !== undefined) {
         const insnRva = rva + (cursor - textOff);
         const delta = ((targetRva - insnRva) / 4) | 0;
         text.writeUInt32LE((0x14000000 | (delta & 0x03ffffff)) >>> 0, cursor);
       } else {
         text.writeUInt32LE(0xd65f03c0, cursor); // ret
-        text.writeUInt32LE(0xd65f03c0, textOff + 28);
+        text.writeUInt32LE(0xd65f03c0, textOff + slotSize - 4);
       }
       const xdata = packArm64XdataAlloc({
-        funcLenBytes: 32,
-        stackBytes: spec.probeOnlyChkstk ? 0 : spec.stackBytes,
-        probedBytes: spec.stackBytes,
+        funcLenBytes: slotSize,
+        stackBytes: spec.probeOnlyChkstk ? 0 : localBytes,
+        probedBytes: localBytes,
         useChkstk: spec.useChkstk ?? false,
         corruptAllocZ: spec.corruptArm64AllocZ ?? false,
+        saveLinkReg,
       });
       const pdata = Buffer.alloc(8);
       if (!options.zeroPdataSymbols?.has(spec.symName)) {
