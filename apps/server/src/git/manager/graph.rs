@@ -1838,8 +1838,289 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
             "cross-page search emitted duplicate commits: {collected:?}"
         );
         assert_eq!(
-            unique,
-            HashSet::from([mid_sha.as_str(), skew_child_sha.as_str()])
+            collected,
+            vec![skew_child_sha, mid_sha],
+            "cross-page search must preserve canonical --date-order child-before-parent ordering"
         );
+    }
+
+    #[tokio::test]
+    async fn search_commits_cursor_is_bounded_survives_branch_deletion_and_rejects_expired_cursors() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        git_with_dates(
+            repository.path(),
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "needle second match",
+            ],
+            1_700_001_000,
+        );
+        let match_two_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        git(repository.path(), &["checkout", "-q", "-b", "topic"]);
+        git_with_dates(
+            repository.path(),
+            &[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "needle first match",
+            ],
+            1_700_002_000,
+        );
+        let match_one_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+        git(repository.path(), &["checkout", "-q", "main"]);
+
+        let first = search_commits(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            None,
+            1,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("page 1");
+        assert_eq!(
+            first.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            vec![match_one_sha.as_str()]
+        );
+        assert!(!first.exhausted);
+        let cursor = first.next_cursor.expect("page 1 cursor");
+        assert!(
+            cursor.len() < 256,
+            "search cursor must stay bounded under 256 bytes, got {} bytes",
+            cursor.len()
+        );
+
+        // Delete the sole branch reaching match 1 between page 1 and page 2.
+        git(repository.path(), &["branch", "-D", "topic"]);
+
+        let second = search_commits(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            Some(&cursor),
+            1,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("page 2 after branch deletion");
+        assert_eq!(
+            second.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            vec![match_two_sha.as_str()]
+        );
+        assert!(second.exhausted);
+        assert_eq!(second.next_cursor, None);
+
+        // Unknown/evicted snapshot cursor must return an explicit expired error instead of skipping.
+        let unknown_cursor = URL_SAFE_NO_PAD.encode(br#"{"snapshotId":"missing-snapshot","offset":1}"#);
+        let expired = search_commits(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            Some(&unknown_cursor),
+            1,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("unknown cursor must fail explicitly");
+        assert!(
+            expired.to_string().to_lowercase().contains("expired"),
+            "expected expired cursor error, got: {expired}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_commits_returns_all_matching_ref_tips_past_two_hundred() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+        let tree = git_stdout(repository.path(), &["rev-parse", "HEAD^{tree}"])
+            .trim()
+            .to_owned();
+        let base_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let mut update_refs = String::new();
+        let mut expected_tips = HashSet::new();
+        for index in 1..=201 {
+            let output = Command::new("git")
+                .args([
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &base_sha,
+                    "-m",
+                    &format!("branch tip {index:03}"),
+                ])
+                .env("GIT_AUTHOR_NAME", "Git Manager Test")
+                .env("GIT_AUTHOR_EMAIL", "git-manager@example.test")
+                .env("GIT_COMMITTER_NAME", "Git Manager Test")
+                .env("GIT_COMMITTER_EMAIL", "git-manager@example.test")
+                .env("GIT_AUTHOR_DATE", format!("{} +0000", 1_700_000_000 + index))
+                .env("GIT_COMMITTER_DATE", format!("{} +0000", 1_700_000_000 + index))
+                .current_dir(repository.path())
+                .output()
+                .expect("commit-tree starts");
+            assert!(output.status.success(), "commit-tree failed");
+            let sha = String::from_utf8(output.stdout)
+                .expect("utf8 sha")
+                .trim()
+                .to_owned();
+            expected_tips.insert(sha.clone());
+            update_refs.push_str(&format!("create refs/heads/topic-{index:03} {sha}\n"));
+        }
+        let mut updater = Command::new("git")
+            .args(["update-ref", "--stdin"])
+            .current_dir(repository.path())
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("update-ref starts");
+        std::io::Write::write_all(
+            updater.stdin.as_mut().expect("update-ref stdin"),
+            update_refs.as_bytes(),
+        )
+        .expect("write update-ref");
+        assert!(updater.wait().expect("update-ref finishes").success());
+
+        let mut cursor: Option<String> = None;
+        let mut collected = Vec::new();
+        for _ in 0..5 {
+            let result = search_commits(
+                &git_repository,
+                repository.path(),
+                "topic-",
+                None,
+                cursor.as_deref(),
+                100,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("paged topic search");
+            collected.extend(result.commits.into_iter().map(|c| c.sha));
+            if result.exhausted {
+                assert_eq!(result.next_cursor, None);
+                break;
+            }
+            cursor = result.next_cursor;
+            assert!(cursor.is_some());
+        }
+
+        assert_eq!(collected.len(), 201);
+        let collected_set: HashSet<String> = collected.into_iter().collect();
+        assert_eq!(collected_set, expected_tips);
+    }
+
+    #[tokio::test]
+    async fn search_commits_tolerates_outside_repository_pathspecs() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        git(
+            repository.path(),
+            &["commit", "-q", "--allow-empty", "-m", "fix ../some-search handling"],
+        );
+        let match_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let outside = search_commits(
+            &git_repository,
+            repository.path(),
+            "../some-search",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("outside-repository pathspec must not fail OR search");
+        assert_eq!(
+            outside.commits.iter().map(|c| c.sha.as_str()).collect::<Vec<_>>(),
+            vec![match_sha.as_str()]
+        );
+
+        let abs = search_commits(
+            &git_repository,
+            repository.path(),
+            "/etc/passwd",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("absolute pathspec must not fail OR search");
+        assert!(abs.commits.is_empty());
+
+        let nul = search_commits(
+            &git_repository,
+            repository.path(),
+            "foo\0bar",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("NUL query must not fail OR search");
+        assert!(nul.commits.is_empty());
+
+        let missing_dir = repository.path().join("does-not-exist");
+        let missing_err = search_commits(
+            &git_repository,
+            &missing_dir,
+            "../some-search",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("genuine missing repo failure must still propagate");
+        assert!(matches!(missing_err, GitManagerGraphError::Git(_)));
+    }
+
+    #[tokio::test]
+    async fn search_commits_path_match_returns_all_changed_files() {
+        let repository = repository_with_one_commit();
+        let git_repository = GitRepository::default();
+
+        fs::write(repository.path().join("a.txt"), "one\n").expect("a.txt");
+        fs::write(repository.path().join("b.txt"), "two\n").expect("b.txt");
+        git(repository.path(), &["add", "a.txt", "b.txt"]);
+        git(repository.path(), &["commit", "-q", "-m", "unrelated message"]);
+        let target_sha = git_stdout(repository.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_owned();
+
+        let result = search_commits(
+            &git_repository,
+            repository.path(),
+            "a.txt",
+            None,
+            None,
+            100,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("path search");
+        assert_eq!(result.commits.len(), 1);
+        assert_eq!(result.commits[0].sha, target_sha);
+        assert_eq!(result.commits[0].changed_files, vec!["a.txt", "b.txt"]);
     }
 }

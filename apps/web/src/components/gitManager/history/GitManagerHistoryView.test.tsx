@@ -1566,6 +1566,16 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     projectId: "project-scope",
   } as unknown as ScopedProjectRef;
 
+  afterEach(() => {
+    const store = useGitManagerStore.getState();
+    store.setLoadedPageCursors(scopeProjectRef, []);
+    store.setLoadedPageCount(scopeProjectRef, 0);
+    store.setSelectedCommit(scopeProjectRef, null);
+    store.setSelectedFile(scopeProjectRef, null);
+    store.setMultiCommitSelection(scopeProjectRef, []);
+    store.setScrollAnchor(scopeProjectRef, null);
+  });
+
   function makeRefs(overrides: Partial<GitManagerRefsSnapshot> = {}): GitManagerRefsSnapshot {
     const mainTip = commit(10).sha;
     const upstreamTip = commit(11).sha;
@@ -1932,6 +1942,544 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(container.querySelector(`button[data-commit-sha="${searchMatch.sha}"]`)).not.toBeNull();
     expect(container.querySelector("[data-commit-lane]")).toBeNull();
     expect(h.dndProps?.onCommitDrop).toBeUndefined();
+    expect(textSizesBelowTextXs(container.innerHTML)).toEqual([]);
+  });
+
+  it("resets HEAD rows, offsets, and pinnedTips when switching to a diverged branch in the same worktree", async () => {
+    const branchATip = commit(10).sha;
+    const branchACommits = [commit(10), commit(9)];
+    const branchAPageTwo = [commit(8)];
+    const branchBTip = commit(20).sha;
+    const branchBCommits = [commit(20), commit(19)];
+    const branchBPageTwo = [commit(18)];
+
+    const branchARefs = makeRefs({
+      generation: 1,
+      headRef: "branch-a",
+      localBranches: [
+        {
+          name: "branch-a",
+          tipSha: branchATip,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: false,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    const branchBRefs = makeRefs({
+      generation: 2,
+      headRef: "branch-b",
+      localBranches: [
+        {
+          name: "branch-b",
+          tipSha: branchBTip,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: false,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+
+    const branchAPageOne: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [branchATip],
+      commits: branchACommits,
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const branchBPageOne: GitManagerCommitPage = {
+      generation: 2,
+      pinnedTips: [branchBTip],
+      commits: branchBCommits,
+      nextOffset: 2,
+      exhausted: false,
+      degradedToAllPaging: false,
+    };
+    const branchAPageTwoResult: NextPageResult = {
+      data: {
+        generation: 1,
+        pinnedTips: [branchATip],
+        commits: branchAPageTwo,
+        nextOffset: null,
+        exhausted: true,
+        degradedToAllPaging: false,
+      },
+      error: null,
+    };
+    const branchBPageTwoResult: NextPageResult = {
+      data: {
+        generation: 2,
+        pinnedTips: [branchBTip],
+        commits: branchBPageTwo,
+        nextOffset: null,
+        exhausted: true,
+        degradedToAllPaging: false,
+      },
+      error: null,
+    };
+
+    h.firstPageResolver = ({ pinnedTips }) => {
+      if (pinnedTips?.[0] === branchATip) return branchAPageOne;
+      if (pinnedTips?.[0] === branchBTip) return branchBPageOne;
+      return null;
+    };
+    let deliverNextPage = true;
+    h.nextPageResult = ({ offset }) => {
+      if (!deliverNextPage) return PENDING_NEXT_PAGE;
+      const activeTip = h.nextPageInputs.at(-1)?.input.pinnedTips?.[0];
+      if (activeTip === branchATip && offset === 2) return branchAPageTwoResult;
+      if (activeTip === branchBTip && offset === 2) return branchBPageTwoResult;
+      return PENDING_NEXT_PAGE;
+    };
+
+    const renderBranch = (refs: GitManagerRefsSnapshot, repoGen: number) =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={refs}
+            repositoryGeneration={repoGen}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderBranch(branchARefs, 1);
+    const headBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "HEAD",
+    );
+    await act(async () => headBtn?.click());
+    expect(h.firstPageInputs.at(-1)?.input.pinnedTips).toEqual([branchATip]);
+
+    const reachEnd = () => {
+      const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+        | ((info: { end: number }) => void)
+        | undefined;
+      const rows = (h.listProps?.data as ReadonlyArray<GitManagerCommitEntry> | undefined) ?? [];
+      return act(async () => onViewableItemsChanged?.({ end: rows.length - 1 }));
+    };
+
+    vi.spyOn(Date, "now").mockReturnValue(1_000);
+    await reachEnd();
+    expect(h.nextPageInputs.at(-1)?.input.pinnedTips).toEqual([branchATip]);
+    expect(container.textContent).toContain("3 commits loaded");
+    expect(useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors).toEqual([
+      0, 2,
+    ]);
+
+    // Switch to diverged branch B in the same worktree while HEAD scope stays active.
+    const nextCallsBeforeSwitch = h.nextPageInputs.length;
+    deliverNextPage = false;
+    await renderBranch(branchBRefs, 2);
+
+    // Branch A rows and offsets must be gone; branch B's first page must not auto-request branch A's offset.
+    expect(container.querySelector(`button[data-commit-sha="${branchATip}"]`)).toBeNull();
+    expect(container.querySelector(`button[data-commit-sha="${commit(8).sha}"]`)).toBeNull();
+    expect(container.querySelector(`button[data-commit-sha="${branchBTip}"]`)).not.toBeNull();
+    expect(container.textContent).toContain("2 commits loaded");
+    expect(h.nextPageInputs.length).toBe(nextCallsBeforeSwitch);
+    expect(useGitManagerStore.getState().selectViewState(scopeProjectRef).loadedPageCursors).toEqual([
+      0,
+    ]);
+
+    // Loading page 2 on branch B must use branch B's pinnedTips.
+    deliverNextPage = true;
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    await reachEnd();
+    expect(h.nextPageInputs.at(-1)?.input.pinnedTips).toEqual([branchBTip]);
+    expect(container.textContent).toContain("3 commits loaded");
+    expect(container.querySelector(`button[data-commit-sha="${commit(18).sha}"]`)).not.toBeNull();
+  });
+
+  it("ranges shift-select and cherry-pick strictly over displayed search matches without hidden commits", async () => {
+    const commitA = commit(100);
+    const commitB = commit(101);
+    const commitC = commit(102);
+    const refs = makeRefs({
+      localBranches: [
+        {
+          name: "main",
+          tipSha: commitA.sha,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [commitA.sha],
+      commits: [commitA, commitB, commitC],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.searchResult = {
+      commits: [commitA, commitC],
+      nextCursor: null,
+      exhausted: true,
+    };
+    h.contextMenuShow.mockResolvedValue("cherry-pick");
+    const onAction = vi.fn();
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={refs}
+          repositoryGeneration={null}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={onAction}
+        />,
+      ),
+    );
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    const form = searchInput?.closest("form");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "match");
+      searchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const rowA = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitA.sha}"]`);
+    const rowC = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitC.sha}"]`);
+    expect(container.querySelector(`button[data-commit-sha="${commitB.sha}"]`)).toBeNull();
+    expect(rowA).not.toBeNull();
+    expect(rowC).not.toBeNull();
+
+    await act(async () => rowA?.click());
+    await act(async () =>
+      rowC?.dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey: true })),
+    );
+    expect(h.dndProps?.multiCommitSelection).toEqual([commitA.sha, commitC.sha]);
+
+    await act(async () => {
+      rowC?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    const [items] = h.contextMenuShow.mock.calls[0] ?? [];
+    expect(items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "cherry-pick", label: "Cherry-Pick 2" }),
+      ]),
+    );
+    expect(onAction).toHaveBeenCalledWith({
+      _tag: "cherry-pick",
+      shas: [commitA.sha, commitC.sha],
+    });
+  });
+
+  it("shows empty history with zero all-refs requests on an unborn orphan branch while All branches shows main", async () => {
+    const mainTip = commit(10).sha;
+    const orphanRefs = makeRefs({
+      headRef: "orphan",
+      detachedSha: null,
+      localBranches: [
+        {
+          name: "main",
+          tipSha: mainTip,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: false,
+          isDefault: true,
+          worktreePath: null,
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    const allPage: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [mainTip],
+      commits: [commit(10)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    const emptyOrphanPage: GitManagerCommitPage = {
+      generation: 1,
+      pinnedTips: [],
+      commits: [commit(10)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.firstPageResolver = ({ historyScope }) =>
+      historyScope === "all" ? allPage : emptyOrphanPage;
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={orphanRefs}
+          repositoryGeneration={1}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+        />,
+      ),
+    );
+
+    // This branch on unborn orphan HEAD: empty history, zero getCommits calls, no main commits.
+    expect(h.firstPageInputs).toHaveLength(0);
+    expect(container.querySelector(`button[data-commit-sha="${mainTip}"]`)).toBeNull();
+    expect(container.textContent).toContain("0 commits loaded");
+    expect(container.querySelector("[data-commit-drag-source]")).toBeNull();
+
+    // Switching to HEAD on unborn orphan HEAD: still empty and zero getCommits calls.
+    const headBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "HEAD",
+    );
+    await act(async () => headBtn?.click());
+    expect(h.firstPageInputs).toHaveLength(0);
+    expect(container.querySelector(`button[data-commit-sha="${mainTip}"]`)).toBeNull();
+    expect(container.textContent).toContain("0 commits loaded");
+
+    // Switching to All branches loads main cleanly.
+    const allBtn = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "All branches",
+    );
+    await act(async () => allBtn?.click());
+    expect(h.firstPageInputs).toHaveLength(1);
+    expect(h.firstPageInputs[0]?.input.historyScope).toBe("all");
+    expect(h.firstPageInputs[0]?.input.pinnedTips).toBeUndefined();
+    expect(container.querySelector(`button[data-commit-sha="${mainTip}"]`)).not.toBeNull();
+  });
+
+  it("replaces displayed search results and cursor when Refresh is clicked during an active search", async () => {
+    const refs = makeRefs();
+    const match1 = commit(30);
+    const match2 = commit(31);
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [commit(10).sha],
+      commits: [commit(10)],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    const initialSearchResult: GitManagerSearchCommitsResult = {
+      commits: [match1],
+      nextCursor: "cursor-v1",
+      exhausted: false,
+    };
+    const refreshedSearchResult: GitManagerSearchCommitsResult = {
+      commits: [match1, match2],
+      nextCursor: "cursor-v2",
+      exhausted: false,
+    };
+    let refreshed = false;
+    h.searchResolver = () => (refreshed ? refreshedSearchResult : initialSearchResult);
+
+    const renderView = () =>
+      act(async () =>
+        root?.render(
+          <GitManagerHistoryView
+            branchSyncDisabledReason={null}
+            blockedReasons={[]}
+            commitSearchDisabledReason={null}
+            refsSnapshot={refs}
+            repositoryGeneration={null}
+            signalGeneration={null}
+            signalPending={false}
+            projectRef={scopeProjectRef}
+            rewriteDisabledReason={null}
+            scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+            tagDisabledReason={null}
+            onAction={vi.fn()}
+          />,
+        ),
+      );
+
+    await renderView();
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    const form = searchInput?.closest("form");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "needle");
+      searchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(container.textContent).toContain("1 matching commit");
+    expect(container.querySelector(`button[data-commit-sha="${match1.sha}"]`)).not.toBeNull();
+
+    // Update server results and click Refresh; keep old match visible while pending, then replace.
+    refreshed = true;
+    h.searchPending = true;
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Refresh history"]')?.click(),
+    );
+    expect(container.querySelector(`button[data-commit-sha="${match1.sha}"]`)).not.toBeNull();
+
+    h.searchPending = false;
+    await renderView();
+    expect(container.textContent).toContain("2 matching commits");
+    expect(container.querySelector(`button[data-commit-sha="${match2.sha}"]`)).not.toBeNull();
+
+    const onViewableItemsChanged = h.listProps?.onViewableItemsChanged as
+      | ((info: { end: number }) => void)
+      | undefined;
+    vi.spyOn(Date, "now").mockReturnValue(2_000);
+    await act(async () => onViewableItemsChanged?.({ end: 1 }));
+    expect(h.searchInputs.at(-1)?.input.cursor).toBe("cursor-v2");
+  });
+
+  it("moves tab stop and active selection to the first search match when prior selection is absent", async () => {
+    const commitX = commit(200);
+    const commitZ = commit(201);
+    const commitY = commit(202);
+    const refs = makeRefs({
+      localBranches: [
+        {
+          name: "main",
+          tipSha: commitX.sha,
+          upstream: null,
+          ahead: 0,
+          behind: 0,
+          current: true,
+          isDefault: true,
+          worktreePath: "/opaque/repository",
+          blocked: [],
+        },
+      ],
+      remoteBranches: [],
+    });
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [commitX.sha],
+      commits: [commitX, commitZ],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+    h.searchResult = {
+      commits: [commitY],
+      nextCursor: null,
+      exhausted: true,
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={refs}
+          repositoryGeneration={null}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+        />,
+      ),
+    );
+
+    const rowX = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitX.sha}"]`);
+    await act(async () => rowX?.click());
+    expect(rowX?.getAttribute("tabindex")).toBe("0");
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search commits"]');
+    const form = searchInput?.closest("form");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(searchInput, "only-y");
+      searchInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const rowY = container.querySelector<HTMLButtonElement>(`button[data-commit-sha="${commitY.sha}"]`);
+    expect(rowY).not.toBeNull();
+    expect(rowY?.getAttribute("tabindex")).toBe("0");
+    expect(rowY?.getAttribute("aria-selected")).toBe("true");
+    expect(container.textContent).toContain(commitY.shortSha);
+    expect(container.textContent).not.toContain(commitX.shortSha);
+  });
+
+  it("clamps wide 16-lane octopus merge tracks so commit metadata remains unclipped", async () => {
+    const parents = Array.from({ length: 16 }, (_, idx) => commit(301 + idx));
+    const octopus: GitManagerCommitEntry = {
+      ...commit(300),
+      subject: "Octopus merge across sixteen topics",
+      parents: parents.map((entry) => entry.sha),
+      decorations: ["HEAD -> main", "tag: octopus"],
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerCommitList
+          commits={[octopus, ...parents]}
+          isLoadingMore={false}
+          selectedSha={octopus.sha}
+          onReachEnd={() => undefined}
+          onSelect={() => undefined}
+        />,
+      ),
+    );
+
+    const row = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${octopus.sha}"]`,
+    );
+    expect(row).not.toBeNull();
+    const laneTrack = row?.querySelector<HTMLElement>("[data-commit-lane-track]");
+    expect(laneTrack).not.toBeNull();
+    const widthPx = Number.parseFloat(laneTrack?.style.width ?? "");
+    expect(Number.isFinite(widthPx)).toBe(true);
+    expect(widthPx).toBeLessThanOrEqual(120);
+    expect(laneTrack?.className).toContain("overflow-x-auto");
+    expect(row?.textContent).toContain("Octopus merge across sixteen topics");
+    expect(row?.textContent).toContain("HEAD -> main");
+    expect(row?.textContent).toContain(octopus.shortSha);
     expect(textSizesBelowTextXs(container.innerHTML)).toEqual([]);
   });
 });

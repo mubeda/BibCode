@@ -2340,6 +2340,31 @@ mod tests {
         assert_eq!(response["nextCursor"], Value::Null);
     }
 
+    #[tokio::test]
+    async fn search_commits_read_handler_returns_search_cursor_expired_for_unknown_snapshot() {
+        let repository = repository_with_change();
+        let cwd = repository.path().to_string_lossy().into_owned();
+        let unknown_cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"snapshotId":"missing-snapshot","offset":1}"#);
+        let error = GitManagerRpcServices
+            .handle_read_unary(
+                request(
+                    "gitManager.searchCommits",
+                    json!({
+                        "cwd": cwd,
+                        "query": "base",
+                        "cursor": unknown_cursor,
+                        "limit": 10
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("unknown snapshot cursor must return typed error");
+        assert_eq!(error["_tag"], "GitManagerOperationError");
+        assert_eq!(error["code"], "search-cursor-expired");
+    }
+
     #[test]
     fn partial_staging_handlers_require_the_operate_scope() {
         for method in [
