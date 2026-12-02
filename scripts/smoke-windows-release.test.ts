@@ -4435,7 +4435,6 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
       const exePath = NodePath.join(parentDir, "bibcode-desktop.exe");
       NodeFS.writeFileSync(exePath, "release-exe-fixture");
       const sha = NodeCrypto.createHash("sha256").update("release-exe-fixture").digest("hex");
-      const jsonOut = NodePath.join(parentDir, "post-teardown-report.json");
 
       const okDriver = makeDomBackedDriver(async <T = unknown>(expr: string) => {
         if (expr.includes("openShareThisHost")) {
@@ -4461,8 +4460,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
         } as T;
       });
 
-      await expect(
-        runWindowsReleaseSmoke(
+      const runFixture = (throwOnRestore: boolean, outPath: string) => {
+        let exited = false;
+        return runWindowsReleaseSmoke(
           {
             executable: exePath,
             expectedSha256: sha,
@@ -4470,7 +4470,7 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             timeoutMs: 10_000,
             allowElevatedFirewall: false,
             allowLiveWsl: false,
-            jsonOut,
+            jsonOut: outPath,
           },
           {
             platform: "win32",
@@ -4479,7 +4479,9 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
             accountKey: "post-teardown-user",
             assertNoRunning: () => undefined,
             snapshotDeepLink: () => () => {
-              throw new WindowsReleaseSmokeError("reg import failed on restore");
+              if (throwOnRestore) {
+                throw new WindowsReleaseSmokeError("reg import failed on restore");
+              }
             },
             launchDesktop: async () => ({
               pid: 9035,
@@ -4493,22 +4495,41 @@ describe("smoke-windows-release (Task 3.1 core safety & isolation)", () => {
                 webSocketDebuggerUrl: "ws://127.0.0.1:9465/devtools/page/main",
               },
               driver: okDriver,
-              getExitInfo: () => ({ exited: true, code: 0, signal: null, exitedAtMs: 2_000 }),
+              getExitInfo: () => ({
+                exited,
+                code: exited ? 0 : null,
+                signal: null,
+                exitedAtMs: exited ? 2_000 : null,
+              }),
               waitForExit: async () => ({ code: 0, signal: null, exitedAtMs: 2_000 }),
-              shutdown: async () => ({ exitCode: 0, exitedAtMs: 2_000 }),
+              shutdown: async () => {
+                exited = true;
+                return { exitCode: 0, exitedAtMs: 2_000 };
+              },
               dispose: async () => undefined,
             }),
             queryEvent1000: async () => [],
           },
-        ),
-      ).rejects.toThrow(/reg import failed on restore/);
+        );
+      };
+
+      const okJsonOut = NodePath.join(parentDir, "post-teardown-ok-report.json");
+      const okReport = await runFixture(false, okJsonOut);
+      expect(okReport.passed).toBe(true);
+      expect(okReport.cleanShutdown.passed).toBe(true);
+      expect(okReport.teardownErrors).toEqual([]);
+
+      const jsonOut = NodePath.join(parentDir, "post-teardown-report.json");
+      await expect(runFixture(true, jsonOut)).rejects.toThrow(/reg import failed on restore/);
 
       expect(NodeFS.existsSync(jsonOut)).toBe(true);
       const parsed = JSON.parse(NodeFS.readFileSync(jsonOut, "utf8")) as {
         passed: boolean;
+        cleanShutdown: { passed: boolean };
         teardownErrors?: ReadonlyArray<string>;
       };
       expect(parsed.passed).toBe(false);
+      expect(parsed.cleanShutdown.passed).toBe(true);
       expect(Array.isArray(parsed.teardownErrors)).toBe(true);
       expect(parsed.teardownErrors?.some((e) => e.includes("reg import failed on restore"))).toBe(
         true,
