@@ -1776,8 +1776,7 @@ export async function launchIsolatedShippedDesktop(
     .split(":")
     .map((entry) => entry.trim())
     .filter(
-      (entry) =>
-        entry.length > 0 && entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
+      (entry) => entry.length > 0 && entry !== "BIBCODE_HOME" && !entry.startsWith("BIBCODE_HOME/"),
     );
   const childWslEnv = [...preservedWslEnv, "BIBCODE_HOME/p"].join(":");
   const childEnv: NodeJS.ProcessEnv = {
@@ -2533,10 +2532,17 @@ const NON_NATIVE_SSH_ERROR_PATTERNS: ReadonlyArray<RegExp> = [
 
 function assertNativeSshBridgeError(errorText: string, refusedPort: number): void {
   const trimmed = errorText.trim();
+  const detailText = trimmed
+    .replace(/^could not prepare the ssh environment:\s*/iu, "")
+    .replace(/^failed to connect ssh host:\s*/iu, "")
+    .trim();
   if (
-    trimmed.length === 0 ||
+    detailText.length === 0 ||
     CLIENT_VALIDATION_SSH_ERRORS.has(trimmed) ||
-    NON_NATIVE_SSH_ERROR_PATTERNS.some((pattern) => pattern.test(trimmed))
+    CLIENT_VALIDATION_SSH_ERRORS.has(detailText) ||
+    NON_NATIVE_SSH_ERROR_PATTERNS.some(
+      (pattern) => pattern.test(trimmed) || pattern.test(detailText),
+    )
   ) {
     throw new WindowsReleaseSmokeError(
       `SSH initiation did not prove native desktop_bridge_ensure_ssh_environment execution (error=${errorText}).`,
@@ -2544,12 +2550,12 @@ function assertNativeSshBridgeError(errorText: string, refusedPort: number): voi
   }
   const hasConcreteNativeSshDetail =
     /(?:connection refused|os error 10061|connect to host|did not start bibcode|ssh_timeout|ssh launch command|failed to run ssh)/iu.test(
-      trimmed,
+      detailText,
     ) ||
-    (/\bssh\b/iu.test(trimmed) &&
-      (/(?:timed out|refused)/iu.test(trimmed) ||
-        trimmed.includes("127.0.0.1") ||
-        trimmed.includes(String(refusedPort))));
+    (/\bssh\b/iu.test(detailText) &&
+      (/(?:timed out|refused)/iu.test(detailText) ||
+        detailText.includes("127.0.0.1") ||
+        detailText.includes(String(refusedPort))));
   if (!hasConcreteNativeSshDetail) {
     throw new WindowsReleaseSmokeError(
       `SSH initiation returned a non-specific error instead of a native loopback SSH bridge failure (error=${errorText}).`,
@@ -3002,10 +3008,16 @@ export async function runWindowsReleaseSmokeScenarios(
               });
               const preScopeText = (scope.textContent || "").trim();
               const preHostCount = getHostButtons().length;
-              let sawLoading = Boolean(refresh.disabled || refresh.querySelector('.animate-spin'));
+              const isRefreshLoading = () =>
+                Boolean(
+                  refresh.disabled ||
+                    refresh.querySelector('.animate-spin') ||
+                    scope.querySelector('[role="status"]'),
+                );
+              let sawLoading = isRefreshLoading();
               let sawResultMutation = false;
               const markState = () => {
-                if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin')) || (scope.textContent || "").includes("Loading")) {
+                if (isRefreshLoading()) {
                   sawLoading = true;
                 }
                 const curText = (scope.textContent || "").trim();
@@ -3023,11 +3035,10 @@ export async function runWindowsReleaseSmokeScenarios(
                   markState();
                   const discoveryErr = dialog.querySelector('.text-destructive');
                   const discoveryErrText = discoveryErr ? (discoveryErr.textContent || "").trim() : "";
-                  if (discoveryErrText.length > 0 && !refresh.disabled && !refresh.querySelector('.animate-spin')) {
+                  if (discoveryErrText.length > 0 && !isRefreshLoading()) {
                     throw new Error("SSH host discovery failed: " + discoveryErrText);
                   }
-                  const isStillLoading = Boolean(refresh.disabled || refresh.querySelector('.animate-spin'));
-                  if (!isStillLoading && (sawLoading || sawResultMutation)) {
+                  if (!isRefreshLoading() && (sawLoading || sawResultMutation)) {
                     const hostCount = getHostButtons().length;
                     const hasEmptyState = (scope.textContent || "").includes("No new SSH hosts were discovered.");
                     if (hostCount > 0 || hasEmptyState) {
@@ -3039,7 +3050,7 @@ export async function runWindowsReleaseSmokeScenarios(
                   }
                   await sleep(15);
                 }
-                if (refresh.disabled || Boolean(refresh.querySelector('.animate-spin'))) {
+                if (isRefreshLoading()) {
                   throw new Error("Timed out waiting for SSH host discovery Refresh to settle.");
                 }
                 if (!sawLoading && !sawResultMutation) {
@@ -3452,10 +3463,13 @@ export interface WindowsReleaseSmokeReport {
   readonly scenarios: ReadonlyArray<SmokeScenarioResult>;
   readonly cleanShutdown: {
     readonly method: "WM_CLOSE";
-    readonly exitCode: number;
+    readonly attempted: boolean;
+    readonly exitCode: number | null;
     readonly passed: boolean;
   };
-  readonly event1000CanonicalCrashCount: number;
+  readonly event1000QueryCompleted: boolean;
+  readonly event1000QueryError?: string;
+  readonly event1000CanonicalCrashCount: number | null;
   readonly event1000Crashes: ReadonlyArray<WindowsEvent1000CrashRecord>;
   readonly teardownErrors: ReadonlyArray<string>;
   readonly passed: boolean;
@@ -3625,7 +3639,8 @@ export async function runWindowsReleaseSmoke(
   let scenarioUnexpectedError: unknown;
   let cleanShutdown: WindowsReleaseSmokeReport["cleanShutdown"] = {
     method: "WM_CLOSE",
-    exitCode: 1,
+    attempted: false,
+    exitCode: null,
     passed: false,
   };
   let shutdownError: unknown;
@@ -3757,13 +3772,20 @@ export async function runWindowsReleaseSmoke(
       exitedAtMs = preShutdownExit.exitedAtMs ?? Date.now();
       cleanShutdown = {
         method: "WM_CLOSE",
-        exitCode: preShutdownExit.code ?? 1,
+        attempted: false,
+        exitCode: preShutdownExit.code,
         passed: false,
       };
       shutdownError = new WindowsReleaseSmokeError(
         `Desktop process exited before WM_CLOSE shutdown (code=${String(preShutdownExit.code)}, signal=${String(preShutdownExit.signal)}).`,
       );
     } else {
+      cleanShutdown = {
+        method: "WM_CLOSE",
+        attempted: true,
+        exitCode: null,
+        passed: false,
+      };
       try {
         const shutdownResult = await raceWithAbort(
           session.shutdown(Math.min(15_000, args.timeoutMs)),
@@ -3772,6 +3794,7 @@ export async function runWindowsReleaseSmoke(
         exitedAtMs = shutdownResult.exitedAtMs;
         cleanShutdown = {
           method: "WM_CLOSE",
+          attempted: true,
           exitCode: shutdownResult.exitCode,
           passed: shutdownResult.exitCode === 0,
         };
@@ -3785,7 +3808,8 @@ export async function runWindowsReleaseSmoke(
         exitedAtMs = postExit.exitedAtMs ?? Date.now();
         cleanShutdown = {
           method: "WM_CLOSE",
-          exitCode: postExit.code ?? 1,
+          attempted: true,
+          exitCode: postExit.code,
           passed: false,
         };
       }
@@ -3820,6 +3844,16 @@ export async function runWindowsReleaseSmoke(
     inTeardown = true;
     try {
       await disposeSessionOnce();
+
+      if (launchedMeta !== undefined && !cleanShutdown.passed) {
+        const observedExit = launchedMeta.getExitInfo();
+        cleanShutdown = {
+          method: "WM_CLOSE",
+          attempted: cleanShutdown.attempted,
+          exitCode: cleanShutdown.exitCode ?? observedExit.code,
+          passed: false,
+        };
+      }
 
       if (
         launchedMeta !== undefined &&
@@ -3901,6 +3935,9 @@ export async function runWindowsReleaseSmoke(
 
   let finalReport: WindowsReleaseSmokeReport | undefined;
   if (launchedMeta !== undefined && isolated && shaResult) {
+    const event1000QueryCompleted = event1000Queried && event1000Error === undefined;
+    const event1000QueryErrorMessage =
+      event1000Error !== undefined ? formatErrorMessage(event1000Error) : undefined;
     finalReport = {
       executable: isolated.executable,
       executableSha256: shaResult.sha256,
@@ -3909,14 +3946,18 @@ export async function runWindowsReleaseSmoke(
       cdpPort: launchedMeta.cdpPort,
       scenarios: scenarioRun.scenarios,
       cleanShutdown,
-      event1000CanonicalCrashCount: crashes.length,
+      event1000QueryCompleted,
+      ...(event1000QueryErrorMessage !== undefined
+        ? { event1000QueryError: event1000QueryErrorMessage }
+        : {}),
+      event1000CanonicalCrashCount: event1000QueryCompleted ? crashes.length : null,
       event1000Crashes: crashes,
       teardownErrors: [...teardownErrors],
       passed:
         primaryError === undefined &&
         scenarioUnexpectedError === undefined &&
         shutdownError === undefined &&
-        event1000Error === undefined &&
+        event1000QueryCompleted &&
         teardownErrors.length === 0 &&
         teardownInterruptSignal === undefined &&
         !scenarioRun.hasFailures &&
@@ -3993,7 +4034,7 @@ export async function runWindowsReleaseSmoke(
   if (finalReport && !finalReport.passed) {
     const failedScenarios = scenarioRun.scenarios.filter((s) => s.status === "failed");
     const parts: string[] = [
-      `Event 1000 canonical crashes=${String(crashes.length)}`,
+      `Event 1000 canonical crashes=${String(finalReport.event1000CanonicalCrashCount)}`,
       `cleanShutdown=${String(finalReport.cleanShutdown.passed)}`,
     ];
     if (failedScenarios.length > 0) {
