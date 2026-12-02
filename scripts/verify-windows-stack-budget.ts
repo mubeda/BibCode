@@ -1007,6 +1007,10 @@ export async function verifyWindowsStackBudget(
   const uiCmdFrames = new Map<string, PeFunctionStackMeasurement[]>();
   const uiGenericSpawnFrames: PeFunctionStackMeasurement[] = [];
   const uiCmdSpawnFrames = new Map<string, PeFunctionStackMeasurement[]>();
+  const unmappedDispatcherChildFrames: {
+    readonly symbol: string;
+    readonly measurement: PeFunctionStackMeasurement;
+  }[] = [];
   const workerCmdBodies = new Map<
     string,
     { readonly symbol: string; readonly measurement: PeFunctionStackMeasurement }[]
@@ -1095,9 +1099,32 @@ export async function verifyWindowsStackBudget(
     }
 
     const isDispatcherChild = !isInline && name.startsWith(dispatcherPrefix);
+    if (isDispatcherChild) {
+      const m = measureAt(rva, name, "ui-ipc");
+      if (matchedCmds.length > 0) {
+        for (const cmd of matchedCmds) {
+          let list = uiCmdFrames.get(cmd);
+          if (!list) {
+            list = [];
+            uiCmdFrames.set(cmd, list);
+          }
+          list.push(m);
+        }
+      } else {
+        const childInlines = inlinesByParentRva.get(rva) ?? [];
+        const mapsViaInline = childInlines.some(
+          (inl) => inl.name !== undefined && findMatchingCommandNames(inl.name, allCommands).length > 0,
+        );
+        if (!mapsViaInline) {
+          unmappedDispatcherChildFrames.push({ symbol: name, measurement: m });
+        }
+      }
+      return;
+    }
+
     if (
       matchedCmds.length > 0 &&
-      (isDesktopOrServerSymbol(name) || isDispatcherChild || name.includes("__cmd__"))
+      (isDesktopOrServerSymbol(name) || name.includes("__cmd__"))
     ) {
       const m = measureAt(rva, name, "ui-ipc");
       for (const cmd of matchedCmds) {
@@ -1158,6 +1185,28 @@ export async function verifyWindowsStackBudget(
     if (bytes > worstUiBytes) {
       worstUiBytes = bytes;
       worstUiCommand = cmd;
+    }
+  }
+
+  for (const unmapped of unmappedDispatcherChildFrames) {
+    const allSubmissionFrames = [
+      ...uiGenericSpawnFrames,
+      ...[...uiCmdSpawnFrames.values()].flat(),
+    ];
+    let worstSubmission: PeFunctionStackMeasurement | undefined;
+    for (const candidate of allSubmissionFrames) {
+      if (!worstSubmission || candidate.totalBytes > worstSubmission.totalBytes) {
+        worstSubmission = candidate;
+      }
+    }
+    const bytes = sumDistinctMeasurements([
+      dispatcherMeasurement,
+      unmapped.measurement,
+      ...(worstSubmission ? [worstSubmission] : []),
+    ]);
+    if (bytes > worstUiBytes) {
+      worstUiBytes = bytes;
+      worstUiCommand = unmapped.symbol;
     }
   }
 
