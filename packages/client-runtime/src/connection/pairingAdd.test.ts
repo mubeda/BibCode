@@ -1918,7 +1918,10 @@ describe("rePairSavedBearerServer", () => {
     function* (options: {
       readonly catalogRef: Ref.Ref<ConnectionCatalogDocument>;
       readonly descriptorByUrl: (url: string) => ExecutionEnvironmentDescriptor;
-      readonly sessionReplyByUrl: (url: string) => Effect.Effect<{
+      readonly sessionReplyByUrl: (
+        url: string,
+        prepared: PreparedConnection,
+      ) => Effect.Effect<{
         readonly storageInstanceId: string;
         readonly credential: string;
       }>;
@@ -2250,7 +2253,7 @@ describe("rePairSavedBearerServer", () => {
       const sessions = RpcSession.RpcSessionFactory.of({
         connect: (prepared) =>
           Effect.gen(function* () {
-            const reply = yield* options.sessionReplyByUrl(prepared.httpBaseUrl);
+            const reply = yield* options.sessionReplyByUrl(prepared.httpBaseUrl, prepared);
             const desc = options.descriptorByUrl(prepared.httpBaseUrl);
             return {
               client: {
@@ -2758,6 +2761,128 @@ describe("rePairSavedBearerServer", () => {
           const finalState = yield* runtime.registry.state(savedEnvId);
           expect(finalState.desired).toBe(true);
           expect(finalState.phase).toBe("connected");
+        }),
+      ),
+  );
+
+  it.effect(
+    "refuses a concurrent Pair again on the same healthy server when another attempt already replaced the credential, preserving original working credential on rollback",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const origCredential = new BearerConnectionCredential({
+            token: "orig-working-cred",
+            expiresAt: "2026-12-20T00:00:00.000Z",
+          });
+          const sharedCatalog = yield* Ref.make<ConnectionCatalogDocument>({
+            ...EMPTY_CONNECTION_CATALOG_DOCUMENT,
+            targets: [savedTarget],
+            profiles: [savedProfile],
+            credentials: [{ connectionId: savedTarget.connectionId, credential: origCredential }],
+            acceptedStorageIdentities: [
+              { targetKey: storageIdentityTargetKey(savedTarget), storageInstanceId: STORAGE_IDENTITY },
+            ],
+          });
+          const attempt1InConfirm = yield* Deferred.make<void>();
+          const releaseAttempt1Confirm = yield* Deferred.make<void>();
+          const attempt2Paused = yield* Deferred.make<void>();
+          const releaseAttempt2 = yield* Deferred.make<void>();
+          const confirmCalls: string[] = [];
+
+          const makeAttemptRuntime = (options: {
+            readonly onAttemptConfirm: (
+              prepared: PreparedConnection,
+            ) => Effect.Effect<void, EnvironmentAuthorizationError>;
+            readonly beforeAttempt2Session?: () => Effect.Effect<void>;
+          }) =>
+            makeCatalogRegistryRuntime({
+              catalogRef: sharedCatalog,
+              descriptorByUrl: () => descriptor({ storageInstanceId: STORAGE_IDENTITY }),
+              sessionReplyByUrl: (_url, prepared) => {
+                const pairingToken =
+                  prepared.e2ee?.auth.kind === "pairing" ? prepared.e2ee.auth.token : "";
+                return (options.beforeAttempt2Session?.() ?? Effect.void).pipe(
+                  Effect.as({
+                    storageInstanceId: STORAGE_IDENTITY,
+                    credential: pairingToken === "BCDFGHJKMNP1" ? "cred-1" : "cred-2",
+                  }),
+                );
+              },
+              onConfirmPairing: (prepared) =>
+                options.onAttemptConfirm(prepared) as Effect.Effect<void>,
+            });
+
+          const tab1 = yield* makeAttemptRuntime({
+            onAttemptConfirm: (prepared) =>
+              Effect.gen(function* () {
+                const token =
+                  prepared.e2ee?.auth.kind === "pairing" ? prepared.e2ee.auth.token : "";
+                confirmCalls.push(token);
+                yield* Deferred.succeed(attempt1InConfirm, undefined);
+                yield* Deferred.await(releaseAttempt1Confirm);
+                return yield* new EnvironmentAuthorizationError({
+                  message: "confirmation rejected for attempt 1",
+                  requiredScope: "access:write",
+                });
+              }),
+          });
+          const tab2 = yield* makeAttemptRuntime({
+            beforeAttempt2Session: () =>
+              Deferred.succeed(attempt2Paused, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseAttempt2)),
+              ),
+            onAttemptConfirm: (prepared) =>
+              Effect.gen(function* () {
+                const token =
+                  prepared.e2ee?.auth.kind === "pairing" ? prepared.e2ee.auth.token : "";
+                confirmCalls.push(token);
+                return yield* new EnvironmentAuthorizationError({
+                  message: "confirmation rejected for attempt 2",
+                  requiredScope: "access:write",
+                });
+              }),
+          });
+
+          const code1 = validPayload({
+            endpoint: savedProfile.httpBaseUrl,
+            token: "BCDFGHJKMNP1",
+          });
+          const code2 = validPayload({
+            endpoint: savedProfile.httpBaseUrl,
+            token: "BCDFGHJKMNP2",
+          });
+
+          const fiber2 = yield* tab2.runRePair(savedEnvId, code2).pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(attempt2Paused);
+
+          // Attempt 1 writes cred-1 and pauses in confirmation holding the slot.
+          const fiber1 = yield* tab1.runRePair(savedEnvId, code1).pipe(Effect.result, Effect.forkChild);
+          yield* Deferred.await(attempt1InConfirm);
+
+          // Release Attempt 2 while Attempt 1 holds the slot; Attempt 2 must fail cleanly at the
+          // catalog CAS without overwriting cred-1 or reaching confirmation.
+          yield* Deferred.succeed(releaseAttempt2, undefined);
+          const result2 = yield* Fiber.join(fiber2);
+
+          // Now fail Attempt 1's confirmation; Attempt 1 must restore orig-working-cred intact.
+          yield* Deferred.succeed(releaseAttempt1Confirm, undefined);
+          const result1 = yield* Fiber.join(fiber1);
+
+          expect(Result.isFailure(result2)).toBe(true);
+          if (Result.isFailure(result2)) {
+            expect(result2.failure).toBeInstanceOf(PairingAddError);
+            if (result2.failure._tag === "PairingAddError") {
+              expect(result2.failure.reason).toBe("local-persistence-failed");
+              expect(result2.failure.detail).toContain("removed or modified concurrently");
+            }
+          }
+          expect(Result.isFailure(result1)).toBe(true);
+          expect(confirmCalls).toEqual(["BCDFGHJKMNP1"]);
+
+          const finalDoc = yield* Ref.get(sharedCatalog);
+          expect(
+            finalDoc.credentials.find((c) => c.connectionId === savedTarget.connectionId)?.credential,
+          ).toEqual(origCredential);
         }),
       ),
   );
