@@ -19,6 +19,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -67,6 +68,18 @@ export const STATUS_BAR_USAGE_ICON_ONLY_BREAKPOINT_PX = 820;
 // The bar's own look, shared by the full status bar and the hosted app's slow-request bar.
 const STATUS_BAR_CLASS_NAME =
   "relative z-20 flex h-6 min-h-6 shrink-0 items-center gap-3 border-t border-panel-separator bg-background px-3 text-xs";
+
+const STATUS_BAR_TABBABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+  "[contenteditable='true']",
+].join(", ");
+const STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR =
+  "[inert], [hidden], [aria-hidden='true'], [data-base-ui-focus-guard]";
 
 type StatusBarUsageRefresh = () => void | Promise<unknown>;
 type ProviderUsageQueryEmission = AsyncResult.AsyncResult<ServerProviderUsageResult, unknown>;
@@ -342,6 +355,7 @@ function ProviderUsageConsentControl({
   environmentLabel,
   iconOnly,
   onDecide,
+  onRestoreFocus,
 }: {
   readonly provider: UsageConsentProvider;
   readonly environmentLabel: string | null;
@@ -350,25 +364,90 @@ function ProviderUsageConsentControl({
     provider: UsageConsentProvider,
     decision: "allow" | "deny",
   ) => Promise<boolean>;
+  readonly onRestoreFocus?:
+    | ((
+        provider: UsageConsentProvider,
+        decision: "allow" | "deny",
+        candidates: readonly HTMLElement[],
+      ) => void)
+    | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const pendingDecisionRef = useRef<{
+    readonly decision: "allow" | "deny";
+    readonly hadFocus: boolean;
+    readonly candidates: readonly HTMLElement[];
+  } | null>(null);
   const providerName = providerUsageLabel(provider) ?? provider;
   const triggerLabel = `Allow ${providerName}?`;
 
+  useLayoutEffect(
+    () => () => {
+      const pending = pendingDecisionRef.current;
+      if (pending === null) return;
+      const trigger = triggerRef.current;
+      const popup = popupRef.current;
+      const ownerDoc = trigger?.ownerDocument ?? popup?.ownerDocument;
+      const activeElement = ownerDoc?.activeElement ?? null;
+      const isLeaving =
+        activeElement !== null &&
+        ((trigger?.contains(activeElement) ?? false) || (popup?.contains(activeElement) ?? false));
+      if (
+        isLeaving ||
+        (pending.hadFocus && (activeElement === null || activeElement === ownerDoc?.body))
+      ) {
+        pendingDecisionRef.current = null;
+        onRestoreFocus?.(provider, pending.decision, pending.candidates);
+      }
+    },
+    [onRestoreFocus, provider],
+  );
+
   const handleDecision = async (decision: "allow" | "deny") => {
     if (isSubmitting) return;
+    const trigger = triggerRef.current;
+    const popup = popupRef.current;
+    const ownerDoc = trigger?.ownerDocument ?? popup?.ownerDocument;
+    const activeElement = ownerDoc?.activeElement ?? null;
+    const hadFocus =
+      activeElement !== null &&
+      ((trigger?.contains(activeElement) ?? false) || (popup?.contains(activeElement) ?? false));
+    const statusBar = trigger?.closest("[data-status-bar]") ?? null;
+    const tabbable = statusBar
+      ? Array.from(statusBar.querySelectorAll<HTMLElement>(STATUS_BAR_TABBABLE_SELECTOR))
+      : [];
+    const triggerIndex = trigger === null ? -1 : tabbable.indexOf(trigger);
+    const candidates =
+      triggerIndex < 0
+        ? tabbable.filter((element) => element !== trigger)
+        : [
+            ...tabbable.slice(triggerIndex + 1).filter((element) => element !== trigger),
+            ...tabbable
+              .slice(0, triggerIndex)
+              .filter((element) => element !== trigger)
+              .toReversed(),
+          ];
+    pendingDecisionRef.current = { decision, hadFocus, candidates };
     setIsSubmitting(true);
     setError(null);
     try {
       const ok = await onDecide(provider, decision);
       if (ok) {
         setOpen(false);
+        if (pendingDecisionRef.current !== null && pendingDecisionRef.current.hadFocus) {
+          pendingDecisionRef.current = null;
+          onRestoreFocus?.(provider, decision, candidates);
+        }
       } else {
+        pendingDecisionRef.current = null;
         setError("Could not save usage access setting. Try again.");
       }
     } catch {
+      pendingDecisionRef.current = null;
       setError("Could not save usage access setting. Try again.");
     } finally {
       setIsSubmitting(false);
@@ -388,6 +467,7 @@ function ProviderUsageConsentControl({
       <PopoverTrigger
         aria-label={iconOnly ? `Allow ${providerName} usage` : undefined}
         className="inline-flex h-5 shrink-0 items-center gap-1 rounded border-0 bg-transparent px-1 text-xs text-muted-foreground outline-none hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        ref={triggerRef}
         title={`${providerName} usage permission`}
       >
         <ConsentProviderIcon provider={provider} />
@@ -401,6 +481,7 @@ function ProviderUsageConsentControl({
         align="start"
         aria-label={`${providerName} usage permission`}
         className="w-[min(20rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)]"
+        ref={popupRef}
         side="top"
         viewportClassName="p-3"
       >
@@ -469,6 +550,7 @@ export function AppStatusBarView({
   providerStateKey,
   onRefresh,
   onUsageConsentDecision,
+  onRestoreUsageConsentFocus,
   onOpenProviderSettings = NOOP_OPEN_PROVIDER_SETTINGS,
   onConsumeCodexRateLimitReset,
 }: {
@@ -495,6 +577,13 @@ export function AppStatusBarView({
   readonly onRefresh: () => void;
   readonly onUsageConsentDecision?:
     | ((provider: UsageConsentProvider, decision: "allow" | "deny") => Promise<boolean>)
+    | undefined;
+  readonly onRestoreUsageConsentFocus?:
+    | ((
+        provider: UsageConsentProvider,
+        decision: "allow" | "deny",
+        candidates: readonly HTMLElement[],
+      ) => void)
     | undefined;
   readonly onOpenProviderSettings?: () => void;
   readonly onConsumeCodexRateLimitReset?: React.ComponentProps<
@@ -576,6 +665,7 @@ export function AppStatusBarView({
                 key={`${providerStateKey ?? "provider-usage"}:${provider}:consent`}
                 provider={provider}
                 onDecide={onUsageConsentDecision}
+                onRestoreFocus={onRestoreUsageConsentFocus}
               />
             );
           }
@@ -661,6 +751,7 @@ export function AppStatusBar() {
     readonly access: Record<UsageConsentProvider, ProviderUsageAccess>;
   } | null>(null);
   const polledProvidersRef = useRef<readonly UsageConsentProvider[]>([]);
+  const restoreFocusFrameRef = useRef<number | null>(null);
   const [iconOnly, setIconOnly] = useState(false);
   const [manualRefreshPending, setManualRefreshPending] = useState<ReadonlySet<EnvironmentId>>(
     () => new Set(),
@@ -927,6 +1018,10 @@ export function AppStatusBar() {
       pendingAllowProvidersRef.current.clear();
       consentRefreshedProvidersRef.current.clear();
       previousAutoRefreshStateRef.current = null;
+      if (restoreFocusFrameRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(restoreFocusFrameRef.current);
+        restoreFocusFrameRef.current = null;
+      }
     },
     [],
   );
@@ -1115,6 +1210,64 @@ export function AppStatusBar() {
   );
   useInvalidateUsageOnConsentRevoke(environmentId, effectiveUsageAccess, refreshUsageQuery);
 
+  const scheduleConsentFocusRestore = useCallback(
+    (
+      provider: UsageConsentProvider,
+      decision: "allow" | "deny",
+      candidates: readonly HTMLElement[],
+    ) => {
+      if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+        return;
+      }
+      if (restoreFocusFrameRef.current !== null) {
+        window.cancelAnimationFrame(restoreFocusFrameRef.current);
+      }
+      restoreFocusFrameRef.current = window.requestAnimationFrame(() => {
+        restoreFocusFrameRef.current = null;
+        const statusBar =
+          containerRef.current?.querySelector<HTMLElement>("[data-status-bar]") ?? null;
+        if (statusBar === null) return;
+        const ownerDoc = statusBar.ownerDocument;
+        if (
+          ownerDoc.activeElement !== null &&
+          ownerDoc.activeElement !== ownerDoc.body &&
+          ownerDoc.activeElement.isConnected
+        ) {
+          return;
+        }
+        if (decision === "allow") {
+          const replacement = statusBar.querySelector<HTMLElement>(
+            `[data-provider-usage-trigger="${provider}"]`,
+          );
+          if (
+            replacement !== null &&
+            replacement.isConnected &&
+            replacement.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) === null
+          ) {
+            replacement.focus({ preventScroll: true });
+            if (ownerDoc.activeElement === replacement) return;
+          }
+        }
+        const fallbackPool = [
+          ...candidates,
+          ...Array.from(statusBar.querySelectorAll<HTMLElement>(STATUS_BAR_TABBABLE_SELECTOR)),
+        ];
+        for (const candidate of fallbackPool) {
+          if (
+            !candidate.isConnected ||
+            !statusBar.contains(candidate) ||
+            candidate.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) !== null
+          ) {
+            continue;
+          }
+          candidate.focus({ preventScroll: true });
+          if (ownerDoc.activeElement === candidate) return;
+        }
+      });
+    },
+    [],
+  );
+
   const isUsageRefreshing =
     polledProviders.length > 0 &&
     (usage.isPending || (environmentId !== null && manualRefreshPending.has(environmentId)));
@@ -1157,6 +1310,7 @@ export function AppStatusBar() {
         }
         onOpenProviderSettings={handleOpenProviderSettings}
         onRefresh={handleRefresh}
+        onRestoreUsageConsentFocus={scheduleConsentFocusRestore}
         onUsageConsentDecision={environmentId === null ? undefined : handleUsageConsentDecision}
       />
     </div>
