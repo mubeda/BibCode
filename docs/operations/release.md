@@ -149,8 +149,20 @@ or if there was no dSYM to set aside, and otherwise prints that the binary's rec
 stored (#364).
 
 The desktop jobs run `scripts/build-desktop-artifact.ts --symbols`:
-`tauri build --no-bundle`, then `scripts/dump-symbols.ts`, then the strip, then
-`tauri bundle`. The Tauri CLI's bundle step does not run Cargo, and must not:
+`tauri build --no-bundle`, then `scripts/dump-symbols.ts`, then (on Windows x64
+and ARM64) `scripts/verify-windows-stack-budget.ts`, then the strip, then
+`tauri bundle`. On Windows, `scripts/verify-windows-stack-budget.ts` resolves
+the dumped Breakpad `.sym` strictly by PE CodeView RSDS debug ID and normalized
+architecture, classifies sync versus async Tauri commands directly from
+`apps/desktop/src-tauri/src`, decodes PE-native `.pdata`/`.xdata` unwind
+metadata and `__chkstk` probes directly from the executable (never falling back
+to Breakpad ARM64 `STACK CFI`), and fails closed on any UI (`<= 262,144` bytes)
+or worker (`<= 262,144` bytes single, `<= 524,288` bytes poll/body pair)
+stack-budget breach, `SizeOfStackReserve != 8,388,608` bytes, missing required
+symbol or command coverage, or undecodable PE unwind/prologue record. Both
+profiles are checked by this step: PR CI runs `--workspace-codegen-units 16`,
+while Release (including `validate_only: true` manual release runs) checks the
+shipped `codegen-units = 1` binary. The Tauri CLI's bundle step does not run Cargo, and must not:
 Cargo re-links its unstripped `deps/` artifact over the stripped binary even
 when nothing needs rebuilding. The wrapper therefore fails the job unless the
 binary is still the stripped file after bundling, and unless the copy in each
