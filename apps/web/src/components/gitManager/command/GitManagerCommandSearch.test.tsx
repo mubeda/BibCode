@@ -261,6 +261,41 @@ describe("GitManagerCommandSearch", () => {
     });
   });
 
+  it("scrolls the reset active option back into view after query edits including whitespace that leaves results unchanged", async () => {
+    const scrollTargets: Array<{ target: HTMLElement; arg: unknown }> = [];
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (
+      this: HTMLElement,
+      arg?: boolean | ScrollIntoViewOptions,
+    ) {
+      scrollTargets.push({ target: this, arg });
+    });
+
+    const actions = sampleActions();
+    await act(async () => {
+      root.render(<GitManagerCommandSearch open actions={actions} onOpenChange={vi.fn()} />);
+    });
+
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.length).toBe(actions.length);
+
+    await pressKey(combobox, "End");
+    expect(scrollTargets.at(-1)).toEqual({
+      target: options.at(-1),
+      arg: { block: "nearest" },
+    });
+
+    scrollTargets.length = 0;
+    await typeQuery(combobox, " ");
+    const optionsAfterSpace = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(optionsAfterSpace).toHaveLength(actions.length);
+    expect(combobox.getAttribute("aria-activedescendant")).toBe(optionsAfterSpace[0]!.id);
+    expect(scrollTargets.at(-1)).toEqual({
+      target: optionsAfterSpace[0],
+      arg: { block: "nearest" },
+    });
+  });
+
   it("uses WCAG AA foreground text tokens on Command Search description and empty state", async () => {
     const actions = sampleActions();
     await act(async () => {

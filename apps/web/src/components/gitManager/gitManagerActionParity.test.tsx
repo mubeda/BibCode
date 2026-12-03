@@ -2426,4 +2426,139 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
     expect(findTab("Graph")?.getAttribute("aria-selected")).toBe("false");
   });
+
+  it("keeps Commit-tab Undo suppression across an intermediate dirty remote-status update before the clean local-status update arrives", async () => {
+    setPanelWidth(1200);
+    const headSha = "a".repeat(40);
+    const prevSha = "b".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      isDirty: true,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headSha,
+          upstream: "origin/main",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: prevSha,
+          selector: "HEAD@{0}",
+          kind: "reset",
+          message: "reset: moving to HEAD~1",
+          timestamp: 1_700_000_200_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findTab("Commit")?.click());
+    expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => findButton("Undo")?.click());
+    const undoDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Undo Recent Action"),
+    )!;
+    const dirtyCheckbox = undoDialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => dirtyCheckbox.click());
+    await act(async () => findButton("Undo to bbbbbbb")?.click());
+
+    // 1. Intermediate remote-only status refresh arrives while working tree is STILL dirty.
+    h.status = {
+      ...h.status!,
+      aheadCount: 2,
+      hasWorkingTreeChanges: true,
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
+
+    // 2. Post-Undo local status update arrives reporting a clean working tree -> MUST STILL stay on Commit!
+    h.status = {
+      ...h.status!,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+    };
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      isDirty: false,
+      generation: 2,
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+
+    expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
+    expect(findTab("Graph")?.getAttribute("aria-selected")).toBe("false");
+  });
+
+  it("blocks header Undo for an amended HEAD commit tagged with v1.0.0", async () => {
+    setPanelWidth(1200);
+    const headSha = "a".repeat(40);
+    const prevSha = "b".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      isDirty: false,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headSha,
+          upstream: "origin/main",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+      tags: [makeRef("v1.0.0", { tipSha: headSha })],
+    };
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: prevSha,
+          selector: "HEAD@{0}",
+          kind: "commit",
+          message: "commit (amend): release prep",
+          timestamp: 1_700_000_200_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Undo")?.click());
+
+    const undoDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Undo Recent Action"),
+    )!;
+    expect(undoDialog.textContent).toContain("v1.0.0");
+    const confirmBtn = findButton("Undo to bbbbbbb");
+    expect(confirmBtn?.disabled).toBe(true);
+    await act(async () => confirmBtn?.click());
+    expect(h.runOperation).not.toHaveBeenCalled();
+    expect(h.undoCommit).not.toHaveBeenCalled();
+  });
 });

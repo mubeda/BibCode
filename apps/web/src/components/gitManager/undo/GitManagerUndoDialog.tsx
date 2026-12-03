@@ -37,7 +37,21 @@ const REBASE_START_RE = /^rebase(?:\s+-\S+)*\s*\(\s*start\s*\)/i;
 const REBASE_ABORT_RE = /^rebase(?:\s+-\S+)*\s*\(\s*abort\s*\)/i;
 const COMMIT_AMEND_RE = /^commit\s*\(\s*amend\s*\)/i;
 
+const UNRESOLVED_REBASE_BOUNDARY_REASON =
+  "Pre-rebase boundary is outside the loaded reflog window.";
+
+export interface GitManagerUndoTagRef {
+  readonly name: string;
+  readonly tipSha: string;
+}
+
+interface UndoableReflogEntry extends GitManagerReflogEntry {
+  readonly unresolvedBoundaryReason?: string | undefined;
+}
+
 const EMPTY_REFLOG_ENTRIES: ReadonlyArray<GitManagerReflogEntry> = Object.freeze([]);
+const EMPTY_TAGS: ReadonlyArray<GitManagerUndoTagRef> = Object.freeze([]);
+const EMPTY_TAG_NAMES: ReadonlyArray<string> = Object.freeze([]);
 
 // Built-in theme contrast (from themes/baseTokenValues.ts):
 // Light (#ffffff on #262626): rest 15.13:1, hover (/90) 11.03:1, active (/85) 9.29:1
@@ -111,8 +125,8 @@ function combineConservativeRewindsPushed(values: ReadonlyArray<boolean | null>)
 
 function buildUndoableReflogEntries(
   allEntries: ReadonlyArray<GitManagerReflogEntry>,
-): ReadonlyArray<GitManagerReflogEntry> {
-  const result: GitManagerReflogEntry[] = [];
+): ReadonlyArray<UndoableReflogEntry> {
+  const result: UndoableReflogEntry[] = [];
   let index = 0;
   while (index < allEntries.length) {
     const entry = allEntries[index]!;
@@ -124,22 +138,45 @@ function buildUndoableReflogEntries(
     if (entry.kind === "rebase") {
       const trimmedMessage = entry.message.trimStart();
       if (REBASE_FINISH_RE.test(trimmedMessage)) {
-        let endIndex = index + 1;
-        while (endIndex < allEntries.length && allEntries[endIndex]!.kind === "rebase") {
-          const candidateMessage = allEntries[endIndex]!.message.trimStart();
-          if (REBASE_FINISH_RE.test(candidateMessage) || REBASE_ABORT_RE.test(candidateMessage)) {
-            break;
+        let scanIndex = index + 1;
+        let matchedStartIndex: number | null = null;
+        while (scanIndex < allEntries.length) {
+          const candidate = allEntries[scanIndex]!;
+          if (candidate.kind === "rebase") {
+            const candidateMessage = candidate.message.trimStart();
+            if (REBASE_FINISH_RE.test(candidateMessage) || REBASE_ABORT_RE.test(candidateMessage)) {
+              break;
+            }
+            if (REBASE_START_RE.test(candidateMessage)) {
+              matchedStartIndex = scanIndex;
+              scanIndex += 1;
+              break;
+            }
+            scanIndex += 1;
+            continue;
           }
-          endIndex += 1;
-          if (REBASE_START_RE.test(candidateMessage)) {
-            break;
+          if (candidate.kind === "commit") {
+            scanIndex += 1;
+            continue;
           }
+          break;
         }
-        const block = allEntries.slice(index, endIndex);
-        const earliest = block[block.length - 1]!;
-        const resolvedPreviousHeadSha = earliest.previousHeadSha;
-        index = endIndex;
+        const block = allEntries.slice(index, scanIndex);
+        index = scanIndex;
 
+        if (matchedStartIndex === null) {
+          result.push({
+            ...entry,
+            previousHeadSha: null,
+            rewindsPushed: combineConservativeRewindsPushed(
+              block.map((item) => item.rewindsPushed),
+            ),
+            unresolvedBoundaryReason: UNRESOLVED_REBASE_BOUNDARY_REASON,
+          });
+          continue;
+        }
+
+        const resolvedPreviousHeadSha = allEntries[matchedStartIndex]!.previousHeadSha;
         if (resolvedPreviousHeadSha !== null && resolvedPreviousHeadSha === entry.sha) {
           continue;
         }
@@ -204,6 +241,7 @@ export interface GitManagerUndoDialogProps {
   readonly checkoutLabel: string;
   readonly branch: string | null;
   readonly liveHeadSha?: string | null | undefined;
+  readonly tags?: ReadonlyArray<GitManagerUndoTagRef> | undefined;
   readonly isDetached?: boolean | undefined;
   readonly hasUpstream?: boolean | undefined;
   readonly ahead?: number | undefined;
@@ -235,6 +273,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   checkoutLabel,
   branch,
   liveHeadSha,
+  tags = EMPTY_TAGS,
   isDetached = false,
   hasUpstream,
   ahead,
@@ -374,7 +413,35 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     return allEntries.find((entry) => entry.sha === previousSha) ?? null;
   }, [allEntries, selectedEntry?.previousHeadSha]);
 
+  const tagsBySha = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const tag of tags) {
+      const existing = map.get(tag.tipSha);
+      if (existing === undefined) {
+        map.set(tag.tipSha, [tag.name]);
+      } else {
+        existing.push(tag.name);
+      }
+    }
+    return map;
+  }, [tags]);
+
   const selectedIsAmendCommit = selectedEntry !== null && isAmendCommitEntry(selectedEntry);
+  const selectedEntryTargetsHead =
+    selectedEntry !== null &&
+    (selectedEntry.selector === "HEAD@{0}" ||
+      (headSha !== null && selectedEntry.sha === headSha) ||
+      (liveHeadSha !== null && liveHeadSha !== undefined && selectedEntry.sha === liveHeadSha));
+  const amendHeadTags =
+    selectedIsAmendCommit && selectedEntryTargetsHead && selectedEntry !== null
+      ? (tagsBySha.get(selectedEntry.sha) ?? EMPTY_TAG_NAMES)
+      : EMPTY_TAG_NAMES;
+  const amendTaggedHeadReason =
+    amendHeadTags.length === 0
+      ? null
+      : amendHeadTags.length === 1
+        ? `Cannot undo amended HEAD commit because tag ${amendHeadTags[0]} points to it. Delete or move the tag first.`
+        : `Cannot undo amended HEAD commit because tags ${amendHeadTags.join(", ")} point to it. Delete or move the tags first.`;
 
   const usesUndoCommit =
     selectedEntry !== null &&
@@ -453,14 +520,17 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
             : headMoved
               ? "HEAD moved before undo started. Refresh reflog to review updated entries."
               : missingPreviousHead
-                ? "Cannot undo this entry because no earlier HEAD commit is recorded."
-                : dirtyGuardRequired && !dirtyConfirmed
-                  ? "Confirm handling uncommitted changes before undoing."
-                  : isPushedRewind && !pushedConfirmed
-                    ? "Confirm rewinding pushed history before undoing."
-                    : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
-                      ? "Confirm rewinding with unknown upstream status before undoing."
-                      : null);
+                ? (selectedEntry?.unresolvedBoundaryReason ??
+                  "Cannot undo this entry because no earlier HEAD commit is recorded.")
+                : amendTaggedHeadReason !== null
+                  ? amendTaggedHeadReason
+                  : dirtyGuardRequired && !dirtyConfirmed
+                    ? "Confirm handling uncommitted changes before undoing."
+                    : isPushedRewind && !pushedConfirmed
+                      ? "Confirm rewinding pushed history before undoing."
+                      : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
+                        ? "Confirm rewinding with unknown upstream status before undoing."
+                        : null);
 
   const handleClose = useCallback(() => {
     if (effectiveBusy) return;
@@ -716,7 +786,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                     ? isAmendCommitEntry(entry)
                       ? `Restore pre-amend commit ${entry.previousHeadSha.slice(0, 7)}`
                       : `Moves HEAD to ${entry.previousHeadSha.slice(0, 7)}`
-                    : "Root commit (no earlier HEAD)";
+                    : (entry.unresolvedBoundaryReason ?? "Root commit (no earlier HEAD)");
                 return (
                   <div key={key} role="listitem">
                     <button
@@ -782,7 +852,12 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
             <div className="space-y-2.5">
               {selectedEntry.previousHeadSha === null ? (
                 <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
-                  This is the initial commit and has no earlier HEAD to restore.
+                  {selectedEntry.unresolvedBoundaryReason ??
+                    "This is the initial commit and has no earlier HEAD to restore."}
+                </div>
+              ) : amendTaggedHeadReason !== null ? (
+                <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
+                  {amendTaggedHeadReason}
                 </div>
               ) : (
                 <div className="space-y-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
@@ -840,7 +915,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               )}
 
-              {dirtyGuardRequired ? (
+              {!missingPreviousHead && amendTaggedHeadReason === null && dirtyGuardRequired ? (
                 <div className="space-y-1.5 rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Uncommitted changes in working tree</p>
                   <p>
@@ -871,7 +946,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               ) : null}
 
-              {isPushedRewind ? (
+              {!missingPreviousHead && amendTaggedHeadReason === null && isPushedRewind ? (
                 <div className="space-y-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Rewinds already-pushed history</p>
                   <p>
@@ -902,7 +977,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               ) : null}
 
-              {isUnknownUpstreamRewind ? (
+              {!missingPreviousHead && amendTaggedHeadReason === null && isUnknownUpstreamRewind ? (
                 <div className="space-y-1.5 rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Upstream tracking status is unknown</p>
                   <p>

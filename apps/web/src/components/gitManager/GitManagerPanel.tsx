@@ -729,6 +729,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly checkout: string;
     readonly baselineStatus: typeof statusQuery.data;
   } | null>(null);
+  const clearUndoCleanTabSuppression = useCallback(() => {
+    suppressCleanTabTransitionRef.current = null;
+  }, []);
+  const previousActiveTabRef = useRef(activeTab);
+  useEffect(() => {
+    if (previousActiveTabRef.current !== activeTab) {
+      previousActiveTabRef.current = activeTab;
+      suppressCleanTabTransitionRef.current = null;
+    }
+  }, [activeTab]);
   useLayoutEffect(() => {
     statusDataRef.current = statusQuery.data;
   }, [statusQuery.data]);
@@ -750,12 +760,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
 
     const pendingSuppress = suppressCleanTabTransitionRef.current;
     if (pendingSuppress !== null) {
-      if (pendingSuppress.checkout !== checkout) {
+      if (pendingSuppress.checkout !== checkout || currentTab !== "changes") {
         suppressCleanTabTransitionRef.current = null;
-      } else if (statusQuery.data !== pendingSuppress.baselineStatus && statusQuery.data !== null) {
+      } else if (
+        workingTree === "clean" &&
+        (tab === "history" || statusQuery.data !== pendingSuppress.baselineStatus)
+      ) {
         suppressCleanTabTransitionRef.current = null;
         if (tab === "history") return;
       } else if (tab === "history") {
+        suppressCleanTabTransitionRef.current = null;
         return;
       }
     }
@@ -848,9 +862,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     lastFailureCode,
     offeredResumeTag,
     setOperationError,
-    executeOperation,
+    executeOperation: rawExecuteOperation,
     cancelOperation,
   } = operationRunner;
+  const executeOperation = useCallback<typeof rawExecuteOperation>(
+    (request, onEvent) => {
+      suppressCleanTabTransitionRef.current = null;
+      return rawExecuteOperation(request, onEvent);
+    },
+    [rawExecuteOperation],
+  );
   const hasConflicts = conflicts.length > 0;
   // Memoized: built inline, this object stops the React Compiler preserving the callbacks below.
   const externalMultiCommitState = useMemo(
@@ -1500,10 +1521,13 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         return { ok: false, error: rewriteDisabledReason };
       }
       const targetCwd = expected?.cwd ?? live.cwd;
-      suppressCleanTabTransitionRef.current = {
-        checkout: `${storeKey}\u0000${targetCwd}`,
-        baselineStatus: statusDataRef.current,
-      };
+      suppressCleanTabTransitionRef.current =
+        useGitManagerStore.getState().selectViewState(projectRef).activeTab === "changes"
+          ? {
+              checkout: `${storeKey}\u0000${targetCwd}`,
+              baselineStatus: statusDataRef.current,
+            }
+          : null;
       const result = await undoCommit({ environmentId, input: { cwd: targetCwd } });
       if (result._tag === "Failure") {
         suppressCleanTabTransitionRef.current = null;
@@ -1530,6 +1554,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     },
     [
       environmentId,
+      projectRef,
       revalidateRepositoryReads,
       revalidateStatus,
       rewriteDisabledReason,
@@ -1598,11 +1623,14 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       }
       setUndoAttemptSessionToken(activeUndoSession.sessionToken);
       setUndoResetError(null);
-      suppressCleanTabTransitionRef.current = {
-        checkout: `${storeKey}\u0000${live.cwd}`,
-        baselineStatus: statusDataRef.current,
-      };
-      const succeeded = await executeOperation({
+      suppressCleanTabTransitionRef.current =
+        useGitManagerStore.getState().selectViewState(projectRef).activeTab === "changes"
+          ? {
+              checkout: `${storeKey}\u0000${live.cwd}`,
+              baselineStatus: statusDataRef.current,
+            }
+          : null;
+      const succeeded = await rawExecuteOperation({
         _tag: "reset",
         cwd: live.cwd,
         projectId,
@@ -1627,8 +1655,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     },
     [
       activeUndoSession,
-      executeOperation,
       projectId,
+      projectRef,
+      rawExecuteOperation,
       reflogTabActive,
       revalidateReflog,
       revalidateRefs,
@@ -2939,6 +2968,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 onOpenCheckoutFile={onOpenCheckoutFile}
                 onRetry={onRetry}
                 onUndoCommit={handleUndoCommit}
+                onWorkingTreeMutationStarted={clearUndoCleanTabSuppression}
               />
             </TabsPanel>
             <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="history">
@@ -3264,6 +3294,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           scope={scope}
           scopeKey={activeUndoSession?.scopeKey ?? resetScopeKey}
           sessionToken={activeUndoSession?.sessionToken ?? 0}
+          tags={snapshot?.tags ?? EMPTY_TAGS}
           onClearResetError={clearUndoResetError}
           onClose={closeUndoDialog}
           onReset={handleUndoDialogReset}

@@ -55,7 +55,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
   const [wasOpen, setWasOpen] = useState(open);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
-  const [keyboardNavTick, setKeyboardNavTick] = useState(0);
+  const [scrollRevealTick, setScrollRevealTick] = useState(0);
   const [blockedAnnouncement, setBlockedAnnouncement] = useState("");
   const optionElementsRef = useRef(new Map<string, HTMLDivElement>());
   const scrollIntoViewPendingRef = useRef(false);
@@ -81,9 +81,12 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
     activeAction === null ? undefined : `${listboxId}-option-${activeAction.id}`;
 
   useEffect(() => {
+    if (!open) {
+      scrollIntoViewPendingRef.current = false;
+      return;
+    }
     if (
-      !open ||
-      keyboardNavTick === 0 ||
+      scrollRevealTick === 0 ||
       !scrollIntoViewPendingRef.current ||
       activeOptionId === undefined
     ) {
@@ -91,7 +94,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
     }
     scrollIntoViewPendingRef.current = false;
     optionElementsRef.current.get(activeOptionId)?.scrollIntoView?.({ block: "nearest" });
-  }, [activeOptionId, keyboardNavTick, open]);
+  }, [activeOptionId, open, scrollRevealTick]);
 
   const executeAction = useCallback(
     (action: GitManagerCommandAction) => {
@@ -118,7 +121,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
         setBlockedAnnouncement("");
         scrollIntoViewPendingRef.current = true;
         setActiveIndex((current) => (current + 1) % filteredActions.length);
-        setKeyboardNavTick((current) => current + 1);
+        setScrollRevealTick((current) => current + 1);
         return;
       }
       if (event.key === "ArrowUp") {
@@ -128,7 +131,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
         setActiveIndex(
           (current) => (current - 1 + filteredActions.length) % filteredActions.length,
         );
-        setKeyboardNavTick((current) => current + 1);
+        setScrollRevealTick((current) => current + 1);
         return;
       }
       if (event.key === "Home") {
@@ -136,7 +139,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
         setBlockedAnnouncement("");
         scrollIntoViewPendingRef.current = true;
         setActiveIndex(0);
-        setKeyboardNavTick((current) => current + 1);
+        setScrollRevealTick((current) => current + 1);
         return;
       }
       if (event.key === "End") {
@@ -144,7 +147,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
         setBlockedAnnouncement("");
         scrollIntoViewPendingRef.current = true;
         setActiveIndex(filteredActions.length - 1);
-        setKeyboardNavTick((current) => current + 1);
+        setScrollRevealTick((current) => current + 1);
         return;
       }
       if (event.key === "Enter") {
@@ -198,6 +201,8 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
                 setQuery(event.target.value);
                 setActiveIndex(0);
                 setBlockedAnnouncement("");
+                scrollIntoViewPendingRef.current = true;
+                setScrollRevealTick((current) => current + 1);
               }}
               onKeyDown={handleKeyDown}
             />

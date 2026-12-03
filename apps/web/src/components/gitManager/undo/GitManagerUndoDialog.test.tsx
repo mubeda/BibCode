@@ -353,11 +353,21 @@ describe("GitManagerUndoDialog", () => {
       {
         sha: PREV_SHA,
         shortSha: "2222222",
-        previousHeadSha: OLDER_SHA,
+        previousHeadSha: PREV_SHA,
         selector: "HEAD@{1}",
         kind: "rebase",
-        message: "rebase (finish)",
+        message: "rebase (finish): returning to refs/heads/feature",
         timestamp: 1_700_000_200_000,
+        rewindsPushed: null,
+      },
+      {
+        sha: PREV_SHA,
+        shortSha: "2222222",
+        previousHeadSha: OLDER_SHA,
+        selector: "HEAD@{2}",
+        kind: "rebase",
+        message: "rebase (start): checkout main",
+        timestamp: 1_700_000_150_000,
         rewindsPushed: null,
       },
     ]);
@@ -565,6 +575,16 @@ describe("GitManagerUndoDialog", () => {
         kind: "rebase",
         message: "rebase (finish): already up to date",
         timestamp: 1_700_000_100_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: noopSha,
+        shortSha: "7777777",
+        previousHeadSha: noopSha,
+        selector: "HEAD@{5}",
+        kind: "rebase",
+        message: "rebase (start): checkout main",
+        timestamp: 1_700_000_090_000,
         rewindsPushed: false,
       },
     ]);
@@ -845,5 +865,182 @@ describe("GitManagerUndoDialog", () => {
       "checked-out branch changed",
     );
     expect(findDialogButton("Undo to 3333333").disabled).toBe(true);
+  });
+
+  it("collapses an interactive rebase across intermediate commit (amend) edits to rebase (start).previousHeadSha", async () => {
+    const preRebaseSha = "6".repeat(40);
+    const editedSha = "7".repeat(40);
+    const pick1Sha = "8".repeat(40);
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: HEAD_SHA,
+        selector: "HEAD@{0}",
+        kind: "rebase",
+        message: "rebase (finish): returning to refs/heads/feature",
+        timestamp: 1_700_000_500_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: editedSha,
+        selector: "HEAD@{1}",
+        kind: "rebase",
+        message: "rebase (pick): second commit",
+        timestamp: 1_700_000_450_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: editedSha,
+        shortSha: "7777777",
+        previousHeadSha: pick1Sha,
+        selector: "HEAD@{2}",
+        kind: "commit",
+        message: "commit (amend): refine commit during rebase edit pause",
+        timestamp: 1_700_000_400_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: pick1Sha,
+        shortSha: "8888888",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{3}",
+        kind: "rebase",
+        message: "rebase (pick): first commit",
+        timestamp: 1_700_000_350_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: PREV_SHA,
+        shortSha: "2222222",
+        previousHeadSha: preRebaseSha,
+        selector: "HEAD@{4}",
+        kind: "rebase",
+        message: "rebase (start): checkout main",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: preRebaseSha,
+        shortSha: "6666666",
+        previousHeadSha: OLDER_SHA,
+        selector: "HEAD@{5}",
+        kind: "commit",
+        message: "commit: pre-rebase tip",
+        timestamp: 1_700_000_200_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const onReset = vi.fn(async () => true);
+    const onUndoCommit = vi.fn();
+    await renderDialog({ onReset, onUndoCommit });
+
+    const options = [
+      ...document.body.querySelectorAll<HTMLButtonElement>("button[data-undo-selector]"),
+    ];
+    expect(options.map((el) => el.getAttribute("data-undo-selector"))).toEqual([
+      "HEAD@{0}",
+      "HEAD@{5}",
+    ]);
+
+    const confirmBtn = findDialogButton("Undo to 6666666");
+    expect(confirmBtn.disabled).toBe(false);
+    await act(async () => confirmBtn.click());
+
+    expect(onUndoCommit).not.toHaveBeenCalled();
+    expect(onReset).toHaveBeenCalledWith(preRebaseSha, "mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: false,
+    });
+  });
+
+  it("disables rebase Undo cleanly when rebase (start) is missing from a truncated reflog window instead of targeting an intermediate commit", async () => {
+    const intermediateSha = "8".repeat(40);
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: HEAD_SHA,
+        selector: "HEAD@{0}",
+        kind: "rebase",
+        message: "rebase (finish): returning to refs/heads/feature",
+        timestamp: 1_700_000_400_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: intermediateSha,
+        selector: "HEAD@{1}",
+        kind: "rebase",
+        message: "rebase (pick): second commit",
+        timestamp: 1_700_000_350_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: intermediateSha,
+        shortSha: "8888888",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{2}",
+        kind: "commit",
+        message: "commit (amend): edit pause commit",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const onReset = vi.fn(async () => true);
+    await renderDialog({ onReset });
+
+    const options = [
+      ...document.body.querySelectorAll<HTMLButtonElement>("button[data-undo-selector]"),
+    ];
+    expect(options.map((el) => el.getAttribute("data-undo-selector"))).toEqual(["HEAD@{0}"]);
+    expect(document.body.textContent).toContain(
+      "Pre-rebase boundary is outside the loaded reflog window.",
+    );
+    expect(document.body.textContent).not.toContain("Undo to 2222222");
+    expect(document.body.textContent).not.toContain("Undo to 8888888");
+
+    const confirmBtn = findDialogButton("Undo Action");
+    expect(confirmBtn.disabled).toBe(true);
+    await act(async () => confirmBtn.click());
+    expect(onReset).not.toHaveBeenCalled();
+  });
+
+  it("disables commit (amend) Undo when a tag points at HEAD and refuses to reset past the tag", async () => {
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{0}",
+        kind: "commit",
+        message: "commit (amend): refine release notes",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const onUndoCommit = vi.fn();
+    const onReset = vi.fn(async () => true);
+    await renderDialog({
+      liveHeadSha: HEAD_SHA,
+      tags: [{ name: "v1.0.0", tipSha: HEAD_SHA }],
+      onUndoCommit,
+      onReset,
+    });
+
+    expect(document.body.textContent).toContain("v1.0.0");
+    const confirmBtn = findDialogButton("Undo to 2222222");
+    expect(confirmBtn.disabled).toBe(true);
+    await act(async () => confirmBtn.click());
+
+    expect(onUndoCommit).not.toHaveBeenCalled();
+    expect(onReset).not.toHaveBeenCalled();
   });
 });

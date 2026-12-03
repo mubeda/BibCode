@@ -102,6 +102,7 @@ export interface GitManagerChangesViewProps {
   readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
   readonly openCheckoutFileDisabledReason?: string | null | undefined;
+  readonly onWorkingTreeMutationStarted?: (() => void) | undefined;
 }
 
 type ChangeContextAction =
@@ -264,6 +265,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   reviewLauncher = null,
   onOpenCheckoutFile,
   openCheckoutFileDisabledReason,
+  onWorkingTreeMutationStarted,
 }: GitManagerChangesViewProps) {
   const { environmentId, cwd } = scope;
   const { projectId } = projectRef;
@@ -512,6 +514,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       const selectedAtInvocation = new Set(includedPaths);
       return runWhileBusy(setMutationBusy, async () => {
         setMutationError(null);
+        onWorkingTreeMutationStarted?.();
         const freshStatus = await refreshStatus({ environmentId, input: { cwd } });
         if (freshStatus._tag === "Failure") {
           const message = gitManagerMutationErrorMessage(squashAtomCommandFailure(freshStatus));
@@ -586,6 +589,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       cwd,
       environmentId,
       includedPaths,
+      onWorkingTreeMutationStarted,
       revalidateLatestCommit,
       revalidateRefs,
       refreshStatus,
@@ -628,6 +632,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     if (requested === null) return;
     return runWhileBusy(setMutationBusy, async (): Promise<"keep-open" | void> => {
       setMutationError(null);
+      onWorkingTreeMutationStarted?.();
       const result = await discard({
         environmentId,
         input: {
@@ -656,7 +661,15 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         setMutationError(keptAfterPermanentDiscard(result.value.trashUnavailable));
       }
     });
-  }, [addRecoveryNotice, cwd, discard, environmentId, pendingDiscard, recoveryKey]);
+  }, [
+    addRecoveryNotice,
+    cwd,
+    discard,
+    environmentId,
+    onWorkingTreeMutationStarted,
+    pendingDiscard,
+    recoveryKey,
+  ]);
   const handleGenerateCommitMessage = useCallback(async (): Promise<string | null> => {
     if (vcsEnvironment.generateCommitMessage === undefined) return null;
     const result = await generateCommitMessage({
