@@ -1,8 +1,7 @@
 use std::{
     collections::HashSet,
-    ffi::OsString,
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use thiserror::Error;
@@ -177,8 +176,9 @@ fn windows_ordinal_case_key(value: &str) -> String {
 
 /// Resolves a worktree path through existing host ancestors before normalizing it.
 ///
-/// The leaf may already have been removed. Resolving the nearest existing ancestor keeps
-/// aliases such as macOS `/var` and `/private/var` on one server-owned identity key.
+/// The leaf may already have been removed. Resolving filesystem symlinks and `..` components
+/// before lexical normalization keeps symlink aliases (such as macOS `/var` and `/private/var` or
+/// `symlink/..`) on the exact OS-resolved identity key and fails closed on ambiguous traversals.
 pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
     let platform = host_path_platform();
     let source = path.to_string_lossy();
@@ -192,49 +192,192 @@ pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
     if uses_foreign_posix_identity(path, platform) {
         return Ok(normalize_worktree_path_key(path, HostPathPlatform::Windows));
     }
-    let lexical = PathBuf::from(normalize_worktree_path_key(path, platform));
-    let absolute = if lexical.is_absolute() {
-        lexical
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        std::env::current_dir()?.join(lexical)
+        std::env::current_dir()?.join(path)
     };
     match tokio::fs::canonicalize(&absolute).await {
         Ok(canonical) => {
-            return Ok(normalize_worktree_path_key(
-                &canonical,
-                host_path_platform(),
-            ));
+            return Ok(normalize_worktree_path_key(&canonical, platform));
         }
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         Err(_) => {}
     }
 
-    let mut ancestor = absolute.as_path();
-    let mut missing = Vec::<OsString>::new();
-    loop {
-        match tokio::fs::canonicalize(ancestor).await {
-            Ok(mut canonical) => {
-                for component in missing.iter().rev() {
-                    canonical.push(component);
+    let mut current = PathBuf::new();
+    let mut missing_tail = false;
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                current.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_tail {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "worktree path contains parent traversal after a missing component",
+                    ));
                 }
-                return Ok(normalize_worktree_path_key(
-                    &canonical,
-                    host_path_platform(),
-                ));
+                current.push("..");
+                current = tokio::fs::canonicalize(&current).await?;
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let component = ancestor.file_name().ok_or(error)?;
-                missing.push(component.to_os_string());
-                ancestor = ancestor.parent().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "worktree path has no existing ancestor",
-                    )
-                })?;
+            Component::Normal(segment) => {
+                if missing_tail {
+                    current.push(segment);
+                    continue;
+                }
+                let candidate = current.join(segment);
+                match tokio::fs::canonicalize(&candidate).await {
+                    Ok(canonical) => {
+                        current = canonical;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        match tokio::fs::symlink_metadata(&candidate).await {
+                            Ok(metadata) if metadata.file_type().is_symlink() => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    "worktree path contains a dangling symlink",
+                                ));
+                            }
+                            Ok(_) => {
+                                return Err(error);
+                            }
+                            Err(meta_error) if meta_error.kind() == io::ErrorKind::NotFound => {
+                                missing_tail = true;
+                                current.push(segment);
+                            }
+                            Err(meta_error) => return Err(meta_error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Err(error) => return Err(error),
         }
     }
+    if current.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "worktree path has no existing ancestor",
+        ));
+    }
+    Ok(normalize_worktree_path_key(&current, platform))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PhysicalEntryIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    canonical_path: String,
+    #[cfg(not(unix))]
+    created_nanos: Option<u128>,
+}
+
+impl PhysicalEntryIdentity {
+    #[cfg(unix)]
+    fn from_metadata(_canonical_path: &Path, metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn from_metadata(canonical_path: &Path, metadata: &std::fs::Metadata) -> Self {
+        let created_nanos = metadata
+            .created()
+            .ok()
+            .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        Self {
+            canonical_path: normalize_worktree_path_key(canonical_path, host_path_platform()),
+            created_nanos,
+        }
+    }
+}
+
+/// Physical directory and Git registration identity of a linked worktree checkout.
+///
+/// Comparing two snapshots across an admission drain detects a replacement checkout created at the
+/// same path, branch, and HEAD commit while allowing in-place metadata changes such as locking.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WorktreeCheckoutIdentity {
+    pub(crate) directory: PhysicalEntryIdentity,
+    pub(crate) dot_git_file: PhysicalEntryIdentity,
+    pub(crate) dot_git_gitdir: String,
+    pub(crate) admin_dir: PhysicalEntryIdentity,
+    pub(crate) admin_dir_path: String,
+}
+
+pub(crate) async fn capture_worktree_checkout_identity(
+    path: &Path,
+) -> io::Result<WorktreeCheckoutIdentity> {
+    let dir_meta = tokio::fs::symlink_metadata(path).await?;
+    if !dir_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worktree checkout path is not a physical directory",
+        ));
+    }
+    let canonical_dir = tokio::fs::canonicalize(path).await?;
+    let directory = PhysicalEntryIdentity::from_metadata(&canonical_dir, &dir_meta);
+
+    let dot_git_path = canonical_dir.join(".git");
+    let dot_git_meta = tokio::fs::symlink_metadata(&dot_git_path).await?;
+    if !dot_git_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "linked worktree .git entry is not a regular file",
+        ));
+    }
+    let dot_git_file = PhysicalEntryIdentity::from_metadata(&dot_git_path, &dot_git_meta);
+
+    let dot_git_content = tokio::fs::read_to_string(&dot_git_path).await?;
+    let dot_git_gitdir = dot_git_content
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "linked worktree .git file does not contain a valid gitdir pointer",
+            )
+        })?
+        .to_owned();
+
+    let gitdir_path = if Path::new(&dot_git_gitdir).is_absolute() {
+        PathBuf::from(&dot_git_gitdir)
+    } else {
+        canonical_dir.join(&dot_git_gitdir)
+    };
+    let canonical_admin = tokio::fs::canonicalize(&gitdir_path).await?;
+    let admin_meta = tokio::fs::symlink_metadata(&canonical_admin).await?;
+    if !admin_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "linked worktree gitdir target is not a directory",
+        ));
+    }
+    let admin_dir = PhysicalEntryIdentity::from_metadata(&canonical_admin, &admin_meta);
+    let admin_dir_path = normalize_worktree_path_key(&canonical_admin, host_path_platform());
+
+    Ok(WorktreeCheckoutIdentity {
+        directory,
+        dot_git_file,
+        dot_git_gitdir,
+        admin_dir,
+        admin_dir_path,
+    })
 }
 
 fn strip_windows_verbatim_prefix(path: String) -> String {

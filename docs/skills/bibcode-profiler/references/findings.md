@@ -515,7 +515,7 @@ name for paths outside home.
   `protected-target`, `environment-unsupported`, `command-conflict`,
   `ownership-conflict`, `replacement-conflict`, `repository-mismatch`,
   `workspace-unavailable`, `adopted-worktree`, `prunable`, `not-registered`,
-  `admission-drain-timeout`.
+  `invalid-request`, `admission-drain-timeout`.
 - **`error` reasons:** every other reason, such as `git-failed`, `internal`,
   `orchestration-failed` and `workspace-identity-unavailable`.
 

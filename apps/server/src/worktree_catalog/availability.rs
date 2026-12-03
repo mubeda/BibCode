@@ -2917,4 +2917,67 @@ mod tests {
             .await
             .expect("dropping path guard reopens path admissions");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_removal_guard_rejects_symlink_parent_traversal_alias_and_missing_parent_traversal()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real_parent = root.path().join("real-parent");
+        let worktree = real_parent.join("wt-unadopted");
+        let nested = worktree.join("nested");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir_all(&nested).expect("create nested worktree dir");
+        std::fs::create_dir_all(&elsewhere).expect("create sibling dir");
+        let link = elsewhere.join("link-to-nested");
+        std::os::unix::fs::symlink(&nested, &link).expect("create symlink to nested");
+
+        let registry = WorkspaceAvailabilityRegistry::new();
+        let guard = registry
+            .mark_removing_path(&worktree)
+            .await
+            .expect("path removal guard installs fence");
+
+        // `elsewhere/link-to-nested/..` resolves via the OS to `real-parent/wt-unadopted`,
+        // NOT `elsewhere`. Lexical collapsing before canonicalize would escape the fence.
+        let alias = link.join("..");
+        let Err(rejected) = registry.acquire_path_admission([alias.as_path()]).await else {
+            panic!("symlink + .. alias targeting fenced worktree must be rejected");
+        };
+        assert_eq!(
+            rejected
+                .unavailable()
+                .expect("symlink alias rejection carries WorkspaceUnavailable")
+                .availability,
+            AdoptedWorktreeAvailability::Removing
+        );
+
+        let missing_child_via_alias = link.join("..").join("missing-child");
+        let Err(rejected_child) = registry
+            .acquire_path_admission([missing_child_via_alias.as_path()])
+            .await
+        else {
+            panic!("missing child reached through symlink + .. alias must stay fenced");
+        };
+        assert_eq!(
+            rejected_child
+                .unavailable()
+                .expect("missing child rejection carries WorkspaceUnavailable")
+                .availability,
+            AdoptedWorktreeAvailability::Removing
+        );
+
+        // Unresolved `..` after a missing component must fail closed as an identity error.
+        let ambiguous = worktree.join("nonexistent-dir").join("..");
+        let Err(ambiguous_err) = registry.acquire_path_admission([ambiguous.as_path()]).await
+        else {
+            panic!("unresolved .. after missing component must fail closed");
+        };
+        assert!(
+            ambiguous_err.identity().is_some(),
+            "ambiguous traversal must return WorkspaceIdentityError"
+        );
+
+        guard.release();
+    }
 }

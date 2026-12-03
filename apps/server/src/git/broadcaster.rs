@@ -2453,6 +2453,16 @@ impl GitManagerSignalSubscription {
     }
 }
 
+impl GitManagerSignalSubscription {
+    /// Releases this subscription and awaits teardown of any retired watcher lifecycle for its path.
+    pub(crate) async fn close(self) {
+        let broadcaster = self.broadcaster.clone();
+        let cwd = self.cwd.clone();
+        drop(self);
+        broadcaster.await_retired_lifecycle(&cwd).await;
+    }
+}
+
 impl Drop for GitManagerSignalSubscription {
     fn drop(&mut self) {
         self.broadcaster.release(&self.cwd, self.subscriber_id);

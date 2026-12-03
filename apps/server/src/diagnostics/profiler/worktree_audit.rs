@@ -155,7 +155,8 @@ fn removal_failure(
         | "workspace-unavailable"
         | "adopted-worktree"
         | "prunable"
-        | "not-registered" => Severity::Warn,
+        | "not-registered"
+        | "invalid-request" => Severity::Warn,
         // `git-failed`, `internal`, `orchestration-failed`, `workspace-identity-unavailable`,
         // and any reason not classified here, `unknown` included.
         _ => Severity::Error,
@@ -1854,6 +1855,12 @@ mod tests {
                 false,
                 false,
                 Some((Warn, "not-registered")),
+            ),
+            (
+                "invalid-request",
+                false,
+                false,
+                Some((Warn, "invalid-request")),
             ),
             ("git-failed", false, false, Some((Error, "git-failed"))),
             // A failure is still one when the client has gone.
