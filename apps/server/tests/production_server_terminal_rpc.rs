@@ -3379,8 +3379,15 @@ async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_su
     restarted.join().await.expect("restarted server joins");
 }
 
+/// In a process of its own: the profiler is process-wide, so turning it on here would race
+/// with sibling servers starting and stopping in the same integration test binary.
 #[tokio::test]
 async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profiler_enabled() {
+    let Some(isolated) = reexec::in_own_process(
+        "storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profiler_enabled",
+    ) else {
+        return;
+    };
     let temp = TempDir::new().expect("temp dir");
     hermetic_providers::write_hermetic_settings(&temp.path().join("userdata"), json!({}));
     let config = ServerConfig::new(temp.path())
@@ -3502,6 +3509,7 @@ async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profi
             "unexpected field {key} in client.storage_timeout profiler event: {obj:?}"
         );
     }
+    isolated.complete();
 }
 
 #[tokio::test]
