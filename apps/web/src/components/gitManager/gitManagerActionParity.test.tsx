@@ -108,6 +108,9 @@ vi.mock("../../state/entities", () => ({
               gitManagerPartialStaging: true,
               gitManagerSetUpstream: true,
               gitManagerBranchCompare: true,
+              gitManagerWorktreeLifecycle: true,
+              gitManagerStashKeepIndex: true,
+              gitManagerReflog: true,
             }),
           },
         } as unknown as ServerConfig,
@@ -474,14 +477,33 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       expect(overviewDescribedBy).not.toBe("");
       expect(document.getElementById(overviewDescribedBy)?.textContent).toContain("Phase 5");
 
-      // Phase 1-3 header worktree selector + branch pill + split Fetch/Pull/Push + Refresh + Undo + Stash
-      expect(container.querySelector('[aria-label="Worktree"]')).not.toBeNull();
+      // Phase 4 retires the header worktree selector (replaced by Worktrees tab "View here").
+      expect(container.querySelector('[aria-label="Worktree"]')).toBeNull();
       expect(container.querySelector('[aria-label="Choose branch"]')).not.toBeNull();
       expect(findButton("Fetch")).not.toBeUndefined();
       expect(findButton("Pull")).not.toBeUndefined();
       expect(findButton("Push")).not.toBeUndefined();
       expect(findButton("Refresh repository")).not.toBeUndefined();
       expect(findButton("Undo")).not.toBeUndefined();
+
+      // Worktrees tab provides full View here checkout-switching parity at both widths.
+      await act(async () => findTab("Worktrees")?.click());
+      expect(findTab("Worktrees")?.getAttribute("aria-selected")).toBe("true");
+      const viewFeatureBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="View feature here"]',
+      );
+      expect(viewFeatureBtn).not.toBeNull();
+      expect(viewFeatureBtn?.disabled).toBe(false);
+      await act(async () => viewFeatureBtn?.click());
+      expect(useGitManagerStore.getState().selectViewState(projectRef).selectedWorktreeCwd).toBe(
+        "/opaque/feature",
+      );
+      // Return to main checkout & Graph tab for the rest of the parity assertions.
+      const viewMainBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="View main here"]',
+      );
+      await act(async () => viewMainBtn?.click());
+      await act(async () => findTab("Graph")?.click());
 
       // Push confirmation retains "Also push tags"
       await act(async () => findButton("Push")?.click());

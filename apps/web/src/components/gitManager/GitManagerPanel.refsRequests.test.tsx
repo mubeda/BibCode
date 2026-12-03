@@ -247,15 +247,17 @@ async function openManagerOn(name: "Changes" | "History"): Promise<void> {
 }
 
 async function selectCheckout(name: string): Promise<void> {
-  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Worktree"]');
-  expect(trigger).not.toBeNull();
-  await act(async () => trigger!.click());
-  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((element) =>
-    element.textContent?.includes(name),
+  const worktreesTab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((el) =>
+    el.textContent?.trim().startsWith("Worktrees"),
   );
-  expect(option).toBeDefined();
-  await act(async () => option!.click());
-  expect(trigger!.textContent).toContain(name);
+  expect(worktreesTab).toBeDefined();
+  await act(async () => worktreesTab!.click());
+  const normalizedLabel = name === "Main Checkout" ? "main" : name;
+  const viewHere = container.querySelector<HTMLButtonElement>(
+    `button[aria-label="View ${normalizedLabel} here"]`,
+  );
+  expect(viewHere).not.toBeNull();
+  await act(async () => viewHere!.click());
 }
 
 beforeEach(() => {

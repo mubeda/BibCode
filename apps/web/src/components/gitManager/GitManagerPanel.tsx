@@ -14,8 +14,11 @@ import {
   type GitManagerRefsSnapshot,
   type GitManagerStashEntry,
   type GitManagerUndoCommitResult,
+  type GitManagerWorktreeEntry,
   type ScopedProjectRef,
+  type ScopedThreadRef,
   type SourceControlProviderKind,
+  type VcsAdoptedWorktreeStatus,
   type VcsWorktreeDescriptor,
 } from "@bibcode/contracts";
 import * as Cause from "effect/Cause";
@@ -120,6 +123,7 @@ import { GitSignInPrompt } from "../gitSignIn/GitSignInPrompt";
 import { useCheckoutStatusRereads } from "./useCheckoutStatusRereads";
 import { useGitManagerOperationRunner } from "./useGitManagerOperationRunner";
 import { GitManagerRepositoryUnavailable } from "./GitManagerRepositoryUnavailable";
+import { GitManagerWorktreesView } from "./worktrees/GitManagerWorktreesView";
 import {
   gitManagerRepositoryUnavailableCopy,
   resolveGitManagerRepositoryUnavailable,
@@ -127,6 +131,8 @@ import {
 } from "./gitManagerRepositoryAvailability";
 
 const EMPTY_WORKTREES: ReadonlyArray<VcsWorktreeDescriptor> = Object.freeze([]);
+const EMPTY_ADOPTED_STATUSES: ReadonlyArray<VcsAdoptedWorktreeStatus> = Object.freeze([]);
+const EMPTY_REFS_WORKTREES: ReadonlyArray<GitManagerWorktreeEntry> = Object.freeze([]);
 const EMPTY_REFS: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
 const EMPTY_STASHES: ReadonlyArray<GitManagerStashEntry> = Object.freeze([]);
 const EMPTY_CONFLICT_PATHS: ReadonlyArray<string> = Object.freeze([]);
@@ -216,6 +222,7 @@ export interface GitManagerPanelProps {
   readonly reviewLauncher?: GitManagerReviewLauncher | undefined;
   readonly onOpenCheckoutFile?: ((checkoutCwd: string, relativePath: string) => void) | undefined;
   readonly openCheckoutFileDisabledReason?: ((checkoutCwd: string) => string | null) | undefined;
+  readonly onOpenThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -261,8 +268,10 @@ function selectedCheckoutCwd(
   storedCwd: string | null,
   mainCheckoutCwd: string,
   worktrees: ReadonlyArray<VcsWorktreeDescriptor>,
+  catalogLoaded: boolean,
 ): string {
   if (storedCwd === null || storedCwd === mainCheckoutCwd) return mainCheckoutCwd;
+  if (!catalogLoaded) return storedCwd;
   return worktrees.some((worktree) => worktree.path === storedCwd) ? storedCwd : mainCheckoutCwd;
 }
 
@@ -275,8 +284,11 @@ interface GitManagerRepositorySurfacesProps {
   readonly repositoryUnavailable: RepositoryUnavailable;
   readonly mainCheckoutCwd: string;
   readonly worktrees: ReadonlyArray<VcsWorktreeDescriptor>;
+  readonly adoptedStatuses: ReadonlyArray<VcsAdoptedWorktreeStatus>;
   readonly catalogPending: boolean;
   readonly catalogError: string | null;
+  readonly onRefreshCatalog: () => void;
+  readonly onQuiesceRemovalPath: (path: string | null) => Promise<void>;
   readonly scope: {
     readonly environmentId: ScopedProjectRef["environmentId"];
     readonly cwd: string;
@@ -296,6 +308,7 @@ interface GitManagerRepositorySurfacesProps {
   readonly commitSearchDisabledReason: string | null;
   readonly setUpstreamDisabledReason: string | null;
   readonly branchCompareDisabledReason: string | null;
+  readonly worktreeLifecycleDisabledReason: string | null;
   readonly codeReviewDisabledReason: string | null;
   readonly reviewLauncher: GitManagerReviewLauncher | null;
   readonly activeTab: GitManagerTab;
@@ -304,6 +317,9 @@ interface GitManagerRepositorySurfacesProps {
   readonly onTabChange: (value: string | number | null) => void;
   readonly onOpenCheckoutFile?: ((checkoutCwd: string, relativePath: string) => void) | undefined;
   readonly openCheckoutFileDisabledReason: string | null;
+  readonly onOpenWorktreeInEditor: (path: string) => void;
+  readonly openWorktreeInEditorDisabledReason: string | null;
+  readonly onOpenThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -316,8 +332,11 @@ interface GitManagerRepositorySurfacesProps {
 const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces({
   mainCheckoutCwd,
   worktrees,
+  adoptedStatuses,
   catalogPending,
   catalogError,
+  onRefreshCatalog,
+  onQuiesceRemovalPath,
   scope,
   projectRef,
   repositoryUnavailable,
@@ -333,6 +352,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   commitSearchDisabledReason,
   setUpstreamDisabledReason,
   branchCompareDisabledReason,
+  worktreeLifecycleDisabledReason,
   codeReviewDisabledReason,
   reviewLauncher,
   activeTab,
@@ -341,6 +361,9 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   onTabChange,
   onOpenCheckoutFile,
   openCheckoutFileDisabledReason,
+  onOpenWorktreeInEditor,
+  openWorktreeInEditorDisabledReason,
+  onOpenThread,
   onOpenPullRequest,
 }: GitManagerRepositorySurfacesProps) {
   const { environmentId, cwd } = scope;
@@ -2057,19 +2080,57 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
               />
             ) : null}
           </TabsPanel>
-          <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="worktrees">
-            <section
-              aria-label="Worktrees"
-              className="flex h-full min-h-0 flex-col justify-center rounded-lg border border-border/70 bg-card/20 p-6 text-center"
-              data-text-surface="background"
-            >
-              <p className="text-sm font-medium text-foreground">
-                Worktrees view arrives in Phase 3
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Switch between worktrees anytime using the Worktree selector in the header.
-              </p>
-            </section>
+          <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="worktrees">
+            {activeTab === "worktrees" ? (
+              <GitManagerWorktreesView
+                adoptedStatuses={adoptedStatuses}
+                catalogError={catalogError}
+                catalogPending={catalogPending}
+                catalogWorktrees={worktrees}
+                environmentId={environmentId}
+                mainCheckoutCwd={mainCheckoutCwd}
+                openInEditorDisabledReason={openWorktreeInEditorDisabledReason}
+                operationRunning={operationRunning}
+                projectId={projectId}
+                refsWorktrees={snapshot?.worktrees ?? EMPTY_REFS_WORKTREES}
+                selectedWorktreeCwd={cwd}
+                worktreeLifecycleDisabledReason={worktreeLifecycleDisabledReason}
+                onLockWorktree={async (path, reason) => {
+                  await executeOperation({
+                    _tag: "worktree-lock",
+                    cwd,
+                    projectId,
+                    path,
+                    ...(reason !== undefined ? { reason } : {}),
+                  });
+                  onRefreshCatalog();
+                }}
+                onOpenInEditor={onOpenWorktreeInEditor}
+                onOpenThread={onOpenThread}
+                onQuiescePath={onQuiesceRemovalPath}
+                onRefresh={() => {
+                  refreshRefs();
+                  onRefreshCatalog();
+                }}
+                onUnlockWorktree={async (path) => {
+                  await executeOperation({
+                    _tag: "worktree-unlock",
+                    cwd,
+                    projectId,
+                    path,
+                  });
+                  onRefreshCatalog();
+                }}
+                onViewHere={onSelectedWorktreeChange}
+                onWorktreeRemoved={(removedPath) => {
+                  if (removedPath === cwd) {
+                    onSelectedWorktreeChange(mainCheckoutCwd);
+                  }
+                  refreshRefs();
+                  onRefreshCatalog();
+                }}
+              />
+            ) : null}
           </TabsPanel>
           <TabsPanel className="flex min-h-0 flex-1 flex-col gap-3 p-4" value="stash">
             {repositoryUnavailable !== null ? (
@@ -2353,6 +2414,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   reviewLauncher,
   onOpenCheckoutFile,
   openCheckoutFileDisabledReason: openCheckoutFileDisabledReasonProp,
+  onOpenThread,
   onOpenPullRequest,
 }: GitManagerPanelProps) {
   // Reconnecting unmounts the surfaces, not the route: keep their transition memory here
@@ -2392,6 +2454,16 @@ export const GitManagerPanel = memo(function GitManagerPanel({
       openInPreferredEditor,
     ],
   );
+  const handleOpenWorktreeInEditor = useCallback(
+    (worktreePath: string) => {
+      if (!hasAvailableEditors) return;
+      void openInPreferredEditor(worktreePath);
+    },
+    [hasAvailableEditors, openInPreferredEditor],
+  );
+  const openWorktreeInEditorDisabledReason = hasAvailableEditors
+    ? null
+    : "Configure an editor in Settings to open worktrees in your editor.";
   const availability = resolveGitManagerAvailability(
     connection.data,
     serverConfig,
@@ -2401,6 +2473,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   const catalogProjectId = project?.id ?? null;
   const storeKey = projectKey(stableProjectRef);
   const [selectionOwnerKey, setSelectionOwnerKey] = useState<string | null>(null);
+  const [quiescedRemovalPath, setQuiescedRemovalPath] = useState<string | null>(null);
   const selectViewState = useCallback(
     (state: ReturnType<typeof useGitManagerStore.getState>) =>
       state.byProjectKey[storeKey] ?? DEFAULT_GIT_MANAGER_VIEW_STATE,
@@ -2415,25 +2488,36 @@ export const GitManagerPanel = memo(function GitManagerPanel({
     touchProject({ environmentId, projectId } as ScopedProjectRef);
   }, [environmentId, projectId, touchProject]);
 
+  const mainCheckoutCwd = project?.workspaceRoot ?? null;
+  const sessionSelectedWorktreeCwd =
+    selectionOwnerKey === storeKey ? viewState.selectedWorktreeCwd : null;
+  const shouldReadCatalog =
+    availability.kind === "ready" &&
+    catalogProjectId !== null &&
+    (viewState.activeTab === "worktrees" ||
+      (sessionSelectedWorktreeCwd !== null && sessionSelectedWorktreeCwd !== mainCheckoutCwd));
   const catalogAtom = useMemo(
     () =>
-      availability.kind === "ready" && catalogProjectId !== null
+      shouldReadCatalog
         ? worktreeEnvironment.catalog({
             environmentId,
             input: { projectId: catalogProjectId },
           })
         : null,
-    [availability.kind, catalogProjectId, environmentId],
+    [catalogProjectId, environmentId, shouldReadCatalog],
   );
   const catalog = useEnvironmentQuery(catalogAtom);
   const worktrees = catalog.data?.worktrees ?? EMPTY_WORKTREES;
-  const mainCheckoutCwd = project?.workspaceRoot ?? null;
-  const sessionSelectedWorktreeCwd =
-    selectionOwnerKey === storeKey ? viewState.selectedWorktreeCwd : null;
+  const adoptedStatuses = catalog.data?.adoptedWorkspaces ?? EMPTY_ADOPTED_STATUSES;
   const activeCwd =
     mainCheckoutCwd === null
       ? null
-      : selectedCheckoutCwd(sessionSelectedWorktreeCwd, mainCheckoutCwd, worktrees);
+      : selectedCheckoutCwd(
+          sessionSelectedWorktreeCwd,
+          mainCheckoutCwd,
+          worktrees,
+          catalog.data !== null,
+        );
   const activeScope = useMemo(
     () => ({ environmentId, cwd: activeCwd ?? "" }),
     [activeCwd, environmentId],
@@ -2475,22 +2559,32 @@ export const GitManagerPanel = memo(function GitManagerPanel({
     tag: repositoryDisabledReason ?? capabilityDisabledReasons.tag,
     setUpstream: repositoryDisabledReason ?? capabilityDisabledReasons.setUpstream,
     branchCompare: repositoryDisabledReason ?? capabilityDisabledReasons.branchCompare,
+    worktreeLifecycle: repositoryDisabledReason ?? capabilityDisabledReasons.worktreeLifecycle,
     codeReview:
       serverConfig?.environment.capabilities?.codeReviews === true
         ? null
         : "Requires a newer BiBCode server.",
   };
+  const signalQuiescedForActive =
+    quiescedRemovalPath !== null && activeCwd !== null && quiescedRemovalPath === activeCwd;
   const signalAtom = useMemo(
     () =>
       availability.kind === "ready" &&
       activeCwd !== null &&
+      !signalQuiescedForActive &&
       capabilityDisabledReasons.liveSignal === null
         ? gitManagerEnvironment.signalWithDegradedFocusRefresh({
             environmentId,
             input: { cwd: activeCwd },
           })
         : null,
-    [activeCwd, availability.kind, capabilityDisabledReasons.liveSignal, environmentId],
+    [
+      activeCwd,
+      availability.kind,
+      capabilityDisabledReasons.liveSignal,
+      environmentId,
+      signalQuiescedForActive,
+    ],
   );
   const signalQuery = useEnvironmentQuery(signalAtom);
   const signalGeneration = signalQuery.data?.generation ?? null;
@@ -2513,6 +2607,22 @@ export const GitManagerPanel = memo(function GitManagerPanel({
     },
     [setSelectedWorktree, stableProjectRef, storeKey],
   );
+  const handleQuiesceRemovalPath = useCallback(
+    async (path: string | null) => {
+      setQuiescedRemovalPath(path);
+      if (path !== null && activeCwd === path && mainCheckoutCwd !== null) {
+        setSelectionOwnerKey(storeKey);
+        setSelectedWorktree(stableProjectRef, mainCheckoutCwd);
+      }
+      // Yield a microtask so React tears down any live signal subscription on the removed path
+      // before `worktree.removeUnadopted` begins.
+      await Promise.resolve();
+    },
+    [activeCwd, mainCheckoutCwd, setSelectedWorktree, stableProjectRef, storeKey],
+  );
+  const handleRefreshCatalog = useCallback(() => {
+    catalog.refresh();
+  }, [catalog]);
 
   if (availability.kind !== "ready") {
     // Pending is a transient wait, not a failure: say what is awaited without the error card.
@@ -2531,6 +2641,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
       <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background">
         <GitManagerRepositorySurfaces
           activeTab={viewState.activeTab}
+          adoptedStatuses={adoptedStatuses}
           branchCompareDisabledReason={effectiveDisabledReasons.branchCompare}
           branchSyncDisabledReason={effectiveDisabledReasons.branchSync}
           catalogError={
@@ -2544,6 +2655,16 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           liveSignalDisabledReason={capabilityDisabledReasons.liveSignal}
           mainCheckoutCwd={mainCheckoutCwd}
           mergeIntoDisabledReason={capabilityDisabledReasons.mergeInto}
+          onOpenCheckoutFile={handleOpenCheckoutFile}
+          onOpenPullRequest={onOpenPullRequest}
+          onOpenThread={onOpenThread}
+          onOpenWorktreeInEditor={handleOpenWorktreeInEditor}
+          onQuiesceRemovalPath={handleQuiesceRemovalPath}
+          onRefreshCatalog={handleRefreshCatalog}
+          onSelectedWorktreeChange={handleWorktreeChange}
+          onTabChange={handleTabChange}
+          openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
+          openWorktreeInEditorDisabledReason={openWorktreeInEditorDisabledReason}
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
           repositoryUnavailable={repositoryUnavailable}
@@ -2556,12 +2677,8 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           stashMergeDisabledReason={effectiveDisabledReasons.stashMerge}
           tabTransitionBaselineRef={tabTransitionBaselineRef}
           tagDisabledReason={effectiveDisabledReasons.tag}
+          worktreeLifecycleDisabledReason={effectiveDisabledReasons.worktreeLifecycle}
           worktrees={worktrees}
-          onOpenCheckoutFile={handleOpenCheckoutFile}
-          openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
-          onOpenPullRequest={onOpenPullRequest}
-          onSelectedWorktreeChange={handleWorktreeChange}
-          onTabChange={handleTabChange}
         />
       </div>
     </GitManagerImageDiffModeProvider>

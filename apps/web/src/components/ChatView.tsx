@@ -8665,6 +8665,12 @@ function ChatViewContent(props: ChatViewProps) {
           openCheckoutFileDisabledReason={gitManagerOpenCheckoutFileDisabledReason}
           onOpenCheckoutFile={openGitManagerCheckoutFile}
           onOpenPullRequest={openEmbeddedGitManagerPullRequest}
+          onOpenThread={(targetThreadRef) => {
+            void navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(targetThreadRef),
+            });
+          }}
         />
       </Suspense>
     ) : activeRightPanelSurface?.kind === "pipelines" && activeProjectRef ? (

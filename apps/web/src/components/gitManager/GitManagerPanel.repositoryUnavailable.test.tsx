@@ -261,7 +261,9 @@ function isInactive(button: HTMLButtonElement): boolean {
   return button.getAttribute("aria-disabled") === "true";
 }
 
-async function selectTab(name: "Changes" | "History" | "Tags" | "Stash"): Promise<void> {
+async function selectTab(
+  name: "Changes" | "History" | "Tags" | "Stash" | "Worktrees",
+): Promise<void> {
   const uiLabel = name === "Changes" ? "Commit" : name === "History" ? "Graph" : name;
   const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) =>
     element.textContent?.trim().startsWith(uiLabel),
@@ -313,15 +315,18 @@ function expectDisabled(label: string, message: string): void {
 }
 
 async function selectCheckout(name: string): Promise<void> {
-  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Worktree"]');
-  expect(trigger).not.toBeNull();
-  await act(async () => trigger!.click());
-  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((element) =>
-    element.textContent?.includes(name),
+  const previousTab = container.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+  await selectTab("Worktrees");
+  const normalizedLabel = name === "Main Checkout" ? "main" : name;
+  const viewHere = container.querySelector<HTMLButtonElement>(
+    `button[aria-label="View ${normalizedLabel} here"]`,
   );
-  expect(option).toBeDefined();
-  await act(async () => option!.click());
-  expect(trigger!.textContent).toContain(name);
+  expect(viewHere).not.toBeNull();
+  await act(async () => viewHere!.click());
+  expect(viewHere!.textContent).toContain("Viewing");
+  if (previousTab !== null && previousTab.textContent?.trim() !== "Worktrees") {
+    await act(async () => previousTab.click());
+  }
 }
 
 beforeEach(() => {
@@ -365,11 +370,9 @@ describe("GitManagerPanel repository unavailable", () => {
       Object.assign(h.query("catalog"), { data: null, error: CATALOG_ERROR });
       h.query("status", MAIN).data = unavailable(reason);
       await openManager();
+      await selectTab("Worktrees");
 
       expect(document.getElementById("git-manager-worktree-status")?.textContent).toBe(message);
-      const trigger = button("Worktree");
-      expect(trigger.getAttribute("aria-describedby")).toBe("git-manager-worktree-status");
-      expect(trigger.disabled).toBe(false);
       expect(document.body.textContent).not.toContain(CATALOG_ERROR);
     },
   );
@@ -378,29 +381,26 @@ describe("GitManagerPanel repository unavailable", () => {
     Object.assign(h.query("catalog"), { data: null, error: CATALOG_ERROR });
     h.query("status", MAIN).data = READABLE;
     await openManager();
+    await selectTab("Worktrees");
 
     expect(document.getElementById("git-manager-worktree-status")?.textContent).toBe(CATALOG_ERROR);
-    expect(button("Worktree").getAttribute("aria-describedby")).toBe("git-manager-worktree-status");
-    expect(button("Worktree").disabled).toBe(false);
   });
 
   it("keeps the Worktree loading description when the catalog has not failed", async () => {
     Object.assign(h.query("catalog"), { data: null, isPending: true });
     await openManager();
+    await selectTab("Worktrees");
 
     expect(document.getElementById("git-manager-worktree-status")?.textContent).toBe(
       "Loading worktrees…",
     );
-    expect(button("Worktree").getAttribute("aria-describedby")).toBe("git-manager-worktree-status");
-    expect(button("Worktree").disabled).toBe(false);
   });
 
   it("keeps Worktree without a status description when the catalog loaded successfully", async () => {
     await openManager();
+    await selectTab("Worktrees");
 
     expect(document.getElementById("git-manager-worktree-status")).toBeNull();
-    expect(button("Worktree").getAttribute("aria-describedby")).toBeNull();
-    expect(button("Worktree").disabled).toBe(false);
   });
 
   it.each([
@@ -435,7 +435,12 @@ describe("GitManagerPanel repository unavailable", () => {
       for (const label of ["Choose branch", "Sync unavailable", "Undo", "Create branch"]) {
         expectDisabled(label, message);
       }
-      expect(button("Worktree").disabled).toBe(false);
+      expect(container.querySelector('[aria-label="Worktree"]')).toBeNull();
+      const worktreesTab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
+        (el) => el.textContent?.trim() === "Worktrees",
+      );
+      expect(worktreesTab).toBeDefined();
+      expect(worktreesTab?.getAttribute("aria-disabled")).not.toBe("true");
       await act(async () => button("More Git actions").click());
       const menuItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
       const showPrItem = menuItems.find((item) => item.textContent?.includes("Show pull requests"));

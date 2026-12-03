@@ -11,7 +11,6 @@ import {
   ArchiveIcon,
   BarChart3Icon,
   CloudIcon,
-  FolderGit2Icon,
   GitBranchPlusIcon,
   GitMergeIcon,
   GitPullRequestIcon,
@@ -77,22 +76,7 @@ import {
   DialogTitle,
 } from "../ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
-import {
-  Select,
-  SelectGroup,
-  SelectGroupLabel,
-  SelectItem,
-  SelectPopup,
-  SelectTrigger,
-  SelectValue,
-} from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-
-interface WorktreeOption {
-  readonly value: string;
-  readonly label: string;
-  readonly path: string;
-}
 
 interface BranchCheckoutTarget {
   readonly branch: GitManagerRefEntry;
@@ -224,8 +208,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   mainCheckoutCwd,
   selectedWorktreeCwd,
   worktrees,
-  catalogPending,
-  catalogError,
   repositoryUnavailable,
   branchSyncDisabledReason,
   stashMergeDisabledReason,
@@ -261,27 +243,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const storeKey = projectKey(stableProjectRef);
   const environment = useEnvironment(environmentId);
   const environmentIsLocal = usePrimaryEnvironmentId() === environmentId;
-  const worktreeOptions = useMemo<ReadonlyArray<WorktreeOption>>(() => {
-    const options: WorktreeOption[] = [
-      { value: mainCheckoutCwd, label: "Main Checkout", path: mainCheckoutCwd },
-    ];
-    for (const worktree of worktrees) {
-      if (worktree.isPrimary || worktree.path === mainCheckoutCwd) continue;
-      options.push({
-        value: worktree.path,
-        label: worktree.branch ?? `Worktree ${options.length}`,
-        path: worktree.path,
-      });
-    }
-    return options;
-  }, [mainCheckoutCwd, worktrees]);
-  const handleWorktreeChange = useCallback(
-    (value: string | null) => {
-      if (value !== null) onSelectedWorktreeChange(value);
-    },
-    [onSelectedWorktreeChange],
-  );
-  const worktreeStatus = catalogError ?? (catalogPending ? "Loading worktrees…" : null);
 
   const refsAtom = useMemo(
     () =>
@@ -343,8 +304,10 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const liveBranch = currentBranchName;
   const liveHeadSha = currentBranch?.tipSha ?? snapshot?.detachedSha ?? null;
   const liveCheckoutLabel =
-    worktreeOptions.find((option) => option.value === selectedWorktreeCwd)?.label ??
-    selectedWorktreeCwd;
+    selectedWorktreeCwd === mainCheckoutCwd
+      ? "Main Checkout"
+      : (worktrees.find((worktree) => worktree.path === selectedWorktreeCwd)?.branch ??
+        selectedWorktreeCwd);
   const liveUndoContextKey =
     repositoryUnavailable === null
       ? undoContextKey(selectedWorktreeCwd, liveBranch, liveHeadSha)
@@ -891,41 +854,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
                 <CloudIcon aria-hidden="true" className="size-3.5 shrink-0" />
               )}
               <span className="truncate">{environment.label}</span>
-            </span>
-          )}
-          <Select
-            items={worktreeOptions}
-            modal={false}
-            value={selectedWorktreeCwd}
-            onValueChange={handleWorktreeChange}
-          >
-            <SelectTrigger
-              aria-describedby={worktreeStatus === null ? undefined : "git-manager-worktree-status"}
-              aria-label="Worktree"
-              className="min-w-0 max-w-44 border-0 bg-transparent shadow-none focus-visible:ring-2"
-              size="sm"
-              variant="ghost"
-            >
-              <FolderGit2Icon aria-hidden="true" className="size-4" />
-              <SelectValue />
-            </SelectTrigger>
-            <SelectPopup>
-              <SelectGroup>
-                <SelectGroupLabel>Worktree</SelectGroupLabel>
-                {worktreeOptions.map((option) => (
-                  <SelectItem key={option.value} value={option.value}>
-                    <span className="flex min-w-0 flex-col">
-                      <span className="truncate">{option.label}</span>
-                      <span className="truncate text-xs text-muted-foreground">{option.path}</span>
-                    </span>
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectPopup>
-          </Select>
-          {worktreeStatus === null ? null : (
-            <span className="sr-only" id="git-manager-worktree-status">
-              {worktreeStatus}
             </span>
           )}
           <div className="min-w-0">

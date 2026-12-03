@@ -177,6 +177,9 @@ function config(): ServerConfig {
         gitManagerPullRequests: true,
         gitManagerSetUpstream: true,
         gitManagerBranchCompare: true,
+        gitManagerWorktreeLifecycle: true,
+        gitManagerStashKeepIndex: true,
+        gitManagerReflog: true,
       }),
     },
   } as ServerConfig;
@@ -262,15 +265,21 @@ describe("Git Manager zero-telemetry runtime", () => {
 
     expect(container.textContent).toContain("Graph");
     expect(container.textContent).toContain("Commit");
+    expect(h.catalogAtom).not.toHaveBeenCalled();
     expect(h.stashesAtom).not.toHaveBeenCalled();
     expect(h.remoteTagsAtom).not.toHaveBeenCalled();
     expect(h.listPullRequests).not.toHaveBeenCalled();
 
     useGitManagerStore.getState().setActiveTab(projectRef, "changes");
     await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.catalogAtom).not.toHaveBeenCalled();
     expect(h.stashesAtom).not.toHaveBeenCalled();
     expect(h.remoteTagsAtom).not.toHaveBeenCalled();
     expect(h.listPullRequests).not.toHaveBeenCalled();
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "worktrees");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.catalogAtom).toHaveBeenCalled();
     expectNoDirectNetwork();
   });
 

@@ -282,12 +282,12 @@ it("returns from real History PNG selection to exactly one visible working-tree 
     await act(async () =>
       root.render(<GitManagerPanel projectRef={{ environmentId, projectId }} />),
     );
-    await act(async () => container.querySelector<HTMLElement>('[aria-label="Worktree"]')!.click());
-    const managed = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
-      node.textContent?.includes(branch),
-    )!;
-    expect(managed).toBeDefined();
-    await act(async () => managed.click());
+    await act(async () => tab("Worktrees").click());
+    const viewBranchHere = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="View ${branch} here"]`,
+    );
+    expect(viewBranchHere).not.toBeNull();
+    await act(async () => viewBranchHere!.click());
     await act(async () => tab("Commit").click());
     expect(firstText()).not.toBeNull();
     expect(firstText()!.getBoundingClientRect().height).toBeGreaterThan(0);

@@ -335,6 +335,9 @@ function config(
         gitManagerPullRequests: true,
         gitManagerSetUpstream: true,
         gitManagerBranchCompare: true,
+        gitManagerWorktreeLifecycle: true,
+        gitManagerStashKeepIndex: true,
+        gitManagerReflog: true,
         ...overrides,
       }),
     },
@@ -472,13 +475,30 @@ function expectMultiLineFailure(root: ParentNode): void {
 }
 
 describe("GitManagerPanel", () => {
-  it("reports catalog loading only until the first live snapshot", () => {
+  it("reports catalog loading only until the first live snapshot", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    useGitManagerStore.getState().setActiveTab(projectRef, "worktrees");
     h.catalogPending = true;
-    renderPanel();
-    expect(h.toolbarProps.at(-1)).toMatchObject({ catalogPending: false });
-    h.catalog = null;
-    renderPanel();
-    expect(h.toolbarProps.at(-1)).toMatchObject({ catalogPending: true });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+      expect(h.toolbarProps.at(-1)).toMatchObject({ catalogPending: false });
+      h.catalog = null;
+      await act(async () =>
+        root.render(
+          <GitManagerPanel
+            projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+          />,
+        ),
+      );
+      expect(h.toolbarProps.at(-1)).toMatchObject({ catalogPending: true });
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 
   it("renders the disconnected reason and starts no RPC-backed atom", () => {
@@ -574,7 +594,8 @@ describe("GitManagerPanel", () => {
     expect(markup).toContain("Commit");
     expect(markup).toContain("Graph");
     expect(markup).toContain("Tags");
-    expect(h.catalogAtom).toHaveBeenCalledTimes(1);
+    // Catalog is active-tab gated: zero reads while the Worktrees tab is inactive.
+    expect(h.catalogAtom).not.toHaveBeenCalled();
     expect(h.signalAtom).toHaveBeenCalledWith(
       expect.objectContaining({ input: { cwd: "/opaque/main" } }),
     );

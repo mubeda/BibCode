@@ -55,7 +55,15 @@ function GitManagerRouteView() {
   if (!projectExists || hostThreadRef !== null) return null;
   return (
     <ChatRouteInset>
-      <GitManagerPanel projectRef={projectRef} />
+      <GitManagerPanel
+        projectRef={projectRef}
+        onOpenThread={(targetThreadRef) => {
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(targetThreadRef),
+          });
+        }}
+      />
     </ChatRouteInset>
   );
 }

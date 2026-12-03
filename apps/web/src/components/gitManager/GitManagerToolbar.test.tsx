@@ -509,10 +509,13 @@ describe("GitManagerToolbar", () => {
   it("opens on the current project's main checkout, not another project's cached worktree", () => {
     useGitManagerStore.getState().setSelectedWorktree(otherProject, "/opaque/other-worktree");
 
-    renderToolbar();
+    const markup = renderToolbar();
 
-    expect(h.selectProps?.value).toBe("/opaque/main");
-    expect(h.itemProps.map((props) => props.value)).toEqual(["/opaque/main", "/opaque/feature"]);
+    // Header worktree selector is retired in Phase 4 (replaced by the Worktrees tab).
+    expect(markup).not.toContain('aria-label="Worktree"');
+    expect(h.refsAtom).toHaveBeenCalledWith(
+      expect.objectContaining({ input: { cwd: "/opaque/main" } }),
+    );
   });
 
   it("keeps the environment badge ahead of the worktree selector without a project chip", () => {
@@ -525,14 +528,60 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain('title="http://ai-server:3773"');
   });
 
-  it("persists an explicit worktree selection through its callback", () => {
+  it("switches to an occupying worktree through onSelectedWorktreeChange when checking out its branch", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const onSelectedWorktreeChange = vi.fn();
-    renderToolbar({ onSelectedWorktreeChange });
+    h.snapshot = {
+      ...refsSnapshot(),
+      localBranches: [
+        ref("main", { current: true, worktreePath: "/opaque/main" }),
+        ref("feature", {
+          current: false,
+          worktreePath: "/opaque/feature",
+          blocked: [
+            {
+              operation: "branch-checkout",
+              code: "worktree-checked-out",
+              message: "Checked out in /opaque/feature.",
+            },
+          ],
+        }),
+      ],
+    };
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <GitManagerToolbar
+            branchSyncDisabledReason={null}
+            catalogError={null}
+            catalogPending={false}
+            mainCheckoutCwd="/opaque/main"
+            projectRef={currentProject}
+            repositoryUnavailable={null}
+            selectedWorktreeCwd="/opaque/main"
+            stashMergeDisabledReason={null}
+            tagDisabledReason={null}
+            worktrees={worktrees}
+            onSelectedWorktreeChange={onSelectedWorktreeChange}
+          />,
+        );
+      });
 
-    (h.selectProps?.onValueChange as ((value: string | null) => void) | undefined)?.(
-      "/opaque/feature",
-    );
-    expect(onSelectedWorktreeChange).toHaveBeenCalledWith("/opaque/feature");
+      const switchBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+        (btn) =>
+          btn.textContent?.includes("Switch worktree") || btn.textContent?.includes("feature"),
+      );
+      expect(switchBtn).toBeDefined();
+      await act(async () => switchBtn?.click());
+      expect(onSelectedWorktreeChange).toHaveBeenCalledWith("/opaque/feature");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 
   it("renders the branch selector and an accessible sync loading state", () => {
@@ -717,9 +766,7 @@ describe("GitManagerToolbar", () => {
     expect(container.textContent).toContain("Sync unavailable");
     expect(container.textContent).not.toContain("Detached HEAD");
     expect(container.textContent).not.toContain("Fetch origin");
-    expect(container.querySelector<HTMLButtonElement>('[aria-label="Worktree"]')?.disabled).toBe(
-      false,
-    );
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Worktree"]')).toBeNull();
   });
 
   it("does not advertise local tags as pending pushes without remote tag state", () => {
@@ -740,7 +787,7 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain(`title="${reason}"`);
     expect(markup).toContain(reason);
     expect(markup).toContain('aria-label="Choose branch"');
-    expect(markup).toContain('aria-label="Worktree"');
+    expect(markup).not.toContain('aria-label="Worktree"');
     expect(markup).toContain('aria-label="More Git actions"');
   });
 
