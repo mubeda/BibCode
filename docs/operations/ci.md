@@ -190,7 +190,12 @@ the merge.
   second time, 84 of the 215 minutes of the macOS arm64 row on 2026-11-13.
   Check a change to the probe by running it once with
   `CARGO_PROFILE_RELEASE_PANIC=abort`, where it must fail. The shared `scripts/run-msvc.mjs` launcher selects
-  the requested MSVC architecture. After the Rust host tests,
+  the requested MSVC architecture. On Windows rows, `Test desktop Rust host`
+  directs `TEMP` and `TMP` to a subdirectory under `$RUNNER_TEMP` inside the
+  step (keeping job-level `env` empty so `Swatinem/rust-cache` key parity with
+  Release stays intact) while preserving default parallel Rust harness threads,
+  so test SQLite WAL closes and profiler sentinel syncs use the runner's fast
+  temp volume instead of the slower OS disk. After the Rust host tests,
   the Windows rows alone run
   `vp test run apps/desktop/e2e/support/test-project.test.ts apps/web/src/components/gitManager/gitManagerRepositoryAvailability.test.ts`. That step is the
   supported native proof that the generated Cursor `.cmd` shim executes through

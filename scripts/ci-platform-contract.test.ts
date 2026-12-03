@@ -469,6 +469,23 @@ describe("cross-platform CI contract", () => {
     expect(commands).not.toMatch(/gh release|softprops\/action-gh-release/);
   });
 
+  it("directs Windows desktop Rust host test temp files onto RUNNER_TEMP with default harness threads", () => {
+    const { workflow } = readWorkflow(CI_WORKFLOW_PATH);
+    const nativeJob = requireJob(workflow, "native_desktop");
+    const testStep = nativeJob.steps?.find((step) => step.name === "Test desktop Rust host");
+
+    expect(nativeJob.env).toBeUndefined();
+    expect(testStep?.shell).toBe("bash");
+    expect(testStep?.run).toContain('if [ "${{ matrix.platform }}" = "win" ]; then');
+    expect(testStep?.run).toContain('tmp_dir="$(cygpath -u "$RUNNER_TEMP")/desktop-rust-tests"');
+    expect(testStep?.run).toContain('win_tmp="$(cygpath -w "$tmp_dir")"');
+    expect(testStep?.run).toContain('export TEMP="$win_tmp"');
+    expect(testStep?.run).toContain('export TMP="$win_tmp"');
+    expect(testStep?.run).toContain("vp run --filter @bibcode/desktop test");
+    expect(testStep?.run).not.toContain("RUST_TEST_THREADS");
+    expect(testStep?.run).not.toContain("--test-threads=1");
+  });
+
   it("runs the native desktop E2E support contracts on Windows", () => {
     const { workflow } = readWorkflow(CI_WORKFLOW_PATH);
     const nativeSteps = requireJob(workflow, "native_desktop").steps ?? [];
