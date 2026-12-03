@@ -1463,7 +1463,7 @@ export default function SourceControlPanel({
           </div>
         ) : null}
         {coAuthorsWithoutMessage ? (
-          <p className="text-[11px] text-muted-foreground">{CO_AUTHORS_REQUIRE_MESSAGE_REASON}</p>
+          <p className="text-xs text-muted-foreground">{CO_AUTHORS_REQUIRE_MESSAGE_REASON}</p>
         ) : null}
         {gitCwd === null ? null : (
           <SourceControlDraftConflict environmentId={environmentId} cwd={gitCwd} />
