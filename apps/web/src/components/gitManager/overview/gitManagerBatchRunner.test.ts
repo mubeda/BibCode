@@ -10,6 +10,7 @@ import {
   type BatchGitSyncRowInput,
   type BatchGitSyncRowOutcome,
   createBatchSignInGate,
+  createBoundedReadScheduler,
   evaluateBatchSyncRow,
   getEnvironmentBatchSignInGate,
   resetEnvironmentBatchSignInGatesForTest,
@@ -179,6 +180,87 @@ describe("runBoundedProjectReads", () => {
     await promise;
     expect(peak).toBe(4);
   });
+
+  it("retains concurrency slots in createBoundedReadScheduler until superseded server reads actually settle while discarding stale results immediately", async () => {
+    const scheduler = createBoundedReadScheduler(4);
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const initialGates = Array.from({ length: 4 }, () => deferred<string>());
+    const refreshGates = Array.from({ length: 4 }, () => deferred<string>());
+    const initialController = new AbortController();
+    const refreshController = new AbortController();
+
+    const initialPromises = initialGates.map((gate) =>
+      scheduler.schedule(async () => {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          return await gate.promise;
+        } finally {
+          inFlight -= 1;
+        }
+      }, initialController.signal),
+    );
+
+    await Promise.resolve();
+    expect(inFlight).toBe(4);
+    expect(peakInFlight).toBe(4);
+
+    // Abort initial 4 reads while server promises are STILL pending, then schedule Refresh!
+    initialController.abort();
+    const initialSettled = await Promise.allSettled(initialPromises);
+    expect(initialSettled.every((entry) => entry.status === "rejected")).toBe(true);
+    // Underlying server reads are still in flight -> slots remain occupied!
+    expect(inFlight).toBe(4);
+
+    const refreshStarted: number[] = [];
+    const refreshPromises = refreshGates.map((gate, idx) =>
+      scheduler.schedule(async () => {
+        refreshStarted.push(idx);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          return await gate.promise;
+        } finally {
+          inFlight -= 1;
+        }
+      }, refreshController.signal),
+    );
+
+    await Promise.resolve();
+    await Promise.resolve();
+    // ZERO new server reads may start until the superseded server reads settle!
+    expect(refreshStarted).toEqual([]);
+    expect(inFlight).toBe(4);
+    expect(peakInFlight).toBe(4);
+
+    // Settle initial reads one by one -> refresh reads take freed slots without ever exceeding 4!
+    initialGates[0]!.resolve("stale-0");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshStarted).toEqual([0]);
+    expect(peakInFlight).toBe(4);
+
+    initialGates[1]!.resolve("stale-1");
+    initialGates[2]!.resolve("stale-2");
+    initialGates[3]!.resolve("stale-3");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(refreshStarted).toEqual([0, 1, 2, 3]);
+    expect(peakInFlight).toBe(4);
+
+    for (let idx = 0; idx < refreshGates.length; idx += 1) {
+      refreshGates[idx]!.resolve(`fresh-${idx}`);
+    }
+    expect(await Promise.all(refreshPromises)).toEqual([
+      "fresh-0",
+      "fresh-1",
+      "fresh-2",
+      "fresh-3",
+    ]);
+    expect(inFlight).toBe(0);
+    expect(peakInFlight).toBe(4);
+  });
 });
 
 describe("evaluateBatchSyncRow", () => {
@@ -204,6 +286,7 @@ describe("evaluateBatchSyncRow", () => {
         remoteBranch: "release",
         expectedBranch: "main",
         expectedUpstream: "aliased/release",
+        expectedRemoteBranch: "release",
       },
     });
     expect(evaluateBatchSyncRow(customRow, "pull")).toEqual({
@@ -214,6 +297,8 @@ describe("evaluateBatchSyncRow", () => {
         projectId: "custom",
         remote: "upstream",
         expectedBranch: "main",
+        expectedUpstream: "aliased/release",
+        expectedRemoteBranch: "release",
         requireClean: true,
       },
     });

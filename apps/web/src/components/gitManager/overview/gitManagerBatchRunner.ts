@@ -209,27 +209,61 @@ export function createBoundedReadScheduler(
         return Promise.reject(abortError("Read cancelled."));
       }
       return new Promise<R>((resolve, reject) => {
+        let outerSettled = false;
+        const resolveOuter = (value: R) => {
+          if (outerSettled) return;
+          outerSettled = true;
+          resolve(value);
+        };
+        const rejectOuter = (reason: unknown) => {
+          if (outerSettled) return;
+          outerSettled = true;
+          reject(reason);
+        };
+
         const execute = () => {
           if (signal?.aborted) {
             active -= 1;
             pump();
-            reject(abortError("Read cancelled."));
+            rejectOuter(abortError("Read cancelled."));
             return;
           }
-          Promise.resolve()
-            .then(() => task(signal))
-            .then(
-              (value) => {
-                active -= 1;
-                pump();
-                resolve(value);
-              },
-              (reason: unknown) => {
-                active -= 1;
-                pump();
-                reject(reason);
-              },
-            );
+          const onRunningAbort = () => {
+            // Immediately discard any eventual stale result for the caller, while keeping this
+            // concurrency slot occupied (`active`) until the underlying `task()` settles.
+            rejectOuter(abortError("Read cancelled."));
+          };
+          signal?.addEventListener("abort", onRunningAbort, { once: true });
+
+          let taskPromise: Promise<R>;
+          try {
+            taskPromise = Promise.resolve(task(signal));
+          } catch (syncError) {
+            signal?.removeEventListener("abort", onRunningAbort);
+            active -= 1;
+            pump();
+            rejectOuter(signal?.aborted ? abortError("Read cancelled.") : syncError);
+            return;
+          }
+
+          void taskPromise.then(
+            (value) => {
+              signal?.removeEventListener("abort", onRunningAbort);
+              active -= 1;
+              pump();
+              if (signal?.aborted) {
+                rejectOuter(abortError("Read cancelled."));
+              } else {
+                resolveOuter(value);
+              }
+            },
+            (reason: unknown) => {
+              signal?.removeEventListener("abort", onRunningAbort);
+              active -= 1;
+              pump();
+              rejectOuter(signal?.aborted ? abortError("Read cancelled.") : reason);
+            },
+          );
         };
 
         if (active < cap) {
@@ -242,7 +276,7 @@ export function createBoundedReadScheduler(
           const index = queue.indexOf(entry);
           if (index >= 0) {
             queue.splice(index, 1);
-            reject(abortError("Read cancelled."));
+            rejectOuter(abortError("Read cancelled."));
           }
         };
         const entry: PendingScheduledRead = {
@@ -286,9 +320,14 @@ export async function runBoundedProjectReads<T, R>(
       } else {
         try {
           const value = await readFn(item, signal);
-          settled = { status: "fulfilled", value };
+          settled = signal?.aborted
+            ? { status: "rejected", reason: abortError("Read cancelled.") }
+            : { status: "fulfilled", value };
         } catch (reason) {
-          settled = { status: "rejected", reason };
+          settled = {
+            status: "rejected",
+            reason: signal?.aborted ? abortError("Read cancelled.") : reason,
+          };
         }
       }
       results[index] = settled;
@@ -404,6 +443,8 @@ export function evaluateBatchSyncRow(
         projectId: row.projectId,
         remote: overview.remoteName,
         expectedBranch: overview.branch,
+        expectedUpstream: overview.upstream,
+        expectedRemoteBranch: remoteBranch,
         requireClean: true,
       },
     };
@@ -420,6 +461,7 @@ export function evaluateBatchSyncRow(
       remoteBranch,
       expectedBranch: overview.branch,
       expectedUpstream: overview.upstream,
+      expectedRemoteBranch: remoteBranch,
     },
   };
 }

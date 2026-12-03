@@ -458,18 +458,29 @@ describe("GitManagerRepoOverviewView", () => {
     expect(cancelSpy).toHaveBeenCalled();
   });
 
-  it("holds the environment sign-in slot on cancel and disconnect until server cancel settles before handing off", async () => {
-    const signInResolvers: Array<(value: unknown) => void> = [];
+  it("holds the environment sign-in slot on cancel and disconnect until server settled resolves even when cancel resolves result immediately", async () => {
+    const signInServerSettlers: Array<() => void> = [];
     const signInCancels: Array<ReturnType<typeof vi.fn>> = [];
     h.runSignIn.mockImplementation(() => {
-      let resolve!: (value: unknown) => void;
+      let resolveResult!: (value: unknown) => void;
       const result = new Promise((res) => {
-        resolve = res;
+        resolveResult = res;
       });
-      const cancel = vi.fn();
-      signInResolvers.push(resolve);
+      let resolveSettled!: () => void;
+      const settled = new Promise<void>((res) => {
+        resolveSettled = res;
+      });
+      const cancel = vi.fn(() => {
+        // Matches real `runGitSignIn`: `result` settles immediately for UI responsiveness while
+        // `settled` remains pending until the interrupted server fiber actually terminates.
+        resolveResult({
+          _tag: "Failure",
+          cause: { _tag: "Interrupt" },
+        });
+      });
+      signInServerSettlers.push(resolveSettled);
       signInCancels.push(cancel);
-      return { result, cancel };
+      return { result, settled, cancel };
     });
 
     h.runOperation.mockImplementation(
@@ -569,12 +580,9 @@ describe("GitManagerRepoOverviewView", () => {
     expect(container.querySelector('[data-testid="overview-batch-sign-in"]')).toBeNull();
     expect(h.runSignIn).toHaveBeenCalledTimes(1);
 
-    // Now settle the first server cancel -> second row acquires the prompt cleanly!
+    // Now settle the first server fiber -> second row acquires the prompt cleanly!
     await act(async () => {
-      signInResolvers[0]!({
-        _tag: "Success",
-        value: { outcome: "cancelled", message: "Sign-in cancelled." },
-      });
+      signInServerSettlers[0]!();
     });
     await flush();
     expect(
@@ -606,12 +614,9 @@ describe("GitManagerRepoOverviewView", () => {
     await flush();
     expect(signInCancels[1]).toHaveBeenCalledTimes(1);
 
-    // Settle second cancel so no dangling promises remain.
+    // Settle second server fiber so no dangling promises remain.
     await act(async () => {
-      signInResolvers[1]!({
-        _tag: "Success",
-        value: { outcome: "cancelled", message: "Sign-in cancelled." },
-      });
+      signInServerSettlers[1]!();
     });
     await flush();
   });
@@ -980,5 +985,317 @@ describe("GitManagerRepoOverviewView", () => {
       'button[data-testid="overview-batch-fetch"]',
     );
     expect(batchFetchBtn?.disabled).toBe(false);
+  });
+
+  it("never exceeds 4 concurrent in-flight server reads when clicking Refresh while 4 initial reads are still pending", async () => {
+    h.projects = [
+      project("r1", "Repo 1", "/opaque/r1", ENV_1),
+      project("r2", "Repo 2", "/opaque/r2", ENV_1),
+      project("r3", "Repo 3", "/opaque/r3", ENV_1),
+      project("r4", "Repo 4", "/opaque/r4", ENV_1),
+    ];
+
+    let activeServerReads = 0;
+    let peakServerReads = 0;
+    const serverFinishers: Array<(branch: string) => void> = [];
+
+    h.readOverview.mockImplementation(() => {
+      activeServerReads += 1;
+      peakServerReads = Math.max(peakServerReads, activeServerReads);
+      let resolveResult!: (value: unknown) => void;
+      const result = new Promise((res) => {
+        resolveResult = res;
+      });
+      let resolveSettled!: () => void;
+      const settled = new Promise<void>((res) => {
+        resolveSettled = res;
+      });
+      let finishedOnServer = false;
+      const finishOnServer = (branch: string) => {
+        if (finishedOnServer) return;
+        finishedOnServer = true;
+        activeServerReads -= 1;
+        resolveResult({ _tag: "Success", value: overview({ branch }) });
+        resolveSettled();
+      };
+      serverFinishers.push(finishOnServer);
+      const cancel = vi.fn(() => {
+        // Real `readGitManagerProjectOverview` resolves `result` immediately while the server
+        // fiber (`settled`) remains active until the server completes interruption.
+        resolveResult({ _tag: "Failure", cause: { _tag: "Interrupt" } });
+      });
+      return { result, settled, cancel };
+    });
+
+    await act(async () =>
+      root.render(
+        <GitManagerRepoOverviewView
+          branchSyncDisabledReason={null}
+          connected
+          environmentId={ENV_1}
+          repoOverviewDisabledReason={null}
+          stashMergeDisabledReason={null}
+          onClose={vi.fn()}
+          onOpenProject={vi.fn()}
+          onOpenPullRequests={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    expect(activeServerReads).toBe(4);
+    expect(peakServerReads).toBe(4);
+    expect(h.readOverview).toHaveBeenCalledTimes(4);
+
+    // Click Refresh while all 4 initial server reads are STILL pending!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Refresh overview"]')?.click();
+    });
+    await flush();
+
+    // Peak concurrent in-flight server reads MUST stay <= 4 until superseded server reads settle!
+    expect(peakServerReads).toBe(4);
+    expect(activeServerReads).toBe(4);
+    expect(h.readOverview).toHaveBeenCalledTimes(4);
+
+    // Settle initial 4 server reads -> Refresh reads now launch without exceeding 4!
+    for (let idx = 0; idx < 4; idx += 1) {
+      await act(async () => {
+        serverFinishers[idx]!("stale-branch");
+      });
+      await flush();
+      expect(peakServerReads).toBe(4);
+    }
+
+    expect(h.readOverview).toHaveBeenCalledTimes(8);
+    expect(peakServerReads).toBe(4);
+
+    for (let idx = 4; idx < 8; idx += 1) {
+      await act(async () => {
+        serverFinishers[idx]!(`fresh-${idx - 3}`);
+      });
+    }
+    await flush();
+
+    expect(activeServerReads).toBe(0);
+    expect(peakServerReads).toBe(4);
+    expect(container.querySelector('[data-testid="overview-row-r1"]')?.textContent).toContain(
+      "fresh-1",
+    );
+    expect(container.textContent).not.toContain("stale-branch");
+  });
+
+  it("post-sync refresh supersedes only affected rows and never aborts unrelated pending initial loads", async () => {
+    h.projects = [
+      project("row-a", "Repo A", "/opaque/a", ENV_1),
+      project("row-b", "Repo B", "/opaque/b", ENV_1),
+    ];
+
+    let resolveRowB!: (value: unknown) => void;
+    const cancelRowB = vi.fn();
+    let rowAReadCount = 0;
+
+    h.readOverview.mockImplementation(
+      (_registry: unknown, target: { readonly input: { readonly projectId: string } }) => {
+        if (target.input.projectId === "row-b") {
+          return {
+            result: new Promise((res) => {
+              resolveRowB = res;
+            }),
+            settled: Promise.resolve(),
+            cancel: cancelRowB,
+          };
+        }
+        rowAReadCount += 1;
+        return {
+          result: Promise.resolve({
+            _tag: "Success",
+            value: overview({ branch: rowAReadCount === 1 ? "main" : "main-synced" }),
+          }),
+          settled: Promise.resolve(),
+          cancel: vi.fn(),
+        };
+      },
+    );
+
+    await act(async () =>
+      root.render(
+        <GitManagerRepoOverviewView
+          branchSyncDisabledReason={null}
+          connected
+          environmentId={ENV_1}
+          repoOverviewDisabledReason={null}
+          stashMergeDisabledReason={null}
+          onClose={vi.fn()}
+          onOpenProject={vi.fn()}
+          onOpenPullRequests={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    // Row A is loaded; Row B is still loading.
+    expect(container.querySelector('[data-testid="overview-row-row-a"]')?.textContent).toContain(
+      "main",
+    );
+    expect(container.querySelector('[data-testid="overview-row-row-b"]')?.textContent).toContain(
+      "Loading...",
+    );
+
+    // Tick Row A and run batch Fetch -> triggers post-sync refresh for Row A only!
+    await act(async () => {
+      container
+        .querySelector<HTMLInputElement>('input[aria-label="Select Repo A for batch sync"]')
+        ?.click();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[data-testid="overview-batch-fetch"]')
+        ?.click();
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="overview-row-row-a"]')?.textContent).toContain(
+      "main-synced",
+    );
+    // Row B MUST NOT have been aborted by Row A's post-sync refresh!
+    expect(cancelRowB).not.toHaveBeenCalled();
+
+    // Row B's original initial read resolves cleanly!
+    await act(async () => {
+      resolveRowB({
+        _tag: "Success",
+        value: overview({ branch: "feature/b-loaded", health: "clean" }),
+      });
+    });
+    await flush();
+
+    expect(container.querySelector('[data-testid="overview-row-row-b"]')?.textContent).toContain(
+      "feature/b-loaded",
+    );
+  });
+
+  it("preserves last failure in Need Attention and keeps row ineligible for batch sync while Retry is pending until recovery succeeds", async () => {
+    h.projects = [project("proj-clean", "Clean App", "/opaque/clean", ENV_1)];
+
+    let phase: "initial" | "fail" | "retry-pending" = "initial";
+    let resolveRetry!: (value: unknown) => void;
+
+    h.readOverview.mockImplementation(() => {
+      if (phase === "initial") {
+        return {
+          result: Promise.resolve({
+            _tag: "Success",
+            value: overview({ branch: "main", health: "clean" }),
+          }),
+          settled: Promise.resolve(),
+          cancel: vi.fn(),
+        };
+      }
+      if (phase === "fail") {
+        return {
+          result: Promise.reject(new Error("Workspace refresh failed.")),
+          settled: Promise.resolve(),
+          cancel: vi.fn(),
+        };
+      }
+      return {
+        result: new Promise((res) => {
+          resolveRetry = res;
+        }),
+        settled: Promise.resolve(),
+        cancel: vi.fn(),
+      };
+    });
+
+    await act(async () =>
+      root.render(
+        <GitManagerRepoOverviewView
+          branchSyncDisabledReason={null}
+          connected
+          environmentId={ENV_1}
+          repoOverviewDisabledReason={null}
+          stashMergeDisabledReason={null}
+          onClose={vi.fn()}
+          onOpenProject={vi.fn()}
+          onOpenPullRequests={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+
+    const attentionTile = container.querySelector<HTMLButtonElement>(
+      '[data-testid="overview-tile-attention"]',
+    );
+    expect(attentionTile?.textContent).toContain("0");
+
+    // Trigger Refresh which fails -> row enters Need attention with visible error.
+    phase = "fail";
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Refresh overview"]')?.click();
+    });
+    await flush();
+
+    expect(attentionTile?.textContent).toContain("1");
+    expect(
+      container.querySelector('[data-testid="overview-row-error-proj-clean"]')?.textContent,
+    ).toContain("Needs fixing");
+    expect(
+      container.querySelector('[data-testid="overview-row-error-message-proj-clean"]')?.textContent,
+    ).toContain("Workspace refresh failed.");
+
+    // Click Retry and hold the reply pending!
+    phase = "retry-pending";
+    const retryBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="overview-row-retry-proj-clean"]',
+    );
+    expect(retryBtn).not.toBeNull();
+    await act(async () => retryBtn?.click());
+    await flush();
+
+    // While retry is in flight: STILL in Need attention, STILL shows error, STILL disabled Retry!
+    expect(attentionTile?.textContent).toContain("1");
+    expect(
+      container.querySelector('[data-testid="overview-row-error-proj-clean"]')?.textContent,
+    ).toContain("Needs fixing");
+    expect(
+      container.querySelector('[data-testid="overview-row-error-message-proj-clean"]')?.textContent,
+    ).toContain("Workspace refresh failed.");
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-testid="overview-row-retry-proj-clean"]')
+        ?.disabled,
+    ).toBe(true);
+
+    // Tick the row and run batch Fetch while retry is pending -> MUST be skipped (ineligible)!
+    await act(async () => {
+      container
+        .querySelector<HTMLInputElement>('input[aria-label="Select Clean App for batch sync"]')
+        ?.click();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[data-testid="overview-batch-fetch"]')
+        ?.click();
+    });
+    await flush();
+    expect(h.runOperation).not.toHaveBeenCalled();
+    expect(
+      container.querySelector('[data-testid="overview-row-outcome-proj-clean"]')?.textContent,
+    ).toContain("Workspace refresh failed.");
+
+    // Now resolve the retry cleanly -> error clears and row returns to Clean!
+    await act(async () => {
+      resolveRetry({
+        _tag: "Success",
+        value: overview({ branch: "main", health: "clean" }),
+      });
+    });
+    await flush();
+
+    expect(attentionTile?.textContent).toContain("0");
+    expect(container.querySelector('[data-testid="overview-row-error-proj-clean"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="overview-row-proj-clean"]')?.textContent,
+    ).toContain("Clean");
   });
 });

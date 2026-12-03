@@ -76,6 +76,7 @@ interface RowOverviewState {
   readonly status: "idle" | "loading" | "loaded" | "error";
   readonly data: GitManagerProjectOverview | null;
   readonly error: string | null;
+  readonly isRefreshing: boolean;
 }
 
 interface RowBranchDropdownState {
@@ -111,8 +112,20 @@ function effectiveRowHealth(
   state: RowOverviewState | undefined,
 ): GitManagerProjectOverviewHealth | null {
   if (state === undefined) return null;
-  if (state.status === "error") return "needs-fixing";
+  if (state.status === "error" || state.error !== null) return "needs-fixing";
   return state.data?.health ?? null;
+}
+
+function beginRowRefreshState(existing: RowOverviewState | undefined): RowOverviewState {
+  if (existing === undefined || existing.status === "idle") {
+    return { status: "loading", data: null, error: null, isRefreshing: true };
+  }
+  return {
+    status: existing.status,
+    data: existing.data,
+    error: existing.error,
+    isRefreshing: true,
+  };
 }
 
 export interface GitManagerRepoOverviewViewProps {
@@ -174,38 +187,34 @@ function readSingleOverview(
     environmentId,
     input: { projectId },
   });
-  return new Promise<GitManagerProjectOverview>((resolve, reject) => {
-    let finished = false;
-    const onAbort = () => {
-      if (finished) return;
-      finished = true;
-      handle.cancel();
-      reject(new Error("Overview read cancelled."));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    void handle.result.then(
-      (result) => {
-        signal?.removeEventListener("abort", onAbort);
-        if (finished) return;
-        finished = true;
-        if (result._tag === "Success") {
-          resolve(result.value);
-          return;
-        }
-        reject(
-          new Error(errorMessageFromCause(result.cause, "Could not inspect repository overview.")),
-        );
-      },
-      (error: unknown) => {
-        signal?.removeEventListener("abort", onAbort);
-        if (finished) return;
-        finished = true;
-        reject(
-          error instanceof Error ? error : new Error("Could not inspect repository overview."),
-        );
-      },
-    );
-  });
+  const onAbort = () => {
+    handle.cancel();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const waitForServerRelease = () => (handle.settled ?? Promise.resolve()).catch(() => undefined);
+  return handle.result.then(
+    async (result) => {
+      await waitForServerRelease();
+      signal?.removeEventListener("abort", onAbort);
+      if (signal?.aborted) {
+        throw new Error("Overview read cancelled.");
+      }
+      if (result._tag === "Success") {
+        return result.value;
+      }
+      throw new Error(
+        errorMessageFromCause(result.cause, "Could not inspect repository overview."),
+      );
+    },
+    async (error: unknown) => {
+      await waitForServerRelease();
+      signal?.removeEventListener("abort", onAbort);
+      if (signal?.aborted) {
+        throw new Error("Overview read cancelled.");
+      }
+      throw error instanceof Error ? error : new Error("Could not inspect repository overview.");
+    },
+  );
 }
 
 function executeSingleOperation(
@@ -299,20 +308,35 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   const nextReadGenRef = useRef(0);
   const rowGenerationRef = useRef(new Map<string, number>());
   const envGenerationRef = useRef(0);
-  const readAbortRef = useRef<AbortController | null>(null);
-  const singleRowAbortRefs = useRef(new Map<string, AbortController>());
+  const refreshAllTokenRef = useRef(0);
+  const rowAbortRefs = useRef(new Map<string, AbortController>());
   const batchAbortRef = useRef<AbortController | null>(null);
   const refsCancelRef = useRef<(() => void) | null>(null);
   const activeSignInAttemptRef = useRef<ActiveSignInAttempt | null>(null);
 
   const abortAllOverviewReads = useCallback(() => {
     envGenerationRef.current += 1;
-    readAbortRef.current?.abort();
-    readAbortRef.current = null;
-    for (const controller of singleRowAbortRefs.current.values()) {
+    refreshAllTokenRef.current += 1;
+    for (const controller of rowAbortRefs.current.values()) {
       controller.abort();
     }
-    singleRowAbortRefs.current.clear();
+    rowAbortRefs.current.clear();
+    if (mountedRef.current) {
+      setRefreshing(false);
+      setRowStates((previous) => {
+        let changed = false;
+        const next: Record<string, RowOverviewState> = {};
+        for (const [projectId, state] of Object.entries(previous)) {
+          if (state.isRefreshing) {
+            changed = true;
+            next[projectId] = { ...state, isRefreshing: false };
+          } else {
+            next[projectId] = state;
+          }
+        }
+        return changed ? next : previous;
+      });
+    }
   }, []);
 
   const settleSignInAttempt = useCallback(
@@ -364,34 +388,30 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
     (
       projectsToLoad: ReadonlyArray<EnvironmentProject>,
       markLoadingImmediately: boolean,
+      trackHeaderRefresh = false,
     ): Promise<void> => {
       if (repoOverviewDisabledReason !== null || !connected) return Promise.resolve();
-      readAbortRef.current?.abort();
-      for (const project of projectsToLoad) {
-        singleRowAbortRefs.current.get(project.id)?.abort();
-        singleRowAbortRefs.current.delete(project.id);
-      }
-      const controller = new AbortController();
-      readAbortRef.current = controller;
       const capturedEnvGen = envGenerationRef.current;
+      const refreshToken = trackHeaderRefresh ? (refreshAllTokenRef.current += 1) : null;
 
-      if (markLoadingImmediately) {
+      if (trackHeaderRefresh) {
         setRefreshing(true);
+      }
+      if (markLoadingImmediately) {
         setRowStates((previous) => {
           const next: Record<string, RowOverviewState> = { ...previous };
           for (const project of projectsToLoad) {
-            const existing = previous[project.id];
-            next[project.id] = {
-              status: "loading",
-              data: existing?.data ?? null,
-              error: null,
-            };
+            next[project.id] = beginRowRefreshState(previous[project.id]);
           }
           return next;
         });
       }
 
       const tasks = projectsToLoad.map((project) => {
+        // Supersede ONLY this row's in-flight read; unrelated sibling rows stay untouched.
+        rowAbortRefs.current.get(project.id)?.abort();
+        const controller = new AbortController();
+        rowAbortRefs.current.set(project.id, controller);
         const generation = (nextReadGenRef.current += 1);
         rowGenerationRef.current.set(project.id, generation);
         return readSchedulerRef.current
@@ -411,7 +431,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
               }
               setRowStates((previous) => ({
                 ...previous,
-                [project.id]: { status: "loaded", data, error: null },
+                [project.id]: { status: "loaded", data, error: null, isRefreshing: false },
               }));
             },
             (reason: unknown) => {
@@ -432,20 +452,27 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                     reason instanceof Error
                       ? reason.message
                       : "Could not inspect repository overview.",
+                  isRefreshing: false,
                 },
               }));
             },
-          );
+          )
+          .finally(() => {
+            if (rowAbortRefs.current.get(project.id) === controller) {
+              rowAbortRefs.current.delete(project.id);
+            }
+          });
       });
 
       return Promise.all(tasks)
         .then(() => undefined)
         .finally(() => {
-          if (readAbortRef.current === controller) {
-            readAbortRef.current = null;
-            if (mountedRef.current) {
-              setRefreshing(false);
-            }
+          if (
+            refreshToken !== null &&
+            refreshAllTokenRef.current === refreshToken &&
+            mountedRef.current
+          ) {
+            setRefreshing(false);
           }
         });
     },
@@ -492,74 +519,14 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   }, [abortAllOverviewReads, cancelActiveSignIn]);
 
   const handleRefreshAll = useCallback(() => {
-    void runOverviewBatch(projectsRef.current, true);
+    void runOverviewBatch(projectsRef.current, true, true);
   }, [runOverviewBatch]);
 
   const handleRefreshSingleProject = useCallback(
     (project: EnvironmentProject) => {
-      if (repoOverviewDisabledReason !== null || !connected) return;
-      singleRowAbortRefs.current.get(project.id)?.abort();
-      const controller = new AbortController();
-      singleRowAbortRefs.current.set(project.id, controller);
-      const capturedEnvGen = envGenerationRef.current;
-      const generation = (nextReadGenRef.current += 1);
-      rowGenerationRef.current.set(project.id, generation);
-
-      setRowStates((previous) => ({
-        ...previous,
-        [project.id]: {
-          status: "loading",
-          data: previous[project.id]?.data ?? null,
-          error: null,
-        },
-      }));
-      void readSchedulerRef.current
-        .schedule(
-          (signal) => readSingleOverview(registry, environmentId, project.id, signal),
-          controller.signal,
-        )
-        .then(
-          (data) => {
-            if (
-              controller.signal.aborted ||
-              !mountedRef.current ||
-              envGenerationRef.current !== capturedEnvGen ||
-              rowGenerationRef.current.get(project.id) !== generation
-            ) {
-              return;
-            }
-            setRowStates((previous) => ({
-              ...previous,
-              [project.id]: { status: "loaded", data, error: null },
-            }));
-          },
-          (error: unknown) => {
-            if (
-              controller.signal.aborted ||
-              !mountedRef.current ||
-              envGenerationRef.current !== capturedEnvGen ||
-              rowGenerationRef.current.get(project.id) !== generation
-            ) {
-              return;
-            }
-            setRowStates((previous) => ({
-              ...previous,
-              [project.id]: {
-                status: "error",
-                data: previous[project.id]?.data ?? null,
-                error:
-                  error instanceof Error ? error.message : "Could not inspect repository overview.",
-              },
-            }));
-          },
-        )
-        .finally(() => {
-          if (singleRowAbortRefs.current.get(project.id) === controller) {
-            singleRowAbortRefs.current.delete(project.id);
-          }
-        });
+      void runOverviewBatch([project], true, false);
     },
-    [connected, environmentId, registry, repoOverviewDisabledReason],
+    [runOverviewBatch],
   );
 
   const requestBatchSignIn = useCallback(
@@ -614,8 +581,10 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
       },
     });
     attempt.handle = handle;
+    const waitForServerRelease = () => (handle.settled ?? Promise.resolve()).catch(() => undefined);
     void handle.result.then(
-      (result) => {
+      async (result) => {
+        await waitForServerRelease();
         if (attempt.pendingCancelOutcome !== null) {
           settleSignInAttempt(attempt, attempt.pendingCancelOutcome);
           return;
@@ -647,7 +616,8 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
           message: errorMessageFromCause(result.cause, "Sign-in failed."),
         });
       },
-      (error: unknown) => {
+      async (error: unknown) => {
+        await waitForServerRelease();
         if (attempt.pendingCancelOutcome !== null) {
           settleSignInAttempt(attempt, attempt.pendingCancelOutcome);
           return;
@@ -769,7 +739,9 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
           projectName: project.title,
           cwd: project.workspaceRoot,
           overview: state?.data ?? null,
-          readError: state?.status === "error" ? state.error : null,
+          readError:
+            state?.error ??
+            (state?.status === "error" ? "Could not inspect repository overview." : null),
           checked: checkedIds.has(project.id),
         };
       });
@@ -809,7 +781,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
             ),
           );
           if (refreshedProjects.length > 0 && !controller.signal.aborted) {
-            void runOverviewBatch(refreshedProjects, true);
+            void runOverviewBatch(refreshedProjects, true, false);
           }
         })
         .finally(() => {
@@ -1449,12 +1421,28 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                   </div>
 
                   {rowState?.status === "error" && rowState.error !== null ? (
-                    <p
-                      className="pl-6 text-xs text-destructive-foreground"
-                      data-testid={`overview-row-error-message-${project.id}`}
-                    >
-                      {rowState.error}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pl-6">
+                      <p
+                        className="text-xs text-destructive-foreground"
+                        data-testid={`overview-row-error-message-${project.id}`}
+                      >
+                        {rowState.error}
+                      </p>
+                      <Button
+                        aria-label={`Retry ${project.title}`}
+                        data-testid={`overview-row-retry-${project.id}`}
+                        disabled={rowState.isRefreshing || !connected}
+                        size="xs"
+                        variant="outline"
+                        onClick={() => handleRefreshSingleProject(project)}
+                      >
+                        <RefreshCwIcon
+                          aria-hidden="true"
+                          className={rowState.isRefreshing ? "size-3 animate-spin" : "size-3"}
+                        />
+                        <span>{rowState.isRefreshing ? "Retrying..." : "Retry"}</span>
+                      </Button>
+                    </div>
                   ) : data?.errorMessage !== null && data?.errorMessage !== undefined ? (
                     <p className="pl-6 text-xs text-foreground">{data.errorMessage}</p>
                   ) : null}
