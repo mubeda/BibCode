@@ -2913,4 +2913,31 @@ describe("SourceControlPanel — co-authors restored by Git Manager Undo", () =>
     ]);
     expect(testState.setCoAuthors).not.toHaveBeenCalled();
   });
+
+  it("requires an explicit commit message when co-authors are attached so attribution is never dropped or cleared", async () => {
+    testState.draft = {
+      message: "   ",
+      coAuthors: [{ name: "Grace Hopper", email: "grace@example.test" }],
+    };
+    const html = render();
+    expect(html).toContain("Enter a commit message before committing with co-authors.");
+
+    const commitBtn = buttonsByText("Commit (1)")[0];
+    expect(commitBtn).toBeDefined();
+    expect(commitBtn?.disabled).toBe(true);
+    expect(commitBtn?.title).toBe("Enter a commit message before committing with co-authors.");
+
+    const commitMenuItem = menuItemByText("Commit");
+    const prMenuItem = menuItemByText("Commit, Push &");
+    expect(commitMenuItem?.disabled).toBe(true);
+    expect(prMenuItem?.disabled).toBe(true);
+
+    // Even a direct invocation through the handler must refuse without dropping co-authors.
+    await prMenuItem?.onClick?.();
+    await flushPromises();
+
+    expect(testState.runAction).not.toHaveBeenCalled();
+    expect(testState.clearDraft).not.toHaveBeenCalled();
+    expect(captured.createPullRequest).toBeNull();
+  });
 });

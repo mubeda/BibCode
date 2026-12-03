@@ -116,6 +116,7 @@ import { SourceControlChangesList } from "./SourceControlChangesList";
 import { SourceControlCommits } from "./SourceControlCommits";
 import {
   BUSY_REASON,
+  CO_AUTHORS_REQUIRE_MESSAGE_REASON,
   buildSourceControlMenuItems,
   resolveSourceControlPrimaryAction,
   type SourceControlMenuItem,
@@ -469,6 +470,7 @@ export default function SourceControlPanel({
   // Commit, else Stage All, else the remote ladder).
   const stagedCount = groups.staged.length;
   const stageableCount = groups.unstaged.length + groups.untracked.length;
+  const coAuthorsWithoutMessage = draftCoAuthors.length > 0 && draft.message.trim().length === 0;
   const primaryActionInput = useMemo(
     () => ({
       gitStatus: status,
@@ -479,6 +481,7 @@ export default function SourceControlPanel({
       stageableCount,
       mergeAvailable,
       canOpenInPanel,
+      coAuthorsWithoutMessage,
     }),
     [
       status,
@@ -489,6 +492,7 @@ export default function SourceControlPanel({
       stageableCount,
       mergeAvailable,
       canOpenInPanel,
+      coAuthorsWithoutMessage,
     ],
   );
   const primaryAction = useMemo(
@@ -555,6 +559,17 @@ export default function SourceControlPanel({
       const submittedDraft = draft.message;
       const submittedCoAuthors = draftCoAuthors;
       const trimmedDraft = submittedDraft.trim();
+      if (actionCanCommit && trimmedDraft.length === 0 && submittedCoAuthors.length > 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Commit message required",
+            description: CO_AUTHORS_REQUIRE_MESSAGE_REASON,
+            data: threadToastData,
+          }),
+        );
+        return;
+      }
       const message = actionCanCommit
         ? appendCoAuthorTrailers(trimmedDraft, submittedCoAuthors)
         : trimmedDraft;
@@ -1446,6 +1461,9 @@ export default function SourceControlPanel({
               </span>
             ))}
           </div>
+        ) : null}
+        {coAuthorsWithoutMessage ? (
+          <p className="text-[11px] text-muted-foreground">{CO_AUTHORS_REQUIRE_MESSAGE_REASON}</p>
         ) : null}
         {gitCwd === null ? null : (
           <SourceControlDraftConflict environmentId={environmentId} cwd={gitCwd} />
