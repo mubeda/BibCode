@@ -4,6 +4,7 @@ import {
   AVAILABLE_CONNECTION_STATE,
   type SupervisorConnectionState,
 } from "@bibcode/client-runtime/connection";
+import { projectKey } from "@bibcode/client-runtime/state/entities";
 import type { GitManagerCommitEntry, ServerConfig } from "@bibcode/contracts";
 import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSupport";
 import { setupServer } from "msw/node";
@@ -34,9 +35,16 @@ const h = vi.hoisted(() => ({
   catalog: {
     worktrees: [{ path: "/opaque/main", branch: "main", isPrimary: true }],
   } as Record<string, unknown> | null,
+  queriedAtoms: [] as Array<{ kind?: string; cwd?: string }>,
   catalogAtom: vi.fn(() => ({ kind: "catalog" })),
-  signalAtom: vi.fn(() => ({ kind: "signal" })),
-  refsAtom: vi.fn(() => ({ kind: "refs" })),
+  signalAtom: vi.fn((arg?: { input?: { cwd?: string } }) => ({
+    kind: "signal",
+    cwd: arg?.input?.cwd,
+  })),
+  refsAtom: vi.fn((arg?: { input?: { cwd?: string } }) => ({
+    kind: "refs",
+    cwd: arg?.input?.cwd,
+  })),
   stashesAtom: vi.fn(() => ({ kind: "stashes" })),
   reflogAtom: vi.fn(() => ({ kind: "reflog" })),
   remoteTagsAtom: vi.fn(() => ({ kind: "remote-tags" })),
@@ -75,15 +83,20 @@ vi.mock("../../state/environments", () => ({
 }));
 
 vi.mock("../../state/query", () => ({
-  useEnvironmentQuery: (atom: { kind?: string } | null) => ({
-    data: atom?.kind === "catalog" ? h.catalog : null,
-    error: null,
-    isPending: false,
-    refresh: h.refresh,
-    revalidate: h.refresh,
-    requiresRetry: false,
-    emission: { _tag: "Initial", waiting: false },
-  }),
+  useEnvironmentQuery: (atom: { kind?: string; cwd?: string } | null) => {
+    if (atom?.kind !== undefined) {
+      h.queriedAtoms.push(atom);
+    }
+    return {
+      data: atom?.kind === "catalog" ? h.catalog : null,
+      error: null,
+      isPending: false,
+      refresh: h.refresh,
+      revalidate: h.refresh,
+      requiresRetry: false,
+      emission: { _tag: "Initial", waiting: false },
+    };
+  },
 }));
 
 vi.mock("../../state/worktrees", () => ({
@@ -238,6 +251,10 @@ beforeEach(() => {
     network: "online",
   };
   h.serverConfig = config();
+  h.catalog = {
+    worktrees: [{ path: "/opaque/main", branch: "main", isPrimary: true }],
+  };
+  h.queriedAtoms.length = 0;
   vi.clearAllMocks();
   vi.stubGlobal("fetch", deniedFetch);
   vi.stubGlobal("Image", deniedImage);
@@ -296,6 +313,76 @@ describe("Git Manager zero-telemetry runtime", () => {
     useGitManagerStore.getState().setActiveTab(projectRef, "reflog");
     await render(<GitManagerPanel projectRef={projectRef} />);
     expect(h.reflogAtom).toHaveBeenCalled();
+    expectNoDirectNetwork();
+  });
+
+  it("stops subscribing to worktreeEnvironment.catalog after View here on a linked worktree and switching to Graph", async () => {
+    h.catalog = {
+      worktrees: [
+        {
+          worktreeKey: "wt-main",
+          path: "/opaque/main",
+          branch: "main",
+          head: "1111111111111111111111111111111111111111",
+          isPrimary: true,
+          isBare: false,
+          locked: false,
+          registrationState: "registered",
+          directoryState: "present",
+          adoptionState: "none",
+          eligibleForAdoption: false,
+        },
+        {
+          worktreeKey: "wt-linked",
+          path: "/opaque/linked",
+          branch: "feat/linked",
+          head: "2222222222222222222222222222222222222222",
+          isPrimary: false,
+          isBare: false,
+          locked: false,
+          registrationState: "registered",
+          directoryState: "present",
+          adoptionState: "none",
+          eligibleForAdoption: true,
+        },
+      ],
+      adoptedWorkspaces: [],
+    };
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "worktrees");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.catalogAtom).toHaveBeenCalled();
+
+    // Select the linked checkout via View here while on Worktrees tab.
+    const viewHereBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="View feat/linked here"]',
+    );
+    expect(viewHereBtn).not.toBeNull();
+    await act(async () => {
+      viewHereBtn!.click();
+    });
+    expect(
+      useGitManagerStore.getState().byProjectKey[projectKey(projectRef)]?.selectedWorktreeCwd,
+    ).toBe("/opaque/linked");
+
+    // Switch to Graph tab and verify ZERO catalog queries/subscriptions remain active
+    // while the linked checkout stays selected.
+    h.catalogAtom.mockClear();
+    h.queriedAtoms.length = 0;
+
+    await act(async () => {
+      useGitManagerStore.getState().setActiveTab(projectRef, "history");
+    });
+    await render(<GitManagerPanel projectRef={projectRef} />);
+
+    expect(h.catalogAtom).not.toHaveBeenCalled();
+    expect(h.queriedAtoms.some((atom) => atom.kind === "catalog")).toBe(false);
+    expect(
+      h.queriedAtoms.some((atom) => atom.kind === "signal" && atom.cwd === "/opaque/linked"),
+    ).toBe(true);
+    expect(
+      h.queriedAtoms.some((atom) => atom.kind === "refs" && atom.cwd === "/opaque/linked"),
+    ).toBe(true);
     expectNoDirectNetwork();
   });
 

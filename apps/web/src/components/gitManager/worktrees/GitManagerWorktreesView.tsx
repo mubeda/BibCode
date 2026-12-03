@@ -51,6 +51,11 @@ import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButto
 
 const isWorktreeRemovalError = Schema.is(WorktreeRemovalError);
 const EMPTY_ADOPTED_STATUSES: ReadonlyArray<VcsAdoptedWorktreeStatus> = Object.freeze([]);
+// Built-in theme contrast (from themes/baseTokenValues.ts):
+// Light (#ffffff on #c10007): rest 6.42:1, hover (/90) 5.85:1, active (/85) 5.56:1
+// Dark (#161616 on #ff6467): rest 6.27:1, hover (/90) 5.31:1, active (/85) 4.88:1
+const HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS =
+  "border-destructive-foreground bg-destructive-foreground text-background shadow-xs [:hover,[data-pressed]]:border-destructive-foreground/90 [:hover,[data-pressed]]:bg-destructive-foreground/90 [:active,[data-pressed]]:bg-destructive-foreground/85";
 
 function normalizeWorktreePath(path: string): string {
   const trimmed = path.trim();
@@ -239,7 +244,10 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
   });
   const lockReasonInputId = useId();
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<{
+    readonly ok: boolean;
+    readonly message: string;
+  } | null>(null);
   const [lockTarget, setLockTarget] = useState<JoinedGitManagerWorktree | null>(null);
   const [lockReasonDraft, setLockReasonDraft] = useState("");
   const [adoptedRemovalTarget, setAdoptedRemovalTarget] = useState<WorktreeRemovalTarget | null>(
@@ -257,14 +265,31 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
   );
 
   const handleCopyPath = useCallback(async (path: string) => {
+    const writeText =
+      typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function"
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+    if (writeText === null) {
+      setCopiedPath(null);
+      setStatusNotice({
+        ok: false,
+        message: "Could not copy worktree path: clipboard access is unavailable.",
+      });
+      return;
+    }
     try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(path);
-      }
+      await writeText(path);
       setCopiedPath(path);
-      setStatusMessage(`Copied worktree path: ${path}`);
+      setStatusNotice({
+        ok: true,
+        message: `Copied worktree path: ${path}`,
+      });
     } catch {
-      setStatusMessage("Could not copy the worktree path to the clipboard.");
+      setCopiedPath(null);
+      setStatusNotice({
+        ok: false,
+        message: "Could not copy worktree path: clipboard write failed.",
+      });
     }
   }, []);
 
@@ -357,7 +382,7 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
             <span
               className={cn(
                 "text-xs",
-                catalogError !== null ? "text-destructive" : "text-muted-foreground",
+                catalogError !== null ? "text-destructive-foreground" : "text-muted-foreground",
               )}
               id="git-manager-worktree-status"
             >
@@ -377,14 +402,19 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
         </Button>
       </div>
 
-      {statusMessage === null ? null : (
+      {statusNotice === null ? null : (
         <div
           aria-live="polite"
-          className="flex items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-xs text-foreground"
+          className={cn(
+            "flex items-center gap-1.5 border-b border-border bg-muted/40 px-3 py-1.5 text-xs",
+            statusNotice.ok ? "text-foreground" : "text-destructive-foreground",
+          )}
           role="status"
         >
-          <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-success" />
-          <span className="truncate">{statusMessage}</span>
+          {statusNotice.ok ? (
+            <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+          ) : null}
+          <span className="truncate">{statusNotice.message}</span>
         </div>
       )}
 
@@ -701,7 +731,7 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
               </p>
             )}
             {unadoptedRemovalError === null ? null : (
-              <p className="text-xs text-destructive" role="alert">
+              <p className="text-xs text-destructive-foreground" role="alert">
                 {unadoptedRemovalError}
               </p>
             )}
@@ -719,6 +749,7 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
               Cancel
             </Button>
             <Button
+              className={HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS}
               disabled={unadoptedRemoving}
               type="button"
               variant="destructive"

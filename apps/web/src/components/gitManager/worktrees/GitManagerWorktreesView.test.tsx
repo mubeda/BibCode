@@ -414,4 +414,57 @@ describe("GitManagerWorktreesView", () => {
     await act(async () => findMenuItem("Unlock").click());
     expect(props.onUnlockWorktree).toHaveBeenCalledWith("/opaque/locked");
   });
+
+  it("renders the unadopted Remove Worktree button with AA high-contrast tokens", async () => {
+    await renderView();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="More actions for topic/clean"]')
+        ?.click();
+    });
+    await act(async () => findMenuItem("Remove").click());
+    const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Remove Worktree",
+    );
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn!.className).toContain("bg-destructive-foreground");
+    expect(confirmBtn!.className).toContain("text-background");
+    expect(confirmBtn!.className).not.toContain("text-white");
+  });
+
+  it("announces failure instead of success when clipboard is missing or writeText rejects", async () => {
+    await renderView();
+
+    // 1. Missing navigator.clipboard must NOT announce "Copied worktree path".
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="More actions for topic/clean"]')
+        ?.click();
+    });
+    await act(async () => findMenuItem("Copy path").click());
+    const unavailableStatus = container.querySelector('[role="status"]')?.textContent ?? "";
+    expect(unavailableStatus).toContain("Could not copy worktree path");
+    expect(unavailableStatus).not.toContain("Copied worktree path");
+
+    // 2. Rejected navigator.clipboard.writeText must also announce failure, never success.
+    const rejectedWrite = vi.fn().mockRejectedValue(new Error("clipboard denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: rejectedWrite },
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('button[aria-label="More actions for topic/clean"]')
+        ?.click();
+    });
+    await act(async () => findMenuItem("Copy path").click());
+    expect(rejectedWrite).toHaveBeenCalledWith("/opaque/unadopted");
+    const rejectedStatus = container.querySelector('[role="status"]')?.textContent ?? "";
+    expect(rejectedStatus).toContain("Could not copy worktree path");
+    expect(rejectedStatus).not.toContain("Copied worktree path");
+  });
 });

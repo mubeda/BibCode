@@ -912,6 +912,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       executeOperation,
       liveHeadSha,
       projectId,
+      resetScopeKey,
       rewriteDisabledReason,
       runMultiCommitOperation,
       snapshot?.isDirty,
@@ -1678,15 +1679,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       ? resetError
       : null;
   const activeResetErrorCode =
-    resetErrorApplies &&
-    operationEvent?._tag === "failed" &&
-    operationEvent.operation === "reset"
+    resetErrorApplies && operationEvent?._tag === "failed" && operationEvent.operation === "reset"
       ? operationEvent.code
       : (scopedResetError?.code ?? null);
   const activeResetErrorMessage =
-    resetErrorApplies &&
-    operationEvent?._tag === "failed" &&
-    operationEvent.operation === "reset"
+    resetErrorApplies && operationEvent?._tag === "failed" && operationEvent.operation === "reset"
       ? (operationEvent.blocked?.message ?? operationEvent.message)
       : (scopedResetError?.message ?? (resetErrorApplies ? operationError : null));
   const sharedChangesRefs = useMemo(
@@ -2584,8 +2581,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   const shouldReadCatalog =
     availability.kind === "ready" &&
     catalogProjectId !== null &&
-    (viewState.activeTab === "worktrees" ||
-      (sessionSelectedWorktreeCwd !== null && sessionSelectedWorktreeCwd !== mainCheckoutCwd));
+    viewState.activeTab === "worktrees";
   const catalogAtom = useMemo(
     () =>
       shouldReadCatalog
@@ -2683,6 +2679,54 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   // A failed subscription is not pending: History then reads without a signal.
   const signalPending =
     signalAtom !== null && signalQuery.data === null && signalQuery.error === null;
+  const committedSignalStateRef = useRef<{
+    readonly activeCwd: string | null;
+    readonly quiescedRemovalPath: string | null;
+    readonly signalActiveForCwd: string | null;
+  }>({
+    activeCwd,
+    quiescedRemovalPath,
+    signalActiveForCwd: signalAtom !== null ? activeCwd : null,
+  });
+  const pendingQuiesceResolversRef = useRef<
+    Array<{ readonly path: string | null; readonly resolve: () => void }>
+  >([]);
+
+  useEffect(() => {
+    const signalActiveForCwd = signalAtom !== null ? activeCwd : null;
+    committedSignalStateRef.current = {
+      activeCwd,
+      quiescedRemovalPath,
+      signalActiveForCwd,
+    };
+    const pending = pendingQuiesceResolversRef.current;
+    if (pending.length === 0) return;
+    const remaining: Array<{ readonly path: string | null; readonly resolve: () => void }> = [];
+    for (const waiter of pending) {
+      const satisfied =
+        quiescedRemovalPath === waiter.path &&
+        (waiter.path === null ||
+          (signalActiveForCwd !== waiter.path &&
+            (mainCheckoutCwd === null || activeCwd !== waiter.path)));
+      if (satisfied) {
+        waiter.resolve();
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    pendingQuiesceResolversRef.current = remaining;
+  }, [activeCwd, mainCheckoutCwd, quiescedRemovalPath, signalAtom]);
+
+  useEffect(
+    () => () => {
+      const pending = pendingQuiesceResolversRef.current;
+      pendingQuiesceResolversRef.current = [];
+      for (const waiter of pending) {
+        waiter.resolve();
+      }
+    },
+    [],
+  );
 
   const handleTabChange = useCallback(
     (value: string | number | null) => {
@@ -2701,14 +2745,23 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   );
   const handleQuiesceRemovalPath = useCallback(
     async (path: string | null) => {
-      setQuiescedRemovalPath(path);
-      if (path !== null && activeCwd === path && mainCheckoutCwd !== null) {
-        setSelectionOwnerKey(storeKey);
-        setSelectedWorktree(stableProjectRef, mainCheckoutCwd);
+      const committed = committedSignalStateRef.current;
+      const alreadySatisfied =
+        committed.quiescedRemovalPath === path &&
+        (path === null ||
+          (committed.signalActiveForCwd !== path &&
+            (mainCheckoutCwd === null || committed.activeCwd !== path)));
+      if (alreadySatisfied) {
+        return;
       }
-      // Yield a microtask so React tears down any live signal subscription on the removed path
-      // before `worktree.removeUnadopted` begins.
-      await Promise.resolve();
+      await new Promise<void>((resolve) => {
+        pendingQuiesceResolversRef.current.push({ path, resolve });
+        setQuiescedRemovalPath(path);
+        if (path !== null && activeCwd === path && mainCheckoutCwd !== null) {
+          setSelectionOwnerKey(storeKey);
+          setSelectedWorktree(stableProjectRef, mainCheckoutCwd);
+        }
+      });
     },
     [activeCwd, mainCheckoutCwd, setSelectedWorktree, stableProjectRef, storeKey],
   );
