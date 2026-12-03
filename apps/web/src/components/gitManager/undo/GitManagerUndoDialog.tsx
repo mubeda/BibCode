@@ -2,6 +2,7 @@ import type {
   EnvironmentId,
   GitManagerReflogEntry,
   GitManagerReflogEntryKind,
+  GitManagerReflogSnapshot,
   GitManagerUndoCommitResult,
 } from "@bibcode/contracts";
 import { RefreshCwIcon, TriangleAlertIcon, Undo2Icon } from "lucide-react";
@@ -31,25 +32,30 @@ const UNDOABLE_REFLOG_KINDS = new Set<GitManagerReflogEntryKind>([
   "rebase",
 ]);
 
+const REBASE_FINISH_RE = /^rebase(?:\s+-\S+)*\s*\(\s*finish\s*\)/i;
+const REBASE_START_RE = /^rebase(?:\s+-\S+)*\s*\(\s*start\s*\)/i;
+const REBASE_ABORT_RE = /^rebase(?:\s+-\S+)*\s*\(\s*abort\s*\)/i;
+const COMMIT_AMEND_RE = /^commit\s*\(\s*amend\s*\)/i;
+
 const EMPTY_REFLOG_ENTRIES: ReadonlyArray<GitManagerReflogEntry> = Object.freeze([]);
 
 // Built-in theme contrast (from themes/baseTokenValues.ts):
-// Light (#ffffff on #262626): rest 15.10:1, hover (/90) 10.97:1, active (/85) 9.31:1
-// Dark (#161616 on #f5f5f5): rest 16.57:1, hover (/90) 13.52:1, active (/85) 12.14:1
+// Light (#ffffff on #262626): rest 15.13:1, hover (/90) 11.03:1, active (/85) 9.29:1
+// Dark (#161616 on #f5f5f5): rest 16.60:1, hover (/90) 13.58:1, active (/85) 12.21:1
 const HIGH_CONTRAST_PRIMARY_BUTTON_CLASS =
-  "border-foreground bg-foreground text-background shadow-xs [:hover,[data-pressed]]:border-foreground/90 [:hover,[data-pressed]]:bg-foreground/90 [:active,[data-pressed]]:bg-foreground/85";
+  "border-foreground bg-foreground text-background shadow-xs [:hover,[data-pressed]]:border-foreground/90 [:hover,[data-pressed]]:bg-foreground/90 [:hover,[data-pressed]]:text-background [:active,[data-pressed]]:bg-foreground/85 [:active:hover,[data-pressed]]:bg-foreground/85 [:active:hover,[data-pressed]]:text-background";
 
 // Built-in theme contrast (from themes/baseTokenValues.ts):
-// Light (#ffffff on #c10007): rest 6.42:1, hover (/90) 5.85:1, active (/85) 5.56:1
+// Light (#ffffff on #c10007): rest 6.42:1, hover (/90) 5.85:1, active (/85) 5.49:1
 // Dark (#161616 on #ff6467): rest 6.27:1, hover (/90) 5.31:1, active (/85) 4.88:1
 const HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS =
-  "border-destructive-foreground bg-destructive-foreground text-background shadow-xs [:hover,[data-pressed]]:border-destructive-foreground/90 [:hover,[data-pressed]]:bg-destructive-foreground/90 [:active,[data-pressed]]:bg-destructive-foreground/85";
+  "border-destructive-foreground bg-destructive-foreground text-background shadow-xs [:hover,[data-pressed]]:border-destructive-foreground/90 [:hover,[data-pressed]]:bg-destructive-foreground/90 [:hover,[data-pressed]]:text-background [:active,[data-pressed]]:bg-destructive-foreground/85 [:active:hover,[data-pressed]]:bg-destructive-foreground/85 [:active:hover,[data-pressed]]:text-background";
 
 export type GitManagerUndoResetMode = "mixed" | "soft";
 
 export type GitManagerUndoCommitOutcome =
   | { readonly ok: true; readonly value: GitManagerUndoCommitResult }
-  | { readonly ok: false; readonly error: string };
+  | { readonly ok: false; readonly error: string; readonly code?: string | null | undefined };
 
 interface UndoConfirmState {
   readonly bindingKey: string | null;
@@ -76,6 +82,96 @@ const EMPTY_DISCOVERED_GUARDS: UndoDiscoveredGuards = {
   dirty: false,
   pushed: false,
 };
+
+interface UndoConfirmedBaseline {
+  readonly checkoutCwd: string;
+  readonly branchName: string | null;
+  readonly headSha: string | null;
+}
+
+interface UndoStaleLock {
+  readonly snapshot: GitManagerReflogSnapshot | null;
+  readonly message: string;
+}
+
+interface UndoRefreshState {
+  readonly baselineSnapshot: GitManagerReflogSnapshot | null;
+  readonly sawPending: boolean;
+}
+
+function isAmendCommitEntry(entry: GitManagerReflogEntry): boolean {
+  return entry.kind === "commit" && COMMIT_AMEND_RE.test(entry.message.trimStart());
+}
+
+function combineConservativeRewindsPushed(values: ReadonlyArray<boolean | null>): boolean | null {
+  if (values.some((value) => value === true)) return true;
+  if (values.some((value) => value === null)) return null;
+  return false;
+}
+
+function buildUndoableReflogEntries(
+  allEntries: ReadonlyArray<GitManagerReflogEntry>,
+): ReadonlyArray<GitManagerReflogEntry> {
+  const result: GitManagerReflogEntry[] = [];
+  let index = 0;
+  while (index < allEntries.length) {
+    const entry = allEntries[index]!;
+    if (!UNDOABLE_REFLOG_KINDS.has(entry.kind)) {
+      index += 1;
+      continue;
+    }
+
+    if (entry.kind === "rebase") {
+      const trimmedMessage = entry.message.trimStart();
+      if (REBASE_FINISH_RE.test(trimmedMessage)) {
+        let endIndex = index + 1;
+        while (endIndex < allEntries.length && allEntries[endIndex]!.kind === "rebase") {
+          const candidateMessage = allEntries[endIndex]!.message.trimStart();
+          if (REBASE_FINISH_RE.test(candidateMessage) || REBASE_ABORT_RE.test(candidateMessage)) {
+            break;
+          }
+          endIndex += 1;
+          if (REBASE_START_RE.test(candidateMessage)) {
+            break;
+          }
+        }
+        const block = allEntries.slice(index, endIndex);
+        const earliest = block[block.length - 1]!;
+        const resolvedPreviousHeadSha = earliest.previousHeadSha;
+        index = endIndex;
+
+        if (resolvedPreviousHeadSha !== null && resolvedPreviousHeadSha === entry.sha) {
+          continue;
+        }
+        const destinationEntry =
+          resolvedPreviousHeadSha !== null
+            ? allEntries.find((candidate) => candidate.sha === resolvedPreviousHeadSha)
+            : undefined;
+        const rewindsPushed = combineConservativeRewindsPushed([
+          ...block.map((item) => item.rewindsPushed),
+          ...(destinationEntry !== undefined ? [destinationEntry.rewindsPushed] : []),
+        ]);
+        result.push({
+          ...entry,
+          previousHeadSha: resolvedPreviousHeadSha,
+          rewindsPushed,
+        });
+        continue;
+      }
+
+      index += 1;
+      if (entry.previousHeadSha !== null && entry.previousHeadSha === entry.sha) {
+        continue;
+      }
+      result.push(entry);
+      continue;
+    }
+
+    index += 1;
+    result.push(entry);
+  }
+  return result;
+}
 
 function reflogKindClass(kind: GitManagerReflogEntryKind): string {
   switch (kind) {
@@ -107,6 +203,7 @@ export interface GitManagerUndoDialogProps {
   readonly sessionToken: number | string;
   readonly checkoutLabel: string;
   readonly branch: string | null;
+  readonly liveHeadSha?: string | null | undefined;
   readonly isDetached?: boolean | undefined;
   readonly hasUpstream?: boolean | undefined;
   readonly ahead?: number | undefined;
@@ -137,6 +234,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   sessionToken,
   checkoutLabel,
   branch,
+  liveHeadSha,
   isDetached = false,
   hasUpstream,
   ahead,
@@ -157,12 +255,18 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
 
   const [wasOpen, setWasOpen] = useState(open);
   const [openGeneration, setOpenGeneration] = useState(0);
+  const [refreshGeneration, setRefreshGeneration] = useState(0);
   const [selectedEntryKey, setSelectedEntryKey] = useState<string | null>(null);
   const [resetMode, setResetMode] = useState<GitManagerUndoResetMode>("mixed");
   const [confirmState, setConfirmState] = useState<UndoConfirmState>(EMPTY_CONFIRM_STATE);
   const [discoveredGuards, setDiscoveredGuards] =
     useState<UndoDiscoveredGuards>(EMPTY_DISCOVERED_GUARDS);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [staleLock, setStaleLock] = useState<UndoStaleLock | null>(null);
+  const [refreshState, setRefreshState] = useState<UndoRefreshState | null>(null);
+  const [confirmedBaseline, setConfirmedBaseline] = useState<UndoConfirmedBaseline | null>(() =>
+    open ? { checkoutCwd: scope.cwd, branchName: branch, headSha: liveHeadSha ?? null } : null,
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
 
@@ -173,8 +277,17 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     setConfirmState(EMPTY_CONFIRM_STATE);
     setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
     setLocalError(null);
+    setStaleLock(null);
+    setRefreshState(null);
     if (open) {
       setOpenGeneration((current) => current + 1);
+      setConfirmedBaseline({
+        checkoutCwd: scope.cwd,
+        branchName: branch,
+        headSha: liveHeadSha ?? null,
+      });
+    } else {
+      setConfirmedBaseline(null);
     }
   }
 
@@ -194,10 +307,57 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   const allEntries = snapshot?.entries ?? EMPTY_REFLOG_ENTRIES;
   const headSha = snapshot?.headSha ?? null;
 
-  const undoableEntries = useMemo(
-    () => allEntries.filter((entry) => UNDOABLE_REFLOG_KINDS.has(entry.kind)),
-    [allEntries],
-  );
+  if (open) {
+    if (
+      confirmedBaseline !== null &&
+      confirmedBaseline.headSha === null &&
+      headSha !== null &&
+      confirmedBaseline.checkoutCwd === scope.cwd &&
+      confirmedBaseline.branchName === branch &&
+      refreshState === null
+    ) {
+      setConfirmedBaseline({
+        checkoutCwd: scope.cwd,
+        branchName: branch,
+        headSha,
+      });
+    }
+
+    if (refreshState !== null) {
+      if (reflogQuery.isPending && !refreshState.sawPending) {
+        setRefreshState({
+          baselineSnapshot: refreshState.baselineSnapshot,
+          sawPending: true,
+        });
+      } else if (
+        !reflogQuery.isPending &&
+        (refreshState.sawPending || snapshot !== refreshState.baselineSnapshot)
+      ) {
+        setRefreshState(null);
+        setRefreshGeneration((current) => current + 1);
+        setConfirmState(EMPTY_CONFIRM_STATE);
+        setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
+        if (reflogQuery.error === null) {
+          setStaleLock(null);
+          setLocalError(null);
+          setConfirmedBaseline({
+            checkoutCwd: scope.cwd,
+            branchName: branch,
+            headSha: snapshot?.headSha ?? liveHeadSha ?? null,
+          });
+        }
+      }
+    } else if (resetErrorCode === "head-moved" && staleLock === null) {
+      setStaleLock({
+        snapshot,
+        message:
+          resetErrorMessage ??
+          "HEAD moved before undo started. Refresh reflog and review the updated entries.",
+      });
+    }
+  }
+
+  const undoableEntries = useMemo(() => buildUndoableReflogEntries(allEntries), [allEntries]);
 
   const selectedEntry = useMemo(() => {
     if (undoableEntries.length === 0) return null;
@@ -214,10 +374,13 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     return allEntries.find((entry) => entry.sha === previousSha) ?? null;
   }, [allEntries, selectedEntry?.previousHeadSha]);
 
+  const selectedIsAmendCommit = selectedEntry !== null && isAmendCommitEntry(selectedEntry);
+
   const usesUndoCommit =
     selectedEntry !== null &&
     selectedEntry.selector === "HEAD@{0}" &&
     selectedEntry.kind === "commit" &&
+    !selectedIsAmendCommit &&
     (headSha === null || selectedEntry.sha === headSha) &&
     !isDetached &&
     !(hasUpstream === true && ahead === 0) &&
@@ -227,7 +390,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   const bindingKey =
     !open || selectedEntry === null
       ? null
-      : `${scopeKey}:${sessionToken}:${openGeneration}:${selectedEntry.selector}:${selectedEntry.sha}:${selectedEntry.previousHeadSha ?? ""}:${headSha ?? ""}`;
+      : `${scopeKey}:${sessionToken}:${openGeneration}:${refreshGeneration}:${selectedEntry.selector}:${selectedEntry.sha}:${selectedEntry.previousHeadSha ?? ""}:${headSha ?? ""}`;
 
   const dirtyConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowDirty;
   const pushedConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowPushed;
@@ -259,7 +422,8 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     });
   }
 
-  const headMoved = !usesUndoCommit && resetErrorCode === "head-moved";
+  const isRefreshingReflog = refreshState !== null || (reflogQuery.isPending && snapshot !== null);
+  const headMoved = staleLock !== null || (!usesUndoCommit && resetErrorCode === "head-moved");
   const dirtyGuardRequired = !usesUndoCommit && (isDirty === true || discoveredDirty);
   const isPushedRewind =
     !usesUndoCommit &&
@@ -280,64 +444,97 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     disabledReason ??
     (effectiveBusy
       ? "Undoing…"
-      : reflogQuery.isPending && snapshot === null
-        ? "Loading recent Git actions…"
-        : selectedEntry === null
-          ? "No undoable Git actions are available."
-          : headMoved
-            ? "HEAD moved before undo started. Refresh reflog to review updated entries."
-            : missingPreviousHead
-              ? "Cannot undo this entry because no earlier HEAD commit is recorded."
-              : dirtyGuardRequired && !dirtyConfirmed
-                ? "Confirm handling uncommitted changes before undoing."
-                : isPushedRewind && !pushedConfirmed
-                  ? "Confirm rewinding pushed history before undoing."
-                  : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
-                    ? "Confirm rewinding with unknown upstream status before undoing."
-                    : null);
+      : isRefreshingReflog
+        ? "Refreshing reflog…"
+        : reflogQuery.isPending && snapshot === null
+          ? "Loading recent Git actions…"
+          : selectedEntry === null
+            ? "No undoable Git actions are available."
+            : headMoved
+              ? "HEAD moved before undo started. Refresh reflog to review updated entries."
+              : missingPreviousHead
+                ? "Cannot undo this entry because no earlier HEAD commit is recorded."
+                : dirtyGuardRequired && !dirtyConfirmed
+                  ? "Confirm handling uncommitted changes before undoing."
+                  : isPushedRewind && !pushedConfirmed
+                    ? "Confirm rewinding pushed history before undoing."
+                    : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
+                      ? "Confirm rewinding with unknown upstream status before undoing."
+                      : null);
 
   const handleClose = useCallback(() => {
     if (effectiveBusy) return;
     setConfirmState(EMPTY_CONFIRM_STATE);
     setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
     setLocalError(null);
+    setStaleLock(null);
+    setRefreshState(null);
     onClearResetError?.();
     onClose();
   }, [effectiveBusy, onClearResetError, onClose]);
 
   const handleRefreshReflog = useCallback(() => {
+    setRefreshState({
+      baselineSnapshot: snapshot,
+      sawPending: reflogQuery.isPending,
+    });
     setConfirmState(EMPTY_CONFIRM_STATE);
     setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
     setLocalError(null);
     onClearResetError?.();
     reflogQuery.refresh();
-  }, [onClearResetError, reflogQuery]);
+  }, [onClearResetError, reflogQuery, snapshot]);
 
   const handleSelectEntry = useCallback(
     (entry: GitManagerReflogEntry) => {
       if (effectiveBusy) return;
       setSelectedEntryKey(entryKey(entry));
       setConfirmState(EMPTY_CONFIRM_STATE);
+      if (headMoved || isRefreshingReflog) return;
       setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
       setLocalError(null);
       onClearResetError?.();
     },
-    [effectiveBusy, onClearResetError],
+    [effectiveBusy, headMoved, isRefreshingReflog, onClearResetError],
   );
 
   const handleConfirm = useCallback(async () => {
     if (confirmDisabledReason !== null || selectedEntry === null || submittingRef.current) return;
+
+    const staleDriftMessage =
+      confirmedBaseline !== null && confirmedBaseline.checkoutCwd !== scope.cwd
+        ? "The selected worktree changed before undo started. Refresh reflog to review updated entries."
+        : confirmedBaseline !== null && confirmedBaseline.branchName !== branch
+          ? "The checked-out branch changed before undo started. Refresh reflog to review updated entries."
+          : (liveHeadSha !== undefined && headSha !== null && liveHeadSha !== headSha) ||
+              (confirmedBaseline !== null &&
+                confirmedBaseline.headSha !== null &&
+                headSha !== null &&
+                confirmedBaseline.headSha !== headSha)
+            ? "HEAD moved before undo started. Refresh reflog to review updated entries."
+            : null;
+    if (staleDriftMessage !== null) {
+      setStaleLock({ snapshot, message: staleDriftMessage });
+      setLocalError(staleDriftMessage);
+      setConfirmState(EMPTY_CONFIRM_STATE);
+      return;
+    }
+
     submittingRef.current = true;
     setIsSubmitting(true);
     setLocalError(null);
     try {
       if (usesUndoCommit) {
         const outcome = await onUndoCommit({
-          cwd: scope.cwd,
-          branch,
+          cwd: confirmedBaseline?.checkoutCwd ?? scope.cwd,
+          branch: confirmedBaseline?.branchName ?? branch,
           headSha,
         });
         if (!outcome.ok) {
+          if (outcome.code === "head-moved") {
+            setStaleLock({ snapshot, message: outcome.error });
+            setConfirmState(EMPTY_CONFIRM_STATE);
+          }
           setLocalError(outcome.error);
           return;
         }
@@ -382,10 +579,12 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   }, [
     branch,
     confirmDisabledReason,
+    confirmedBaseline,
     dirtyConfirmed,
     dirtyGuardRequired,
     headSha,
     isPushedRewind,
+    liveHeadSha,
     onClose,
     onReset,
     onUndoCommit,
@@ -393,11 +592,13 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     resetMode,
     scope,
     selectedEntry,
+    snapshot,
     usesUndoCommit,
   ]);
 
   const resolvedErrorText =
     localError ??
+    staleLock?.message ??
     (usesUndoCommit
       ? null
       : resetErrorCode === "head-moved"
@@ -434,7 +635,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
             <Undo2Icon aria-hidden="true" className="size-4 shrink-0" />
             <span>Undo Recent Action</span>
           </DialogTitle>
-          <DialogDescription className="text-xs">
+          <DialogDescription className="text-xs text-foreground">
             Choose a recent local commit, reset, merge, or rebase to undo in {checkoutLabel}
             {branch !== null && branch !== checkoutLabel ? ` (${branch})` : ""}.
           </DialogDescription>
@@ -447,13 +648,13 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 {checkoutLabel}
                 {branch !== null && branch !== checkoutLabel ? ` (${branch})` : ""}
               </p>
-              <p className="truncate font-mono text-xs text-muted-foreground" title={scope.cwd}>
+              <p className="truncate font-mono text-xs text-foreground/90" title={scope.cwd}>
                 {scope.cwd}
               </p>
             </div>
             <Button
               aria-label="Refresh Reflog"
-              disabled={effectiveBusy}
+              disabled={effectiveBusy || isRefreshingReflog}
               size="xs"
               variant="outline"
               onClick={handleRefreshReflog}
@@ -477,7 +678,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
           )}
 
           {reflogQuery.isPending && snapshot === null ? (
-            <p className="rounded-md border border-border px-3 py-4 text-center text-xs text-muted-foreground">
+            <p className="rounded-md border border-border px-3 py-4 text-center text-xs text-foreground/90">
               Loading recent Git actions…
             </p>
           ) : reflogQuery.error !== null && undoableEntries.length === 0 ? (
@@ -493,7 +694,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
               <p className="font-medium text-foreground">
                 {headSha === null ? "No commits yet" : "No undoable local actions found"}
               </p>
-              <p className="mt-1 text-muted-foreground">
+              <p className="mt-1 text-foreground/90">
                 {headSha === null
                   ? "Create a commit first to record undoable Git history."
                   : "Recent commit, reset, merge, and rebase actions will appear here."}
@@ -512,7 +713,9 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 const age = formatUndoTimestamp(entry.timestamp);
                 const previewText =
                   entry.previousHeadSha !== null
-                    ? `Moves HEAD to ${entry.previousHeadSha.slice(0, 7)}`
+                    ? isAmendCommitEntry(entry)
+                      ? `Restore pre-amend commit ${entry.previousHeadSha.slice(0, 7)}`
+                      : `Moves HEAD to ${entry.previousHeadSha.slice(0, 7)}`
                     : "Root commit (no earlier HEAD)";
                 return (
                   <div key={key} role="listitem">
@@ -584,11 +787,23 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
               ) : (
                 <div className="space-y-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
                   <p>
-                    Moves <span className="font-mono font-medium">HEAD</span> to{" "}
-                    <span className="font-mono font-semibold">
-                      {selectedEntry.previousHeadSha.slice(0, 7)}
-                    </span>{" "}
-                    via guarded reset.
+                    {selectedIsAmendCommit ? (
+                      <>
+                        Restore pre-amend commit{" "}
+                        <span className="font-mono font-semibold">
+                          {selectedEntry.previousHeadSha.slice(0, 7)}
+                        </span>{" "}
+                        via guarded reset.
+                      </>
+                    ) : (
+                      <>
+                        Moves <span className="font-mono font-medium">HEAD</span> to{" "}
+                        <span className="font-mono font-semibold">
+                          {selectedEntry.previousHeadSha.slice(0, 7)}
+                        </span>{" "}
+                        via guarded reset.
+                      </>
+                    )}
                   </p>
                   <div
                     className="flex flex-wrap items-center gap-1.5"
@@ -639,7 +854,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                     <input
                       checked={dirtyConfirmed}
                       className="size-3.5 accent-primary"
-                      disabled={effectiveBusy || headMoved}
+                      disabled={effectiveBusy || headMoved || isRefreshingReflog}
                       id={dirtyCheckboxId}
                       type="checkbox"
                       onChange={(event) =>
@@ -670,7 +885,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                     <input
                       checked={pushedConfirmed}
                       className="size-3.5 accent-primary"
-                      disabled={effectiveBusy || headMoved}
+                      disabled={effectiveBusy || headMoved || isRefreshingReflog}
                       id={pushedCheckboxId}
                       type="checkbox"
                       onChange={(event) =>
@@ -701,7 +916,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                     <input
                       checked={unknownUpstreamConfirmed}
                       className="size-3.5 accent-primary"
-                      disabled={effectiveBusy || headMoved}
+                      disabled={effectiveBusy || headMoved || isRefreshingReflog}
                       id={unknownUpstreamCheckboxId}
                       type="checkbox"
                       onChange={(event) =>
@@ -728,7 +943,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
           <GitManagerDisabledReasonButton
             className={confirmButtonClass}
             disabledReason={confirmDisabledReason}
-            variant={isPushedRewind ? "destructive" : "default"}
+            variant="secondary"
             onClick={() => void handleConfirm()}
           >
             {confirmLabel}

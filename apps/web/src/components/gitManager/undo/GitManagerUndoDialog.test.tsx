@@ -512,4 +512,338 @@ describe("GitManagerUndoDialog", () => {
     expect(h.refreshReflog).toHaveBeenCalledOnce();
     expect(onClearResetError).toHaveBeenCalledOnce();
   });
+
+  it("collapses a completed multi-entry Git rebase block into one undoable entry targeting pre-rebase HEAD and suppresses no-op rebase rows", async () => {
+    const preRebaseSha = "6".repeat(40);
+    const noopSha = "7".repeat(40);
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: HEAD_SHA,
+        selector: "HEAD@{0}",
+        kind: "rebase",
+        message: "rebase (finish): returning to refs/heads/feature",
+        timestamp: 1_700_000_400_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{1}",
+        kind: "rebase",
+        message: "rebase (pick): second commit",
+        timestamp: 1_700_000_350_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: PREV_SHA,
+        shortSha: "2222222",
+        previousHeadSha: preRebaseSha,
+        selector: "HEAD@{2}",
+        kind: "rebase",
+        message: "rebase (start): checkout main",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: preRebaseSha,
+        shortSha: "6666666",
+        previousHeadSha: OLDER_SHA,
+        selector: "HEAD@{3}",
+        kind: "commit",
+        message: "commit: pre-rebase tip",
+        timestamp: 1_700_000_200_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: noopSha,
+        shortSha: "7777777",
+        previousHeadSha: noopSha,
+        selector: "HEAD@{4}",
+        kind: "rebase",
+        message: "rebase (finish): already up to date",
+        timestamp: 1_700_000_100_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const onReset = vi.fn(async () => true);
+    const onUndoCommit = vi.fn();
+    await renderDialog({ onReset, onUndoCommit });
+
+    const options = [
+      ...document.body.querySelectorAll<HTMLButtonElement>("button[data-undo-selector]"),
+    ];
+    expect(options.map((el) => el.getAttribute("data-undo-selector"))).toEqual([
+      "HEAD@{0}",
+      "HEAD@{3}",
+    ]);
+    expect(document.body.textContent).toContain("6666666");
+
+    const confirmBtn = findDialogButton("Undo to 6666666");
+    expect(confirmBtn.disabled).toBe(false);
+    await act(async () => confirmBtn.click());
+
+    expect(onUndoCommit).not.toHaveBeenCalled();
+    expect(onReset).toHaveBeenCalledWith(preRebaseSha, "mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: false,
+    });
+  });
+
+  it("propagates conservative rewindsPushed across a collapsed rebase block", async () => {
+    const preRebaseSha = "6".repeat(40);
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: HEAD_SHA,
+        selector: "HEAD@{0}",
+        kind: "rebase",
+        message: "rebase (finish): returning to refs/heads/feature",
+        timestamp: 1_700_000_400_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: preRebaseSha,
+        selector: "HEAD@{1}",
+        kind: "rebase",
+        message: "rebase (start): checkout main",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: true,
+      },
+    ]);
+
+    const onReset = vi.fn(async () => true);
+    await renderDialog({ onReset });
+
+    expect(document.body.textContent).toContain("Rewinds already-pushed history");
+    expect(findDialogButton("Undo to 6666666").disabled).toBe(true);
+    const checkbox = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => checkbox.click());
+    await act(async () => findDialogButton("Undo to 6666666").click());
+    expect(onReset).toHaveBeenCalledWith(preRebaseSha, "mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: true,
+    });
+  });
+
+  it("routes commit (amend) at HEAD@{0} through guarded reset to previousHeadSha rather than undoCommit", async () => {
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{0}",
+        kind: "commit",
+        message: "commit (amend): refine commit message",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const onUndoCommit = vi.fn();
+    const onReset = vi.fn(async () => true);
+    await renderDialog({ onUndoCommit, onReset });
+
+    expect(document.body.textContent).toContain("Restore pre-amend commit 2222222");
+    const confirmBtn = findDialogButton("Undo to 2222222");
+    expect(confirmBtn.disabled).toBe(false);
+    await act(async () => confirmBtn.click());
+
+    expect(onUndoCommit).not.toHaveBeenCalled();
+    expect(onReset).toHaveBeenCalledWith(PREV_SHA, "mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: false,
+    });
+  });
+
+  it("keeps confirmation locked across entry switches and pending Refresh Reflog after head-moved until a fresh reflog arrives", async () => {
+    const freshHeadSha = "9".repeat(40);
+    const freshPrevSha = "8".repeat(40);
+    const staleSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{0}",
+        kind: "reset",
+        message: "reset: moving to HEAD~1",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: PREV_SHA,
+        shortSha: "2222222",
+        previousHeadSha: OLDER_SHA,
+        selector: "HEAD@{1}",
+        kind: "merge",
+        message: "merge feature",
+        timestamp: 1_700_000_200_000,
+        rewindsPushed: false,
+      },
+    ]);
+    h.reflogSnapshot = staleSnapshot;
+
+    const onReset = vi.fn(async () => true);
+    const onClearResetError = vi.fn();
+    await renderDialog({
+      onReset,
+      onClearResetError,
+      resetErrorCode: "head-moved",
+      resetErrorMessage: "HEAD moved before reset started.",
+    });
+
+    expect(findDialogButton("Undo to 2222222").disabled).toBe(true);
+
+    // Selecting another entry on the SAME stale snapshot MUST NOT unlock confirmation.
+    await act(async () => selectReflogOption("HEAD@{1}").click());
+    expect(findDialogButton("Undo to 3333333").disabled).toBe(true);
+    expect(onClearResetError).not.toHaveBeenCalled();
+
+    // Clicking Refresh Reflog with a delayed/pending response MUST stay locked even after resetErrorCode clears.
+    h.refreshReflog.mockImplementation(() => {
+      h.reflogPending = true;
+    });
+    await act(async () => findDialogButton("Refresh Reflog").click());
+    expect(h.refreshReflog).toHaveBeenCalledOnce();
+
+    await renderDialog({
+      onReset,
+      onClearResetError,
+      resetErrorCode: null,
+      resetErrorMessage: null,
+    });
+    expect(findDialogButton("Undo to 3333333").disabled).toBe(true);
+    expect(document.body.textContent).toContain("Refreshing reflog");
+
+    // Resolve fresh reflog snapshot with a pushed entry -> unlocks ONLY after checking the fresh checkbox!
+    h.reflogPending = false;
+    h.reflogSnapshot = sampleSnapshot(
+      [
+        {
+          sha: freshHeadSha,
+          shortSha: "9999999",
+          previousHeadSha: freshPrevSha,
+          selector: "HEAD@{0}",
+          kind: "merge",
+          message: "merge origin/main",
+          timestamp: 1_700_000_500_000,
+          rewindsPushed: true,
+        },
+      ],
+      freshHeadSha,
+    );
+    await renderDialog({
+      onReset,
+      onClearResetError,
+      resetErrorCode: null,
+      resetErrorMessage: null,
+    });
+    expect(findDialogButton("Undo to 8888888").disabled).toBe(true);
+    const freshCheckbox = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(freshCheckbox.checked).toBe(false);
+    expect(freshCheckbox.disabled).toBe(false);
+
+    await act(async () => freshCheckbox.click());
+    expect(findDialogButton("Undo to 8888888").disabled).toBe(false);
+    await act(async () => findDialogButton("Undo to 8888888").click());
+    expect(onReset).toHaveBeenCalledWith(freshPrevSha, "mixed", {
+      expectedHeadSha: freshHeadSha,
+      allowDirty: false,
+      allowPushed: true,
+    });
+  });
+
+  it("uses WCAG AA foreground description tokens and secondary-variant active:hover overrides for both primary and pushed Undo confirm buttons", async () => {
+    await renderDialog();
+
+    const description = document.body.querySelector<HTMLElement>(
+      '[data-slot="dialog-description"]',
+    );
+    expect(description).not.toBeNull();
+    expect(description?.className).toContain("text-foreground");
+    expect(description?.className).not.toContain("text-muted-foreground");
+
+    const primaryBtn = findDialogButton("Undo Commit");
+    expect(primaryBtn.className).toContain("bg-foreground");
+    expect(primaryBtn.className).toContain("text-background");
+    expect(primaryBtn.className).toContain("[:active:hover,[data-pressed]]:bg-foreground/85");
+    expect(primaryBtn.className).toContain("[:active:hover,[data-pressed]]:text-background");
+    expect(primaryBtn.className).not.toContain("bg-primary-active");
+
+    // Select pushed entry to verify destructive confirm button uses the same secondary-variant active:hover overrides.
+    await act(async () => selectReflogOption("HEAD@{3}").click());
+    const destructiveBtn = findDialogButton("Undo to 5555555");
+    expect(destructiveBtn.className).toContain("bg-destructive-foreground");
+    expect(destructiveBtn.className).toContain("text-background");
+    expect(destructiveBtn.className).toContain(
+      "[:active:hover,[data-pressed]]:bg-destructive-foreground/85",
+    );
+    expect(destructiveBtn.className).toContain("[:active:hover,[data-pressed]]:text-background");
+    expect(destructiveBtn.className).not.toContain("bg-primary-active");
+    expect(destructiveBtn.className).not.toMatch(/\bbg-destructive\b(?!-)/);
+  });
+
+  it("refuses to dispatch undo when liveHeadSha or branch drifts before confirm and prompts Refresh Reflog", async () => {
+    const onUndoCommit = vi.fn();
+    const onReset = vi.fn();
+    await renderDialog({
+      branch: "main",
+      liveHeadSha: HEAD_SHA,
+      onUndoCommit,
+      onReset,
+    });
+
+    // External commit updates liveHeadSha before the user confirms.
+    await renderDialog({
+      branch: "main",
+      liveHeadSha: "9".repeat(40),
+      onUndoCommit,
+      onReset,
+    });
+
+    await act(async () => findDialogButton("Undo Commit").click());
+    expect(onUndoCommit).not.toHaveBeenCalled();
+    expect(onReset).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("Refresh reflog");
+    expect(findDialogButton("Undo Commit").disabled).toBe(true);
+
+    // Reopen on main and verify external branch switch also aborts guarded reset before dispatch.
+    await renderDialog({
+      open: false,
+      branch: "main",
+      liveHeadSha: HEAD_SHA,
+      onUndoCommit,
+      onReset,
+    });
+    await renderDialog({
+      open: true,
+      branch: "main",
+      liveHeadSha: HEAD_SHA,
+      onUndoCommit,
+      onReset,
+    });
+    await act(async () => selectReflogOption("HEAD@{1}").click());
+    await renderDialog({
+      open: true,
+      branch: "feature",
+      liveHeadSha: HEAD_SHA,
+      onUndoCommit,
+      onReset,
+    });
+    await act(async () => findDialogButton("Undo to 3333333").click());
+    expect(onReset).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      "checked-out branch changed",
+    );
+    expect(findDialogButton("Undo to 3333333").disabled).toBe(true);
+  });
 });
