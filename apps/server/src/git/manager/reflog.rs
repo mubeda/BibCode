@@ -67,6 +67,7 @@ pub enum GitManagerReflogError {
 struct RawReflogRow {
     sha: String,
     short_sha: String,
+    previous_head_sha: Option<String>,
     message: String,
     timestamp: u64,
 }
@@ -132,6 +133,9 @@ fn parse_reflog_rows(stdout: &str) -> Result<Vec<RawReflogRow>, GitManagerReflog
         rows.push(RawReflogRow {
             sha: sha.to_owned(),
             short_sha: short_sha.to_owned(),
+            // `git log -g` does not emit the recorded old OID; fallback rows stay single-read
+            // and never race a second read of `logs/HEAD` or guess from adjacent entries.
+            previous_head_sha: None,
             message,
             timestamp: seconds.saturating_mul(1_000),
         });
@@ -155,12 +159,6 @@ async fn upstream_merge_base(
         .await
 }
 
-#[derive(Clone, Debug)]
-struct RawReflogOidPair {
-    old_oid: String,
-    new_oid: String,
-}
-
 fn is_valid_hex_oid(value: &str) -> bool {
     (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -169,10 +167,35 @@ fn is_zero_oid(value: &str) -> bool {
     value.bytes().all(|byte| byte == b'0')
 }
 
-fn parse_head_reflog_oid_pairs(content: &str, limit: usize) -> Vec<RawReflogOidPair> {
-    let mut pairs = Vec::with_capacity(limit.min(64));
-    for line in content.lines().rev() {
-        let header = line.split('\t').next().unwrap_or(line);
+fn is_reflog_timezone(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 5 && matches!(bytes[0], b'+' | b'-') && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn parse_head_reflog_header_timestamp_ms(header: &str) -> u64 {
+    let mut rev_tokens = header.split_ascii_whitespace().rev();
+    let Some(last) = rev_tokens.next() else {
+        return 0;
+    };
+    let seconds = if is_reflog_timezone(last) {
+        rev_tokens
+            .next()
+            .and_then(|token| token.parse::<u64>().ok())
+            .unwrap_or(0)
+    } else {
+        last.parse::<u64>().unwrap_or(0)
+    };
+    seconds.saturating_mul(1_000)
+}
+
+fn parse_head_reflog_entries(content: &str, limit: usize) -> Vec<RawReflogRow> {
+    let mut rows = Vec::with_capacity(limit.min(64));
+    for raw_line in content.lines().rev() {
+        let line = raw_line.trim_end_matches('\r');
+        let (header, raw_message) = match line.split_once('\t') {
+            Some((header, message)) => (header, message),
+            None => (line, ""),
+        };
         let mut tokens = header.split_ascii_whitespace();
         let (Some(old_oid), Some(new_oid)) = (tokens.next(), tokens.next()) else {
             continue;
@@ -180,34 +203,44 @@ fn parse_head_reflog_oid_pairs(content: &str, limit: usize) -> Vec<RawReflogOidP
         if !is_valid_hex_oid(old_oid) || !is_valid_hex_oid(new_oid) || is_zero_oid(new_oid) {
             continue;
         }
-        pairs.push(RawReflogOidPair {
-            old_oid: old_oid.to_ascii_lowercase(),
-            new_oid: new_oid.to_ascii_lowercase(),
+        let sha = new_oid.to_ascii_lowercase();
+        let short_sha = sha[..7].to_owned();
+        let previous_head_sha = (!is_zero_oid(old_oid)).then(|| old_oid.to_ascii_lowercase());
+        rows.push(RawReflogRow {
+            sha,
+            short_sha,
+            previous_head_sha,
+            message: raw_message.trim().to_owned(),
+            timestamp: parse_head_reflog_header_timestamp_ms(header),
         });
-        if pairs.len() >= limit {
+        if rows.len() >= limit {
             break;
         }
     }
-    pairs
+    rows
 }
 
-async fn read_head_reflog_oid_pairs(
+/// Reads `logs/HEAD` in a single bounded snapshot so every entry's `(old_oid, new_oid, timestamp,
+/// message)` comes from the exact same line with zero race against concurrent HEAD updates.
+/// Returns `Ok(None)` when `logs/HEAD` is absent or unreadable (for example, reftable repositories)
+/// so the caller can fall back cleanly to `git log -g`.
+async fn read_head_reflog_snapshot(
     repository: &GitRepository,
     cwd: &Path,
     limit: usize,
     cancellation: &CancellationToken,
-) -> Result<Vec<RawReflogOidPair>, GitCommandError> {
+) -> Result<Option<Vec<RawReflogRow>>, GitCommandError> {
     let Some(reflog_path) = repository
         .git_manager_git_path(cwd, "logs/HEAD", cancellation)
         .await?
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Ok(mut file) = tokio::fs::File::open(&reflog_path).await else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let Ok(metadata) = file.metadata().await else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let file_len = metadata.len();
     let truncated = file_len > MAX_REFLOG_TAIL_BYTES;
@@ -217,22 +250,22 @@ async fn read_head_reflog_oid_pairs(
             .await
             .is_err()
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let mut bytes = Vec::with_capacity(file_len.min(MAX_REFLOG_TAIL_BYTES) as usize);
     if file.read_to_end(&mut bytes).await.is_err() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let raw = String::from_utf8_lossy(&bytes);
     let content = if truncated {
         match raw.find('\n') {
             Some(newline) => &raw[newline + 1..],
-            None => return Ok(Vec::new()),
+            None => return Ok(Some(Vec::new())),
         }
     } else {
         raw.as_ref()
     };
-    Ok(parse_head_reflog_oid_pairs(content, limit))
+    Ok(Some(parse_head_reflog_entries(content, limit)))
 }
 
 async fn sha_rewinds_pushed_for_merge_base(
@@ -299,19 +332,23 @@ pub async fn get_reflog(
     let clamped_limit = limit
         .unwrap_or(DEFAULT_REFLOG_LIMIT)
         .clamp(1, MAX_REFLOG_LIMIT);
-    let output = repository
-        .git_manager_reflog(cwd, clamped_limit, cancellation)
-        .await?;
-    if output.exit_code != 0 && output.stdout.trim().is_empty() {
-        return Ok(GitManagerReflogSnapshot {
-            head_sha: Some(head_sha),
-            entries: Vec::new(),
-        });
-    }
-    let rows = parse_reflog_rows(&output.stdout)?;
+    let rows = match read_head_reflog_snapshot(repository, cwd, clamped_limit, cancellation).await?
+    {
+        Some(rows) => rows,
+        None => {
+            let output = repository
+                .git_manager_reflog(cwd, clamped_limit, cancellation)
+                .await?;
+            if output.exit_code != 0 && output.stdout.trim().is_empty() {
+                return Ok(GitManagerReflogSnapshot {
+                    head_sha: Some(head_sha),
+                    entries: Vec::new(),
+                });
+            }
+            parse_reflog_rows(&output.stdout)?
+        }
+    };
     let visible_len = rows.len().min(clamped_limit);
-    let recorded_oid_pairs =
-        read_head_reflog_oid_pairs(repository, cwd, visible_len, cancellation).await?;
 
     let merge_base = upstream_merge_base(repository, cwd, cancellation).await?;
     let mut at_or_ahead: HashSet<String> = HashSet::new();
@@ -346,10 +383,7 @@ pub async fn get_reflog(
     let mut fallback_cache: HashMap<String, Option<bool>> = HashMap::new();
     let mut entries = Vec::with_capacity(visible_len);
     for (index, row) in rows.iter().take(visible_len).enumerate() {
-        let previous_head_sha = recorded_oid_pairs
-            .get(index)
-            .filter(|pair| pair.new_oid == row.sha && !is_zero_oid(&pair.old_oid))
-            .map(|pair| pair.old_oid.clone());
+        let previous_head_sha = row.previous_head_sha.clone();
         let rewinds_pushed = match merge_base.as_deref() {
             None => None,
             Some(_) if at_or_ahead.contains(&row.sha) => Some(false),
@@ -799,5 +833,113 @@ mod tests {
         );
         assert_eq!(snapshot.entries[1].sha, sha_a);
         assert_eq!(snapshot.entries[1].previous_head_sha, None);
+    }
+
+    #[tokio::test]
+    async fn single_snapshot_reflog_never_mismatches_old_oid_with_intervening_same_tip_reset() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use crate::git::{BoxGitProcessFuture, GitProcessRunner, ProcessRequest, ProcessRunner};
+
+        struct InterveningResetRunner {
+            inner: ProcessRunner,
+            repo: std::path::PathBuf,
+            log_g_calls: Arc<AtomicUsize>,
+            injected_reset: Arc<AtomicUsize>,
+        }
+
+        impl GitProcessRunner for InterveningResetRunner {
+            fn run<'a>(
+                &'a self,
+                request: ProcessRequest,
+                cancellation: &'a CancellationToken,
+            ) -> BoxGitProcessFuture<'a> {
+                let operation = request.operation.clone();
+                let repo = self.repo.clone();
+                let log_g_calls = self.log_g_calls.clone();
+                let injected_reset = self.injected_reset.clone();
+                if operation == "GitManager.getReflog" {
+                    log_g_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                let fut = self.inner.run(request, cancellation);
+                Box::pin(async move {
+                    let result = fut.await;
+                    // Simulate a concurrent `B -> B` reset arriving between the first Git command
+                    // and reading `logs/HEAD`. In a two-read implementation (`git log -g` then
+                    // `logs/HEAD`), this caused `commit B` to borrow `reset`'s `old_oid = B`.
+                    if (operation == "GitManager.getReflog"
+                        || operation == "GitManager.reflog.gitPath")
+                        && injected_reset.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        git(&repo, &["reset", "-q", "--soft", "HEAD"]);
+                    }
+                    result
+                })
+            }
+        }
+
+        let root = TempDir::new().expect("tempdir");
+        let repo = root.path().join("repo");
+        init_repo(&repo);
+
+        fs::write(repo.join("file.txt"), "A\n").expect("A");
+        git(&repo, &["add", "file.txt"]);
+        git(&repo, &["commit", "-q", "-m", "commit A"]);
+        let sha_a = git(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("file.txt"), "B\n").expect("B");
+        git(&repo, &["add", "file.txt"]);
+        git(&repo, &["commit", "-q", "-m", "commit B"]);
+        let sha_b = git(&repo, &["rev-parse", "HEAD"]);
+
+        let log_g_calls = Arc::new(AtomicUsize::new(0));
+        let injected_reset = Arc::new(AtomicUsize::new(0));
+        let driver = GitRepository::with_runner_for_test(Arc::new(InterveningResetRunner {
+            inner: ProcessRunner,
+            repo: repo.clone(),
+            log_g_calls: log_g_calls.clone(),
+            injected_reset: injected_reset.clone(),
+        }));
+        let cancel = CancellationToken::new();
+
+        let snapshot = get_reflog(&driver, &repo, None, &cancel)
+            .await
+            .expect("single-snapshot reflog");
+
+        assert_eq!(
+            log_g_calls.load(Ordering::SeqCst),
+            0,
+            "files-backend reflog must read from a single logs/HEAD snapshot without a second git log -g read"
+        );
+        assert_eq!(injected_reset.load(Ordering::SeqCst), 1);
+        assert_eq!(snapshot.entries.len(), 3);
+
+        // HEAD@{0} is the intervening `B -> B` reset from the same snapshot.
+        assert_eq!(snapshot.entries[0].selector, "HEAD@{0}");
+        assert_eq!(snapshot.entries[0].kind, GitManagerReflogEntryKind::Reset);
+        assert_eq!(snapshot.entries[0].sha, sha_b);
+        assert_eq!(
+            snapshot.entries[0].previous_head_sha.as_deref(),
+            Some(sha_b.as_str())
+        );
+
+        // HEAD@{1} is `commit B`, still accurately paired with its true old OID `A` (never `B`).
+        assert_eq!(snapshot.entries[1].selector, "HEAD@{1}");
+        assert_eq!(snapshot.entries[1].kind, GitManagerReflogEntryKind::Commit);
+        assert!(snapshot.entries[1].message.contains("commit B"));
+        assert_eq!(snapshot.entries[1].sha, sha_b);
+        assert_eq!(
+            snapshot.entries[1].previous_head_sha.as_deref(),
+            Some(sha_a.as_str())
+        );
+
+        // HEAD@{2} is the initial commit `A` with zero old OID -> `None`.
+        assert_eq!(snapshot.entries[2].selector, "HEAD@{2}");
+        assert_eq!(snapshot.entries[2].kind, GitManagerReflogEntryKind::Commit);
+        assert_eq!(snapshot.entries[2].sha, sha_a);
+        assert_eq!(snapshot.entries[2].previous_head_sha, None);
     }
 }
