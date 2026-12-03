@@ -185,7 +185,10 @@ steps. The build then uses the symbol profile:
 `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` on macOS (for a dSYM) and
 `RUSTFLAGS=-C link-arg=-Wl,--build-id=sha1` on Linux. `scripts/dump-symbols.ts`
 dumps the unstripped binary, with its dSYM or PDB, into
-`target/<triple>/release/symbols`. The wrapper then strips the binary as rustc
+`target/<triple>/release/symbols`. On Windows x64 and ARM64 `--symbols` builds,
+the wrapper immediately invokes `scripts/verify-windows-stack-budget.ts` after
+`scripts/dump-symbols.ts` (before `tauri bundle`) against that executable and
+symbol store. The wrapper then strips the binary as rustc
 strips executables (`strip --strip-all` on Linux, plain `strip` on macOS;
 Windows ships the binary as linked and keeps the names in the PDB) and bundles
 it. It strips into a copy that replaces the binary: Cargo's binary is a hard
@@ -241,6 +244,54 @@ archive holding just that `.sym` at its store path. The script uses only Node
 built-ins. It needs `dump_syms` (pinned to 2.3.9 in CI) with its default
 features, because the lookup of the PDB that a Windows binary names is part of
 the `http` feature.
+
+`scripts/verify-windows-stack-budget.ts` verifies Windows x64 and ARM64 PE
+stack budgets using Node built-ins only:
+
+```sh
+node scripts/verify-windows-stack-budget.ts --binary <path> --arch <x64|arm64> \
+  (--symbols-store <dir> | --sym <path>) [--commands-dir <dir>]
+```
+
+It accepts `x86_64`/`amd64` and `aarch64` aliases for `--arch`, defaults
+`--commands-dir` to `apps/desktop/src-tauri/src`, resolves the Breakpad `.sym`
+strictly by PE CodeView RSDS debug ID and normalized architecture, classifies
+sync versus async Tauri commands from the Rust source, decodes PE-native
+`.pdata`/`.xdata` unwind metadata and `__chkstk` probes (never falling back to
+Breakpad ARM64 `STACK CFI`), and fails closed on any UI (`ui-ipc`, `ui-startup`,
+`ui-exit` `<= 262,144` bytes) or worker (`worker-single <= 262,144` bytes,
+`worker-pair <= 524,288` bytes) stack-budget breach, `SizeOfStackReserve != 8,388,608`
+bytes, missing required anchor or command coverage, or undecodable PE
+unwind/prologue record.
+
+`scripts/smoke-windows-release.ts` runs an isolated packaged smoke against an
+extracted shipped Windows desktop executable:
+
+```sh
+node scripts/smoke-windows-release.ts --executable <path> \
+  [--expected-sha256 <hex>] [--bibcode-home <dir>] [--cdp-port <port>] \
+  [--timeout-ms <ms>] [--allow-elevated-firewall] [--allow-live-wsl] [--json-out <path>]
+```
+
+`--timeout-ms` defaults to `90000` (90 s), `--bibcode-home` overrides the parent
+directory for the ephemeral per-run directory, and `--cdp-port` pins the
+WebView2 remote debugging port instead of reserving a free loopback port. The
+script runs on Windows only, holds an exclusive per-account lock in
+`%LOCALAPPDATA%\Temp` (independent of `TEMP`/`TMP`, falling back to
+`%USERPROFILE%\AppData\Local\Temp`) from before the
+`HKCU\Software\Classes\bibcode` snapshot through registry restoration, refuses
+installed or system paths and default user profile roots, validates
+`--json-out` before launch against `--executable` aliases and protected
+directories, refuses to launch when `bibcode-desktop.exe` or `BiBCode.exe` is
+already running, optionally verifies `--expected-sha256`, snapshots and restores
+`HKCU\Software\Classes\bibcode`, isolates `BIBCODE_HOME`,
+`WEBVIEW2_USER_DATA_FOLDER`, `WSLENV` (`BIBCODE_HOME/p`), and `BIBCODE_PORT`
+(`!= 3773`), drives scenarios over bounded CDP, closes cleanly via `WM_CLOSE`,
+scans Windows Application Event 1000 for crashes matched to the canonical
+executable path, prints the structured JSON report to stdout on both success
+and post-launch failures, and skips elevated firewall mutation and live WSL
+toggle unless `--allow-elevated-firewall` or `--allow-live-wsl` is passed. See
+[Shipped-release smoke](../testing/windows-desktop.md#shipped-release-smoke-isolated-nsis-payload).
 
 Release assembly, `scripts/assemble-release-assets.ts`, requires six desktop
 installers and six desktop symbol archives,

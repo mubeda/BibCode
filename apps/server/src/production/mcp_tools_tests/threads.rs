@@ -237,7 +237,7 @@ async fn the_list_and_the_mcp_pager_agree_on_messages_with_equal_times() {
             // Written against id order, at one time.
             for id in ["z-written-first", "a-written-second"] {
                 connection.execute(
-                    "INSERT INTO projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at) VALUES (?1, ?2, 'assistant', 'x', 0, '2026-12-01T00:00:00.000000000Z', '2026-12-01T00:00:00.000000000Z')",
+                    "INSERT INTO projection_thread_messages (message_id, thread_id, role, text, is_streaming, created_at, updated_at) VALUES (?1, ?2, 'assistant', 'x', 0, '9999-12-31T23:59:59.000000000Z', '9999-12-31T23:59:59.000000000Z')",
                     rusqlite::params![id, thread],
                 )?;
             }

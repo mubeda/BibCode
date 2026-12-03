@@ -152,7 +152,21 @@ the merge.
   with 16. A package override changes no dependency fingerprint, so the entry
   this job saves is still the one Release restores. CI therefore proves the
   thin-LTO link, the symbol dump, the strip and the bundle, and Release alone
-  compiles the two crates with the shipped single unit.
+  compiles the two crates with the shipped single unit. On Windows x64 and ARM64,
+  `scripts/build-desktop-artifact.ts --symbols` also runs
+  `scripts/verify-windows-stack-budget.ts` immediately after
+  `scripts/dump-symbols.ts` and before `tauri bundle`. That verifier resolves the
+  matching Breakpad `.sym` strictly by PE CodeView RSDS debug ID and normalized
+  architecture, classifies sync versus async Tauri commands directly from
+  `apps/desktop/src-tauri/src`, decodes PE-native `.pdata`/`.xdata` unwind
+  metadata and `__chkstk` probes (never falling back to Breakpad ARM64
+  `STACK CFI`), and fails closed on any UI (`<= 262,144` bytes) or worker
+  (`<= 262,144` bytes single, `<= 524,288` bytes poll/body pair) stack-budget
+  breach, `SizeOfStackReserve != 8,388,608` bytes, missing required anchor or
+  command coverage, or undecodable PE unwind/prologue record. Both compiler
+  profiles are therefore gated: PR CI verifies `--workspace-codegen-units 16`,
+  and Release (including `validate_only: true` manual release runs) verifies the
+  shipped `codegen-units = 1` profile.
   While it builds, the step prints a heartbeat every 60 seconds: elapsed
   seconds and, outside Windows, the resident memory of the largest `rustc`,
   linker and `dsymutil` processes and the system's free memory and swap. It
@@ -176,7 +190,12 @@ the merge.
   second time, 84 of the 215 minutes of the macOS arm64 row on 2026-11-13.
   Check a change to the probe by running it once with
   `CARGO_PROFILE_RELEASE_PANIC=abort`, where it must fail. The shared `scripts/run-msvc.mjs` launcher selects
-  the requested MSVC architecture. After the Rust host tests,
+  the requested MSVC architecture. On Windows rows, `Test desktop Rust host`
+  directs `TEMP` and `TMP` to a subdirectory under `$RUNNER_TEMP` inside the
+  step (keeping job-level `env` empty so `Swatinem/rust-cache` key parity with
+  Release stays intact) while preserving default parallel Rust harness threads,
+  so test SQLite WAL closes and profiler sentinel syncs use the runner's fast
+  temp volume instead of the slower OS disk. After the Rust host tests,
   the Windows rows alone run
   `vp test run apps/desktop/e2e/support/test-project.test.ts apps/web/src/components/gitManager/gitManagerRepositoryAvailability.test.ts`. That step is the
   supported native proof that the generated Cursor `.cmd` shim executes through

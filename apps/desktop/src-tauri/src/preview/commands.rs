@@ -74,8 +74,12 @@ pub async fn desktop_preview_create_tab(
     environment_id: Option<String>,
     tunnel: Option<bool>,
 ) -> Result<bool, String> {
-    let tunnel = tunnel.unwrap_or(false);
-    run_on_worker(move || host::create_tab(&app, &tab_id, environment_id.as_deref(), tunnel)).await
+    crate::box_desktop_command(async move {
+        let tunnel = tunnel.unwrap_or(false);
+        run_on_worker(move || host::create_tab(&app, &tab_id, environment_id.as_deref(), tunnel))
+            .await
+    })
+    .await
 }
 
 /// Whether an environment's preview hosts route through SOCKS (#69): the first call or the
@@ -96,10 +100,13 @@ pub async fn desktop_preview_tunnel_answer(
     connection_id: String,
     outcome: String,
 ) -> Result<(), String> {
-    let answer = Answer::parse(&outcome)
-        .ok_or_else(|| format!("unknown preview tunnel answer: {outcome}"))?;
-    tunnels.answer(&connection_id, answer).await;
-    Ok(())
+    crate::box_desktop_command(async move {
+        let answer = Answer::parse(&outcome)
+            .ok_or_else(|| format!("unknown preview tunnel answer: {outcome}"))?;
+        tunnels.answer(&connection_id, answer).await;
+        Ok(())
+    })
+    .await
 }
 
 /// The next bytes the page sent, base64; `null` once it closed its side.
@@ -108,7 +115,7 @@ pub async fn desktop_preview_tunnel_read(
     tunnels: State<'_, PreviewTunnels>,
     connection_id: String,
 ) -> Result<Option<String>, String> {
-    Ok(tunnels.read(&connection_id).await)
+    crate::box_desktop_command(async move { Ok(tunnels.read(&connection_id).await) }).await
 }
 
 /// Writes base64 bytes from the environment to the page.
@@ -118,7 +125,7 @@ pub async fn desktop_preview_tunnel_write(
     connection_id: String,
     data: String,
 ) -> Result<(), String> {
-    tunnels.write(&connection_id, &data).await
+    crate::box_desktop_command(async move { tunnels.write(&connection_id, &data).await }).await
 }
 
 #[tauri::command]
@@ -126,8 +133,11 @@ pub async fn desktop_preview_tunnel_close(
     tunnels: State<'_, PreviewTunnels>,
     connection_id: String,
 ) -> Result<(), String> {
-    tunnels.close(&connection_id).await;
-    Ok(())
+    crate::box_desktop_command(async move {
+        tunnels.close(&connection_id).await;
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -211,7 +221,10 @@ pub async fn desktop_preview_forget_environment(
     app: AppHandle,
     environment_id: String,
 ) -> Result<(), String> {
-    run_on_worker(move || host::forget_environment(&app, &environment_id)).await
+    crate::box_desktop_command(async move {
+        run_on_worker(move || host::forget_environment(&app, &environment_id)).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -222,20 +235,23 @@ pub async fn desktop_preview_clear_data(
     cache: bool,
     storage: bool,
 ) -> Result<(), String> {
-    // Each environment's previews keep their own profile, so clearing through
-    // this tab's webview clears that environment's preview storage.
-    let webview = host::with_tab_webview(&app, &tab_id, |webview| Ok(webview.clone()))?;
+    crate::box_desktop_command(async move {
+        // Each environment's previews keep their own profile, so clearing through
+        // this tab's webview clears that environment's preview storage.
+        let webview = host::with_tab_webview(&app, &tab_id, |webview| Ok(webview.clone()))?;
 
-    run_on_worker(move || {
-        Platform::clear_data(
-            &webview,
-            ClearDataKinds {
-                cookies,
-                cache,
-                storage,
-            },
-        )
-        .map_err(host::platform_err)
+        run_on_worker(move || {
+            Platform::clear_data(
+                &webview,
+                ClearDataKinds {
+                    cookies,
+                    cache,
+                    storage,
+                },
+            )
+            .map_err(host::platform_err)
+        })
+        .await
     })
     .await
 }
@@ -245,27 +261,30 @@ pub async fn desktop_preview_capture_screenshot(
     app: AppHandle,
     tab_id: String,
 ) -> Result<ScreenshotArtifact, String> {
-    let webview = host::with_tab_webview(&app, &tab_id, |webview| Ok(webview.clone()))?;
-    let id = new_screenshot_artifact_id();
-    let directory = crate::config::state_dir(&app)?.join("preview-artifacts");
-    let path = directory.join(format!("{id}.png"));
-    let artifact_path = path.to_string_lossy().into_owned();
-    let artifact_id = id.clone();
-    let artifact_tab_id = tab_id.clone();
+    crate::box_desktop_command(async move {
+        let webview = host::with_tab_webview(&app, &tab_id, |webview| Ok(webview.clone()))?;
+        let id = new_screenshot_artifact_id();
+        let directory = crate::config::state_dir(&app)?.join("preview-artifacts");
+        let path = directory.join(format!("{id}.png"));
+        let artifact_path = path.to_string_lossy().into_owned();
+        let artifact_id = id.clone();
+        let artifact_tab_id = tab_id.clone();
 
-    run_on_worker(move || {
-        let png =
-            Platform::screenshot_png(&webview, SCREENSHOT_TIMEOUT).map_err(host::platform_err)?;
-        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        std::fs::write(&path, &png).map_err(|error| error.to_string())?;
-        Ok(ScreenshotArtifact {
-            id: artifact_id,
-            tab_id: artifact_tab_id,
-            path: artifact_path,
-            mime_type: "image/png",
-            size_bytes: png.len() as u64,
-            created_at: host::now_iso(),
+        run_on_worker(move || {
+            let png = Platform::screenshot_png(&webview, SCREENSHOT_TIMEOUT)
+                .map_err(host::platform_err)?;
+            std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            std::fs::write(&path, &png).map_err(|error| error.to_string())?;
+            Ok(ScreenshotArtifact {
+                id: artifact_id,
+                tab_id: artifact_tab_id,
+                path: artifact_path,
+                mime_type: "image/png",
+                size_bytes: png.len() as u64,
+                created_at: host::now_iso(),
+            })
         })
+        .await
     })
     .await
 }

@@ -399,8 +399,21 @@ jobs:
       - name: Build web application
         run: vp run --filter @bibcode/web build
 
+      # Windows runners with a separate D: local temp volume still default %TEMP%/%TMP% to the
+      # slower OS disk (C:), where parallel SQLite WAL closes and profiler sentinel syncs stall
+      # past the 5 s backend shutdown budget. Keep the default parallel Rust harness threads and
+      # direct the test step's temporary files onto the runner's temp volume instead.
       - name: Test desktop Rust host
-        run: vp run --filter @bibcode/desktop test
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" = "win" ]; then
+            tmp_dir="$(cygpath -u "$RUNNER_TEMP")/desktop-rust-tests"
+            mkdir -p "$tmp_dir"
+            win_tmp="$(cygpath -w "$tmp_dir")"
+            export TEMP="$win_tmp"
+            export TMP="$win_tmp"
+          fi
+          vp run --filter @bibcode/desktop test
 
       # A crate of its own with the desktop graph's objc2 features, under the
       # shipped release profile. As a bibcode-desktop example it compiled the
