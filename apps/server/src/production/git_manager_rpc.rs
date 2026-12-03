@@ -5465,6 +5465,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_project_overview_keeps_local_upstream_separate_from_origin_remote() {
+        let root = TempDir::new().expect("tempdir");
+        let bare = root.path().join("origin.git");
+        fs::create_dir(&bare).expect("bare");
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+
+        let repo = root.path().join("local-upstream-repo");
+        fs::create_dir(&repo).expect("repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "user.email", "user@example.test"]);
+        fs::write(repo.join("README.md"), "base\n").expect("readme");
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Create a local branch tracking local `main` (`branch.feature.remote = .`) and
+        // commit ahead of `main` so Git reports `# branch.upstream main` and `# branch.ab +1 -0`.
+        git(
+            &repo,
+            &["checkout", "-q", "-b", "feature", "--track", "main"],
+        );
+        fs::write(repo.join("feature.txt"), "local work\n").expect("feature file");
+        git(&repo, &["add", "feature.txt"]);
+        git(&repo, &["commit", "-q", "-m", "local feature commit"]);
+
+        let (repositories, _availability, services) = overview_test_services().await;
+        insert_overview_test_project(&repositories, "local-upstream-project", &repo, None).await;
+
+        let overview = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "local-upstream-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("local upstream overview");
+        assert_eq!(overview["isRepo"], true);
+        assert_eq!(overview["branch"], "feature");
+        assert_eq!(overview["detached"], false);
+        assert_eq!(overview["remoteName"], "origin");
+        assert_eq!(overview["upstream"], Value::Null);
+        assert_eq!(overview["upstreamRemoteBranch"], Value::Null);
+        assert_eq!(overview["ahead"], 0);
+        assert_eq!(overview["behind"], 0);
+        assert_eq!(overview["health"], "clean");
+    }
+
+    #[tokio::test]
+    async fn get_project_overview_rejects_nested_directory_whose_git_dir_was_removed() {
+        let root = TempDir::new().expect("tempdir");
+        let parent = root.path().join("parent-repo");
+        fs::create_dir(&parent).expect("parent repo");
+        git(&parent, &["init", "-q", "-b", "main"]);
+        git(&parent, &["config", "user.name", "Test User"]);
+        git(&parent, &["config", "user.email", "user@example.test"]);
+        fs::write(parent.join("README.md"), "parent\n").expect("parent readme");
+        git(&parent, &["add", "README.md"]);
+        git(&parent, &["commit", "-q", "-m", "parent commit"]);
+
+        let nested = parent.join("nested-child");
+        fs::create_dir(&nested).expect("nested dir");
+        git(&nested, &["init", "-q", "-b", "feature"]);
+        git(&nested, &["config", "user.name", "Test User"]);
+        git(&nested, &["config", "user.email", "user@example.test"]);
+        fs::write(nested.join("child.txt"), "child\n").expect("child file");
+        git(&nested, &["add", "child.txt"]);
+        git(&nested, &["commit", "-q", "-m", "child commit"]);
+
+        // Simulate the nested checkout losing its own `.git` directory.
+        fs::remove_dir_all(nested.join(".git")).expect("remove nested .git");
+
+        let (repositories, _availability, services) = overview_test_services().await;
+        insert_overview_test_project(&repositories, "nested-project", &nested, None).await;
+
+        let overview = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "nested-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("nested dir overview");
+        assert_eq!(overview["isRepo"], false);
+        assert_eq!(overview["health"], "needs-fixing");
+        assert_eq!(overview["branch"], Value::Null);
+        assert_eq!(
+            overview["errorMessage"],
+            "Project directory is not a Git repository root."
+        );
+    }
+
+    #[tokio::test]
+    async fn get_project_overview_never_triggers_promisor_lazy_fetch() {
+        let root = TempDir::new().expect("tempdir");
+        let bare = root.path().join("partial-origin.git");
+        fs::create_dir(&bare).expect("bare");
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+
+        let seed = root.path().join("seed");
+        fs::create_dir(&seed).expect("seed");
+        git(&seed, &["init", "-q", "-b", "main"]);
+        git(&seed, &["config", "user.name", "Test User"]);
+        git(&seed, &["config", "user.email", "user@example.test"]);
+        fs::write(seed.join("a.txt"), "alpha\n").expect("a.txt");
+        git(&seed, &["add", "a.txt"]);
+        git(&seed, &["commit", "-q", "-m", "first"]);
+        git(&seed, &["tag", "v1.0.0"]);
+        fs::write(seed.join("b.txt"), "beta\n").expect("b.txt");
+        git(&seed, &["add", "b.txt"]);
+        git(&seed, &["commit", "-q", "-m", "second"]);
+        git(
+            &seed,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        git(&seed, &["push", "-q", "origin", "main", "--tags"]);
+
+        let partial = root.path().join("partial-clone");
+        let bare_url = format!("file://{}", bare.display());
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=tree:0",
+                "--no-checkout",
+                &bare_url,
+                partial.to_str().expect("partial"),
+            ],
+        );
+
+        let sentinel_marker = root.path().join("lazy-fetch-invoked.marker");
+        let sentinel_cmd = format!(
+            "sh -c 'printf invoked > \"{}\"; exit 1'",
+            sentinel_marker.display()
+        );
+        git(
+            &partial,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://example.test/partial.git",
+            ],
+        );
+        git(&partial, &["config", "core.sshCommand", &sentinel_cmd]);
+
+        let (repositories, _availability, services) = overview_test_services().await;
+        insert_overview_test_project(&repositories, "partial-project", &partial, None).await;
+
+        let _overview = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "partial-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("partial clone overview completes without panicking");
+
+        assert!(
+            !sentinel_marker.exists(),
+            "getProjectOverview must never trigger a promisor lazy fetch subprocess"
+        );
+    }
+
+    #[tokio::test]
     async fn multi_worktree_dispatcher_exercises_overview_search_compare_reflog_and_guarded_reset()
     {
         let root = TempDir::new().expect("tempdir");

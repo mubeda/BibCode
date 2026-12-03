@@ -350,27 +350,40 @@ fn parse_overview_porcelain_v2_z(stdout: &str) -> OverviewPorcelainStatus {
     parsed
 }
 
-fn parse_overview_upstream_meta(stdout: &str) -> (Option<String>, Option<String>) {
+enum OverviewUpstreamMeta {
+    None,
+    Local,
+    Remote {
+        remote: String,
+        remote_branch: Option<String>,
+    },
+}
+
+fn parse_overview_upstream_meta(stdout: &str) -> OverviewUpstreamMeta {
     let Some(line) = stdout.lines().next() else {
-        return (None, None);
+        return OverviewUpstreamMeta::None;
     };
     let mut fields = line.split('\t');
-    let remote = fields
+    let Some(remote_raw) = fields
         .next()
         .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != ".")
-        .map(str::to_owned);
-    let remote_branch = if remote.is_some() {
-        fields
-            .next()
-            .map(str::trim)
-            .map(|value| value.strip_prefix("refs/heads/").unwrap_or(value).trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    } else {
-        None
+        .filter(|value| !value.is_empty())
+    else {
+        return OverviewUpstreamMeta::None;
     };
-    (remote, remote_branch)
+    if remote_raw == "." {
+        return OverviewUpstreamMeta::Local;
+    }
+    let remote_branch = fields
+        .next()
+        .map(str::trim)
+        .map(|value| value.strip_prefix("refs/heads/").unwrap_or(value).trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    OverviewUpstreamMeta::Remote {
+        remote: remote_raw.to_owned(),
+        remote_branch,
+    }
 }
 
 fn match_remote_prefix_for_upstream(
@@ -7359,7 +7372,7 @@ impl GitRepository {
             .git_manager_bounded_read(
                 "GitManager.getProjectOverview.workTree",
                 cwd,
-                &strings(&["rev-parse", "--is-inside-work-tree"]),
+                &strings(&["rev-parse", "--show-toplevel"]),
                 true,
                 64 * 1024,
                 cancellation,
@@ -7376,10 +7389,23 @@ impl GitRepository {
                 ));
             }
         };
-        if work_tree.exit_code != 0 || work_tree.stdout.trim() != "true" {
+        let toplevel = work_tree.stdout.trim();
+        if work_tree.exit_code != 0 || toplevel.is_empty() {
             return Ok(GitManagerProjectOverview::non_repo(
                 "Directory is not a Git repository.",
             ));
+        }
+        let (canonical_root, canonical_toplevel) = tokio::join!(
+            super::worktree::canonical_worktree_path_key(cwd),
+            super::worktree::canonical_worktree_path_key(Path::new(toplevel)),
+        );
+        match (canonical_root, canonical_toplevel) {
+            (Ok(root_key), Ok(toplevel_key)) if root_key == toplevel_key => {}
+            _ => {
+                return Ok(GitManagerProjectOverview::non_repo(
+                    "Project directory is not a Git repository root.",
+                ));
+            }
         }
 
         let status_args = strings(&[
@@ -7501,9 +7527,12 @@ impl GitRepository {
             .map(str::to_owned)
             .collect::<Vec<_>>();
 
+        let mut upstream = parsed.upstream;
+        let mut ahead = parsed.ahead;
+        let mut behind = parsed.behind;
         let (mut remote_name, mut upstream_remote_branch) = if !parsed.detached
             && let Some(branch_name) = parsed.branch.as_deref()
-            && parsed.upstream.is_some()
+            && upstream.is_some()
         {
             let full_ref = format!("refs/heads/{branch_name}");
             match self
@@ -7521,7 +7550,23 @@ impl GitRepository {
                 )
                 .await
             {
-                Ok(output) if output.exit_code == 0 => parse_overview_upstream_meta(&output.stdout),
+                Ok(output) if output.exit_code == 0 => {
+                    match parse_overview_upstream_meta(&output.stdout) {
+                        OverviewUpstreamMeta::Local => {
+                            // Local branch tracking another local branch (`branch.<name>.remote = .`)
+                            // stays separate from network remotes and network ahead/behind counts.
+                            upstream = None;
+                            ahead = 0;
+                            behind = 0;
+                            (None, None)
+                        }
+                        OverviewUpstreamMeta::Remote {
+                            remote,
+                            remote_branch,
+                        } => (Some(remote), remote_branch),
+                        OverviewUpstreamMeta::None => (None, None),
+                    }
+                }
                 Ok(_) => (None, None),
                 Err(error) if cancellation.is_cancelled() => return Err(error),
                 Err(_) => (None, None),
@@ -7531,14 +7576,29 @@ impl GitRepository {
         };
 
         if remote_name.is_none()
-            && let Some(upstream_name) = parsed.upstream.as_deref()
-            && let Some((matched_remote, matched_branch)) =
+            && let Some(upstream_name) = upstream.as_deref()
+        {
+            if let Some((matched_remote, matched_branch)) =
+                match_remote_prefix_for_upstream(&remotes, upstream_name)
+            {
+                remote_name = Some(matched_remote);
+                if upstream_remote_branch.is_none() {
+                    upstream_remote_branch = matched_branch;
+                }
+            } else {
+                // Without an authoritative remote match, never pair a non-remote upstream
+                // with the default Fetch remote.
+                upstream = None;
+                upstream_remote_branch = None;
+                ahead = 0;
+                behind = 0;
+            }
+        } else if upstream_remote_branch.is_none()
+            && let Some(upstream_name) = upstream.as_deref()
+            && let Some((_, matched_branch)) =
                 match_remote_prefix_for_upstream(&remotes, upstream_name)
         {
-            remote_name = Some(matched_remote);
-            if upstream_remote_branch.is_none() {
-                upstream_remote_branch = matched_branch;
-            }
+            upstream_remote_branch = matched_branch;
         }
         if remote_name.is_none() {
             remote_name = default_overview_remote(&remotes);
@@ -7547,7 +7607,7 @@ impl GitRepository {
         let is_dirty = parsed.changed_count > 0;
         let health = if parsed.has_conflicts || in_progress_kind.is_some() {
             GitManagerProjectOverviewHealth::NeedsFixing
-        } else if is_dirty || parsed.behind > 0 || parsed.ahead > 0 || parsed.detached {
+        } else if is_dirty || behind > 0 || ahead > 0 || parsed.detached {
             GitManagerProjectOverviewHealth::SomethingToDo
         } else {
             GitManagerProjectOverviewHealth::Clean
@@ -7558,12 +7618,12 @@ impl GitRepository {
             branch: parsed.branch,
             detached: parsed.detached,
             remote_name,
-            upstream: parsed.upstream,
+            upstream,
             upstream_remote_branch,
             is_dirty,
             changed_count: parsed.changed_count,
-            ahead: parsed.ahead,
-            behind: parsed.behind,
+            ahead,
+            behind,
             in_progress_kind,
             has_conflicts: parsed.has_conflicts,
             latest_tag,
@@ -9813,6 +9873,7 @@ fn takes_no_optional_locks(environment: &[(OsString, OsString)]) -> bool {
 pub(crate) fn git_read_environment() -> Vec<(OsString, OsString)> {
     let mut environment = git_environment();
     environment.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    environment.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
     environment
 }
 
@@ -11100,6 +11161,16 @@ mod tests {
             environment
                 .iter()
                 .any(|(key, value)| key == "GIT_OPTIONAL_LOCKS" && value == "0")
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_NO_LAZY_FETCH" && value == "1")
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_TERMINAL_PROMPT" && value == "0")
         );
     }
 
