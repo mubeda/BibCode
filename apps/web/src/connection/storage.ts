@@ -466,17 +466,24 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
       listen(request, "blocked", () => {
         blocked = true;
       });
-      listen(request, "upgradeneeded", () => {
-        if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
-          request.result.createObjectStore(CATALOG_STORE_NAME);
-        }
-        if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
-          request.result.createObjectStore(SHELL_STORE_NAME);
-        }
-        if (!request.result.objectStoreNames.contains(THREAD_STORE_NAME)) {
-          request.result.createObjectStore(THREAD_STORE_NAME);
-        }
-      });
+      // Kept outside diagnostic listener cleanup so an upgrade that unblocks past
+      // the 60-second late-answer window still initializes all required object stores
+      // instead of committing an empty schema version.
+      request.addEventListener(
+        "upgradeneeded",
+        () => {
+          if (!request.result.objectStoreNames.contains(CATALOG_STORE_NAME)) {
+            request.result.createObjectStore(CATALOG_STORE_NAME);
+          }
+          if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
+            request.result.createObjectStore(SHELL_STORE_NAME);
+          }
+          if (!request.result.objectStoreNames.contains(THREAD_STORE_NAME)) {
+            request.result.createObjectStore(THREAD_STORE_NAME);
+          }
+        },
+        { once: true },
+      );
       listen(request, "error", () => {
         resume(
           Effect.fail(catalogError("open", request.error ?? "Unknown IndexedDB error")),

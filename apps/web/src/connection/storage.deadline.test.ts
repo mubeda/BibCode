@@ -763,4 +763,42 @@ describe("connection storage deadlines", () => {
         }),
       ),
   );
+
+  it.effect(
+    "still initializes required object stores when a blocked upgradeneeded fires past the 60-second late-answer window",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fakeDoc = new FakeVisibilityDocument("visible");
+          vi.stubGlobal("document", fakeDoc);
+
+          const openRequests = installSilentOpen();
+          const openFiber = yield* start(buildStorage);
+          yield* advance(DEADLINE_MS);
+          failureText(openFiber);
+
+          // Advance past the 60-second diagnostic late-answer window so `closeLateWindow()` runs.
+          yield* advance(STORAGE_TIMEOUT_LATE_WINDOW_MS + 5_000);
+
+          const createdStores = new Set<string>();
+          const close = vi.fn();
+          const delayedUpgradeDb = {
+            addEventListener: () => undefined,
+            close,
+            objectStoreNames: { contains: (name: string) => createdStores.has(name) },
+            createObjectStore: (name: string) => {
+              createdStores.add(name);
+              return {};
+            },
+          } as unknown as IDBDatabase;
+
+          openRequests[0]!.result = delayedUpgradeDb;
+          openRequests[0]!.fire("upgradeneeded");
+          openRequests[0]!.fire("success");
+
+          expect([...createdStores].sort()).toEqual(["catalog", "shell", "thread"]);
+          expect(close).toHaveBeenCalledOnce();
+        }),
+      ),
+  );
 });
