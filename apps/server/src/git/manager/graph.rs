@@ -648,10 +648,14 @@ async fn collect_search_shas(
     pathspecs: &[String],
     allow_rejected_pathspec: bool,
     use_git_log: bool,
+    max_matches: usize,
 ) -> Result<Vec<String>, GitManagerGraphError> {
-    if ctx.query.contains('\0') {
+    if ctx.query.contains('\0') || max_matches == 0 {
         return Ok(Vec::new());
     }
+    let mut bounded_filter_args = Vec::with_capacity(filter_args.len() + 1);
+    bounded_filter_args.push(format!("--max-count={max_matches}"));
+    bounded_filter_args.extend(filter_args.iter().cloned());
     let mut shas = Vec::new();
     let mut malformed = false;
     let mut on_line = |line: &str| {
@@ -664,7 +668,11 @@ async fn collect_search_shas(
             return LineControl::Stop;
         }
         shas.push(sha.to_owned());
-        LineControl::Continue
+        if shas.len() >= max_matches {
+            LineControl::Stop
+        } else {
+            LineControl::Continue
+        }
     };
     if use_git_log {
         ctx.repository
@@ -673,7 +681,7 @@ async fn collect_search_shas(
                 ctx.cwd,
                 &ctx.selection.pinned_tips,
                 ctx.selection.degraded_to_all_paging,
-                filter_args,
+                &bounded_filter_args,
                 pathspecs,
                 allow_rejected_pathspec,
                 ctx.cancellation,
@@ -687,7 +695,7 @@ async fn collect_search_shas(
                 ctx.cwd,
                 &ctx.selection.pinned_tips,
                 ctx.selection.degraded_to_all_paging,
-                filter_args,
+                &bounded_filter_args,
                 pathspecs,
                 allow_rejected_pathspec,
                 ctx.cancellation,
@@ -757,7 +765,7 @@ async fn resolve_sha_prefix_candidates(
     Ok(commit_candidates)
 }
 
-fn collect_matching_ref_tips(stdout: &str, query_lower: &str, out: &mut Vec<String>) {
+fn collect_matching_ref_tips(stdout: &str, query_lower: &str, out: &mut HashSet<String>) {
     for line in stdout.lines() {
         let mut fields = line.split('\t');
         let (Some(full_ref), Some(short_ref), Some(object_type), Some(object_sha)) =
@@ -773,18 +781,18 @@ fn collect_matching_ref_tips(stdout: &str, query_lower: &str, out: &mut Vec<Stri
         {
             continue;
         }
-        out.push(object_sha.to_owned());
+        out.insert(object_sha.to_owned());
     }
 }
 
 async fn resolve_ref_tip_candidates(
     ctx: &SearchContext<'_>,
-) -> Result<Vec<String>, GitManagerGraphError> {
+) -> Result<HashSet<String>, GitManagerGraphError> {
     if ctx.query.contains('\0') {
-        return Ok(Vec::new());
+        return Ok(HashSet::new());
     }
     let query_lower = ctx.query.to_lowercase();
-    let mut candidates = Vec::new();
+    let mut candidates = HashSet::new();
     if ctx.all_refs_scope || ctx.selection.degraded_to_all_paging {
         let output = ctx
             .repository
@@ -1158,10 +1166,11 @@ async fn search_commits_with_budget(
         cancellation,
     };
 
+    let max_matches = cache.max_matches;
     let (msg_shas, author_shas, path_shas, sha_shas, ref_shas) = tokio::try_join!(
-        collect_search_shas(&ctx, &grep_args, &[], false, false),
-        collect_search_shas(&ctx, &author_args, &[], false, true),
-        collect_search_shas(&ctx, &[], &pathspecs, true, true),
+        collect_search_shas(&ctx, &grep_args, &[], false, false, max_matches),
+        collect_search_shas(&ctx, &author_args, &[], false, true, max_matches),
+        collect_search_shas(&ctx, &[], &pathspecs, true, true, max_matches),
         resolve_sha_prefix_candidates(&ctx),
         resolve_ref_tip_candidates(&ctx),
     )?;
@@ -3040,5 +3049,98 @@ parent1\u{1f}HEAD -> main\0\nfirst.txt\0nested/second.txt\0";
         assert!(!valid_compare_ref("refs/heads/feature."));
         assert!(!valid_compare_ref("feature/.topic"));
         assert!(!valid_compare_ref("refs/heads/feature/.topic"));
+    }
+
+    #[tokio::test]
+    async fn collect_search_shas_enforces_candidate_budget_and_preserves_canonical_order() {
+        let repository = TempDir::new().expect("tempdir");
+        git(repository.path(), &["init", "-q", "-b", "main"]);
+        git(repository.path(), &["config", "user.name", "Test User"]);
+        git(
+            repository.path(),
+            &["config", "user.email", "user@example.test"],
+        );
+
+        let mut shas_oldest_to_newest = Vec::new();
+        for index in 1..=6 {
+            let file = repository.path().join("bounded.txt");
+            fs::write(&file, format!("content-{index}\n")).expect("write file");
+            git(repository.path(), &["add", "bounded.txt"]);
+            git_with_dates(
+                repository.path(),
+                &["commit", "-q", "-m", &format!("needle commit {index}")],
+                1_786_320_000 + index * 60,
+            );
+            shas_oldest_to_newest.push(
+                git_stdout(repository.path(), &["rev-parse", "HEAD"])
+                    .trim()
+                    .to_owned(),
+            );
+        }
+
+        let git_repository = GitRepository::default();
+        let cancellation = CancellationToken::new();
+        let (selection, _) =
+            resolve_tip_selection(&git_repository, repository.path(), None, &cancellation)
+                .await
+                .expect("tip selection");
+        let ctx = SearchContext {
+            repository: &git_repository,
+            cwd: repository.path(),
+            query: "needle",
+            selection: &selection,
+            all_refs_scope: true,
+            cancellation: &cancellation,
+        };
+        let grep_args = [
+            "--fixed-strings".to_owned(),
+            "--regexp-ignore-case".to_owned(),
+            "--grep=needle".to_owned(),
+        ];
+        let author_args = [
+            "--fixed-strings".to_owned(),
+            "--regexp-ignore-case".to_owned(),
+            "--author=Test User".to_owned(),
+        ];
+
+        let expected_top_three = vec![
+            shas_oldest_to_newest[5].clone(),
+            shas_oldest_to_newest[4].clone(),
+            shas_oldest_to_newest[3].clone(),
+        ];
+
+        let msg_bounded = collect_search_shas(&ctx, &grep_args, &[], false, false, 3)
+            .await
+            .expect("bounded rev-list collection");
+        assert_eq!(msg_bounded, expected_top_three);
+
+        let author_bounded = collect_search_shas(&ctx, &author_args, &[], false, true, 3)
+            .await
+            .expect("bounded log collection");
+        assert_eq!(author_bounded, expected_top_three);
+
+        let pathspecs = [":(literal)bounded.txt".to_owned()];
+        let path_bounded = collect_search_shas(&ctx, &[], &pathspecs, true, true, 3)
+            .await
+            .expect("bounded pathspec collection");
+        assert_eq!(path_bounded, expected_top_three);
+
+        let cache = SearchSnapshotCache::with_limits(8, 1024 * 1024, 3);
+        let result = search_commits_with_budget(
+            &git_repository,
+            repository.path(),
+            "needle",
+            None,
+            None,
+            10,
+            &cancellation,
+            &cache,
+            SearchLoadBudget::default(),
+        )
+        .await
+        .expect("bounded search");
+        let returned_shas: Vec<String> = result.commits.into_iter().map(|c| c.sha).collect();
+        assert_eq!(returned_shas, expected_top_three);
+        assert!(result.exhausted);
     }
 }
