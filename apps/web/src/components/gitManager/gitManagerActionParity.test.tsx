@@ -28,6 +28,7 @@ const h = vi.hoisted(() => ({
   getRefsCalls: 0,
   getReflogCalls: 0,
   gitManagerReflogEnabled: true,
+  gitManagerCommitOperationsEnabled: true,
   refsSnapshot: null as GitManagerRefsSnapshot | null,
   reflogSnapshot: null as GitManagerReflogSnapshot | null,
   status: null as VcsStatusResult | null,
@@ -116,7 +117,7 @@ vi.mock("../../state/entities", () => ({
               gitManagerLiveSignal: true,
               gitManagerMergeIntoOperations: true,
               gitManagerPullRequests: true,
-              gitManagerCommitOperations: true,
+              gitManagerCommitOperations: h.gitManagerCommitOperationsEnabled,
               gitManagerPartialStaging: true,
               gitManagerSetUpstream: true,
               gitManagerBranchCompare: true,
@@ -383,6 +384,7 @@ beforeEach(() => {
   h.getRefsCalls = 0;
   h.getReflogCalls = 0;
   h.gitManagerReflogEnabled = true;
+  h.gitManagerCommitOperationsEnabled = true;
   h.commitCalls = [];
   h.compareCalls = [];
   h.compareResult = null;
@@ -423,7 +425,7 @@ beforeEach(() => {
       }),
     ],
     remoteBranches: [makeRef("origin/main", { isDefault: true })],
-    tags: [makeRef("v1.0.0")],
+    tags: [makeRef("v1.0.0", { tipSha: "0".repeat(40) })],
     worktrees: [],
     inProgressOperation: null,
     conflictedPaths: [],
@@ -2560,5 +2562,166 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     await act(async () => confirmBtn?.click());
     expect(h.runOperation).not.toHaveBeenCalled();
     expect(h.undoCommit).not.toHaveBeenCalled();
+  });
+
+  it("clears the previous checkout's Compare target when switching checkouts via Worktrees View here", async () => {
+    setPanelWidth(1200);
+    h.compareResult = {
+      baseBranch: "refs/heads/main",
+      targetBranch: "refs/heads/feature",
+      baseSha: "a".repeat(40),
+      targetSha: "b".repeat(40),
+      ahead: 1,
+      behind: 0,
+      commits: [],
+      files: [],
+      truncatedCommits: false,
+      truncatedFiles: false,
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    // 1. Open Compare with default on main checkout.
+    const featureMenuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Branch actions for feature"]',
+    );
+    expect(featureMenuTrigger).not.toBeNull();
+    await act(async () => featureMenuTrigger?.click());
+    const compareItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.includes("Compare with default"),
+    );
+    expect(compareItem).toBeDefined();
+    await act(async () => compareItem?.click());
+    expect(h.compareCalls.length).toBeGreaterThan(0);
+    const compareCallsBeforeSwitch = h.compareCalls.length;
+    expect(container.textContent).toContain("Back to graph");
+
+    // 2. Switch to Worktrees tab and click View here on feature worktree.
+    await act(async () => findTab("Worktrees")?.click());
+    const viewFeatureBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="View feature here"]',
+    );
+    expect(viewFeatureBtn).not.toBeNull();
+    await act(async () => viewFeatureBtn?.click());
+    expect(useGitManagerStore.getState().selectViewState(projectRef).selectedWorktreeCwd).toBe(
+      "/opaque/feature",
+    );
+
+    // 3. Switch back to Graph via Command Search -> previous Compare view MUST NOT reopen!
+    await act(async () => findButton("Search Git actions")?.click());
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]');
+    expect(combobox).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        combobox!,
+        "Graph",
+      );
+      combobox!.dispatchEvent(new Event("input", { bubbles: true }));
+      combobox!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const graphOption = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.includes("Graph"),
+    );
+    expect(graphOption).toBeDefined();
+    await act(async () => graphOption?.click());
+
+    expect(findTab("Graph")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.textContent).not.toContain("Back to graph");
+    expect(h.compareCalls.length).toBe(compareCallsBeforeSwitch);
+  });
+
+  it("disables legacy header Undo and Command Search Undo when gitManagerReflog and gitManagerCommitOperations are false without calling undoCommit", async () => {
+    setPanelWidth(1200);
+    h.gitManagerReflogEnabled = false;
+    h.gitManagerCommitOperationsEnabled = false;
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    const headerUndo = findButton("Undo");
+    expect(headerUndo).toBeDefined();
+    expect(headerUndo?.disabled).toBe(true);
+    expect(headerUndo?.parentElement?.getAttribute("title")).toBe(
+      "This environment does not support Git Manager commit operations.",
+    );
+    await act(async () => headerUndo?.click());
+    expect(h.undoCommit).not.toHaveBeenCalled();
+
+    // Command Search Undo must also be disabled with explicit reason and never call undoCommit.
+    await act(async () => findButton("Search Git actions")?.click());
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]');
+    expect(combobox).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        combobox!,
+        "Undo",
+      );
+      combobox!.dispatchEvent(new Event("input", { bubbles: true }));
+      combobox!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const undoOption = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find(
+      (el) => el.textContent?.includes("Undo"),
+    );
+    expect(undoOption).toBeDefined();
+    expect(undoOption?.getAttribute("aria-disabled")).toBe("true");
+    expect(undoOption?.textContent).toContain(
+      "This environment does not support Git Manager commit operations.",
+    );
+    await act(async () => undoOption?.click());
+    expect(h.undoCommit).not.toHaveBeenCalled();
+  });
+
+  it("forwards pushTags: true from Set upstream Publish to remote when Also push tags is checked", async () => {
+    setPanelWidth(1200);
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    await act(async () => findButton("Search Git actions")?.click());
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]');
+    expect(combobox).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        combobox!,
+        "Set upstream",
+      );
+      combobox!.dispatchEvent(new Event("input", { bubbles: true }));
+      combobox!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const setUpstreamOption = [
+      ...document.body.querySelectorAll<HTMLElement>('[role="option"]'),
+    ].find((el) => el.textContent?.includes("Set upstream"));
+    expect(setUpstreamOption).toBeDefined();
+    await act(async () => setUpstreamOption?.click());
+
+    await act(async () => findButton("Publish to remote")?.click());
+    expect(document.body.textContent).toContain("Also push tags");
+
+    const pushTagsCheckbox = document.body.querySelector<HTMLElement>(
+      'input[aria-label="Also push tags"], [role="checkbox"][aria-label="Also push tags"]',
+    );
+    expect(pushTagsCheckbox).not.toBeNull();
+    await act(async () => {
+      (pushTagsCheckbox?.closest("label") ?? pushTagsCheckbox)?.click();
+    });
+    const confirmCheckbox = document.body.querySelector<HTMLElement>(
+      'input[type="checkbox"][data-publish-confirm="true"], [role="checkbox"][data-publish-confirm="true"]',
+    );
+    expect(confirmCheckbox).not.toBeNull();
+    await act(async () => {
+      (confirmCheckbox?.closest("label") ?? confirmCheckbox)?.click();
+    });
+    await act(async () => findButton("Confirm and publish")?.click());
+
+    expect(h.runOperation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "publish-branch",
+          remote: "origin",
+          localBranch: "main",
+          remoteBranch: "main",
+          pushTags: true,
+        }),
+      }),
+      expect.any(Function),
+    );
   });
 });

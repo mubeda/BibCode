@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
   GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON,
+  GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON,
   GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
   GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON,
   GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
@@ -123,6 +124,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
     } as ServerConfig;
 
     expect(resolveGitManagerCapabilityDisabledReasons(configWithAbsentFields)).toEqual({
+      commitOperations: GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON,
       branchSync: GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON,
       stashMerge: GIT_MANAGER_STASH_MERGE_DISABLED_REASON,
       rewrite: GIT_MANAGER_REWRITE_DISABLED_REASON,
@@ -160,6 +162,7 @@ describe("resolveGitManagerCapabilityDisabledReasons", () => {
     } as ServerConfig;
 
     expect(resolveGitManagerCapabilityDisabledReasons(configWithCapabilities)).toEqual({
+      commitOperations: GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON,
       branchSync: null,
       stashMerge: GIT_MANAGER_STASH_MERGE_DISABLED_REASON,
       rewrite: GIT_MANAGER_REWRITE_DISABLED_REASON,

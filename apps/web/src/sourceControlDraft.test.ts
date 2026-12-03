@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { createJSONStorage } from "zustand/middleware";
 
 import { SourceControlDraftConflict } from "./components/SourceControlDraftConflict";
-import { sourceControlDraftKey, useSourceControlDraft } from "./sourceControlDraft";
+import {
+  appendCoAuthorTrailers,
+  sourceControlDraftKey,
+  useSourceControlDraft,
+} from "./sourceControlDraft";
 import { useSourceControlPanelStore } from "./sourceControlPanelStore";
 
 const STORAGE_KEY = "bibcode:source-control-panel-state:v1";
@@ -170,6 +174,24 @@ describe("checkout-keyed co-authors and undo draft restoration", () => {
       message: "Undone title",
       alternateDrafts: [{ message: "", coAuthors: [alice] }],
     });
+  });
+
+  it("appends Co-Authored-By trailers without duplicates and preserves existing trailer paragraphs", () => {
+    const ada = { name: "Ada Lovelace", email: "ada@example.test" };
+    const grace = { name: "Grace Hopper", email: "grace@example.test" };
+
+    expect(appendCoAuthorTrailers("Fix race condition", [ada, grace])).toBe(
+      "Fix race condition\n\nCo-Authored-By: Ada Lovelace <ada@example.test>\nCo-Authored-By: Grace Hopper <grace@example.test>",
+    );
+    expect(
+      appendCoAuthorTrailers(
+        "Fix race condition\n\nCo-authored-by: Ada Lovelace <ADA@example.test>",
+        [ada, grace],
+      ),
+    ).toBe(
+      "Fix race condition\n\nCo-authored-by: Ada Lovelace <ADA@example.test>\nCo-Authored-By: Grace Hopper <grace@example.test>",
+    );
+    expect(appendCoAuthorTrailers("", [ada])).toBe("");
   });
 });
 

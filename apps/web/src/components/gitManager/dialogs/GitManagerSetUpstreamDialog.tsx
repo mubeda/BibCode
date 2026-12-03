@@ -34,6 +34,7 @@ export interface GitManagerSetUpstreamDialogProps {
     readonly remote: string;
     readonly localBranch: string;
     readonly remoteBranch: string;
+    readonly pushTags: boolean;
   }) => Promise<void>;
 }
 
@@ -80,6 +81,7 @@ export function GitManagerSetUpstreamDialog({
   const [selectedRemote, setSelectedRemote] = useState(remotes[0] ?? "");
   const [remoteBranchName, setRemoteBranchName] = useState(branch?.name ?? "");
   const [confirmedDestination, setConfirmedDestination] = useState<string | null>(null);
+  const [pushTags, setPushTags] = useState(false);
 
   if (sessionKey !== activeSessionKey) {
     setActiveSessionKey(sessionKey);
@@ -89,6 +91,7 @@ export function GitManagerSetUpstreamDialog({
       setSelectedRemote(remotes[0] ?? "");
       setRemoteBranchName(branch.name);
       setConfirmedDestination(null);
+      setPushTags(false);
     }
   }
 
@@ -141,6 +144,7 @@ export function GitManagerSetUpstreamDialog({
       remote: effectiveSelectedRemote,
       localBranch: branch.name,
       remoteBranch: trimmedRemoteBranch,
+      pushTags,
     });
   };
 
@@ -172,6 +176,7 @@ export function GitManagerSetUpstreamDialog({
             onClick={() => {
               setMode("link");
               setConfirmedDestination(null);
+              setPushTags(false);
             }}
           >
             Link existing remote
@@ -182,7 +187,10 @@ export function GitManagerSetUpstreamDialog({
             size="sm"
             type="button"
             variant={mode === "publish" ? "secondary" : "outline"}
-            onClick={() => setMode("publish")}
+            onClick={() => {
+              setMode("publish");
+              setPushTags(false);
+            }}
           >
             Publish to remote
           </Button>
@@ -258,6 +266,22 @@ export function GitManagerSetUpstreamDialog({
                   setConfirmedDestination(null);
                 }}
               />
+            </label>
+            <label className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-xs text-foreground">
+              <Checkbox
+                aria-label="Also push tags"
+                checked={pushTags}
+                className="mt-0.5"
+                disabled={busy || publishDisabledReason !== null}
+                onCheckedChange={(checked) => setPushTags(checked === true)}
+              />
+              <span>
+                <span className="font-medium">Also push tags</span>
+                <span className="block text-muted-foreground">
+                  Every local tag goes with the branch in one atomic push. A tag the remote rejects
+                  cancels the whole push.
+                </span>
+              </span>
             </label>
             <label className="flex items-start gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-xs text-foreground">
               <Checkbox

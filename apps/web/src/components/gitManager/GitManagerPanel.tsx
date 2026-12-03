@@ -315,6 +315,7 @@ interface GitManagerRepositorySurfacesProps {
   readonly signalGeneration: number | null;
   /** True while the live signal is expected but has not delivered its first generation. */
   readonly signalPending: boolean;
+  readonly commitOperationsDisabledReason: string | null;
   readonly branchSyncDisabledReason: string | null;
   readonly stashMergeDisabledReason: string | null;
   readonly overviewBranchSyncDisabledReason: string | null;
@@ -368,6 +369,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   repositoryUnavailable,
   signalGeneration,
   signalPending,
+  commitOperationsDisabledReason,
   branchSyncDisabledReason,
   stashMergeDisabledReason,
   overviewBranchSyncDisabledReason,
@@ -835,6 +837,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly pushed: boolean;
   } | null>(null);
   const [historyActionMessage, setHistoryActionMessage] = useState<string | null>(null);
+  const [trackedCheckout, setTrackedCheckout] = useState(checkout);
+  if (trackedCheckout !== checkout) {
+    setTrackedCheckout(checkout);
+    setCompareTargetBranch(null);
+    setHistorySelectedBranch(null);
+    setSwitchTarget(null);
+    setWorktreeDialogBranchRef(null);
+    setHistoryActionMessage(null);
+  }
   const [pendingRewriteRequest, setPendingRewriteRequest] =
     useState<GitManagerOperationRequest | null>(null);
   const [pendingRebaseTarget, setPendingRebaseTarget] = useState<PendingRebaseTarget | null>(null);
@@ -1517,8 +1528,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           };
         }
       }
-      if (rewriteDisabledReason !== null) {
-        return { ok: false, error: rewriteDisabledReason };
+      if (commitOperationsDisabledReason !== null) {
+        return { ok: false, error: commitOperationsDisabledReason };
       }
       const targetCwd = expected?.cwd ?? live.cwd;
       suppressCleanTabTransitionRef.current =
@@ -1553,11 +1564,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       return { ok: true, value: result.value };
     },
     [
+      commitOperationsDisabledReason,
       environmentId,
       projectRef,
       revalidateRepositoryReads,
       revalidateStatus,
-      rewriteDisabledReason,
       storeKey,
       undoCommit,
     ],
@@ -1940,8 +1951,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       : (currentBranch?.tipSha ?? snapshot?.detachedSha ?? null) === null
         ? "Create a commit before creating a tag."
         : null);
+  const undoCapabilityDisabledReason = reflogCapabilityAvailable
+    ? rewriteDisabledReason
+    : commitOperationsDisabledReason;
   const undoDisabledReason =
-    rewriteDisabledReason ??
+    undoCapabilityDisabledReason ??
     (inProgressOperation !== null
       ? "Finish or abort the in-progress Git operation before undoing a commit."
       : snapshot !== null && snapshot.detachedSha === null && currentBranch === null
@@ -2363,6 +2377,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       readonly remote: string;
       readonly localBranch: string;
       readonly remoteBranch: string;
+      readonly pushTags: boolean;
     }) => {
       if (inProgressBlockedReason !== null || setUpstreamUnavailableReason !== null) return;
       const succeeded = await executeOperation({
@@ -2372,6 +2387,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         remote: input.remote,
         localBranch: input.localBranch,
         remoteBranch: input.remoteBranch,
+        pushTags: input.pushTags,
       });
       if (succeeded) setSetUpstreamTarget(null);
     },
@@ -3048,10 +3064,10 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                     });
                     onRefreshCatalog();
                   }}
-                  onViewHere={onSelectedWorktreeChange}
+                  onViewHere={handleSelectedWorktreeChangeFromSurface}
                   onWorktreeRemoved={(removedPath) => {
                     if (removedPath === cwd) {
-                      onSelectedWorktreeChange(mainCheckoutCwd);
+                      handleSelectedWorktreeChangeFromSurface(mainCheckoutCwd);
                     }
                     refreshRefs();
                     onRefreshCatalog();
@@ -3283,6 +3299,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           busy={operationRunning}
           checkoutLabel={liveCheckoutLabel}
           disabledReason={undoDisabledReason}
+          undoCommitDisabledReason={commitOperationsDisabledReason}
           hasUpstream={currentHasUpstream}
           isDetached={isDetachedHead}
           isDirty={snapshot?.isDirty}
@@ -3476,6 +3493,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
       ? null
       : gitManagerRepositoryUnavailableCopy(repositoryUnavailable, activeScope.cwd).message;
   const effectiveDisabledReasons = {
+    commitOperations: repositoryDisabledReason ?? capabilityDisabledReasons.commitOperations,
     branchSync: repositoryDisabledReason ?? capabilityDisabledReasons.branchSync,
     stashMerge: repositoryDisabledReason ?? capabilityDisabledReasons.stashMerge,
     rewrite: repositoryDisabledReason ?? capabilityDisabledReasons.rewrite,
@@ -3626,6 +3644,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           adoptedStatuses={adoptedStatuses}
           branchCompareDisabledReason={effectiveDisabledReasons.branchCompare}
           branchSyncDisabledReason={effectiveDisabledReasons.branchSync}
+          commitOperationsDisabledReason={effectiveDisabledReasons.commitOperations}
           catalogError={
             catalog.error !== null && repositoryUnavailable !== null
               ? repositoryDisabledReason

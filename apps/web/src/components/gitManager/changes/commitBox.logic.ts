@@ -1,5 +1,9 @@
 import type { GitManagerCoAuthor } from "@bibcode/contracts";
 
+import { formatCoAuthorTrailers } from "~/sourceControlDraft";
+
+export { formatCoAuthorTrailers };
+
 const IDEAL_SUMMARY_LENGTH = 50;
 
 interface CommitEnabledInput {
@@ -28,18 +32,6 @@ export function buildPlaceholderSummary(paths: ReadonlyArray<string>): string {
   const path = paths[0]!;
   const separator = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return `Update ${path.slice(separator + 1)}`;
-}
-
-export function formatCoAuthorTrailers(coAuthors: ReadonlyArray<GitManagerCoAuthor>): string {
-  const seenEmails = new Set<string>();
-  const trailers: string[] = [];
-  for (const coAuthor of coAuthors) {
-    const emailKey = coAuthor.email.toLowerCase();
-    if (seenEmails.has(emailKey)) continue;
-    seenEmails.add(emailKey);
-    trailers.push(`Co-Authored-By: ${coAuthor.name} <${coAuthor.email}>`);
-  }
-  return trailers.join("\n");
 }
 
 interface BuildCommitMessageInput {

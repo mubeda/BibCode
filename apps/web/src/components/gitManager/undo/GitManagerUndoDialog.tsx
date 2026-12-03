@@ -248,6 +248,7 @@ export interface GitManagerUndoDialogProps {
   readonly isDirty?: boolean | undefined;
   readonly busy?: boolean | undefined;
   readonly disabledReason?: string | null | undefined;
+  readonly undoCommitDisabledReason?: string | null | undefined;
   readonly reflogDisabledReason?: string | null | undefined;
   readonly resetErrorCode?: string | null | undefined;
   readonly resetErrorMessage?: string | null | undefined;
@@ -280,6 +281,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
   isDirty = false,
   busy = false,
   disabledReason = null,
+  undoCommitDisabledReason = null,
   reflogDisabledReason = null,
   resetErrorCode = null,
   resetErrorMessage = null,
@@ -432,27 +434,33 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
     (selectedEntry.selector === "HEAD@{0}" ||
       (headSha !== null && selectedEntry.sha === headSha) ||
       (liveHeadSha !== null && liveHeadSha !== undefined && selectedEntry.sha === liveHeadSha));
-  const amendHeadTags =
-    selectedIsAmendCommit && selectedEntryTargetsHead && selectedEntry !== null
-      ? (tagsBySha.get(selectedEntry.sha) ?? EMPTY_TAG_NAMES)
-      : EMPTY_TAG_NAMES;
-  const amendTaggedHeadReason =
-    amendHeadTags.length === 0
-      ? null
-      : amendHeadTags.length === 1
-        ? `Cannot undo amended HEAD commit because tag ${amendHeadTags[0]} points to it. Delete or move the tag first.`
-        : `Cannot undo amended HEAD commit because tags ${amendHeadTags.join(", ")} point to it. Delete or move the tags first.`;
-
   const usesUndoCommit =
     selectedEntry !== null &&
-    selectedEntry.selector === "HEAD@{0}" &&
     selectedEntry.kind === "commit" &&
     !selectedIsAmendCommit &&
-    (headSha === null || selectedEntry.sha === headSha) &&
+    headSha !== null &&
+    selectedEntry.sha === headSha &&
+    (selectedEntry.previousHeadSha === null ||
+      selectedEntry.previousHeadSha !== selectedEntry.sha) &&
     !isDetached &&
     !(hasUpstream === true && ahead === 0) &&
     (selectedEntry.rewindsPushed === false ||
       (selectedEntry.rewindsPushed === null && hasUpstream === false));
+
+  const taggedHeadNames =
+    (selectedIsAmendCommit || usesUndoCommit) && selectedEntryTargetsHead && selectedEntry !== null
+      ? (tagsBySha.get(selectedEntry.sha) ?? EMPTY_TAG_NAMES)
+      : EMPTY_TAG_NAMES;
+  const taggedHeadReason =
+    taggedHeadNames.length === 0
+      ? null
+      : selectedIsAmendCommit
+        ? taggedHeadNames.length === 1
+          ? `Cannot undo amended HEAD commit because tag ${taggedHeadNames[0]} points to it. Delete or move the tag first.`
+          : `Cannot undo amended HEAD commit because tags ${taggedHeadNames.join(", ")} point to it. Delete or move the tags first.`
+        : taggedHeadNames.length === 1
+          ? `Cannot undo HEAD commit because tag ${taggedHeadNames[0]} points to it. Delete or move the tag first.`
+          : `Cannot undo HEAD commit because tags ${taggedHeadNames.join(", ")} point to it. Delete or move the tags first.`;
 
   const bindingKey =
     !open || selectedEntry === null
@@ -522,15 +530,17 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
               : missingPreviousHead
                 ? (selectedEntry?.unresolvedBoundaryReason ??
                   "Cannot undo this entry because no earlier HEAD commit is recorded.")
-                : amendTaggedHeadReason !== null
-                  ? amendTaggedHeadReason
-                  : dirtyGuardRequired && !dirtyConfirmed
-                    ? "Confirm handling uncommitted changes before undoing."
-                    : isPushedRewind && !pushedConfirmed
-                      ? "Confirm rewinding pushed history before undoing."
-                      : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
-                        ? "Confirm rewinding with unknown upstream status before undoing."
-                        : null);
+                : usesUndoCommit && undoCommitDisabledReason !== null
+                  ? undoCommitDisabledReason
+                  : taggedHeadReason !== null
+                    ? taggedHeadReason
+                    : dirtyGuardRequired && !dirtyConfirmed
+                      ? "Confirm handling uncommitted changes before undoing."
+                      : isPushedRewind && !pushedConfirmed
+                        ? "Confirm rewinding pushed history before undoing."
+                        : isUnknownUpstreamRewind && !unknownUpstreamConfirmed
+                          ? "Confirm rewinding with unknown upstream status before undoing."
+                          : null);
 
   const handleClose = useCallback(() => {
     if (effectiveBusy) return;
@@ -844,10 +854,21 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
           )}
 
           {selectedEntry === null ? null : usesUndoCommit ? (
-            <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
-              Undoing this local commit moves its changes back into the working tree and restores
-              its summary, description, and co-authors into your commit draft. No files are deleted.
-            </div>
+            undoCommitDisabledReason !== null ? (
+              <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
+                {undoCommitDisabledReason}
+              </div>
+            ) : taggedHeadReason !== null ? (
+              <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
+                {taggedHeadReason}
+              </div>
+            ) : (
+              <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
+                Undoing this local commit moves its changes back into the working tree and restores
+                its summary, description, and co-authors into your commit draft. No files are
+                deleted.
+              </div>
+            )
           ) : (
             <div className="space-y-2.5">
               {selectedEntry.previousHeadSha === null ? (
@@ -855,9 +876,9 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                   {selectedEntry.unresolvedBoundaryReason ??
                     "This is the initial commit and has no earlier HEAD to restore."}
                 </div>
-              ) : amendTaggedHeadReason !== null ? (
+              ) : taggedHeadReason !== null ? (
                 <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
-                  {amendTaggedHeadReason}
+                  {taggedHeadReason}
                 </div>
               ) : (
                 <div className="space-y-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
@@ -915,7 +936,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               )}
 
-              {!missingPreviousHead && amendTaggedHeadReason === null && dirtyGuardRequired ? (
+              {!missingPreviousHead && taggedHeadReason === null && dirtyGuardRequired ? (
                 <div className="space-y-1.5 rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Uncommitted changes in working tree</p>
                   <p>
@@ -946,7 +967,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               ) : null}
 
-              {!missingPreviousHead && amendTaggedHeadReason === null && isPushedRewind ? (
+              {!missingPreviousHead && taggedHeadReason === null && isPushedRewind ? (
                 <div className="space-y-1.5 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Rewinds already-pushed history</p>
                   <p>
@@ -977,7 +998,7 @@ export const GitManagerUndoDialog = memo(function GitManagerUndoDialog({
                 </div>
               ) : null}
 
-              {!missingPreviousHead && amendTaggedHeadReason === null && isUnknownUpstreamRewind ? (
+              {!missingPreviousHead && taggedHeadReason === null && isUnknownUpstreamRewind ? (
                 <div className="space-y-1.5 rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-foreground">
                   <p className="font-medium">Upstream tracking status is unknown</p>
                   <p>

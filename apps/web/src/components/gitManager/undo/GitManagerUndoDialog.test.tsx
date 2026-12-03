@@ -1043,4 +1043,106 @@ describe("GitManagerUndoDialog", () => {
     expect(onUndoCommit).not.toHaveBeenCalled();
     expect(onReset).not.toHaveBeenCalled();
   });
+
+  it("routes an ordinary local unpushed HEAD commit at HEAD@{2} (after branch checkout-and-back) through undoCommit with draft + co-author restoration, and refuses cleanly when tagged", async () => {
+    const otherBranchSha = "7".repeat(40);
+    h.reflogSnapshot = sampleSnapshot([
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: otherBranchSha,
+        selector: "HEAD@{0}",
+        kind: "checkout",
+        message: "checkout: moving from other to main",
+        timestamp: 1_700_000_500_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: otherBranchSha,
+        shortSha: "7777777",
+        previousHeadSha: HEAD_SHA,
+        selector: "HEAD@{1}",
+        kind: "checkout",
+        message: "checkout: moving from main to other",
+        timestamp: 1_700_000_400_000,
+        rewindsPushed: false,
+      },
+      {
+        sha: HEAD_SHA,
+        shortSha: "1111111",
+        previousHeadSha: PREV_SHA,
+        selector: "HEAD@{2}",
+        kind: "commit",
+        message: "commit: local work before switching branches",
+        timestamp: 1_700_000_300_000,
+        rewindsPushed: false,
+      },
+    ]);
+
+    const draftKey = sourceControlDraftKey(SCOPE);
+    const props = await renderDialog({ liveHeadSha: HEAD_SHA });
+
+    // Checkout entries are filtered out; the local commit at HEAD@{2} is selected and uses undoCommit.
+    const undoCommitBtn = findDialogButton("Undo Commit");
+    expect(undoCommitBtn.disabled).toBe(false);
+    await act(async () => undoCommitBtn.click());
+
+    expect(props.onUndoCommit).toHaveBeenCalledOnce();
+    expect(props.onReset).not.toHaveBeenCalled();
+    expect(props.onClose).toHaveBeenCalledOnce();
+
+    const storedDraft = useSourceControlPanelStore.getState().byCwdKey[draftKey];
+    expect(storedDraft?.message).toBe("Restored summary from Graph undo\n\nRestored body details");
+    expect(storedDraft?.coAuthors).toEqual([
+      { name: "Ada Lovelace", email: "ada@example.test" },
+      { name: "Grace Hopper", email: "grace@example.test" },
+    ]);
+
+    // When a tag points at that HEAD commit at HEAD@{2}, live tags guard refuses up front.
+    const taggedOnUndoCommit = vi.fn();
+    const taggedOnReset = vi.fn();
+    await renderDialog({ open: false });
+    await renderDialog({
+      open: true,
+      liveHeadSha: HEAD_SHA,
+      tags: [{ name: "v2.0.0", tipSha: HEAD_SHA }],
+      onUndoCommit: taggedOnUndoCommit,
+      onReset: taggedOnReset,
+    });
+    expect(document.body.textContent).toContain("v2.0.0");
+    const taggedBtn = findDialogButton("Undo Commit");
+    expect(taggedBtn.disabled).toBe(true);
+    await act(async () => taggedBtn.click());
+    expect(taggedOnUndoCommit).not.toHaveBeenCalled();
+    expect(taggedOnReset).not.toHaveBeenCalled();
+  });
+
+  it("gates the undoCommit path on undoCommitDisabledReason while keeping guarded reset entries available", async () => {
+    const onUndoCommit = vi.fn();
+    const onReset = vi.fn(async () => true);
+    const reason = "This environment does not support Git Manager commit operations.";
+
+    await renderDialog({
+      undoCommitDisabledReason: reason,
+      onUndoCommit,
+      onReset,
+    });
+
+    const undoCommitBtn = findDialogButton("Undo Commit");
+    expect(undoCommitBtn.disabled).toBe(true);
+    expect(document.body.textContent).toContain(reason);
+    await act(async () => undoCommitBtn.click());
+    expect(onUndoCommit).not.toHaveBeenCalled();
+
+    // Selecting a reset entry (HEAD@{1}) uses guarded reset and stays enabled.
+    await act(async () => selectReflogOption("HEAD@{1}").click());
+    const resetBtn = findDialogButton("Undo to 3333333");
+    expect(resetBtn.disabled).toBe(false);
+    await act(async () => resetBtn.click());
+    expect(onReset).toHaveBeenCalledWith(OLDER_SHA, "mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: false,
+    });
+  });
 });

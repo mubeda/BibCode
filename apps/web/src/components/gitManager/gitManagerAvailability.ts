@@ -7,6 +7,8 @@ export type GitManagerAvailability =
   | { readonly kind: "disconnected"; readonly reason: string }
   | { readonly kind: "unsupported"; readonly missingCapability: "gitManagerReads" };
 
+export const GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON =
+  "This environment does not support Git Manager commit operations.";
 export const GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON =
   "This environment does not support Git Manager branch and sync operations.";
 export const GIT_MANAGER_STASH_MERGE_DISABLED_REASON =
@@ -30,6 +32,7 @@ export const GIT_MANAGER_REFLOG_DISABLED_REASON = "Requires a newer BiBCode serv
 export const GIT_MANAGER_REPO_OVERVIEW_DISABLED_REASON = "Requires a newer BiBCode server";
 
 export interface GitManagerCapabilityDisabledReasons {
+  readonly commitOperations: string | null;
   readonly branchSync: string | null;
   readonly stashMerge: string | null;
   readonly rewrite: string | null;
@@ -51,6 +54,10 @@ export function resolveGitManagerCapabilityDisabledReasons(
 ): GitManagerCapabilityDisabledReasons {
   const capabilities = serverConfig?.environment?.capabilities;
   return {
+    commitOperations:
+      capabilities?.gitManagerCommitOperations === true
+        ? null
+        : GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON,
     branchSync:
       capabilities?.gitManagerBranchSyncOperations === true
         ? null

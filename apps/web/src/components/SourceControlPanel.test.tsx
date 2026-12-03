@@ -2,6 +2,7 @@ import { scopeThreadRef } from "@bibcode/client-runtime/environment";
 import { VcsActionRemoteFailureError } from "@bibcode/client-runtime/state/vcs";
 import {
   EnvironmentId,
+  type GitManagerCoAuthor,
   GitSignInRequiredError,
   ThreadId,
   type VcsStatusResult,
@@ -108,8 +109,9 @@ const testState = vi.hoisted(() => ({
     refresh: vi.fn(),
   },
   statusAtoms: [] as unknown[],
-  draft: { message: "" },
+  draft: { message: "" } as { message: string; coAuthors?: ReadonlyArray<GitManagerCoAuthor> },
   setMessage: vi.fn(),
+  setCoAuthors: vi.fn(),
   clearDraft: vi.fn(),
   runAction: vi.fn(),
   runPull: vi.fn(),
@@ -413,13 +415,19 @@ vi.mock("~/sourceControlPanelStore", () => ({
     }),
 }));
 
-vi.mock("~/sourceControlDraft", () => ({
-  useSourceControlDraft: () => ({
-    message: testState.draft.message,
-    setMessage: testState.setMessage,
-    clear: testState.clearDraft,
-  }),
-}));
+vi.mock("~/sourceControlDraft", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/sourceControlDraft")>();
+  return {
+    ...actual,
+    useSourceControlDraft: () => ({
+      message: testState.draft.message,
+      setMessage: testState.setMessage,
+      coAuthors: testState.draft.coAuthors ?? [],
+      setCoAuthors: testState.setCoAuthors,
+      clear: testState.clearDraft,
+    }),
+  };
+});
 
 vi.mock("~/hooks/useSettings", () => ({
   usePrimarySettings: (selector: (settings: { pullRequestsEnabled: boolean }) => unknown) =>
@@ -739,8 +747,9 @@ beforeEach(() => {
     refresh: vi.fn(),
   };
   testState.statusAtoms = [];
-  testState.draft = { message: "" };
+  testState.draft = { message: "", coAuthors: [] };
   testState.setMessage.mockReset();
+  testState.setCoAuthors.mockReset();
   testState.clearDraft.mockReset();
   testState.runAction = vi
     .fn()
@@ -2839,5 +2848,63 @@ describe("SourceControlPanel — merge recovery follow-through", () => {
     onEvent({ _tag: "finished", operation: "continue", message: "Merged." });
     render(buildProps({ projectRef: PROJECT_REF }));
     expect(captured.commits.at(-1)?.reloadToken).toBe(before + 1);
+  });
+});
+
+describe("SourceControlPanel — co-authors restored by Git Manager Undo", () => {
+  it("appends Co-Authored-By trailers without duplicates on Commit and clears stored co-authors on success", async () => {
+    testState.draft = {
+      message: "Restore undone commit\n\nCo-authored-by: Ada Lovelace <ada@example.test>",
+      coAuthors: [
+        { name: "Ada Lovelace", email: "ada@example.test" },
+        { name: "Grace Hopper", email: "grace@example.test" },
+      ],
+    };
+    const html = render();
+    expect(html).toContain("Ada Lovelace");
+    expect(html).toContain("Grace Hopper");
+
+    const commitBtn = buttonsByText("Commit (1)")[0];
+    expect(commitBtn).toBeDefined();
+    await commitBtn!.onClick?.();
+    await flushPromises();
+
+    expect(testState.runAction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: "commit",
+        commitMessage:
+          "Restore undone commit\n\nCo-authored-by: Ada Lovelace <ada@example.test>\nCo-Authored-By: Grace Hopper <grace@example.test>",
+      }),
+    );
+    expect(testState.clearDraft).toHaveBeenCalledWith(testState.draft.message);
+    expect(testState.setCoAuthors).toHaveBeenCalledWith([]);
+  });
+
+  it("preserves co-authors when committing through Commit, Push & Create PR and clears the original draft and co-authors after creation", async () => {
+    testState.draft = {
+      message: "Ship co-authored change",
+      coAuthors: [{ name: "Grace Hopper", email: "grace@example.test" }],
+    };
+    render();
+    const prMenuItem = menuItemByText("Commit, Push &");
+    expect(prMenuItem).toBeDefined();
+    await prMenuItem!.onClick?.();
+    render();
+
+    expect(captured.createPullRequest?.commitInput).toEqual(
+      expect.objectContaining({
+        commitMessage:
+          "Ship co-authored change\n\nCo-Authored-By: Grace Hopper <grace@example.test>",
+      }),
+    );
+
+    captured.createPullRequest?.onSettled?.({
+      commit: { status: "created", sha: "a".repeat(40), subject: "Ship co-authored change" },
+      push: { status: "pushed" },
+      pullRequest: null,
+    } as never);
+
+    expect(testState.clearDraft).toHaveBeenCalledWith("Ship co-authored change");
+    expect(testState.setCoAuthors).toHaveBeenCalledWith([]);
   });
 });

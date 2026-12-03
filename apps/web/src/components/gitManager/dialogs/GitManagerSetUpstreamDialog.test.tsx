@@ -128,6 +128,7 @@ describe("GitManagerSetUpstreamDialog", () => {
       remote: "origin",
       localBranch: "feature/upstream",
       remoteBranch: "feature/upstream",
+      pushTags: false,
     });
     expect(onLinkRemote).not.toHaveBeenCalled();
   });
@@ -423,6 +424,7 @@ describe("GitManagerSetUpstreamDialog", () => {
       remote: "fork",
       localBranch: "feature/upstream",
       remoteBranch: "custom/release",
+      pushTags: false,
     });
 
     // Reopening for another session resets back to defaults, and Link selection also survives refresh.
@@ -492,5 +494,74 @@ describe("GitManagerSetUpstreamDialog", () => {
       document.querySelector<HTMLSelectElement>('select[aria-label="Remote-tracking branch"]')
         ?.value,
     ).toBe("origin/other");
+  });
+
+  it("offers Also push tags (default false) on Publish to remote, forwards pushTags: true when checked, and resets on mode change or reopen", async () => {
+    const onPublishBranch = vi.fn().mockResolvedValue(undefined);
+
+    await act(async () =>
+      root?.render(
+        <GitManagerSetUpstreamDialog
+          open
+          branch={localBranch}
+          branchSyncDisabledReason={null}
+          busy={false}
+          errorMessage={null}
+          remoteBranches={remoteBranches}
+          remotes={["origin"]}
+          setUpstreamDisabledReason={null}
+          onClose={vi.fn()}
+          onLinkRemote={vi.fn().mockResolvedValue(undefined)}
+          onPublishBranch={onPublishBranch}
+        />,
+      ),
+    );
+
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+
+    expect(document.body.textContent).toContain("Also push tags");
+    const pushTagsCheckbox = () =>
+      document.querySelector<HTMLElement>(
+        'input[aria-label="Also push tags"], [role="checkbox"][aria-label="Also push tags"]',
+      );
+    expect(pushTagsCheckbox()).not.toBeNull();
+    expect(pushTagsCheckbox()?.getAttribute("aria-checked")).not.toBe("true");
+
+    // Check Also push tags, then switch back to Link and back to Publish -> must reset to false!
+    await act(async () => {
+      (pushTagsCheckbox()?.closest("label") ?? pushTagsCheckbox())?.click();
+    });
+    expect(pushTagsCheckbox()?.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      button("Link existing remote").click();
+    });
+    await act(async () => {
+      button("Publish to remote").click();
+    });
+    expect(pushTagsCheckbox()?.getAttribute("aria-checked")).not.toBe("true");
+
+    // Check both Also push tags and Confirm network push, then submit -> forwards pushTags: true.
+    await act(async () => {
+      (pushTagsCheckbox()?.closest("label") ?? pushTagsCheckbox())?.click();
+    });
+    const confirmCheckbox = document.querySelector<HTMLElement>(
+      'input[type="checkbox"][data-publish-confirm="true"], [role="checkbox"][data-publish-confirm="true"]',
+    );
+    await act(async () => {
+      (confirmCheckbox?.closest("label") ?? confirmCheckbox)?.click();
+    });
+    await act(async () => {
+      button("Confirm and publish").click();
+    });
+
+    expect(onPublishBranch).toHaveBeenCalledWith({
+      remote: "origin",
+      localBranch: "feature/upstream",
+      remoteBranch: "feature/upstream",
+      pushTags: true,
+    });
   });
 });
