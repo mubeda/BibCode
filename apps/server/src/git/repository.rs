@@ -5771,17 +5771,19 @@ impl GitRepository {
         let refspec = remote_branch.map_or_else(
             || local_branch.to_owned(),
             |remote_branch| {
-                let source = if local_branch.starts_with("refs/") {
-                    local_branch.to_owned()
-                } else {
-                    format!("refs/heads/{local_branch}")
+                // Short names are qualified under `refs/heads/`, including a name that
+                // still starts with `refs/heads/` after `%(upstream:remoteref)` lost one
+                // prefix. Leaving that string verbatim pushes branch `release` when the
+                // tracked branch is literally named `refs/heads/release`. A non-head
+                // destination such as Gerrit `refs/for/main` is already complete.
+                let qualify = |name: &str| {
+                    if name.starts_with("refs/") && !name.starts_with("refs/heads/") {
+                        name.to_owned()
+                    } else {
+                        format!("refs/heads/{name}")
+                    }
                 };
-                let destination = if remote_branch.starts_with("refs/") {
-                    remote_branch.to_owned()
-                } else {
-                    format!("refs/heads/{remote_branch}")
-                };
-                format!("{source}:{destination}")
+                format!("{}:{}", qualify(local_branch), qualify(remote_branch))
             },
         );
         let mut args = vec!["push".into(), remote.into(), refspec];
@@ -11606,6 +11608,19 @@ mod tests {
             )
             .await
             .expect("push with qualified ref succeeds");
+        repository
+            .git_manager_push(
+                Path::new("/repo"),
+                "origin",
+                "topic",
+                Some("refs/heads/release"),
+                false,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("push of a literal refs/heads branch name succeeds");
 
         let requests = runner.requests();
         let args = &requests[0].args;
@@ -11625,10 +11640,19 @@ mod tests {
             &requests[1],
             &["push", "origin", "topic", "--tags", "--atomic"],
         );
-        // Already-qualified remote refs stay verbatim.
+        // A non-head destination stays verbatim. A short name that still begins with
+        // `refs/heads/` is qualified again, so it does not update the branch named `release`.
         assert_network_transfer(
             &requests[2],
             &["push", "origin", "refs/heads/topic:refs/for/main"],
+        );
+        assert_network_transfer(
+            &requests[3],
+            &[
+                "push",
+                "origin",
+                "refs/heads/topic:refs/heads/refs/heads/release",
+            ],
         );
     }
 
