@@ -238,6 +238,23 @@ impl ServerRuntime {
     }
 
     async fn start_internal(
+        config: ServerConfig,
+        custom_registry: Option<RpcRegistry>,
+        ui_process_observer: Arc<dyn DesktopUiProcessObserver>,
+        process_tree_cleanup: ProcessTreeCleanup,
+        update_delegate: Option<Arc<dyn RemoteUpdateDelegate>>,
+    ) -> Result<ServerHandle, ServerError> {
+        Self::start_internal_body(
+            config,
+            custom_registry,
+            ui_process_observer,
+            process_tree_cleanup,
+            update_delegate,
+        )
+        .await
+    }
+
+    async fn start_internal_body(
         mut config: ServerConfig,
         custom_registry: Option<RpcRegistry>,
         ui_process_observer: Arc<dyn DesktopUiProcessObserver>,
@@ -285,7 +302,7 @@ impl ServerRuntime {
         }) {
             tracing::warn!(%error, "could not write the agent shim");
         }
-        let prepared_store = prepare_store(&config)
+        let prepared_store = Box::pin(prepare_store(&config))
             .await
             .map_err(|error| ServerError::PersistenceInitialize(error.to_string()))?;
         config.storage_instance_id = Some(prepared_store.storage_instance_id);
@@ -293,7 +310,12 @@ impl ServerRuntime {
         let storage_instance_id = prepared_store.storage_instance_id;
         let store_classification = prepared_store.classification;
         let database = prepared_store.database;
-        let listener = bind_listener(&config.host, config.port, config.listener_bind_retry).await?;
+        let listener = Box::pin(bind_listener(
+            &config.host,
+            config.port,
+            config.listener_bind_retry,
+        ))
+        .await?;
         let local_addr = listener.local_addr().map_err(|source| ServerError::Bind {
             address: format!("{}:{}", config.host, config.port),
             source,
@@ -303,16 +325,18 @@ impl ServerRuntime {
         } else {
             "userdata"
         });
-        let secret_store = SecretStore::new(state_directory.join("secrets"))
+        let secret_store = Box::pin(SecretStore::new(state_directory.join("secrets")))
             .await
             .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
-        let (signing_secret, signing_secret_created) = secret_store
-            .get_or_create_random_with_created_flag(SIGNING_KEY_NAME, SIGNING_KEY_BYTES)
-            .await
-            .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
+        let (signing_secret, signing_secret_created) = Box::pin(
+            secret_store
+                .get_or_create_random_with_created_flag(SIGNING_KEY_NAME, SIGNING_KEY_BYTES),
+        )
+        .await
+        .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
         let repositories = Repositories::new(database.clone());
         if signing_secret_created {
-            match repositories.has_persisted_auth_sessions().await {
+            match Box::pin(repositories.has_persisted_auth_sessions()).await {
                 Ok(true) => {
                     tracing::warn!(
                         target: "bibcode_server::auth",
@@ -329,36 +353,40 @@ impl ServerRuntime {
                 }
             }
         }
-        let asset_secret = secret_store
-            .get_or_create_random(ASSET_KEY_NAME, ASSET_KEY_BYTES)
-            .await
-            .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
-        let auth = AuthService::new_with_persistence(
+        let asset_secret =
+            Box::pin(secret_store.get_or_create_random(ASSET_KEY_NAME, ASSET_KEY_BYTES))
+                .await
+                .map_err(|error| ServerError::AuthInitialize(error.to_string()))?;
+        let auth = Box::pin(AuthService::new_with_persistence(
             &config,
             signing_secret,
             secret_store,
             repositories.clone(),
-        )
+        ))
         .await
         .map_err(|error| ServerError::AuthInitialize(format!("{error:?}")))?;
-        let startup_access = if config.mode == crate::config::ServerMode::Web
-            && !config.unsafe_no_auth
-        {
-            let issued = auth
-                .issue_startup_pairing()
-                .await
-                .map_err(|error| ServerError::AuthInitialize(format!("{error:?}")))?;
-            let mut access = build_startup_access(local_addr, issued.credential)?;
-            if config.startup_pairing_offer
-                && let Some(endpoint) = startup_offer_endpoint(local_addr)
-            {
-                access.pairing_link =
-                    Some(mint_startup_pairing_link(&auth, storage_instance_id, endpoint).await?);
-            }
-            Some(access)
-        } else {
-            None
-        };
+        let startup_access =
+            if config.mode == crate::config::ServerMode::Web && !config.unsafe_no_auth {
+                let issued = Box::pin(auth.issue_startup_pairing())
+                    .await
+                    .map_err(|error| ServerError::AuthInitialize(format!("{error:?}")))?;
+                let mut access = build_startup_access(local_addr, issued.credential)?;
+                if config.startup_pairing_offer
+                    && let Some(endpoint) = startup_offer_endpoint(local_addr)
+                {
+                    access.pairing_link = Some(
+                        Box::pin(mint_startup_pairing_link(
+                            &auth,
+                            storage_instance_id,
+                            endpoint,
+                        ))
+                        .await?,
+                    );
+                }
+                Some(access)
+            } else {
+                None
+            };
         let mut relay_token = None;
         let mut mcp_proof_key = None;
         #[cfg(test)]
@@ -370,7 +398,7 @@ impl ServerRuntime {
             }
             None => {
                 let runtime = Arc::new(
-                    ProductionRuntime::start_with_process_tree_cleanup(
+                    Box::pin(ProductionRuntime::start_with_process_tree_cleanup(
                         &config,
                         database.clone(),
                         auth.clone(),
@@ -378,7 +406,7 @@ impl ServerRuntime {
                         ui_process_observer,
                         process_tree_cleanup,
                         update_delegate,
-                    )
+                    ))
                     .await
                     .map_err(ServerError::ProductionInitialize)?,
                 );
@@ -388,9 +416,11 @@ impl ServerRuntime {
                 runtime
                     .mcp_control()
                     .attach_transfer_base(local_http_base(local_addr));
-                let jwt = PersistentJwtCodec::open(state_directory.join("environment-jwt.json"))
-                    .await
-                    .map_err(|error| ServerError::ProductionInitialize(error.to_string()))?;
+                let jwt = Box::pin(PersistentJwtCodec::open(
+                    state_directory.join("environment-jwt.json"),
+                ))
+                .await
+                .map_err(|error| ServerError::ProductionInitialize(error.to_string()))?;
                 let endpoint = runtime.managed_endpoint_runtime();
                 let pairing_auth = auth.clone();
                 let pairing = PairingIssuer::new(move |thumbprint| {
@@ -439,7 +469,7 @@ impl ServerRuntime {
                 );
                 let descriptor = connect_environment_descriptor(&config);
                 let connect = Arc::new(
-                    ConnectMcpService::open(
+                    Box::pin(ConnectMcpService::open(
                         config.database_path(),
                         ConnectMcpConfig {
                             environment_id: config.environment_id.clone(),
@@ -462,12 +492,12 @@ impl ServerRuntime {
                         Some(crate::production::connect_mcp::DeviceTools::new(
                             runtime.device_manager(),
                         )),
-                    )
+                    ))
                     .await
                     .map_err(|error| ServerError::ProductionInitialize(format!("{error:?}")))?
                     .with_control(runtime.mcp_control()),
                 );
-                runtime.attach_connect_mcp(connect.clone()).await;
+                Box::pin(runtime.attach_connect_mcp(connect.clone())).await;
                 // The tunnel starts only on a link; a restart brings it back from the stored one.
                 tokio::spawn({
                     let connect = connect.clone();
@@ -556,12 +586,12 @@ impl ServerRuntime {
         // bind unless another server for this data root still runs and holds it (the runtime
         // guard is shared); removed when the server task ends, only while it is ours.
         let mcp_endpoint_record = match mcp_proof_key {
-            Some(key) => crate::mcp::endpoint::EndpointRecordFile::claim(
+            Some(key) => Box::pin(crate::mcp::endpoint::EndpointRecordFile::claim(
                 &state_directory,
                 local_addr,
                 &config.boot_id.unwrap_or_default().to_string(),
                 &key,
-            )
+            ))
             .await
             .inspect_err(|error| tracing::warn!(%error, "could not write the MCP endpoint record"))
             .ok()
@@ -2017,5 +2047,27 @@ mod tests {
         third.shutdown();
         third.join().await.expect("third server joins");
         child.complete();
+    }
+
+    #[test]
+    fn server_start_internal_body_stays_bounded() {
+        let config = ServerConfig::new(std::env::temp_dir().join("bibcode-server-size-check"));
+        let observer: Arc<dyn DesktopUiProcessObserver> = Arc::new(NotApplicableUiProcessObserver);
+
+        let body_fut = ServerRuntime::start_internal_body(
+            config,
+            None,
+            observer,
+            ProcessTreeCleanup::EmbeddedHost,
+            None,
+        );
+
+        let body_size = std::mem::size_of_val(&body_fut);
+        drop(body_fut);
+
+        assert!(
+            body_size <= 32_768,
+            "ServerRuntime::start_internal_body future too large: {body_size} bytes (budget 32768)"
+        );
     }
 }

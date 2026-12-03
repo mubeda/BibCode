@@ -589,7 +589,7 @@ type BackendStartPublishGate = (oneshot::Sender<ManagedBackend>, oneshot::Receiv
 #[cfg(test)]
 type ListenerBindRetryRecord = Vec<(String, Option<Duration>)>;
 
-trait WslCommandResolver: Send + Sync {
+pub(crate) trait WslCommandResolver: Send + Sync {
     fn command(&self) -> std::process::Command;
 
     fn server_binary_candidates(&self) -> Result<Vec<PathBuf>, String>;
@@ -890,8 +890,12 @@ impl BackendSupervisor {
         Self::default()
     }
 
+    pub(crate) fn wsl_command(&self) -> std::process::Command {
+        self.wsl_command_resolver.command()
+    }
+
     #[cfg(test)]
-    fn with_wsl_resolver(wsl_command_resolver: Arc<dyn WslCommandResolver>) -> Self {
+    pub(crate) fn with_wsl_resolver(wsl_command_resolver: Arc<dyn WslCommandResolver>) -> Self {
         Self {
             wsl_command_resolver,
             ..Self::default()
@@ -1343,6 +1347,17 @@ impl BackendSupervisor {
         exposure_override: Option<&str>,
         held_ports: &BTreeSet<u16>,
     ) -> Result<BackendRunConfig, String> {
+        self.start_default_with_reason_body(app, reason, exposure_override, held_ports)
+            .await
+    }
+
+    async fn start_default_with_reason_body<R: Runtime>(
+        &self,
+        app: AppHandle<R>,
+        reason: &'static str,
+        exposure_override: Option<&str>,
+        held_ports: &BTreeSet<u16>,
+    ) -> Result<BackendRunConfig, String> {
         self.install_ui_process_observer(ui_process_observer::for_app(&app));
         let selection = match default_launch_plans(
             &app,
@@ -1365,33 +1380,31 @@ impl BackendSupervisor {
             .position(|plan| plan.config.environment_id == PRIMARY_LOCAL_ENVIRONMENT_ID)
             .unwrap_or(0);
         let primary_plan = plans.remove(primary_index);
-        let primary_config = match self
-            .start_default_plan(primary_plan.clone(), held_ports)
-            .await
-        {
-            Ok(config) => config,
-            Err(detail) => {
-                let plan_error = classify_primary_start_error(&primary_plan, &detail);
-                let error = plan_error
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or(detail);
-                self.record_plan_error_with_classification(
-                    &primary_plan,
-                    error.clone(),
-                    plan_error,
-                );
-                emit_project_data_status_changed(&app, &primary_plan.config.environment_id);
-                return Err(error);
-            }
-        };
+        let primary_config =
+            match Box::pin(self.start_default_plan(primary_plan.clone(), held_ports)).await {
+                Ok(config) => config,
+                Err(detail) => {
+                    let plan_error = classify_primary_start_error(&primary_plan, &detail);
+                    let error = plan_error
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or(detail);
+                    self.record_plan_error_with_classification(
+                        &primary_plan,
+                        error.clone(),
+                        plan_error,
+                    );
+                    emit_project_data_status_changed(&app, &primary_plan.config.environment_id);
+                    return Err(error);
+                }
+            };
 
         if let Some(unavailable) = unavailable_secondary {
             self.record_unavailable_environment(unavailable);
         }
 
         for plan in plans {
-            if let Err(error) = self.start_default_plan(plan.clone(), held_ports).await {
+            if let Err(error) = Box::pin(self.start_default_plan(plan.clone(), held_ports)).await {
                 self.record_plan_error(&plan, error.clone());
                 tracing::warn!(
                     target: "bibcode_desktop_tauri::backend",
@@ -1463,11 +1476,11 @@ impl BackendSupervisor {
             return Ok(None);
         }
 
-        self.stop(BackendShutdownConfig {
+        Box::pin(self.stop(BackendShutdownConfig {
             timeout: BACKEND_RESTART_STOP_TIMEOUT,
-        })
+        }))
         .await?;
-        self.start_default_with_reason(app, "restarted", exposure_override, &held_ports)
+        Box::pin(self.start_default_with_reason(app, "restarted", exposure_override, &held_ports))
             .await
             .map(Some)
     }
@@ -1528,6 +1541,26 @@ impl BackendSupervisor {
         update_recovery: bool,
         listener_bind_retry: Option<Duration>,
     ) -> Result<BackendRunConfig, BackendStartFailure> {
+        self.start_with_options_inner_body(
+            plan,
+            readiness,
+            restart,
+            reset_restart_attempt,
+            update_recovery,
+            listener_bind_retry,
+        )
+        .await
+    }
+
+    async fn start_with_options_inner_body(
+        &self,
+        plan: BackendLaunchPlan,
+        readiness: BackendReadinessConfig,
+        restart: BackendRestartConfig,
+        reset_restart_attempt: bool,
+        update_recovery: bool,
+        listener_bind_retry: Option<Duration>,
+    ) -> Result<BackendRunConfig, BackendStartFailure> {
         let permit = self
             .begin_start_with_update_recovery(reset_restart_attempt, update_recovery)
             .map_err(BackendStartFailure::other)?;
@@ -1543,7 +1576,7 @@ impl BackendSupervisor {
             .lock()
             .expect("listener bind retry test record mutex poisoned")
             .push((backend_slot_key(&plan), listener_bind_retry));
-        let (config, managed, pid) = start_managed_backend(
+        let (config, managed, pid) = Box::pin(start_managed_backend(
             plan.clone(),
             readiness,
             ui_process_observer,
@@ -1551,7 +1584,7 @@ impl BackendSupervisor {
             remote_update_support,
             permit.run_id,
             listener_bind_retry,
-        )
+        ))
         .await?;
         #[cfg(test)]
         self.wait_for_start_publish_gate(&managed).await;
@@ -1587,7 +1620,11 @@ impl BackendSupervisor {
             }
         };
         let Some((managed_for_monitor, previous)) = installed else {
-            let cleanup = stop_managed_backend(managed, BackendShutdownConfig::default()).await;
+            let cleanup = Box::pin(stop_managed_backend(
+                managed,
+                BackendShutdownConfig::default(),
+            ))
+            .await;
             #[cfg(test)]
             let cleanup = self.inject_late_start_cleanup_failure(cleanup);
             if let Err(error) = &cleanup {
@@ -1608,7 +1645,11 @@ impl BackendSupervisor {
         self.runtime_published.publish();
 
         if let Some(previous) = previous {
-            let _ = stop_managed_backend(previous, BackendShutdownConfig::default()).await;
+            let _ = Box::pin(stop_managed_backend(
+                previous,
+                BackendShutdownConfig::default(),
+            ))
+            .await;
         }
 
         spawn_backend_monitor(
@@ -2120,6 +2161,27 @@ async fn start_managed_backend(
     run_id: u64,
     listener_bind_retry: Option<Duration>,
 ) -> Result<(BackendRunConfig, ManagedBackend, Option<u32>), BackendStartFailure> {
+    start_managed_backend_body(
+        plan,
+        readiness,
+        ui_process_observer,
+        remote_update_delegate,
+        remote_update_support,
+        run_id,
+        listener_bind_retry,
+    )
+    .await
+}
+
+async fn start_managed_backend_body(
+    plan: BackendLaunchPlan,
+    readiness: BackendReadinessConfig,
+    ui_process_observer: Arc<dyn DesktopUiProcessObserver>,
+    remote_update_delegate: Option<Arc<dyn bibcode_server::remote_update::RemoteUpdateDelegate>>,
+    remote_update_support: Option<bibcode_server::remote_update::RemoteUpdateSupport>,
+    run_id: u64,
+    listener_bind_retry: Option<Duration>,
+) -> Result<(BackendRunConfig, ManagedBackend, Option<u32>), BackendStartFailure> {
     match &plan.target {
         BackendLaunchTarget::InProcess { data_root, .. } => {
             let mut server_config = server_config_for_launch(data_root.clone(), &plan.config);
@@ -2139,21 +2201,24 @@ async fn start_managed_backend(
             }
             // Once per process: a backend restart keeps the first result. Tests keep NOSYSTEM.
             #[cfg(not(test))]
-            bibcode_server::git::system_config::install_once(&server_config.state_dir()).await;
+            Box::pin(bibcode_server::git::system_config::install_once(
+                &server_config.state_dir(),
+            ))
+            .await;
             let handle = match remote_update_delegate {
                 Some(delegate) => {
-                    ServerRuntime::start_with_desktop_integration(
+                    Box::pin(ServerRuntime::start_with_desktop_integration(
                         server_config,
                         ui_process_observer,
                         delegate,
-                    )
+                    ))
                     .await
                 }
                 None => {
-                    ServerRuntime::start_with_ui_process_observer(
+                    Box::pin(ServerRuntime::start_with_ui_process_observer(
                         server_config,
                         ui_process_observer,
-                    )
+                    ))
                     .await
                 }
             }
@@ -2174,9 +2239,11 @@ async fn start_managed_backend(
 
             let mut config = plan.config.clone();
             config.port = handle.local_addr().port();
-            if let Err(error) = wait_for_http_ready(&config.http_base_url(), &readiness).await {
+            if let Err(error) =
+                Box::pin(wait_for_http_ready(&config.http_base_url(), &readiness)).await
+            {
                 handle.shutdown();
-                let _ = handle.join().await;
+                let _ = Box::pin(handle.join()).await;
                 return Err(BackendStartFailure::other(error));
             }
             crate::crash_monitor::follow_server(&handle);
@@ -2230,7 +2297,9 @@ async fn start_managed_backend(
             drain_output("stderr", child.stderr.take(), plan.log_path.clone());
 
             let config = plan.config.clone();
-            if let Err(error) = wait_for_http_ready(&config.http_base_url(), &readiness).await {
+            if let Err(error) =
+                Box::pin(wait_for_http_ready(&config.http_base_url(), &readiness)).await
+            {
                 let _ = child.start_kill();
                 return Err(BackendStartFailure::other(error));
             }
@@ -7563,9 +7632,7 @@ exit /b 9
 
         stop_managed_backend(
             ManagedBackend::Runtime(Box::new(runtime)),
-            BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            },
+            BackendShutdownConfig::default(),
         )
         .await
         .expect("managed runtime should stop");
@@ -7591,9 +7658,7 @@ exit /b 9
             started.http_base_url()
         );
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("ephemeral-port runtime should stop");
     }
@@ -7948,9 +8013,7 @@ $client.Dispose()
         }
 
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("supervisor should stop runtime");
 
@@ -8068,10 +8131,79 @@ $client.Dispose()
         );
 
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("supervisor should stop replacement runtime");
+    }
+
+    #[test]
+    fn inner_backend_start_bodies_stay_bounded() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock Tauri app");
+        let supervisor = BackendSupervisor::new();
+        let held_ports = BTreeSet::new();
+        let plan = BackendLaunchPlan::local(
+            std::env::temp_dir().join("bibcode-size-check"),
+            BackendRunConfig {
+                environment_id: "primary".to_owned(),
+                label: "Local".to_owned(),
+                running_distro: None,
+                port: 0,
+                bind_host: "127.0.0.1".to_owned(),
+                local_host: "127.0.0.1".to_owned(),
+                desktop_bootstrap_token: "token".to_owned(),
+                server_exposure_mode: "local-only".to_owned(),
+                endpoint_url: None,
+                advertised_host: None,
+            },
+        );
+        let observer: Arc<dyn DesktopUiProcessObserver> =
+            Arc::new(bibcode_server::diagnostics::NotApplicableUiProcessObserver);
+
+        let start_default_body_fut = supervisor.start_default_with_reason_body(
+            app.handle().clone(),
+            "started",
+            Some("local-only"),
+            &held_ports,
+        );
+        let start_options_body_fut = supervisor.start_with_options_inner_body(
+            plan.clone(),
+            BackendReadinessConfig::default(),
+            BackendRestartConfig::default(),
+            true,
+            false,
+            None,
+        );
+        let start_managed_body_fut = start_managed_backend_body(
+            plan,
+            BackendReadinessConfig::default(),
+            observer,
+            None,
+            None,
+            1,
+            None,
+        );
+
+        let default_body_size = std::mem::size_of_val(&start_default_body_fut);
+        let options_body_size = std::mem::size_of_val(&start_options_body_fut);
+        let managed_body_size = std::mem::size_of_val(&start_managed_body_fut);
+
+        drop(start_default_body_fut);
+        drop(start_options_body_fut);
+        drop(start_managed_body_fut);
+
+        assert!(
+            default_body_size <= 32_768,
+            "start_default_with_reason_body future too large: {default_body_size} bytes (budget 32768)"
+        );
+        assert!(
+            options_body_size <= 32_768,
+            "start_with_options_inner_body future too large: {options_body_size} bytes (budget 32768)"
+        );
+        assert!(
+            managed_body_size <= 32_768,
+            "start_managed_backend_body future too large: {managed_body_size} bytes (budget 32768)"
+        );
     }
 }
