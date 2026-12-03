@@ -223,4 +223,63 @@ describe("GitManagerCommandSearch", () => {
       expect(document.body.textContent).toContain("No matching Git actions");
     }
   });
+
+  it("scrolls the active command option into view with block: nearest on keyboard navigation", async () => {
+    const scrollTargets: Array<{ target: HTMLElement; arg: unknown }> = [];
+    const scrollSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(function (this: HTMLElement, arg?: boolean | ScrollIntoViewOptions) {
+        scrollTargets.push({ target: this, arg });
+      });
+
+    const actions = sampleActions();
+    await act(async () => {
+      root.render(<GitManagerCommandSearch open actions={actions} onOpenChange={vi.fn()} />);
+    });
+
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.length).toBe(actions.length);
+
+    await pressKey(combobox, "End");
+    expect(scrollSpy).toHaveBeenCalled();
+    expect(scrollTargets.at(-1)).toEqual({
+      target: options.at(-1),
+      arg: { block: "nearest" },
+    });
+
+    await pressKey(combobox, "Home");
+    expect(scrollTargets.at(-1)).toEqual({
+      target: options[0],
+      arg: { block: "nearest" },
+    });
+
+    await pressKey(combobox, "ArrowDown");
+    expect(scrollTargets.at(-1)).toEqual({
+      target: options[1],
+      arg: { block: "nearest" },
+    });
+  });
+
+  it("uses WCAG AA foreground text tokens on Command Search description and empty state", async () => {
+    const actions = sampleActions();
+    await act(async () => {
+      root.render(<GitManagerCommandSearch open actions={actions} onOpenChange={vi.fn()} />);
+    });
+
+    const description = document.body.querySelector<HTMLElement>(
+      '[data-slot="dialog-description"]',
+    );
+    expect(description).not.toBeNull();
+    expect(description?.className).toContain("text-foreground");
+    expect(description?.className).not.toContain("text-muted-foreground");
+
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    await typeQuery(combobox, "zzzz-no-match");
+    const emptyState = document.body.querySelector<HTMLElement>('[role="listbox"] > div');
+    expect(emptyState).not.toBeNull();
+    expect(emptyState?.textContent?.trim()).toBe("No matching Git actions");
+    expect(emptyState?.className).toContain("text-foreground");
+    expect(emptyState?.className).not.toContain("text-muted-foreground");
+  });
 });

@@ -1,5 +1,14 @@
 import { LockIcon, SearchIcon } from "lucide-react";
-import { memo, type KeyboardEvent, useCallback, useId, useMemo, useState } from "react";
+import {
+  memo,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 import {
   Dialog,
@@ -46,7 +55,10 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
   const [wasOpen, setWasOpen] = useState(open);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [keyboardNavTick, setKeyboardNavTick] = useState(0);
   const [blockedAnnouncement, setBlockedAnnouncement] = useState("");
+  const optionElementsRef = useRef(new Map<string, HTMLDivElement>());
+  const scrollIntoViewPendingRef = useRef(false);
 
   if (open !== wasOpen) {
     setWasOpen(open);
@@ -67,6 +79,19 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
     boundedActiveIndex >= 0 ? (filteredActions[boundedActiveIndex] ?? null) : null;
   const activeOptionId =
     activeAction === null ? undefined : `${listboxId}-option-${activeAction.id}`;
+
+  useEffect(() => {
+    if (
+      !open ||
+      keyboardNavTick === 0 ||
+      !scrollIntoViewPendingRef.current ||
+      activeOptionId === undefined
+    ) {
+      return;
+    }
+    scrollIntoViewPendingRef.current = false;
+    optionElementsRef.current.get(activeOptionId)?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId, keyboardNavTick, open]);
 
   const executeAction = useCallback(
     (action: GitManagerCommandAction) => {
@@ -91,27 +116,35 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
       if (event.key === "ArrowDown") {
         event.preventDefault();
         setBlockedAnnouncement("");
+        scrollIntoViewPendingRef.current = true;
         setActiveIndex((current) => (current + 1) % filteredActions.length);
+        setKeyboardNavTick((current) => current + 1);
         return;
       }
       if (event.key === "ArrowUp") {
         event.preventDefault();
         setBlockedAnnouncement("");
+        scrollIntoViewPendingRef.current = true;
         setActiveIndex(
           (current) => (current - 1 + filteredActions.length) % filteredActions.length,
         );
+        setKeyboardNavTick((current) => current + 1);
         return;
       }
       if (event.key === "Home") {
         event.preventDefault();
         setBlockedAnnouncement("");
+        scrollIntoViewPendingRef.current = true;
         setActiveIndex(0);
+        setKeyboardNavTick((current) => current + 1);
         return;
       }
       if (event.key === "End") {
         event.preventDefault();
         setBlockedAnnouncement("");
+        scrollIntoViewPendingRef.current = true;
         setActiveIndex(filteredActions.length - 1);
+        setKeyboardNavTick((current) => current + 1);
         return;
       }
       if (event.key === "Enter") {
@@ -136,7 +169,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
       <DialogPopup className="max-w-lg overflow-hidden p-0">
         <DialogHeader className="border-b border-panel-separator px-4 py-3">
           <DialogTitle className="text-sm">Git Manager Actions</DialogTitle>
-          <DialogDescription className="text-xs">
+          <DialogDescription className="text-xs text-foreground">
             Search and run actions for this checkout. Blocked actions show why they are unavailable.
           </DialogDescription>
         </DialogHeader>
@@ -183,7 +216,7 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
           role="listbox"
         >
           {filteredActions.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-muted-foreground">
+            <div className="px-3 py-6 text-center text-xs text-foreground/90">
               No matching Git actions
             </div>
           ) : (
@@ -193,9 +226,9 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
                 const isBlocked = action.disabledReason !== null;
                 const optionId = `${listboxId}-option-${action.id}`;
                 // Contrast verified against baseTokenValues.ts (WCAG AA >= 4.5:1):
-                // Enabled active: bg-foreground text-background (Light 15.10:1, Dark 16.57:1)
+                // Enabled active: bg-foreground text-background (Light 15.13:1, Dark 16.60:1)
                 // Blocked active: border-foreground bg-muted text-foreground (Light 13.86:1, Dark 14.37:1)
-                // Inactive: bg-popover text-foreground hover:bg-accent (Light 15.10/13.86:1, Dark 16.09/14.37:1)
+                // Inactive: bg-popover text-foreground hover:bg-accent (Light 15.13/13.86:1, Dark 15.80/14.37:1)
                 const rowClass = isActive
                   ? isBlocked
                     ? "border border-foreground bg-muted text-foreground"
@@ -214,6 +247,13 @@ export const GitManagerCommandSearch = memo(function GitManagerCommandSearch({
                     data-command-id={action.id}
                     id={optionId}
                     key={action.id}
+                    ref={(node) => {
+                      if (node === null) {
+                        optionElementsRef.current.delete(optionId);
+                      } else {
+                        optionElementsRef.current.set(optionId, node);
+                      }
+                    }}
                     role="option"
                     onClick={(event) => {
                       if (isBlocked) {
