@@ -297,6 +297,10 @@ export const GitManagerOperationRequest = Schema.Union([
     expectedDestination: ExpectedDestination,
     /** Checked under the project mutation lock before pulling. Older callers omit it. */
     expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pulling. Older callers omit it. */
+    expectedUpstream: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pulling. Older callers omit it. */
+    expectedRemoteBranch: Schema.optional(TrimmedNonEmptyStringSchema),
     /** Refuse to pull if the working tree has staged, unstaged, or untracked changes. Older callers omit it. */
     requireClean: Schema.optional(Schema.Boolean),
   }),
@@ -306,6 +310,8 @@ export const GitManagerOperationRequest = Schema.Union([
     expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
     /** Checked under the project mutation lock before pushing. Older callers omit it. */
     expectedUpstream: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pushing. Older callers omit it. */
+    expectedRemoteBranch: Schema.optional(TrimmedNonEmptyStringSchema),
   }),
   Schema.TaggedStruct("publish-branch", GitManagerBranchPushBase),
   Schema.TaggedStruct("force-push", GitManagerBranchPushBase),

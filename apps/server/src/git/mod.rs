@@ -41,6 +41,7 @@ pub(crate) use process::ProcessFailureFacts;
 pub use process::{OutputPolicy, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
 #[cfg(test)]
 pub(crate) use repository::BoxGitProcessFuture;
+pub(crate) use repository::GitManagerRepoRootCheck;
 pub(crate) use repository::GitProcessRunner;
 pub(crate) use repository::git_environment;
 pub(crate) use repository::git_environment_inheriting_unread;

@@ -226,6 +226,14 @@ pub struct GitManagerHeadCommit {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum GitManagerRepoRootCheck {
+    Valid,
+    WorkspaceUnavailable(&'static str),
+    NotRepository(&'static str),
+    ReadError(String),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GitManagerProjectOverviewHealth {
@@ -5762,7 +5770,19 @@ impl GitRepository {
     ) -> Result<ProcessOutput, GitCommandError> {
         let refspec = remote_branch.map_or_else(
             || local_branch.to_owned(),
-            |remote_branch| format!("{local_branch}:{remote_branch}"),
+            |remote_branch| {
+                let source = if local_branch.starts_with("refs/") {
+                    local_branch.to_owned()
+                } else {
+                    format!("refs/heads/{local_branch}")
+                };
+                let destination = if remote_branch.starts_with("refs/") {
+                    remote_branch.to_owned()
+                } else {
+                    format!("refs/heads/{remote_branch}")
+                };
+                format!("{source}:{destination}")
+            },
         );
         let mut args = vec!["push".into(), remote.into(), refspec];
         if set_upstream {
@@ -7344,25 +7364,25 @@ impl GitRepository {
             .collect())
     }
 
-    pub async fn git_manager_project_overview(
+    pub(crate) async fn git_manager_verify_repository_root(
         &self,
         cwd: &Path,
         cancellation: &CancellationToken,
-    ) -> Result<GitManagerProjectOverview, GitCommandError> {
+    ) -> Result<GitManagerRepoRootCheck, GitCommandError> {
         match tokio::fs::metadata(cwd).await {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
-                return Ok(GitManagerProjectOverview::non_repo(
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
                     "Project path is not a directory.",
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(GitManagerProjectOverview::non_repo(
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
                     "Repository directory does not exist.",
                 ));
             }
             Err(_) => {
-                return Ok(GitManagerProjectOverview::non_repo(
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
                     "Repository directory could not be read.",
                 ));
             }
@@ -7382,7 +7402,7 @@ impl GitRepository {
             Ok(output) => output,
             Err(error) if cancellation.is_cancelled() => return Err(error),
             Err(error) => {
-                return Ok(GitManagerProjectOverview::non_repo(
+                return Ok(GitManagerRepoRootCheck::ReadError(
                     error
                         .safe_failure_message()
                         .unwrap_or_else(|| "Git repository could not be inspected.".to_owned()),
@@ -7391,7 +7411,7 @@ impl GitRepository {
         };
         let toplevel = work_tree.stdout.trim();
         if work_tree.exit_code != 0 || toplevel.is_empty() {
-            return Ok(GitManagerProjectOverview::non_repo(
+            return Ok(GitManagerRepoRootCheck::NotRepository(
                 "Directory is not a Git repository.",
             ));
         }
@@ -7400,11 +7420,31 @@ impl GitRepository {
             super::worktree::canonical_worktree_path_key(Path::new(toplevel)),
         );
         match (canonical_root, canonical_toplevel) {
-            (Ok(root_key), Ok(toplevel_key)) if root_key == toplevel_key => {}
-            _ => {
-                return Ok(GitManagerProjectOverview::non_repo(
-                    "Project directory is not a Git repository root.",
-                ));
+            (Ok(root_key), Ok(toplevel_key)) if root_key == toplevel_key => {
+                Ok(GitManagerRepoRootCheck::Valid)
+            }
+            _ => Ok(GitManagerRepoRootCheck::NotRepository(
+                "Project directory is not a Git repository root.",
+            )),
+        }
+    }
+
+    pub async fn git_manager_project_overview(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<GitManagerProjectOverview, GitCommandError> {
+        match self
+            .git_manager_verify_repository_root(cwd, cancellation)
+            .await?
+        {
+            GitManagerRepoRootCheck::Valid => {}
+            GitManagerRepoRootCheck::WorkspaceUnavailable(message)
+            | GitManagerRepoRootCheck::NotRepository(message) => {
+                return Ok(GitManagerProjectOverview::non_repo(message));
+            }
+            GitManagerRepoRootCheck::ReadError(message) => {
+                return Ok(GitManagerProjectOverview::non_repo(message));
             }
         }
 
@@ -9874,6 +9914,7 @@ pub(crate) fn git_read_environment() -> Vec<(OsString, OsString)> {
     let mut environment = git_environment();
     environment.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
     environment.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    environment.push(("GIT_ALLOW_PROTOCOL".into(), "".into()));
     environment
 }
 
@@ -11170,6 +11211,11 @@ mod tests {
         assert!(
             environment
                 .iter()
+                .any(|(key, value)| key == "GIT_ALLOW_PROTOCOL" && value.is_empty())
+        );
+        assert!(
+            environment
+                .iter()
                 .any(|(key, value)| key == "GIT_TERMINAL_PROMPT" && value == "0")
         );
     }
@@ -11547,6 +11593,20 @@ mod tests {
             .await
             .expect("push with tags succeeds");
 
+        repository
+            .git_manager_push(
+                Path::new("/repo"),
+                "origin",
+                "topic",
+                Some("refs/for/main"),
+                false,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("push with qualified ref succeeds");
+
         let requests = runner.requests();
         let args = &requests[0].args;
         assert_network_transfer(
@@ -11554,7 +11614,7 @@ mod tests {
             &[
                 "push",
                 "origin",
-                "topic:review/topic",
+                "refs/heads/topic:refs/heads/review/topic",
                 "--set-upstream",
                 "--force-with-lease",
             ],
@@ -11564,6 +11624,11 @@ mod tests {
         assert_network_transfer(
             &requests[1],
             &["push", "origin", "topic", "--tags", "--atomic"],
+        );
+        // Already-qualified remote refs stay verbatim.
+        assert_network_transfer(
+            &requests[2],
+            &["push", "origin", "refs/heads/topic:refs/for/main"],
         );
     }
 
@@ -16923,6 +16988,139 @@ mod index_lock_free_status_tests {
                 .records
                 .iter()
                 .any(|record| record.path.file_name() == clean_wt.file_name())
+        );
+    }
+
+    #[tokio::test]
+    async fn overview_reads_set_git_allow_protocol_empty_and_block_lazy_fetch_without_no_lazy_fetch()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bare = root.path().join("partial-origin.git");
+        fs::create_dir(&bare).expect("bare");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+
+        let seed = root.path().join("seed");
+        fs::create_dir(&seed).expect("seed");
+        run_git(&seed, &["init", "-q", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Test User"]);
+        run_git(&seed, &["config", "user.email", "user@example.test"]);
+        fs::write(seed.join("a.txt"), "alpha\n").expect("a.txt");
+        run_git(&seed, &["add", "a.txt"]);
+        run_git(&seed, &["commit", "-q", "-m", "first"]);
+        run_git(&seed, &["tag", "v1.0.0"]);
+        fs::write(seed.join("b.txt"), "beta\n").expect("b.txt");
+        run_git(&seed, &["add", "b.txt"]);
+        run_git(&seed, &["commit", "-q", "-m", "second"]);
+        run_git(
+            &seed,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        run_git(&seed, &["push", "-q", "origin", "main", "--tags"]);
+
+        let partial = root.path().join("partial-clone");
+        let bare_url = format!("file://{}", bare.display());
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=tree:0",
+                "--no-checkout",
+                &bare_url,
+                partial.to_str().expect("partial"),
+            ],
+        );
+
+        let sentinel_marker = root.path().join("transport-invoked.marker");
+        let sentinel_cmd = format!(
+            "sh -c 'printf invoked > \"{}\"; exit 1'",
+            sentinel_marker.display()
+        );
+        run_git(
+            &partial,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://example.test/partial.git",
+            ],
+        );
+        run_git(&partial, &["config", "core.sshCommand", &sentinel_cmd]);
+
+        // Wrap real ProcessRunner to record every env var passed on Overview reads AND also
+        // verify that stripping GIT_NO_LAZY_FETCH (simulating Git 2.38) STILL blocks every
+        // transport helper via GIT_ALLOW_PROTOCOL="".
+        struct StripNoLazyFetchRunner {
+            inner: crate::git::ProcessRunner,
+            recorded: Mutex<Vec<ProcessRequest>>,
+        }
+        impl GitProcessRunner for StripNoLazyFetchRunner {
+            fn run<'a>(
+                &'a self,
+                mut request: ProcessRequest,
+                cancellation: &'a CancellationToken,
+            ) -> BoxGitProcessFuture<'a> {
+                self.recorded
+                    .lock()
+                    .expect("record lock")
+                    .push(request.clone());
+                // Simulate Git 2.38 ignoring GIT_NO_LAZY_FETCH by removing it before execution;
+                // GIT_ALLOW_PROTOCOL="" alone must still deny all transport helpers.
+                request.env.retain(|(key, _)| key != "GIT_NO_LAZY_FETCH");
+                Box::pin(self.inner.run(request, cancellation))
+            }
+        }
+
+        let runner = Arc::new(StripNoLazyFetchRunner {
+            inner: crate::git::ProcessRunner,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let repository = GitRepository::with_runner_for_test(runner.clone());
+        let _overview = repository
+            .git_manager_project_overview(&partial, &CancellationToken::new())
+            .await
+            .expect("overview read completes");
+
+        let recorded = runner.recorded.lock().expect("record lock");
+        assert!(
+            !recorded.is_empty(),
+            "overview must execute bounded git reads"
+        );
+        for req in recorded.iter() {
+            assert!(
+                req.env
+                    .iter()
+                    .any(|(key, value)| key == "GIT_ALLOW_PROTOCOL" && value.is_empty()),
+                "every overview git read ({}) must set GIT_ALLOW_PROTOCOL=\"\"",
+                req.operation
+            );
+            assert!(
+                req.env
+                    .iter()
+                    .any(|(key, value)| key == "GIT_NO_LAZY_FETCH" && value == "1"),
+                "every overview git read ({}) must set GIT_NO_LAZY_FETCH=1",
+                req.operation
+            );
+        }
+        assert!(
+            !sentinel_marker.exists(),
+            "GIT_ALLOW_PROTOCOL=\"\" must deny promisor lazy fetch transports even when GIT_NO_LAZY_FETCH is absent (Git 2.38)"
         );
     }
 }

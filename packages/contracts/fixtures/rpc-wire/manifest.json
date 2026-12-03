@@ -1490,7 +1490,7 @@
     "stream-shapes/gitManager__runOperation-00.json": "c1f9918a07677336aff337b94269e79d877688bc988cfdc9dba61d54763e3dd2",
     "stream-shapes/gitManager__runOperation-01.json": "4f9236c62b23a808d62413ab50b8ffe50f5e8f65e32c09b59143179cf29abfed",
     "stream-shapes/gitManager__runOperation-02.json": "19050474605806cd947e070840331e04de899353ef2638e92377d9df3aad46a7",
-    "stream-shapes/gitManager__runOperation-03.json": "c094cfdba52bd43ece0a186a18be1cef0e13af0ab72c165dfea9a3d617d4d148",
+    "stream-shapes/gitManager__runOperation-03.json": "ed8b54f12d75c8818eba34cc65bb743a346ef9a5fcd59c37127cbaa56c7e5753",
     "typed-failures/gitManager__searchCommits-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__stagePartial-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__undoCommit-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",

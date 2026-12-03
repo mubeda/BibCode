@@ -20,8 +20,8 @@ use crate::git::sign_in::{
 };
 use crate::git::{
     GitCommandError, GitManagerBlockedReason, GitManagerInProgressKind, GitManagerRefsSnapshot,
-    GitRepository, NETWORK_TRANSFER_STALLED, OutputPolicy, ProcessOutput, ProcessRequest,
-    ProcessRunner, StatusBroadcaster, reports_stalled_transfer, validate_pathspecs,
+    GitManagerRepoRootCheck, GitRepository, NETWORK_TRANSFER_STALLED, OutputPolicy, ProcessOutput,
+    ProcessRequest, ProcessRunner, StatusBroadcaster, reports_stalled_transfer, validate_pathspecs,
 };
 use crate::worktree_catalog::{ProjectMutationAttempt, WorktreeCatalogService};
 
@@ -382,6 +382,10 @@ pub enum GitManagerOperationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_upstream: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_remote_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         require_clean: Option<bool>,
     },
     Push {
@@ -398,6 +402,8 @@ pub enum GitManagerOperationRequest {
         expected_branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_upstream: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_remote_branch: Option<String>,
     },
     PublishBranch {
         cwd: PathBuf,
@@ -1093,6 +1099,19 @@ pub async fn run_branch_or_sync_operation(
                 mutation = locked_broadcaster.begin_mutation(locked_request.cwd()) => mutation,
             };
             let result = async {
+                if matches!(
+                    locked_request,
+                    GitManagerOperationRequest::Fetch { .. }
+                        | GitManagerOperationRequest::Pull { .. }
+                        | GitManagerOperationRequest::Push { .. }
+                ) {
+                    verify_sync_repository_root(
+                        &locked_repository,
+                        &locked_request,
+                        &operation_cancellation,
+                    )
+                    .await?;
+                }
                 let mut snapshot = build_refs_snapshot(
                     &locked_repository,
                     locked_request.cwd(),
@@ -2735,6 +2754,77 @@ fn refuse_stale_rebase_target(
     None
 }
 
+async fn verify_sync_repository_root(
+    repository: &GitRepository,
+    request: &GitManagerOperationRequest,
+    cancellation: &CancellationToken,
+) -> Result<(), GitManagerOperationError> {
+    let operation = request.operation();
+    match repository
+        .git_manager_verify_repository_root(request.cwd(), cancellation)
+        .await
+    {
+        Ok(GitManagerRepoRootCheck::Valid) => Ok(()),
+        Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(message)) => {
+            Err(operation_error(operation, "workspace-unavailable", message))
+        }
+        Ok(GitManagerRepoRootCheck::NotRepository(message)) => {
+            Err(operation_error(operation, "not-a-repository", message))
+        }
+        Ok(GitManagerRepoRootCheck::ReadError(message)) => {
+            Err(operation_error(operation, "not-a-repository", &message))
+        }
+        Err(_) if cancellation.is_cancelled() => Err(cancelled_error(operation)),
+        Err(error) => Err(operation_error(
+            operation,
+            "not-a-repository",
+            &error
+                .safe_failure_message()
+                .unwrap_or_else(|| "Git repository root could not be verified.".to_owned()),
+        )),
+    }
+}
+
+fn verify_expected_upstream_target(
+    snapshot: &GitManagerRefsSnapshot,
+    operation: &str,
+    branch_name: Option<&str>,
+    remote: &str,
+    expected_upstream: Option<&str>,
+    expected_remote_branch: Option<&str>,
+) -> Option<GitManagerOperationError> {
+    if expected_upstream.is_none() && expected_remote_branch.is_none() {
+        return None;
+    }
+    let target_branch = branch_name.and_then(|name| {
+        snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == name)
+    });
+    let live_remote = target_branch.and_then(|branch| branch.upstream_remote.as_deref());
+    let live_upstream = target_branch.and_then(|branch| branch.upstream.as_deref());
+    let live_remote_branch =
+        target_branch.and_then(|branch| branch.upstream_remote_branch.as_deref());
+    let remote_matches = live_remote == Some(remote) && live_remote != Some(".");
+    let upstream_matches = expected_upstream.is_none_or(|expected| live_upstream == Some(expected));
+    let remote_branch_matches = expected_remote_branch.is_none_or(|expected| {
+        let normalized = expected.strip_prefix("refs/heads/").unwrap_or(expected);
+        live_remote_branch == Some(normalized)
+    });
+    if !remote_matches || !upstream_matches || !remote_branch_matches {
+        let branch_label = branch_name.unwrap_or("the current branch");
+        return Some(operation_error(
+            operation,
+            "head-moved",
+            &format!(
+                "The upstream tracking target for {branch_label} changed before {operation} started. Refresh and try again."
+            ),
+        ));
+    }
+    None
+}
+
 fn refuse_stale_sync_preconditions(
     snapshot: &GitManagerRefsSnapshot,
     request: &GitManagerOperationRequest,
@@ -2742,7 +2832,10 @@ fn refuse_stale_sync_preconditions(
     let operation = request.operation();
     match request {
         GitManagerOperationRequest::Pull {
+            remote,
             expected_branch,
+            expected_upstream,
+            expected_remote_branch,
             require_clean,
             ..
         } => {
@@ -2757,6 +2850,16 @@ fn refuse_stale_sync_preconditions(
                     ),
                 ));
             }
+            if let Some(error) = verify_expected_upstream_target(
+                snapshot,
+                operation,
+                snapshot.head_ref.as_deref(),
+                remote,
+                expected_upstream.as_deref(),
+                expected_remote_branch.as_deref(),
+            ) {
+                return Some(error);
+            }
             if *require_clean == Some(true) && snapshot.is_dirty {
                 return Some(operation_error(
                     operation,
@@ -2767,9 +2870,11 @@ fn refuse_stale_sync_preconditions(
             None
         }
         GitManagerOperationRequest::Push {
+            remote,
             local_branch,
             expected_branch,
             expected_upstream,
+            expected_remote_branch,
             ..
         } => {
             if let Some(expected_branch) = expected_branch.as_deref()
@@ -2784,24 +2889,14 @@ fn refuse_stale_sync_preconditions(
                     ),
                 ));
             }
-            if let Some(expected_upstream) = expected_upstream.as_deref() {
-                let live_upstream = snapshot
-                    .local_branches
-                    .iter()
-                    .find(|branch| branch.name == *local_branch)
-                    .filter(|branch| branch.upstream_remote.is_some())
-                    .and_then(|branch| branch.upstream.as_deref());
-                if live_upstream != Some(expected_upstream) {
-                    return Some(operation_error(
-                        operation,
-                        "head-moved",
-                        &format!(
-                            "The upstream tracking branch for {local_branch} changed before push started (expected {expected_upstream}). Refresh and try again."
-                        ),
-                    ));
-                }
-            }
-            None
+            verify_expected_upstream_target(
+                snapshot,
+                operation,
+                Some(local_branch.as_str()),
+                remote,
+                expected_upstream.as_deref(),
+                expected_remote_branch.as_deref(),
+            )
         }
         _ => None,
     }
@@ -9507,6 +9602,366 @@ mod transfer_gate_tests {
         assert_eq!(
             run_git(&bare, &["rev-parse", "refs/heads/main"]),
             bare_main_before_push
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_operations_refuse_nested_checkout_whose_git_dir_was_removed_without_touching_parent_repo()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let parent_bare = root.path().join("parent-origin.git");
+        std::fs::create_dir(&parent_bare).expect("parent bare");
+        run_git(&parent_bare, &["init", "-q", "--bare", "-b", "main"]);
+
+        let parent = root.path().join("parent-repo");
+        std::fs::create_dir(&parent).expect("parent repo");
+        run_git(&parent, &["init", "-q", "-b", "main"]);
+        run_git(&parent, &["config", "user.name", "Test User"]);
+        run_git(&parent, &["config", "user.email", "user@example.test"]);
+        std::fs::write(parent.join("README.md"), "parent\n").expect("parent readme");
+        run_git(&parent, &["add", "README.md"]);
+        run_git(&parent, &["commit", "-q", "-m", "parent initial"]);
+        run_git(
+            &parent,
+            &[
+                "remote",
+                "add",
+                "origin",
+                parent_bare.to_str().expect("parent bare"),
+            ],
+        );
+        run_git(&parent, &["push", "-q", "-u", "origin", "main"]);
+
+        // Push a new parent commit from a peer so a leaked fetch/pull would advance parent refs.
+        let peer = root.path().join("parent-peer");
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                parent_bare.to_str().expect("parent bare"),
+                peer.to_str().expect("peer"),
+            ],
+        );
+        run_git(&peer, &["config", "user.name", "Test User"]);
+        run_git(&peer, &["config", "user.email", "user@example.test"]);
+        std::fs::write(peer.join("peer.txt"), "peer update\n").expect("peer update");
+        run_git(&peer, &["add", "peer.txt"]);
+        run_git(&peer, &["commit", "-q", "-m", "peer commit"]);
+        run_git(&peer, &["push", "-q", "origin", "main"]);
+
+        // Create a nested checkout inside `parent`, then remove `nested/.git`.
+        let nested = parent.join("nested-child");
+        std::fs::create_dir(&nested).expect("nested dir");
+        run_git(&nested, &["init", "-q", "-b", "main"]);
+        run_git(&nested, &["config", "user.name", "Test User"]);
+        run_git(&nested, &["config", "user.email", "user@example.test"]);
+        std::fs::write(nested.join("child.txt"), "child\n").expect("child");
+        run_git(&nested, &["add", "child.txt"]);
+        run_git(&nested, &["commit", "-q", "-m", "child initial"]);
+        std::fs::remove_dir_all(nested.join(".git")).expect("remove nested .git");
+
+        let parent_head_before = run_git(&parent, &["rev-parse", "HEAD"]);
+        let parent_origin_main_before =
+            run_git(&parent, &["rev-parse", "refs/remotes/origin/main"]);
+        let bare_main_before = run_git(&parent_bare, &["rev-parse", "refs/heads/main"]);
+
+        let repository = Arc::new(GitRepository::with_runner_for_test(Arc::new(ProcessRunner)));
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let catalog = WorktreeCatalogService::new_with_options_for_test(
+            Arc::new(Repositories::new(database)),
+            repository.clone(),
+            WorkspaceAvailabilityRegistry::new(),
+            CatalogServiceOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..CatalogServiceOptions::default()
+            },
+        );
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+
+        for (label, payload) in [
+            (
+                "fetch",
+                json!({
+                    "_tag": "fetch",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                }),
+            ),
+            (
+                "pull",
+                json!({
+                    "_tag": "pull",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                    "requireClean": true,
+                }),
+            ),
+            (
+                "resumed-pull",
+                json!({
+                    "_tag": "pull",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "expectedDestination": "https://git.example.test/nested.git",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                    "requireClean": true,
+                }),
+            ),
+            (
+                "push",
+                json!({
+                    "_tag": "push",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "localBranch": "main",
+                    "remoteBranch": "main",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                }),
+            ),
+        ] {
+            let err = run_branch_or_sync_operation(
+                repository.clone(),
+                broadcaster.clone(),
+                catalog.clone(),
+                serde_json::from_value(payload).expect(label),
+                CredentialPrompt::Never,
+                ExecutionPlace::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code, "not-a-repository", "{label}");
+            assert!(
+                err.blocked.is_none(),
+                "{label}: must not invent blocked codes"
+            );
+        }
+
+        assert_eq!(
+            run_git(&parent, &["rev-parse", "HEAD"]),
+            parent_head_before,
+            "parent HEAD must remain untouched"
+        );
+        assert_eq!(
+            run_git(&parent, &["rev-parse", "refs/remotes/origin/main"]),
+            parent_origin_main_before,
+            "parent remote tracking ref must remain untouched"
+        );
+        assert_eq!(
+            run_git(&parent_bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before,
+            "parent bare remote must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_and_push_validate_expected_remote_and_remote_ref_under_lock() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cwd = root.path().join("repo");
+        std::fs::create_dir(&cwd).expect("repo dir");
+        let bare = root.path().join("origin.git");
+        std::fs::create_dir(&bare).expect("bare dir");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&cwd, &["init", "-q", "-b", "main"]);
+        run_git(&cwd, &["config", "user.name", "Test User"]);
+        run_git(&cwd, &["config", "user.email", "user@example.test"]);
+        std::fs::write(cwd.join("README.md"), "base\n").expect("readme");
+        run_git(&cwd, &["add", "README.md"]);
+        run_git(&cwd, &["commit", "-q", "-m", "base"]);
+        run_git(
+            &cwd,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        run_git(&cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        // Create a `release` branch on `origin` with a distinct commit.
+        let peer = root.path().join("peer");
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().expect("bare"),
+                peer.to_str().expect("peer"),
+            ],
+        );
+        run_git(&peer, &["config", "user.name", "Test User"]);
+        run_git(&peer, &["config", "user.email", "user@example.test"]);
+        run_git(&peer, &["checkout", "-q", "-b", "release"]);
+        std::fs::write(peer.join("release.txt"), "release commit\n").expect("release file");
+        run_git(&peer, &["add", "release.txt"]);
+        run_git(&peer, &["commit", "-q", "-m", "release commit"]);
+        run_git(&peer, &["push", "-q", "origin", "release"]);
+        run_git(&cwd, &["fetch", "-q", "origin"]);
+
+        let repository = Arc::new(GitRepository::with_runner_for_test(Arc::new(ProcessRunner)));
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let catalog = WorktreeCatalogService::new_with_options_for_test(
+            Arc::new(Repositories::new(database)),
+            repository.clone(),
+            WorkspaceAvailabilityRegistry::new(),
+            CatalogServiceOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..CatalogServiceOptions::default()
+            },
+        );
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+
+        // (a) Retarget `main` upstream from `origin/main` to `origin/release` -> Pull expecting
+        // `origin/main` / `main` refuses with `head-moved` without advancing `main`.
+        let local_main_before = run_git(&cwd, &["rev-parse", "main"]);
+        run_git(
+            &cwd,
+            &["branch", "--set-upstream-to=origin/release", "main"],
+        );
+
+        for (label, extra_dest) in [
+            ("pull", None),
+            ("resumed-pull", Some("https://git.example.test/repo.git")),
+        ] {
+            let mut payload = json!({
+                "_tag": "pull",
+                "cwd": cwd,
+                "projectId": "project-retarget",
+                "remote": "origin",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+                "expectedRemoteBranch": "main",
+                "requireClean": true,
+            });
+            if let Some(dest) = extra_dest {
+                payload["expectedDestination"] = json!(dest);
+            }
+            let err = run_branch_or_sync_operation(
+                repository.clone(),
+                broadcaster.clone(),
+                catalog.clone(),
+                serde_json::from_value(payload).expect(label),
+                CredentialPrompt::Never,
+                ExecutionPlace::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code, "head-moved", "{label}");
+        }
+        assert_eq!(
+            run_git(&cwd, &["rev-parse", "main"]),
+            local_main_before,
+            "refused pull must not merge origin/release into main"
+        );
+
+        // (b) Remap custom fetch refspec under the SAME local tracking ref `refs/remotes/origin/main`
+        // so `%(upstream)` is STILL `origin/main`, while `%(upstream:remoteref)` is now `refs/heads/release`!
+        run_git(
+            &cwd,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/release:refs/remotes/origin/main",
+            ],
+        );
+        run_git(&cwd, &["config", "branch.main.remote", "origin"]);
+        run_git(&cwd, &["config", "branch.main.merge", "refs/heads/release"]);
+        std::fs::write(cwd.join("local.txt"), "local work\n").expect("local work");
+        run_git(&cwd, &["add", "local.txt"]);
+        run_git(&cwd, &["commit", "-q", "-m", "local work"]);
+
+        let bare_main_before = run_git(&bare, &["rev-parse", "refs/heads/main"]);
+        let bare_release_before = run_git(&bare, &["rev-parse", "refs/heads/release"]);
+
+        let remapped_push_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "push",
+                "cwd": cwd,
+                "projectId": "project-retarget",
+                "remote": "origin",
+                "localBranch": "main",
+                "remoteBranch": "main",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+                "expectedRemoteBranch": "main",
+            }))
+            .expect("remapped custom refspec push"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("push must refuse when custom fetch refspec remaps %(upstream:remoteref)");
+        assert_eq!(remapped_push_err.code, "head-moved");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before,
+            "remapped push must not touch bare main"
+        );
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/release"]),
+            bare_release_before,
+            "remapped push must not touch bare release"
         );
     }
 }
