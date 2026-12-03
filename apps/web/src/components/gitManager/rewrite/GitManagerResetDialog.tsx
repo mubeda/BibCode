@@ -11,6 +11,24 @@ import {
 } from "~/components/ui/dialog";
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
 
+// Built-in theme contrast (from themes/baseTokenValues.ts):
+// Light (#ffffff on #c10007): rest 6.42:1, hover (/90) 5.85:1, active (/85) 5.56:1
+// Dark (#161616 on #ff6467): rest 6.27:1, hover (/90) 5.31:1, active (/85) 4.88:1
+const HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS =
+  "border-destructive-foreground bg-destructive-foreground text-background shadow-xs [:hover,[data-pressed]]:border-destructive-foreground/90 [:hover,[data-pressed]]:bg-destructive-foreground/90 [:active,[data-pressed]]:bg-destructive-foreground/85";
+
+interface ResetConfirmState {
+  readonly bindingKey: string | null;
+  readonly allowDirty: boolean;
+  readonly allowPushed: boolean;
+}
+
+const EMPTY_CONFIRM_STATE: ResetConfirmState = {
+  bindingKey: null,
+  allowDirty: false,
+  allowPushed: false,
+};
+
 export type GitManagerResetMode = "hard" | "mixed" | "soft";
 
 export interface GitManagerResetConfirmOptions {
@@ -21,6 +39,8 @@ export interface GitManagerResetConfirmOptions {
 
 export interface GitManagerResetDialogProps {
   readonly sha: string | null;
+  readonly scopeKey?: string | undefined;
+  readonly sessionToken?: number | string | undefined;
   readonly expectedHeadSha?: string | null | undefined;
   readonly isDirty?: boolean | undefined;
   readonly rewindsPushed?: boolean | null | undefined;
@@ -34,6 +54,8 @@ export interface GitManagerResetDialogProps {
 
 export const GitManagerResetDialog = memo(function GitManagerResetDialog({
   sha,
+  scopeKey,
+  sessionToken,
   expectedHeadSha = null,
   isDirty,
   rewindsPushed,
@@ -46,15 +68,25 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
 }: GitManagerResetDialogProps) {
   const dirtyCheckboxId = useId();
   const pushedCheckboxId = useId();
-  const [confirmState, setConfirmState] = useState<{
-    readonly targetKey: string | null;
-    readonly allowDirty: boolean;
-    readonly allowPushed: boolean;
-  }>({ targetKey: null, allowDirty: false, allowPushed: false });
+  const isOpen = sha !== null;
+  const [wasOpen, setWasOpen] = useState(isOpen);
+  const [openGeneration, setOpenGeneration] = useState(0);
+  const [confirmState, setConfirmState] = useState<ResetConfirmState>(EMPTY_CONFIRM_STATE);
 
-  const targetKey = sha === null ? null : `${sha}:${expectedHeadSha ?? ""}`;
-  const dirtyConfirmed = confirmState.targetKey === targetKey && confirmState.allowDirty;
-  const pushedConfirmed = confirmState.targetKey === targetKey && confirmState.allowPushed;
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    setConfirmState(EMPTY_CONFIRM_STATE);
+    if (isOpen) {
+      setOpenGeneration((current) => current + 1);
+    }
+  }
+
+  const bindingKey =
+    sha === null
+      ? null
+      : `${scopeKey ?? ""}:${sessionToken ?? ""}:${openGeneration}:${sha}:${expectedHeadSha ?? ""}`;
+  const dirtyConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowDirty;
+  const pushedConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowPushed;
 
   const headMoved = errorCode === "head-moved";
   const dirtyGuardRequired = isDirty === true || errorCode === "dirty-worktree-reset-blocked";
@@ -74,24 +106,22 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
             ? "Confirm rewinding pushed history before resetting."
             : null);
 
+  const handleClose = () => {
+    setConfirmState(EMPTY_CONFIRM_STATE);
+    onClose();
+  };
+
   const buildOptions = (): GitManagerResetConfirmOptions => {
     const options: {
       expectedHeadSha?: string;
-      allowDirty?: boolean;
-      allowPushed?: boolean;
-    } = {};
+      allowDirty: boolean;
+      allowPushed: boolean;
+    } = {
+      allowDirty: dirtyGuardRequired ? dirtyConfirmed : false,
+      allowPushed: pushedGuardRequired ? pushedConfirmed : false,
+    };
     if (expectedHeadSha !== null) {
       options.expectedHeadSha = expectedHeadSha;
-    }
-    if (dirtyGuardRequired) {
-      options.allowDirty = dirtyConfirmed;
-    } else if (isDirty === false) {
-      options.allowDirty = false;
-    }
-    if (pushedGuardRequired) {
-      options.allowPushed = pushedConfirmed;
-    } else if (rewindsPushed === false) {
-      options.allowPushed = false;
     }
     return options;
   };
@@ -113,7 +143,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
           : errorMessage;
 
   return (
-    <Dialog open={sha !== null} onOpenChange={(open) => (open || busy ? undefined : onClose())}>
+    <Dialog open={isOpen} onOpenChange={(open) => (open || busy ? undefined : handleClose())}>
       <DialogPopup>
         <DialogHeader>
           <DialogTitle>Reset to {sha?.slice(0, 7)}?</DialogTitle>
@@ -124,7 +154,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
         <div className="space-y-3 px-6 pb-4 text-xs text-muted-foreground">
           {resolvedErrorText === null ? null : (
             <div
-              className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground"
               role="alert"
             >
               {resolvedErrorText}
@@ -149,7 +179,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
                   type="checkbox"
                   onChange={(event) =>
                     setConfirmState({
-                      targetKey,
+                      bindingKey,
                       allowDirty: event.target.checked,
                       allowPushed: pushedConfirmed,
                     })
@@ -179,7 +209,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
                   type="checkbox"
                   onChange={(event) =>
                     setConfirmState({
-                      targetKey,
+                      bindingKey,
                       allowDirty: dirtyConfirmed,
                       allowPushed: event.target.checked,
                     })
@@ -214,7 +244,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
           </div>
         </div>
         <DialogFooter className="flex-wrap">
-          <Button disabled={busy} variant="outline" onClick={onClose}>
+          <Button disabled={busy} variant="outline" onClick={handleClose}>
             Cancel
           </Button>
           <GitManagerDisabledReasonButton
@@ -232,6 +262,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
             Keep Changes Unstaged
           </GitManagerDisabledReasonButton>
           <GitManagerDisabledReasonButton
+            className={HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS}
             disabledReason={actionDisabledReason}
             variant="destructive"
             onClick={resetHard}

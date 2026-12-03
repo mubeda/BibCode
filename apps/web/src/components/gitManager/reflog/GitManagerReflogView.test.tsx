@@ -199,7 +199,8 @@ describe("GitManagerResetDialog confirmation-bound guards", () => {
       allowPushed: true,
     });
 
-    // Upstream unknown (rewindsPushed === null) displays caution without blocking local reset.
+    // Upstream unknown (rewindsPushed === null) displays caution and STILL sends allowPushed: false
+    // so the server revalidates under the mutation lock if upstream was configured concurrently.
     const unknownProps = await renderResetDialog({
       isDirty: false,
       rewindsPushed: null,
@@ -211,6 +212,19 @@ describe("GitManagerResetDialog confirmation-bound guards", () => {
     expect(unknownProps.onConfirm).toHaveBeenCalledWith("soft", {
       expectedHeadSha: HEAD_SHA,
       allowDirty: false,
+      allowPushed: false,
+    });
+
+    // Unloaded dirty/upstream state (undefined) also sends explicit false guards.
+    const unloadedProps = await renderResetDialog({
+      isDirty: undefined,
+      rewindsPushed: undefined,
+    });
+    await act(async () => findDialogButton("Keep Changes Unstaged").click());
+    expect(unloadedProps.onConfirm).toHaveBeenCalledWith("mixed", {
+      expectedHeadSha: HEAD_SHA,
+      allowDirty: false,
+      allowPushed: false,
     });
   });
 
@@ -246,5 +260,64 @@ describe("GitManagerResetDialog confirmation-bound guards", () => {
     );
     expect(document.body.textContent).toContain("Confirm rewinding pushed history");
     expect(findDialogButton("Keep Changes Unstaged").disabled).toBe(true);
+  });
+
+  it("clears dirty and pushed consent when cancelled and reopened on the exact same target and HEAD", async () => {
+    const onClose = vi.fn();
+    await renderResetDialog({
+      sha: PUSHED_SHA,
+      expectedHeadSha: HEAD_SHA,
+      scopeKey: "environment-1:/opaque/main",
+      isDirty: true,
+      rewindsPushed: true,
+      onClose,
+    });
+
+    const initialCheckboxes = [
+      ...document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ];
+    expect(initialCheckboxes).toHaveLength(2);
+    await act(async () => initialCheckboxes[0]!.click());
+    await act(async () => initialCheckboxes[1]!.click());
+    expect(initialCheckboxes[0]!.checked).toBe(true);
+    expect(initialCheckboxes[1]!.checked).toBe(true);
+    expect(findDialogButton("Keep Changes Unstaged").disabled).toBe(false);
+
+    // Cancel and close the dialog (`sha: null`), then reopen on the exact same target + HEAD.
+    await act(async () => findDialogButton("Cancel").click());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await renderResetDialog({
+      sha: null,
+      expectedHeadSha: null,
+      scopeKey: "environment-1:/opaque/main",
+      isDirty: true,
+      rewindsPushed: true,
+    });
+    await renderResetDialog({
+      sha: PUSHED_SHA,
+      expectedHeadSha: HEAD_SHA,
+      scopeKey: "environment-1:/opaque/main",
+      isDirty: true,
+      rewindsPushed: true,
+    });
+
+    const reopenedCheckboxes = [
+      ...document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ];
+    expect(reopenedCheckboxes).toHaveLength(2);
+    expect(reopenedCheckboxes[0]!.checked).toBe(false);
+    expect(reopenedCheckboxes[1]!.checked).toBe(false);
+    expect(findDialogButton("Keep Changes Unstaged").disabled).toBe(true);
+  });
+
+  it("renders the destructive reset button with AA high-contrast tokens", async () => {
+    await renderResetDialog({
+      isDirty: false,
+      rewindsPushed: false,
+    });
+    const hardResetBtn = findDialogButton("Discard Changes and Reset");
+    expect(hardResetBtn.className).toContain("bg-destructive-foreground");
+    expect(hardResetBtn.className).toContain("text-background");
+    expect(hardResetBtn.className).not.toContain("text-white");
   });
 });

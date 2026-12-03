@@ -692,13 +692,19 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly tag: string | null;
     readonly targetSha: string | null;
   } | null>(null);
+  const resetSessionCounterRef = useRef(0);
+  const resetScopeKey = `${environmentId}:${cwd}`;
   const [resetTarget, setResetTarget] = useState<{
+    readonly sessionToken: number;
+    readonly scopeKey: string;
     readonly sha: string;
     readonly expectedHeadSha: string | null;
     readonly isDirty: boolean | undefined;
     readonly rewindsPushed: boolean | null | undefined;
   } | null>(null);
+  const [resetAttemptSessionToken, setResetAttemptSessionToken] = useState<number | null>(null);
   const [resetError, setResetError] = useState<{
+    readonly sessionToken: number;
     readonly code: string | null;
     readonly message: string;
   } | null>(null);
@@ -818,8 +824,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
             setHistoryActionMessage(rewriteDisabledReason);
             return;
           }
+          resetSessionCounterRef.current += 1;
+          setResetAttemptSessionToken(null);
           setResetError(null);
           setResetTarget({
+            sessionToken: resetSessionCounterRef.current,
+            scopeKey: resetScopeKey,
             sha: action.sha,
             expectedHeadSha: liveHeadSha,
             isDirty: snapshot?.isDirty,
@@ -1499,6 +1509,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   }, []);
   const closeResetDialog = useCallback(() => {
     setResetTarget(null);
+    setResetAttemptSessionToken(null);
     setResetError(null);
   }, []);
   const handleReflogBranchHere = useCallback(
@@ -1517,29 +1528,36 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         setHistoryActionMessage(rewriteDisabledReason);
         return;
       }
+      resetSessionCounterRef.current += 1;
+      setResetAttemptSessionToken(null);
       setResetError(null);
       setResetTarget({
+        sessionToken: resetSessionCounterRef.current,
+        scopeKey: resetScopeKey,
         sha: entry.sha,
         expectedHeadSha: headSha ?? liveHeadSha,
         isDirty: snapshot?.isDirty,
         rewindsPushed: entry.rewindsPushed,
       });
     },
-    [liveHeadSha, rewriteDisabledReason, snapshot?.isDirty],
+    [liveHeadSha, resetScopeKey, rewriteDisabledReason, snapshot?.isDirty],
   );
+  const activeResetTarget =
+    resetTarget !== null && resetTarget.scopeKey === resetScopeKey ? resetTarget : null;
   const confirmReset = useCallback(
     async (mode: GitManagerResetMode, options: GitManagerResetConfirmOptions) => {
       if (rewriteDisabledReason !== null) {
         setHistoryActionMessage(rewriteDisabledReason);
         return;
       }
-      if (resetTarget === null) return;
+      if (activeResetTarget === null) return;
+      setResetAttemptSessionToken(activeResetTarget.sessionToken);
       setResetError(null);
       const succeeded = await executeOperation({
         _tag: "reset",
         cwd,
         projectId,
-        sha: resetTarget.sha,
+        sha: activeResetTarget.sha,
         mode,
         ...(options.expectedHeadSha !== undefined
           ? { expectedHeadSha: options.expectedHeadSha }
@@ -1549,6 +1567,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       });
       if (succeeded) {
         setResetTarget(null);
+        setResetAttemptSessionToken(null);
         setResetError(null);
         revalidateRefs();
         revalidateStatus();
@@ -1556,11 +1575,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       }
     },
     [
+      activeResetTarget,
       cwd,
       executeOperation,
       projectId,
       reflogTabActive,
-      resetTarget,
       revalidateReflog,
       revalidateRefs,
       revalidateStatus,
@@ -1652,18 +1671,24 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const historyTagScope = useMemo(() => ({ environmentId, cwd }), [cwd, environmentId]);
   const historyTagNames = snapshot?.tags.map((tag) => tag.name) ?? EMPTY_TAG_NAMES;
   const historyTagRemote = resolveUpstreamRemote(currentBranch, snapshot?.remotes ?? EMPTY_REMOTES);
+  const resetErrorApplies =
+    activeResetTarget !== null && resetAttemptSessionToken === activeResetTarget.sessionToken;
+  const scopedResetError =
+    activeResetTarget !== null && resetError?.sessionToken === activeResetTarget.sessionToken
+      ? resetError
+      : null;
   const activeResetErrorCode =
-    resetTarget !== null &&
+    resetErrorApplies &&
     operationEvent?._tag === "failed" &&
     operationEvent.operation === "reset"
       ? operationEvent.code
-      : (resetError?.code ?? null);
+      : (scopedResetError?.code ?? null);
   const activeResetErrorMessage =
-    resetTarget !== null &&
+    resetErrorApplies &&
     operationEvent?._tag === "failed" &&
     operationEvent.operation === "reset"
       ? (operationEvent.blocked?.message ?? operationEvent.message)
-      : (resetError?.message ?? (resetTarget !== null ? operationError : null));
+      : (scopedResetError?.message ?? (resetErrorApplies ? operationError : null));
   const sharedChangesRefs = useMemo(
     () => ({
       data: refsQuery.data,
@@ -2395,10 +2420,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         disabledReason={rewriteDisabledReason}
         errorCode={activeResetErrorCode}
         errorMessage={activeResetErrorMessage}
-        expectedHeadSha={resetTarget?.expectedHeadSha ?? null}
-        isDirty={resetTarget?.isDirty}
-        rewindsPushed={resetTarget?.rewindsPushed}
-        sha={resetTarget?.sha ?? null}
+        expectedHeadSha={activeResetTarget?.expectedHeadSha ?? null}
+        isDirty={activeResetTarget?.isDirty}
+        rewindsPushed={activeResetTarget?.rewindsPushed}
+        scopeKey={activeResetTarget?.scopeKey}
+        sessionToken={activeResetTarget?.sessionToken}
+        sha={activeResetTarget?.sha ?? null}
         onClose={closeResetDialog}
         onConfirm={(mode, options) => void confirmReset(mode, options)}
       />
