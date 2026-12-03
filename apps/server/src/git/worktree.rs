@@ -309,7 +309,7 @@ impl PhysicalEntryIdentity {
 /// Comparing two snapshots across an admission drain detects a replacement checkout created at the
 /// same path, branch, and HEAD commit while allowing in-place metadata changes such as locking.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorktreeCheckoutIdentity {
+pub struct WorktreeCheckoutIdentity {
     pub(crate) directory: PhysicalEntryIdentity,
     pub(crate) dot_git_file: PhysicalEntryIdentity,
     pub(crate) dot_git_gitdir: String,

@@ -14,7 +14,7 @@ use bibcode_server::{
     git::{
         GitCommandError, GitPrunableWorktree, GitRepository, GitWorktreeInventory,
         GitWorktreeRecord, GitWorktreeRemovalInspection, StatusBroadcaster, VcsStatusStreamEvent,
-        host_path_platform, normalize_worktree_path_key,
+        WorktreeCheckoutIdentity, host_path_platform, normalize_worktree_path_key,
     },
     orchestration::{
         EngineOptions, OrchestrationCommand, OrchestrationEngine, canonical_command_digest,
@@ -5050,6 +5050,7 @@ impl WorktreeRemovalGit for ImmediateFilesystemRemovalGit {
         &self,
         _anchor: PathBuf,
         path: PathBuf,
+        _expected_identity: WorktreeCheckoutIdentity,
         _cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         self.remove_calls.fetch_add(1, Ordering::SeqCst);
@@ -5138,10 +5139,17 @@ impl WorktreeRemovalGit for RecordingAnchorRemovalGit {
         &self,
         anchor: PathBuf,
         path: PathBuf,
+        expected_identity: WorktreeCheckoutIdentity,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         self.record("remove-unadopted", &anchor);
-        WorktreeRemovalGit::remove_unadopted(&self.inner, anchor, path, cancellation)
+        WorktreeRemovalGit::remove_unadopted(
+            &self.inner,
+            anchor,
+            path,
+            expected_identity,
+            cancellation,
+        )
     }
 }
 
@@ -5216,6 +5224,7 @@ impl WorktreeRemovalGit for BlockingRemovalGit {
         &self,
         anchor: PathBuf,
         path: PathBuf,
+        expected_identity: WorktreeCheckoutIdentity,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         let inner = self.inner.clone();
@@ -5225,7 +5234,14 @@ impl WorktreeRemovalGit for BlockingRemovalGit {
             entered.send(anchor.clone()).expect("Git boundary receiver");
             let permit = release.acquire().await.expect("Git boundary release");
             permit.forget();
-            WorktreeRemovalGit::remove_unadopted(&inner, anchor, path, cancellation).await
+            WorktreeRemovalGit::remove_unadopted(
+                &inner,
+                anchor,
+                path,
+                expected_identity,
+                cancellation,
+            )
+            .await
         })
     }
 }
@@ -5293,10 +5309,17 @@ impl WorktreeRemovalGit for CountingRemovalGit {
         &self,
         anchor: PathBuf,
         path: PathBuf,
+        expected_identity: WorktreeCheckoutIdentity,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         self.remove_calls.fetch_add(1, Ordering::SeqCst);
-        WorktreeRemovalGit::remove_unadopted(&self.inner, anchor, path, cancellation)
+        WorktreeRemovalGit::remove_unadopted(
+            &self.inner,
+            anchor,
+            path,
+            expected_identity,
+            cancellation,
+        )
     }
 }
 
@@ -5368,6 +5391,7 @@ impl WorktreeRemovalGit for FailingMutationGit {
         &self,
         _anchor: PathBuf,
         _path: PathBuf,
+        _expected_identity: WorktreeCheckoutIdentity,
         _cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         Box::pin(async { Err(Self::error("GitVcsDriver.removeUnadoptedWorktree.verify")) })
@@ -5435,6 +5459,7 @@ impl WorktreeRemovalGit for TargetedFailingGit {
         &self,
         _anchor: PathBuf,
         _path: PathBuf,
+        _expected_identity: WorktreeCheckoutIdentity,
         _cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         Box::pin(async { Err(FailingMutationGit::error("targeted-cleanup")) })

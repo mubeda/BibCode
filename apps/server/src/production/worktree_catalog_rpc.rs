@@ -27,7 +27,7 @@ use crate::{
     git::{
         CreateWorktreeInput, GitCommandError, GitPrunableWorktree, GitRepository,
         GitWorktreeInventory, GitWorktreeRecord, GitWorktreeRemovalInspection, StatusBroadcaster,
-        canonical_worktree_path_key, capture_worktree_checkout_identity,
+        WorktreeCheckoutIdentity, canonical_worktree_path_key, capture_worktree_checkout_identity,
         git_worktree_prune_impact_digest, host_path_platform, normalize_worktree_path_key,
         worktree_key, worktree_repository_key,
     },
@@ -228,6 +228,15 @@ pub trait WorktreeRemovalGit: Send + Sync + 'static {
         record: GitWorktreeRecord,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection>;
+    fn inspect_with_identity(
+        &self,
+        anchor: PathBuf,
+        record: GitWorktreeRecord,
+        _expected_identity: Option<WorktreeCheckoutIdentity>,
+        cancellation: CancellationToken,
+    ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+        self.inspect(anchor, record, cancellation)
+    }
     fn preview_prune(
         &self,
         anchor: PathBuf,
@@ -251,6 +260,7 @@ pub trait WorktreeRemovalGit: Send + Sync + 'static {
         &self,
         anchor: PathBuf,
         path: PathBuf,
+        expected_identity: WorktreeCheckoutIdentity,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()>;
 }
@@ -275,6 +285,26 @@ impl WorktreeRemovalGit for GitRepository {
         Box::pin(async move {
             repository
                 .inspect_worktree_removal(&anchor, &record, &cancellation)
+                .await
+        })
+    }
+
+    fn inspect_with_identity(
+        &self,
+        anchor: PathBuf,
+        record: GitWorktreeRecord,
+        expected_identity: Option<WorktreeCheckoutIdentity>,
+        cancellation: CancellationToken,
+    ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+        let repository = self.clone();
+        Box::pin(async move {
+            repository
+                .inspect_worktree_removal_with_identity(
+                    &anchor,
+                    &record,
+                    expected_identity.as_ref(),
+                    &cancellation,
+                )
                 .await
         })
     }
@@ -326,12 +356,13 @@ impl WorktreeRemovalGit for GitRepository {
         &self,
         anchor: PathBuf,
         path: PathBuf,
+        expected_identity: WorktreeCheckoutIdentity,
         cancellation: CancellationToken,
     ) -> WorktreeRemovalGitFuture<()> {
         let repository = self.clone();
         Box::pin(async move {
             repository
-                .remove_unadopted_worktree(&anchor, &path, &cancellation)
+                .remove_unadopted_worktree(&anchor, &path, &expected_identity, &cancellation)
                 .await
         })
     }
@@ -2859,9 +2890,10 @@ async fn remove_unadopted_worktree_owned(
                     )));
                 }
                 let inspection = repository
-                    .inspect(
+                    .inspect_with_identity(
                         trusted_anchor.path.clone(),
                         live_record.clone(),
+                        Some(initial_identity.clone()),
                         terminal_cancellation.clone(),
                     )
                     .await
@@ -2893,6 +2925,7 @@ async fn remove_unadopted_worktree_owned(
                     .remove_unadopted(
                         trusted_anchor.path.clone(),
                         live_record.path.clone(),
+                        initial_identity,
                         terminal_cancellation,
                     )
                     .await
@@ -5072,9 +5105,16 @@ mod mutation_invalidation_tests {
                 &self,
                 anchor: PathBuf,
                 path: PathBuf,
+                expected_identity: crate::git::WorktreeCheckoutIdentity,
                 cancellation: CancellationToken,
             ) -> WorktreeRemovalGitFuture<()> {
-                WorktreeRemovalGit::remove_unadopted(&self.0, anchor, path, cancellation)
+                WorktreeRemovalGit::remove_unadopted(
+                    &self.0,
+                    anchor,
+                    path,
+                    expected_identity,
+                    cancellation,
+                )
             }
         }
 
@@ -5842,9 +5882,16 @@ mod mutation_invalidation_tests {
                 &self,
                 anchor: PathBuf,
                 path: PathBuf,
+                expected_identity: crate::git::WorktreeCheckoutIdentity,
                 cancellation: CancellationToken,
             ) -> WorktreeRemovalGitFuture<()> {
-                WorktreeRemovalGit::remove_unadopted(&self.git, anchor, path, cancellation)
+                WorktreeRemovalGit::remove_unadopted(
+                    &self.git,
+                    anchor,
+                    path,
+                    expected_identity,
+                    cancellation,
+                )
             }
         }
 
@@ -6674,9 +6721,16 @@ mod mutation_invalidation_tests {
                 &self,
                 anchor: PathBuf,
                 path: PathBuf,
+                expected_identity: crate::git::WorktreeCheckoutIdentity,
                 cancellation: CancellationToken,
             ) -> WorktreeRemovalGitFuture<()> {
-                WorktreeRemovalGit::remove_unadopted(&self.inner, anchor, path, cancellation)
+                WorktreeRemovalGit::remove_unadopted(
+                    &self.inner,
+                    anchor,
+                    path,
+                    expected_identity,
+                    cancellation,
+                )
             }
         }
 
@@ -6965,6 +7019,401 @@ mod mutation_invalidation_tests {
                 .any(|finding| finding["evidence"]["reason"] == "locked"),
             "{findings:?}"
         );
+        child.complete();
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_refuses_replacement_checkout_swapped_at_driver_handoff() {
+        use super::{WorktreeRemovalGit, WorktreeRemovalGitFuture};
+        use crate::git::{
+            GitPrunableWorktree, GitWorktreeInventory, GitWorktreeRecord,
+            GitWorktreeRemovalInspection, WorktreeCheckoutIdentity,
+            capture_worktree_checkout_identity,
+        };
+
+        struct DriverHandoffPauseGit {
+            inner: GitRepository,
+            handoff_entered: Arc<tokio::sync::Semaphore>,
+            handoff_release: Arc<tokio::sync::Semaphore>,
+        }
+
+        impl WorktreeRemovalGit for DriverHandoffPauseGit {
+            fn inventory(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeInventory> {
+                WorktreeRemovalGit::inventory(&self.inner, anchor, cancellation)
+            }
+
+            fn inspect(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+                WorktreeRemovalGit::inspect(&self.inner, anchor, record, cancellation)
+            }
+
+            fn inspect_with_identity(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                expected_identity: Option<WorktreeCheckoutIdentity>,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+                WorktreeRemovalGit::inspect_with_identity(
+                    &self.inner,
+                    anchor,
+                    record,
+                    expected_identity,
+                    cancellation,
+                )
+            }
+
+            fn preview_prune(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<Vec<GitPrunableWorktree>> {
+                WorktreeRemovalGit::preview_prune(&self.inner, anchor, cancellation)
+            }
+
+            fn remove(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                force_dirty: bool,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove(&self.inner, anchor, record, force_dirty, cancellation)
+            }
+
+            fn prune(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                expected_impact_digest: String,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::prune(
+                    &self.inner,
+                    anchor,
+                    record,
+                    expected_impact_digest,
+                    cancellation,
+                )
+            }
+
+            fn remove_unadopted(
+                &self,
+                anchor: PathBuf,
+                path: PathBuf,
+                expected_identity: WorktreeCheckoutIdentity,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                let inner = self.inner.clone();
+                let entered = self.handoff_entered.clone();
+                let release = self.handoff_release.clone();
+                Box::pin(async move {
+                    entered.add_permits(1);
+                    let permit = release.acquire().await.expect("handoff release");
+                    permit.forget();
+                    WorktreeRemovalGit::remove_unadopted(
+                        &inner,
+                        anchor,
+                        path,
+                        expected_identity,
+                        cancellation,
+                    )
+                    .await
+                })
+            }
+        }
+
+        let mut fixture = RemovalFixture::new().await;
+        let swap_wt = fixture.handler._root.path().join("unadopted-handoff-swap");
+        git(
+            &fixture.handler.main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/handoff-swap",
+                swap_wt.to_str().expect("swap path"),
+            ],
+        );
+
+        let handoff_entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let handoff_release = Arc::new(tokio::sync::Semaphore::new(0));
+        fixture.handler.services.removal_git = Some(Arc::new(DriverHandoffPauseGit {
+            inner: GitRepository::default(),
+            handoff_entered: handoff_entered.clone(),
+            handoff_release: handoff_release.clone(),
+        }));
+        fixture
+            .handler
+            .catalog
+            .refresh("project-1", CatalogRefreshTrigger::Explicit)
+            .await
+            .expect("catalog refresh");
+
+        let services = fixture.handler.services.clone();
+        let req_path = swap_wt.clone();
+        let task = tokio::spawn(async move {
+            remove_unadopted_worktree_rpc(
+                &services,
+                request(
+                    "worktree.removeUnadopted",
+                    json!({ "projectId": "project-1", "path": req_path }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        let _ = tokio::time::timeout(Duration::from_secs(10), handoff_entered.acquire())
+            .await
+            .expect("handoff entered timeout")
+            .expect("handoff semaphore");
+
+        // Swap in a brand-new clean replacement checkout at the exact same path, branch, and HEAD
+        // right at the driver handoff (after all RPC pre-checks have already succeeded).
+        git(
+            &fixture.handler.main,
+            &["worktree", "remove", swap_wt.to_str().expect("swap path")],
+        );
+        git(
+            &fixture.handler.main,
+            &[
+                "worktree",
+                "add",
+                swap_wt.to_str().expect("swap path"),
+                "topic/handoff-swap",
+            ],
+        );
+        let replacement_identity = capture_worktree_checkout_identity(&swap_wt)
+            .await
+            .expect("replacement checkout identity");
+
+        handoff_release.add_permits(1);
+
+        let err = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("removal task timeout")
+            .expect("removal task join")
+            .expect_err("replacement checkout swapped at driver handoff must be refused");
+        assert_eq!(err["reason"], "replacement-conflict", "{err}");
+        assert!(
+            swap_wt.exists() && swap_wt.join(".git").is_file(),
+            "replacement checkout must remain untouched on disk"
+        );
+        let after_identity = capture_worktree_checkout_identity(&swap_wt)
+            .await
+            .expect("replacement identity survives");
+        assert_eq!(after_identity, replacement_identity);
+        fixture.handler.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_classifies_late_lock_before_inspect_as_locked_warn() {
+        let Some(child) = crate::test_support::in_own_process(
+            "production::worktree_catalog_rpc::mutation_invalidation_tests::remove_unadopted_classifies_late_lock_before_inspect_as_locked_warn",
+        ) else {
+            return;
+        };
+        use super::{WorktreeRemovalGit, WorktreeRemovalGitFuture};
+        use crate::git::{
+            GitPrunableWorktree, GitWorktreeInventory, GitWorktreeRecord,
+            GitWorktreeRemovalInspection, WorktreeCheckoutIdentity,
+        };
+
+        struct LockBeforeInspectGit {
+            inner: GitRepository,
+            main: PathBuf,
+            target: PathBuf,
+        }
+
+        impl WorktreeRemovalGit for LockBeforeInspectGit {
+            fn inventory(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeInventory> {
+                WorktreeRemovalGit::inventory(&self.inner, anchor, cancellation)
+            }
+
+            fn inspect(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+                WorktreeRemovalGit::inspect(&self.inner, anchor, record, cancellation)
+            }
+
+            fn inspect_with_identity(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                expected_identity: Option<WorktreeCheckoutIdentity>,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<GitWorktreeRemovalInspection> {
+                let inner = self.inner.clone();
+                let main = self.main.clone();
+                let target = self.target.clone();
+                Box::pin(async move {
+                    // Simulate a lock acquired after the RPC post-drain `live_record.locked` check
+                    // and right before `inspect_worktree_removal` inspects the registration.
+                    git(
+                        &main,
+                        &[
+                            "worktree",
+                            "lock",
+                            "--reason",
+                            "late lock before inspect",
+                            target.to_str().expect("target path"),
+                        ],
+                    );
+                    WorktreeRemovalGit::inspect_with_identity(
+                        &inner,
+                        anchor,
+                        record,
+                        expected_identity,
+                        cancellation,
+                    )
+                    .await
+                })
+            }
+
+            fn preview_prune(
+                &self,
+                anchor: PathBuf,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<Vec<GitPrunableWorktree>> {
+                WorktreeRemovalGit::preview_prune(&self.inner, anchor, cancellation)
+            }
+
+            fn remove(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                force_dirty: bool,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove(&self.inner, anchor, record, force_dirty, cancellation)
+            }
+
+            fn prune(
+                &self,
+                anchor: PathBuf,
+                record: GitWorktreeRecord,
+                expected_impact_digest: String,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::prune(
+                    &self.inner,
+                    anchor,
+                    record,
+                    expected_impact_digest,
+                    cancellation,
+                )
+            }
+
+            fn remove_unadopted(
+                &self,
+                anchor: PathBuf,
+                path: PathBuf,
+                expected_identity: crate::git::WorktreeCheckoutIdentity,
+                cancellation: CancellationToken,
+            ) -> WorktreeRemovalGitFuture<()> {
+                WorktreeRemovalGit::remove_unadopted(
+                    &self.inner,
+                    anchor,
+                    path,
+                    expected_identity,
+                    cancellation,
+                )
+            }
+        }
+
+        let state = tempfile::tempdir().expect("profiler state");
+        let (_enabled, enabled) = tokio::sync::watch::channel(true);
+        let runtime = crate::diagnostics::profiler::runtime::ProfilerRuntime::start(
+            state.path(),
+            enabled,
+            vec![],
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runtime.status()["enabled"] != true {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("profiler enables");
+
+        let mut fixture = RemovalFixture::new().await;
+        let late_lock_wt = fixture.handler._root.path().join("unadopted-late-lock");
+        git(
+            &fixture.handler.main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/late-lock",
+                late_lock_wt.to_str().expect("late lock path"),
+            ],
+        );
+        fixture.handler.services.removal_git = Some(Arc::new(LockBeforeInspectGit {
+            inner: GitRepository::default(),
+            main: fixture.handler.main.clone(),
+            target: late_lock_wt.clone(),
+        }));
+        fixture
+            .handler
+            .catalog
+            .refresh("project-1", CatalogRefreshTrigger::Explicit)
+            .await
+            .expect("catalog refresh");
+
+        let err = remove_unadopted_worktree_rpc(
+            &fixture.handler.services,
+            request(
+                "worktree.removeUnadopted",
+                json!({ "projectId": "project-1", "path": late_lock_wt }),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("late lock before inspect must refuse removal as locked");
+        assert_eq!(err["reason"], "locked", "{err}");
+        assert!(late_lock_wt.exists(), "locked worktree must survive");
+
+        fixture.handler.shutdown().await;
+        runtime.shutdown().await;
+
+        let records = std::fs::read_dir(crate::diagnostics::profiler::profiler_dir(state.path()))
+            .expect("profiler dir")
+            .filter_map(|entry| std::fs::read_to_string(entry.expect("entry").path()).ok())
+            .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+            .collect::<Vec<_>>();
+        let events = records
+            .iter()
+            .filter(|record| record["kind"] == "worktree.removal")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["ok"], false);
+        assert_eq!(events[0]["reason"], "locked");
+
+        let findings = records
+            .iter()
+            .filter(|record| record["kind"] == "worktree.removal-failed")
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["severity"], "warn");
+        assert_eq!(findings[0]["evidence"]["reason"], "locked");
+        assert_eq!(findings[0]["evidence"]["mode"], "unadopted-git-manager");
         child.complete();
     }
 

@@ -23,7 +23,8 @@ use super::manager::graph::MAX_DIFF_BUFFER_SIZE;
 use super::manager::in_progress::detect_in_progress_operation;
 use super::process::{GitWriteRegistry, LOCK_UNCHANGED_WAIT, LineControl, QuiesceOutcome};
 use super::worktree::{
-    WorktreePruneDryRunRecord, capture_worktree_checkout_identity, parse_worktree_prune_dry_run,
+    WorktreeCheckoutIdentity, WorktreePruneDryRunRecord, capture_worktree_checkout_identity,
+    parse_worktree_prune_dry_run,
 };
 use super::{
     ChangeRequest, CreateWorktreeInput, GitCommandDiagnostics, GitCommandError,
@@ -2550,12 +2551,44 @@ impl GitRepository {
         record: &GitWorktreeRecord,
         cancellation: &CancellationToken,
     ) -> Result<GitWorktreeRemovalInspection, GitCommandError> {
+        self.inspect_worktree_removal_with_identity(anchor, record, None, cancellation)
+            .await
+    }
+
+    pub async fn inspect_worktree_removal_with_identity(
+        &self,
+        anchor: &Path,
+        record: &GitWorktreeRecord,
+        expected_identity: Option<&WorktreeCheckoutIdentity>,
+        cancellation: &CancellationToken,
+    ) -> Result<GitWorktreeRemovalInspection, GitCommandError> {
         validate_removable_worktree(anchor, record)?;
         let inventory = self.worktree_inventory(anchor, cancellation).await?;
-        let fresh = exact_worktree_record(&inventory, record).ok_or_else(|| {
-            worktree_record_mismatch_error("GitVcsDriver.inspectWorktreeRemoval", anchor, record)
-        })?;
-        let initial_checkout_identity = if !fresh.is_primary && !fresh.is_bare {
+        let fresh = resolve_live_worktree_record_for_inspection(
+            "GitVcsDriver.inspectWorktreeRemoval",
+            anchor,
+            &inventory,
+            record,
+        )?;
+        let initial_checkout_identity = if let Some(expected_identity) = expected_identity {
+            let live_identity = capture_worktree_checkout_identity(&fresh.path)
+                .await
+                .map_err(|_| {
+                    simple_error(
+                        "GitVcsDriver.inspectWorktreeRemoval",
+                        anchor,
+                        "The registered worktree checkout was replaced before inspection.",
+                    )
+                })?;
+            if &live_identity != expected_identity {
+                return Err(simple_error(
+                    "GitVcsDriver.inspectWorktreeRemoval",
+                    anchor,
+                    "The registered worktree checkout was replaced before inspection.",
+                ));
+            }
+            Some(expected_identity.clone())
+        } else if !fresh.is_primary && !fresh.is_bare {
             capture_worktree_checkout_identity(&fresh.path).await.ok()
         } else {
             None
@@ -2577,7 +2610,6 @@ impl GitRepository {
                 .await?;
                 if normalized_worktree_path(&target_common_dir)
                     != normalized_worktree_path(&expected_common_dir)
-                    || exact_worktree_record(&target_inventory, record).is_none()
                 {
                     return Err(simple_error(
                         "GitVcsDriver.inspectWorktreeRemoval",
@@ -2585,6 +2617,12 @@ impl GitRepository {
                         "The path currently belongs to a different repository than the registered worktree.",
                     ));
                 }
+                let _ = resolve_live_worktree_record_for_inspection(
+                    "GitVcsDriver.inspectWorktreeRemoval",
+                    anchor,
+                    &target_inventory,
+                    record,
+                )?;
                 let output = self
                     .execute_with_environment(
                         "GitVcsDriver.inspectWorktreeRemoval.status",
@@ -2624,13 +2662,12 @@ impl GitRepository {
             }
         };
         let verified = self.worktree_inventory(anchor, cancellation).await?;
-        if exact_worktree_record(&verified, record).is_none() {
-            return Err(worktree_record_mismatch_error(
-                "GitVcsDriver.inspectWorktreeRemoval",
-                anchor,
-                record,
-            ));
-        }
+        let _ = resolve_live_worktree_record_for_inspection(
+            "GitVcsDriver.inspectWorktreeRemoval",
+            anchor,
+            &verified,
+            record,
+        )?;
         if let Some(expected_identity) = initial_checkout_identity {
             let live_identity = capture_worktree_checkout_identity(&fresh.path)
                 .await
@@ -2727,12 +2764,13 @@ impl GitRepository {
         ))
     }
 
-    /// Removes an unadopted secondary Git worktree without `--force`, leaving dirty or locked
-    /// checkouts untouched if Git refuses.
+    /// Removes an unadopted secondary Git worktree without `--force`, leaving dirty, locked, or
+    /// replaced checkouts untouched if Git or checkout identity verification refuses.
     pub async fn remove_unadopted_worktree(
         &self,
         anchor: &Path,
         path: &Path,
+        expected_identity: &WorktreeCheckoutIdentity,
         cancellation: &CancellationToken,
     ) -> Result<(), GitCommandError> {
         let inventory = self.worktree_inventory(anchor, cancellation).await?;
@@ -2758,13 +2796,23 @@ impl GitRepository {
                 break;
             }
         }
-        let fresh = fresh.ok_or_else(|| {
-            simple_error(
-                "GitVcsDriver.removeUnadoptedWorktree",
-                anchor,
-                "The selected path is not a registered Git worktree of this repository.",
-            )
-        })?;
+        let fresh = match fresh {
+            Some(fresh) => fresh,
+            None => {
+                if tokio::fs::symlink_metadata(path).await.is_ok() {
+                    return Err(simple_error(
+                        "GitVcsDriver.removeUnadoptedWorktree",
+                        anchor,
+                        "A replacement directory appeared at this path before removal.",
+                    ));
+                }
+                return Err(simple_error(
+                    "GitVcsDriver.removeUnadoptedWorktree",
+                    anchor,
+                    "The selected path is not a registered Git worktree of this repository.",
+                ));
+            }
+        };
         validate_removable_worktree(anchor, &fresh)?;
         if fresh.is_prunable {
             return Err(simple_error(
@@ -2780,18 +2828,7 @@ impl GitRepository {
                 "The unadopted worktree folder is missing on disk and is prunable.",
             ));
         }
-        let initial_identity = capture_worktree_checkout_identity(&fresh.path)
-            .await
-            .map_err(|error| {
-                simple_error(
-                    "GitVcsDriver.removeUnadoptedWorktree",
-                    anchor,
-                    &format!(
-                        "The unadopted worktree checkout identity could not be verified: {error}"
-                    ),
-                )
-            })?;
-        let pre_remove_identity = capture_worktree_checkout_identity(&fresh.path)
+        let live_identity = capture_worktree_checkout_identity(&fresh.path)
             .await
             .map_err(|_| {
                 simple_error(
@@ -2800,7 +2837,7 @@ impl GitRepository {
                     "The unadopted worktree checkout was replaced before removal.",
                 )
             })?;
-        if pre_remove_identity != initial_identity {
+        if &live_identity != expected_identity {
             return Err(simple_error(
                 "GitVcsDriver.removeUnadoptedWorktree",
                 anchor,
@@ -12714,6 +12751,31 @@ async fn registered_worktree_path_index(
     Ok(None)
 }
 
+fn resolve_live_worktree_record_for_inspection<'a>(
+    operation: &str,
+    anchor: &Path,
+    inventory: &'a GitWorktreeInventory,
+    expected: &GitWorktreeRecord,
+) -> Result<&'a GitWorktreeRecord, GitCommandError> {
+    let expected_path = normalized_worktree_path(&expected.path);
+    if let Some(live) = inventory
+        .records
+        .iter()
+        .find(|candidate| normalized_worktree_path(&candidate.path) == expected_path)
+    {
+        validate_removable_worktree(anchor, live)?;
+        if live.is_prunable && !expected.is_prunable {
+            return Err(simple_error(
+                operation,
+                anchor,
+                "The registered worktree became prunable during inspection.",
+            ));
+        }
+    }
+    exact_worktree_record(inventory, expected)
+        .ok_or_else(|| worktree_record_mismatch_error(operation, anchor, expected))
+}
+
 fn exact_worktree_record<'a>(
     inventory: &'a GitWorktreeInventory,
     expected: &GitWorktreeRecord,
@@ -16335,8 +16397,11 @@ mod index_lock_free_status_tests {
         let repository = GitRepository::default();
         let cancellation = CancellationToken::new();
 
+        let dirty_identity = super::capture_worktree_checkout_identity(&dirty_wt)
+            .await
+            .expect("dirty checkout identity");
         repository
-            .remove_unadopted_worktree(&main, &dirty_wt, &cancellation)
+            .remove_unadopted_worktree(&main, &dirty_wt, &dirty_identity, &cancellation)
             .await
             .expect_err("dirty unadopted worktree must be refused without --force");
         assert!(
@@ -16344,8 +16409,11 @@ mod index_lock_free_status_tests {
             "dirty unadopted worktree files must survive non-force refusal"
         );
 
+        let clean_identity = super::capture_worktree_checkout_identity(&clean_wt)
+            .await
+            .expect("clean checkout identity");
         repository
-            .remove_unadopted_worktree(&main, &clean_wt, &cancellation)
+            .remove_unadopted_worktree(&main, &clean_wt, &clean_identity, &cancellation)
             .await
             .expect("clean unlocked unadopted worktree removes cleanly");
         assert!(
