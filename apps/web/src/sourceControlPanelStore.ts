@@ -423,13 +423,35 @@ function composeMessage(
   // shortcut: read-then-write is not atomic across windows; a save landing in that gap can still lose one version; upgrade to navigator.locks if users hit it
   const stored = readDraft(cwdKey);
   const theirs = stored?.message ?? "";
-  const unseen = theirs.trim() !== "" && theirs !== message && theirs !== (local?.message ?? "");
-  const effectiveCoAuthors = coAuthors.length > 0 ? coAuthors : (stored?.coAuthors ?? []);
+  const storedCoAuthors = stored?.coAuthors ?? [];
+  const effectiveCoAuthors = coAuthors.length > 0 ? coAuthors : storedCoAuthors;
+  const unseenMessage =
+    theirs.trim() !== "" && theirs !== message && theirs !== (local?.message ?? "");
+  const unseenCoAuthors =
+    stored !== undefined &&
+    !coAuthorsEqual(storedCoAuthors, effectiveCoAuthors) &&
+    !coAuthorsEqual(storedCoAuthors, local?.coAuthors);
+  const preserveFullStoredDraft =
+    stored !== undefined &&
+    hasDraftContent(stored) &&
+    ((unseenMessage && (storedCoAuthors.length > 0 || unseenCoAuthors)) || unseenCoAuthors);
+  const displacedDraft: readonly SourceControlDraftAlternate[] = preserveFullStoredDraft
+    ? [
+        {
+          message: theirs,
+          ...(storedCoAuthors.length > 0 ? { coAuthors: storedCoAuthors } : {}),
+        },
+      ]
+    : [];
   return withAlternates(
     message,
-    [...(unseen ? [theirs] : []), ...(stored?.alternates ?? []), ...extra],
+    [
+      ...(unseenMessage && !preserveFullStoredDraft ? [theirs] : []),
+      ...(stored?.alternates ?? []),
+      ...extra,
+    ],
     effectiveCoAuthors,
-    stored?.alternateDrafts ?? local?.alternateDrafts ?? [],
+    [...displacedDraft, ...(stored?.alternateDrafts ?? []), ...(local?.alternateDrafts ?? [])],
   );
 }
 
@@ -469,14 +491,22 @@ function saveCoAuthors(
     storedMessage !== lastKnownMessage;
   const existingAlternates = stored?.alternates ?? local?.alternates ?? [];
   const existingAlternateDrafts = stored?.alternateDrafts ?? local?.alternateDrafts ?? [];
+  const preserveFullStored =
+    unseenStored &&
+    (storedCoAuthors.length > 0 || !coAuthorsEqual(storedCoAuthors, local?.coAuthors));
   const alternates =
-    unseenStored && storedCoAuthors.length === 0
+    unseenStored && !preserveFullStored
       ? [storedMessage, ...existingAlternates]
       : existingAlternates;
-  const alternateDrafts =
-    unseenStored && storedCoAuthors.length > 0
-      ? [{ message: storedMessage, coAuthors: storedCoAuthors }, ...existingAlternateDrafts]
-      : existingAlternateDrafts;
+  const alternateDrafts = preserveFullStored
+    ? [
+        {
+          message: storedMessage,
+          ...(storedCoAuthors.length > 0 ? { coAuthors: storedCoAuthors } : {}),
+        },
+        ...existingAlternateDrafts,
+      ]
+    : existingAlternateDrafts;
   if (
     message === "" &&
     sanitized.length === 0 &&
@@ -621,10 +651,12 @@ function reconcileDraftWithStorage(
     (stored.message !== (known?.message ?? "") ||
       !coAuthorsEqual(stored.coAuthors, known?.coAuthors)) &&
     !sameDraftContent(storedActive, localActive);
-  const storedHasCoAuthors = (stored.coAuthors?.length ?? 0) > 0;
-  const extraStoredDrafts = storedChangedActive && storedHasCoAuthors ? [storedActive] : [];
+  const preserveFullStored =
+    storedChangedActive &&
+    ((stored.coAuthors?.length ?? 0) > 0 || !coAuthorsEqual(stored.coAuthors, known?.coAuthors));
+  const extraStoredDrafts = preserveFullStored ? [storedActive] : [];
   const extraStoredText =
-    storedChangedActive && !storedHasCoAuthors && stored.message.trim() !== ""
+    storedChangedActive && !preserveFullStored && stored.message.trim() !== ""
       ? [stored.message]
       : [];
   return withAlternates(

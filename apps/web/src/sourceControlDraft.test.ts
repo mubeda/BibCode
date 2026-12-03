@@ -794,4 +794,52 @@ describe("SourceControlDraftConflict", () => {
     expect(saved(repo)).toBeUndefined();
     expect(b.store().byCwdKey[repo]).toBeUndefined();
   });
+
+  it("preserves displaced message and attribution in alternateDrafts during concurrent message edits across windows", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const [a, b] = [await openTab(), await openTab()];
+
+    // Both windows start synced on the same message and co-author.
+    a.store().setCwdMessage(repo, "Shared start");
+    a.store().setCwdCoAuthors(repo, [alice]);
+    await act(async () => hearSaves());
+
+    // Window A updates both message and co-authors before Window B receives the storage event.
+    a.store().setCwdMessage(repo, "Window A newer draft");
+    a.store().setCwdCoAuthors(repo, [bob]);
+
+    // Stale Window B edits its message while still holding [alice].
+    b.store().setCwdMessage(repo, "Window B edit");
+
+    // Window A's newer draft and [bob] attribution must be preserved in alternateDrafts (not bare alternates).
+    expect(saved(repo)).toEqual({
+      message: "Window B edit",
+      coAuthors: [alice],
+      alternateDrafts: [{ message: "Window A newer draft", coAuthors: [bob] }],
+    });
+
+    // Restoring Window A's alternate draft restores its exact [bob] attribution and displaces Window B's draft + [alice].
+    b.store().useCwdAlternateDraft(repo, { message: "Window A newer draft", coAuthors: [bob] });
+    expect(saved(repo)).toEqual({
+      message: "Window A newer draft",
+      coAuthors: [bob],
+      alternateDrafts: [{ message: "Window B edit", coAuthors: [alice] }],
+    });
+
+    // Also verify the direction where Window A clears co-authors before stale Window B (still holding [bob]) edits its message.
+    await act(async () => hearSaves());
+    a.store().setCwdMessage(repo, "Solo draft without co-authors");
+    a.store().setCwdCoAuthors(repo, []);
+    b.store().setCwdMessage(repo, "Window B second edit");
+
+    expect(saved(repo).alternates).toBeUndefined();
+    expect(saved(repo).alternateDrafts?.[0]).toEqual({
+      message: "Solo draft without co-authors",
+    });
+    b.store().useCwdAlternateDraft(repo, { message: "Solo draft without co-authors" });
+    expect(saved(repo).message).toBe("Solo draft without co-authors");
+    expect(saved(repo).coAuthors).toBeUndefined();
+  });
 });
