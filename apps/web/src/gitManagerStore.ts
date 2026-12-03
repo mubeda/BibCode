@@ -100,7 +100,7 @@ interface GitManagerStoreState {
   readonly selectViewState: (ref: ScopedProjectRef) => GitManagerViewState;
   readonly selectToolbarViewState: (ref: ScopedProjectRef) => GitManagerToolbarViewState;
   readonly touchProject: (ref: ScopedProjectRef) => void;
-  readonly setSelectedWorktree: (ref: ScopedProjectRef, cwd: string) => void;
+  readonly setSelectedWorktree: (ref: ScopedProjectRef, cwd: string | null) => void;
   readonly setActiveTab: (ref: ScopedProjectRef, tab: GitManagerTab) => void;
   readonly setSelectedRef: (ref: ScopedProjectRef, name: string | null) => void;
   readonly setSelectedCommit: (ref: ScopedProjectRef, sha: string | null) => void;

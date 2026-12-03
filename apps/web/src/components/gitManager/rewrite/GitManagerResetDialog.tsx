@@ -29,6 +29,18 @@ const EMPTY_CONFIRM_STATE: ResetConfirmState = {
   allowPushed: false,
 };
 
+interface ResetDiscoveredGuards {
+  readonly bindingKey: string | null;
+  readonly dirty: boolean;
+  readonly pushed: boolean;
+}
+
+const EMPTY_DISCOVERED_GUARDS: ResetDiscoveredGuards = {
+  bindingKey: null,
+  dirty: false,
+  pushed: false,
+};
+
 export type GitManagerResetMode = "hard" | "mixed" | "soft";
 
 export interface GitManagerResetConfirmOptions {
@@ -72,10 +84,13 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
   const [wasOpen, setWasOpen] = useState(isOpen);
   const [openGeneration, setOpenGeneration] = useState(0);
   const [confirmState, setConfirmState] = useState<ResetConfirmState>(EMPTY_CONFIRM_STATE);
+  const [discoveredGuards, setDiscoveredGuards] =
+    useState<ResetDiscoveredGuards>(EMPTY_DISCOVERED_GUARDS);
 
   if (isOpen !== wasOpen) {
     setWasOpen(isOpen);
     setConfirmState(EMPTY_CONFIRM_STATE);
+    setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
     if (isOpen) {
       setOpenGeneration((current) => current + 1);
     }
@@ -88,10 +103,30 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
   const dirtyConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowDirty;
   const pushedConfirmed = confirmState.bindingKey === bindingKey && confirmState.allowPushed;
 
+  const currentDiscoveredDirty =
+    discoveredGuards.bindingKey === bindingKey && discoveredGuards.dirty;
+  const currentDiscoveredPushed =
+    discoveredGuards.bindingKey === bindingKey && discoveredGuards.pushed;
+  const discoveredDirty = currentDiscoveredDirty || errorCode === "dirty-worktree-reset-blocked";
+  const discoveredPushed = currentDiscoveredPushed || errorCode === "pushed-history-reset-blocked";
+
+  if (
+    bindingKey !== null &&
+    (discoveredDirty || discoveredPushed) &&
+    (discoveredGuards.bindingKey !== bindingKey ||
+      discoveredDirty !== currentDiscoveredDirty ||
+      discoveredPushed !== currentDiscoveredPushed)
+  ) {
+    setDiscoveredGuards({
+      bindingKey,
+      dirty: discoveredDirty,
+      pushed: discoveredPushed,
+    });
+  }
+
   const headMoved = errorCode === "head-moved";
-  const dirtyGuardRequired = isDirty === true || errorCode === "dirty-worktree-reset-blocked";
-  const pushedGuardRequired =
-    rewindsPushed === true || errorCode === "pushed-history-reset-blocked";
+  const dirtyGuardRequired = isDirty === true || discoveredDirty;
+  const pushedGuardRequired = rewindsPushed === true || discoveredPushed;
   const upstreamUnknownCaution = !pushedGuardRequired && rewindsPushed === null;
 
   const actionDisabledReason =
@@ -108,6 +143,7 @@ export const GitManagerResetDialog = memo(function GitManagerResetDialog({
 
   const handleClose = () => {
     setConfirmState(EMPTY_CONFIRM_STATE);
+    setDiscoveredGuards(EMPTY_DISCOVERED_GUARDS);
     onClose();
   };
 

@@ -708,6 +708,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly code: string | null;
     readonly message: string;
   } | null>(null);
+  const [resetDiscoveredGuards, setResetDiscoveredGuards] = useState<{
+    readonly sessionToken: number;
+    readonly scopeKey: string;
+    readonly dirty: boolean;
+    readonly pushed: boolean;
+  } | null>(null);
   const [historyActionMessage, setHistoryActionMessage] = useState<string | null>(null);
   const [pendingRewriteRequest, setPendingRewriteRequest] =
     useState<GitManagerOperationRequest | null>(null);
@@ -827,6 +833,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           resetSessionCounterRef.current += 1;
           setResetAttemptSessionToken(null);
           setResetError(null);
+          setResetDiscoveredGuards(null);
           setResetTarget({
             sessionToken: resetSessionCounterRef.current,
             scopeKey: resetScopeKey,
@@ -1512,6 +1519,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     setResetTarget(null);
     setResetAttemptSessionToken(null);
     setResetError(null);
+    setResetDiscoveredGuards(null);
   }, []);
   const handleReflogBranchHere = useCallback(
     (sha: string) => {
@@ -1532,6 +1540,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       resetSessionCounterRef.current += 1;
       setResetAttemptSessionToken(null);
       setResetError(null);
+      setResetDiscoveredGuards(null);
       setResetTarget({
         sessionToken: resetSessionCounterRef.current,
         scopeKey: resetScopeKey,
@@ -1570,6 +1579,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         setResetTarget(null);
         setResetAttemptSessionToken(null);
         setResetError(null);
+        setResetDiscoveredGuards(null);
         revalidateRefs();
         revalidateStatus();
         if (reflogTabActive) revalidateReflog();
@@ -1686,6 +1696,33 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     resetErrorApplies && operationEvent?._tag === "failed" && operationEvent.operation === "reset"
       ? (operationEvent.blocked?.message ?? operationEvent.message)
       : (scopedResetError?.message ?? (resetErrorApplies ? operationError : null));
+  const scopedDiscoveredResetGuards =
+    activeResetTarget !== null &&
+    resetDiscoveredGuards !== null &&
+    resetDiscoveredGuards.sessionToken === activeResetTarget.sessionToken &&
+    resetDiscoveredGuards.scopeKey === activeResetTarget.scopeKey
+      ? resetDiscoveredGuards
+      : null;
+  const discoveredResetDirty =
+    (scopedDiscoveredResetGuards?.dirty ?? false) ||
+    activeResetErrorCode === "dirty-worktree-reset-blocked";
+  const discoveredResetPushed =
+    (scopedDiscoveredResetGuards?.pushed ?? false) ||
+    activeResetErrorCode === "pushed-history-reset-blocked";
+  if (
+    activeResetTarget !== null &&
+    (discoveredResetDirty || discoveredResetPushed) &&
+    (scopedDiscoveredResetGuards === null ||
+      discoveredResetDirty !== scopedDiscoveredResetGuards.dirty ||
+      discoveredResetPushed !== scopedDiscoveredResetGuards.pushed)
+  ) {
+    setResetDiscoveredGuards({
+      sessionToken: activeResetTarget.sessionToken,
+      scopeKey: activeResetTarget.scopeKey,
+      dirty: discoveredResetDirty,
+      pushed: discoveredResetPushed,
+    });
+  }
   const sharedChangesRefs = useMemo(
     () => ({
       data: refsQuery.data,
@@ -2418,8 +2455,20 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         errorCode={activeResetErrorCode}
         errorMessage={activeResetErrorMessage}
         expectedHeadSha={activeResetTarget?.expectedHeadSha ?? null}
-        isDirty={activeResetTarget?.isDirty}
-        rewindsPushed={activeResetTarget?.rewindsPushed}
+        isDirty={
+          activeResetTarget === null
+            ? undefined
+            : discoveredResetDirty
+              ? true
+              : activeResetTarget.isDirty
+        }
+        rewindsPushed={
+          activeResetTarget === null
+            ? undefined
+            : discoveredResetPushed
+              ? true
+              : activeResetTarget.rewindsPushed
+        }
         scopeKey={activeResetTarget?.scopeKey}
         sessionToken={activeResetTarget?.sessionToken}
         sha={activeResetTarget?.sha ?? null}
@@ -2604,6 +2653,17 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           worktrees,
           catalog.data !== null,
         );
+  const catalogRejectedSelection =
+    shouldReadCatalog &&
+    catalog.data !== null &&
+    mainCheckoutCwd !== null &&
+    sessionSelectedWorktreeCwd !== null &&
+    sessionSelectedWorktreeCwd !== mainCheckoutCwd &&
+    !worktrees.some((worktree) => worktree.path === sessionSelectedWorktreeCwd);
+  useEffect(() => {
+    if (!catalogRejectedSelection) return;
+    setSelectedWorktree(stableProjectRef, null);
+  }, [catalogRejectedSelection, setSelectedWorktree, stableProjectRef]);
   const activeScope = useMemo(
     () => ({ environmentId, cwd: activeCwd ?? "" }),
     [activeCwd, environmentId],

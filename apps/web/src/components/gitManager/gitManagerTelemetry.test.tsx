@@ -386,6 +386,88 @@ describe("Git Manager zero-telemetry runtime", () => {
     expectNoDirectNetwork();
   });
 
+  it("clears rejected linked checkout selection when authoritative catalog removes it so switching to Graph reads main without polling catalog", async () => {
+    const mainWorktree = {
+      worktreeKey: "wt-main",
+      path: "/opaque/main",
+      branch: "main",
+      head: "1111111111111111111111111111111111111111",
+      isPrimary: true,
+      isBare: false,
+      locked: false,
+      registrationState: "registered" as const,
+      directoryState: "present" as const,
+      adoptionState: "none" as const,
+      eligibleForAdoption: false,
+    };
+    const linkedWorktree = {
+      worktreeKey: "wt-linked",
+      path: "/opaque/linked",
+      branch: "feat/linked",
+      head: "2222222222222222222222222222222222222222",
+      isPrimary: false,
+      isBare: false,
+      locked: false,
+      registrationState: "registered" as const,
+      directoryState: "present" as const,
+      adoptionState: "none" as const,
+      eligibleForAdoption: true,
+    };
+    h.catalog = {
+      worktrees: [mainWorktree, linkedWorktree],
+      adoptedWorkspaces: [],
+    };
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "worktrees");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+
+    // Select the linked checkout via View here while on Worktrees tab.
+    const viewHereBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="View feat/linked here"]',
+    );
+    expect(viewHereBtn).not.toBeNull();
+    await act(async () => {
+      viewHereBtn!.click();
+    });
+    expect(
+      useGitManagerStore.getState().byProjectKey[projectKey(projectRef)]?.selectedWorktreeCwd,
+    ).toBe("/opaque/linked");
+
+    // Authoritative Worktrees catalog refresh no longer contains the externally removed checkout.
+    h.catalog = {
+      worktrees: [mainWorktree],
+      adoptedWorkspaces: [],
+    };
+    await render(
+      <GitManagerPanel
+        projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+      />,
+    );
+    expect(
+      useGitManagerStore.getState().byProjectKey[projectKey(projectRef)]?.selectedWorktreeCwd,
+    ).toBeNull();
+
+    // Switch to Graph: Graph must read the main checkout, NEVER the removed path, and run zero catalog polling.
+    h.catalogAtom.mockClear();
+    h.queriedAtoms.length = 0;
+
+    await act(async () => {
+      useGitManagerStore.getState().setActiveTab(projectRef, "history");
+    });
+    await render(<GitManagerPanel projectRef={projectRef} />);
+
+    expect(h.catalogAtom).not.toHaveBeenCalled();
+    expect(h.queriedAtoms.some((atom) => atom.kind === "catalog")).toBe(false);
+    expect(h.queriedAtoms.some((atom) => atom.kind === "refs" && atom.cwd === "/opaque/main")).toBe(
+      true,
+    );
+    expect(
+      h.queriedAtoms.some((atom) => atom.kind === "signal" && atom.cwd === "/opaque/main"),
+    ).toBe(true);
+    expect(h.queriedAtoms.some((atom) => atom.cwd === "/opaque/linked")).toBe(false);
+    expectNoDirectNetwork();
+  });
+
   it("never calls getReflog on older servers without gitManagerReflog even when Reflog tab is active", async () => {
     h.serverConfig = {
       environment: {
