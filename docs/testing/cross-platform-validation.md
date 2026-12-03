@@ -2974,13 +2974,15 @@ starts.
    route, choosing the button again focuses the same manager, and reload returns
    to that route. Confirm every fresh open starts on **Main Checkout**, including
    after a prior linked-worktree selection and after reload.
-2. Use the **Worktree** selector to choose `occupied worktree` and verify Changes,
-   History, branch, and sync data retarget together. Return to **Main Checkout**,
-   open the branch dropdown, and choose `occupied`. The row must name the owning
-   worktree and say **Switch to worktree**; choosing it visibly redirects the
-   selector instead of issuing checkout. Attempt rename and delete from that
-   row and confirm the server-authored blocked presentation names the owning
-   worktree path.
+2. Open the **Worktrees** tab and choose **View here** on `occupied worktree` to
+   switch the active checkout, then verify Commit/Changes, Graph/History,
+   branch, and sync data retarget together. Return to **Main Checkout** via
+   **Worktrees** -> **View here**, open the branch dropdown (or **Branches**
+   sidebar), and choose `occupied`. The row must name the owning worktree and
+   say **Switch to worktree**; choosing it visibly switches the active checkout
+   instead of issuing checkout. Attempt rename and delete from that row and
+   confirm the server-authored blocked presentation names the owning worktree
+   path.
 3. On **Main Checkout**, inspect the Changes rows for `partial.txt`,
    `discard.txt`, and `untracked-discard.txt`, then select each file and inspect
    its diff. While these changes are dirty, request a branch switch and confirm

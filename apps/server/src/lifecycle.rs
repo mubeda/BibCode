@@ -50,7 +50,7 @@ const ASSET_KEY_BYTES: usize = 32;
 pub struct ServerRuntime;
 
 fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
-    let capabilities = serde_json::json!({
+    let mut capabilities = serde_json::json!({
         "repositoryIdentity": true,
         "remoteUpdateControl": true,
         "remoteUpdateProgress": true,
@@ -85,6 +85,13 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
         "sessionRenewal": true,
         "usageAccess": true,
     });
+    capabilities["gitManagerCommitSearch"] = serde_json::json!(true);
+    capabilities["gitManagerSetUpstream"] = serde_json::json!(true);
+    capabilities["gitManagerBranchCompare"] = serde_json::json!(true);
+    capabilities["gitManagerWorktreeLifecycle"] = serde_json::json!(true);
+    capabilities["gitManagerStashKeepIndex"] = serde_json::json!(true);
+    capabilities["gitManagerReflog"] = serde_json::json!(true);
+    capabilities["gitManagerRepoOverview"] = serde_json::json!(true);
     serde_json::json!({
         "environmentId": config.environment_id,
         "label": config.environment_label,
@@ -1460,6 +1467,20 @@ mod tests {
         assert_eq!(descriptor["capabilities"]["cliSessionHistory"], true);
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
         assert_eq!(descriptor["capabilities"]["usageAccess"], true);
+        for capability in [
+            "gitManagerCommitSearch",
+            "gitManagerSetUpstream",
+            "gitManagerBranchCompare",
+            "gitManagerWorktreeLifecycle",
+            "gitManagerStashKeepIndex",
+            "gitManagerReflog",
+            "gitManagerRepoOverview",
+        ] {
+            assert_eq!(
+                descriptor["capabilities"][capability], true,
+                "Connect environment descriptor did not advertise {capability}"
+            );
+        }
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({

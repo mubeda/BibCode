@@ -2359,9 +2359,15 @@ it.
 
   Nothing is reported once BiBCode is terminating.
 
-- **Worktree audit.** Orphan directories have distinct findings keyed by hashes
-  of their managed parent and relative directory name, never a raw path. MCP evidence
-  keeps the file name for paths outside home. See
+- **Worktree audit.** Removal outcomes recorded via
+  `worktree_audit::record_removal_outcome` for `worktree.remove`,
+  `worktree.removeUnadopted`, `worktree.removeFromBibCode`, and failed creation
+  rollbacks emit `worktree.removal` events (and `worktree.removal-failed`
+  findings on unexpected errors) with mode `detach-only`, `delete-git-worktree`,
+  `cleanup-stale-registration`, `unadopted-git-manager`, or `create-rollback`.
+  Orphan directories have distinct findings keyed by hashes of their managed
+  parent and relative directory name, never a raw path. MCP evidence keeps the
+  file name for paths outside home. See
   [Worktree catalog: Audit](./worktree-catalog.md#audit).
 - **Git stacked actions (#158).** `git.runStackedAction` reports a failed
   commit, push, or request step as an `action_failed` item inside a stream that
