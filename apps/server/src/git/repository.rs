@@ -5566,6 +5566,13 @@ impl GitRepository {
         keep_index: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        if keep_index && !paths.is_empty() {
+            return Err(simple_error(
+                "GitManager.stashPush",
+                cwd,
+                "Keep staged cannot be combined with explicit file paths.",
+            ));
+        }
         let mut outputs = Vec::new();
         if !paths.is_empty() {
             let mut args = strings(&["add", "--"]);
@@ -6120,6 +6127,83 @@ impl GitRepository {
             .filter(|line| !line.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    pub(crate) async fn git_manager_rev_list_ancestry_path_bounded(
+        &self,
+        cwd: &Path,
+        rev_range: &str,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revListAncestryPath",
+                cwd,
+                &[
+                    "rev-list".to_owned(),
+                    "--ancestry-path".to_owned(),
+                    format!("--max-count={max_count}"),
+                    rev_range.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) async fn git_manager_git_path(
+        &self,
+        cwd: &Path,
+        relative_git_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<PathBuf>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.gitPath",
+                cwd,
+                &[
+                    "rev-parse".to_owned(),
+                    "--git-path".to_owned(),
+                    relative_git_path.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let raw = output.stdout.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(raw);
+        Ok(Some(if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }))
     }
 
     pub(crate) async fn git_manager_reflog(

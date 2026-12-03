@@ -2,11 +2,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    io::SeekFrom,
     path::Path,
 };
 
 use serde::Serialize;
 use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::git::{GitCommandError, GitRepository};
@@ -14,6 +16,7 @@ use crate::git::{GitCommandError, GitRepository};
 pub const DEFAULT_REFLOG_LIMIT: usize = 200;
 pub const MAX_REFLOG_LIMIT: usize = 200;
 const REV_LIST_FAST_PATH_LIMIT: usize = 2_000;
+const MAX_REFLOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -152,6 +155,102 @@ async fn upstream_merge_base(
         .await
 }
 
+#[derive(Clone, Debug)]
+struct RawReflogOidPair {
+    old_oid: String,
+    new_oid: String,
+}
+
+fn is_valid_hex_oid(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_zero_oid(value: &str) -> bool {
+    value.bytes().all(|byte| byte == b'0')
+}
+
+fn parse_head_reflog_oid_pairs(content: &str, limit: usize) -> Vec<RawReflogOidPair> {
+    let mut pairs = Vec::with_capacity(limit.min(64));
+    for line in content.lines().rev() {
+        let header = line.split('\t').next().unwrap_or(line);
+        let mut tokens = header.split_ascii_whitespace();
+        let (Some(old_oid), Some(new_oid)) = (tokens.next(), tokens.next()) else {
+            continue;
+        };
+        if !is_valid_hex_oid(old_oid) || !is_valid_hex_oid(new_oid) || is_zero_oid(new_oid) {
+            continue;
+        }
+        pairs.push(RawReflogOidPair {
+            old_oid: old_oid.to_ascii_lowercase(),
+            new_oid: new_oid.to_ascii_lowercase(),
+        });
+        if pairs.len() >= limit {
+            break;
+        }
+    }
+    pairs
+}
+
+async fn read_head_reflog_oid_pairs(
+    repository: &GitRepository,
+    cwd: &Path,
+    limit: usize,
+    cancellation: &CancellationToken,
+) -> Result<Vec<RawReflogOidPair>, GitCommandError> {
+    let Some(reflog_path) = repository
+        .git_manager_git_path(cwd, "logs/HEAD", cancellation)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let Ok(mut file) = tokio::fs::File::open(&reflog_path).await else {
+        return Ok(Vec::new());
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return Ok(Vec::new());
+    };
+    let file_len = metadata.len();
+    let truncated = file_len > MAX_REFLOG_TAIL_BYTES;
+    if truncated
+        && file
+            .seek(SeekFrom::Start(file_len - MAX_REFLOG_TAIL_BYTES))
+            .await
+            .is_err()
+    {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::with_capacity(file_len.min(MAX_REFLOG_TAIL_BYTES) as usize);
+    if file.read_to_end(&mut bytes).await.is_err() {
+        return Ok(Vec::new());
+    }
+    let raw = String::from_utf8_lossy(&bytes);
+    let content = if truncated {
+        match raw.find('\n') {
+            Some(newline) => &raw[newline + 1..],
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        raw.as_ref()
+    };
+    Ok(parse_head_reflog_oid_pairs(content, limit))
+}
+
+async fn sha_rewinds_pushed_for_merge_base(
+    repository: &GitRepository,
+    cwd: &Path,
+    merge_base: &str,
+    target_sha: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<bool>, GitCommandError> {
+    if target_sha == merge_base {
+        return Ok(Some(false));
+    }
+    let is_ancestor = repository
+        .git_manager_reflog_is_ancestor(cwd, merge_base, target_sha, cancellation)
+        .await?;
+    Ok(is_ancestor.map(|base_is_ancestor| !base_is_ancestor))
+}
+
 /// Returns `Some(true)` iff resetting `HEAD` to `target_rev` discards commits already reachable
 /// from upstream (`merge-base(HEAD, @{upstream})` is not an ancestor of `target_rev`),
 /// `Some(false)` when resetting only affects local-only commits (including back to the upstream
@@ -171,13 +270,7 @@ pub async fn target_rewinds_pushed(
     else {
         return Ok(None);
     };
-    if target_sha == merge_base {
-        return Ok(Some(false));
-    }
-    let is_ancestor = repository
-        .git_manager_reflog_is_ancestor(cwd, &merge_base, &target_sha, cancellation)
-        .await?;
-    Ok(is_ancestor.map(|base_is_ancestor| !base_is_ancestor))
+    sha_rewinds_pushed_for_merge_base(repository, cwd, &merge_base, &target_sha, cancellation).await
 }
 
 pub async fn get_reflog(
@@ -206,9 +299,8 @@ pub async fn get_reflog(
     let clamped_limit = limit
         .unwrap_or(DEFAULT_REFLOG_LIMIT)
         .clamp(1, MAX_REFLOG_LIMIT);
-    // Request one extra row so even the final returned entry knows its `previousHeadSha`.
     let output = repository
-        .git_manager_reflog(cwd, clamped_limit + 1, cancellation)
+        .git_manager_reflog(cwd, clamped_limit, cancellation)
         .await?;
     if output.exit_code != 0 && output.stdout.trim().is_empty() {
         return Ok(GitManagerReflogSnapshot {
@@ -218,15 +310,25 @@ pub async fn get_reflog(
     }
     let rows = parse_reflog_rows(&output.stdout)?;
     let visible_len = rows.len().min(clamped_limit);
+    let recorded_oid_pairs =
+        read_head_reflog_oid_pairs(repository, cwd, visible_len, cancellation).await?;
 
     let merge_base = upstream_merge_base(repository, cwd, cancellation).await?;
     let mut at_or_ahead: HashSet<String> = HashSet::new();
     let mut strictly_behind: HashSet<String> = HashSet::new();
     if let Some(base_sha) = merge_base.as_deref() {
         at_or_ahead.insert(base_sha.to_owned());
+        // `--ancestry-path` strictly limits the fast-path set to commits with `base_sha` as an
+        // ancestor; side branches forked before `base_sha` and later merged into `HEAD` are
+        // excluded and evaluated with `sha_rewinds_pushed_for_merge_base`.
         let range = format!("{base_sha}..HEAD");
         for sha in repository
-            .git_manager_rev_list_bounded(cwd, &range, REV_LIST_FAST_PATH_LIMIT, cancellation)
+            .git_manager_rev_list_ancestry_path_bounded(
+                cwd,
+                &range,
+                REV_LIST_FAST_PATH_LIMIT,
+                cancellation,
+            )
             .await?
         {
             at_or_ahead.insert(sha);
@@ -243,12 +345,11 @@ pub async fn get_reflog(
 
     let mut fallback_cache: HashMap<String, Option<bool>> = HashMap::new();
     let mut entries = Vec::with_capacity(visible_len);
-    for index in 0..visible_len {
-        let row = &rows[index];
-        let previous_head_sha = rows
-            .get(index + 1)
-            .map(|previous| previous.sha.clone())
-            .filter(|sha| !sha.chars().all(|ch| ch == '0'));
+    for (index, row) in rows.iter().take(visible_len).enumerate() {
+        let previous_head_sha = recorded_oid_pairs
+            .get(index)
+            .filter(|pair| pair.new_oid == row.sha && !is_zero_oid(&pair.old_oid))
+            .map(|pair| pair.old_oid.clone());
         let rewinds_pushed = match merge_base.as_deref() {
             None => None,
             Some(_) if at_or_ahead.contains(&row.sha) => Some(false),
@@ -257,10 +358,14 @@ pub async fn get_reflog(
                 if let Some(cached) = fallback_cache.get(&row.sha) {
                     *cached
                 } else {
-                    let is_ancestor = repository
-                        .git_manager_reflog_is_ancestor(cwd, base_sha, &row.sha, cancellation)
-                        .await?;
-                    let value = is_ancestor.map(|base_is_ancestor| !base_is_ancestor);
+                    let value = sha_rewinds_pushed_for_merge_base(
+                        repository,
+                        cwd,
+                        base_sha,
+                        &row.sha,
+                        cancellation,
+                    )
+                    .await?;
                     fallback_cache.insert(row.sha.clone(), value);
                     value
                 }
@@ -574,5 +679,125 @@ mod tests {
                 .expect("c1 check"),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn merged_side_branch_forked_before_upstream_agrees_between_reflog_and_reset_guard() {
+        let root = TempDir::new().expect("tempdir");
+        let remote = root.path().join("remote.git");
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&remote).expect("remote dir");
+        git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        init_repo(&repo);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.to_str().expect("remote path"),
+            ],
+        );
+
+        fs::write(repo.join("base.txt"), "c0\n").expect("c0");
+        git(&repo, &["add", "base.txt"]);
+        git(&repo, &["commit", "-q", "-m", "c0"]);
+        let c0 = git(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("base.txt"), "c1\n").expect("c1");
+        git(&repo, &["add", "base.txt"]);
+        git(&repo, &["commit", "-q", "-m", "c1"]);
+        let c1 = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Fork a side branch from c0 (strictly before pushed upstream tip c1), commit, and merge
+        // back into main. `side` is in `c1..HEAD`, yet resetting HEAD to `side` discards pushed c1.
+        git(&repo, &["checkout", "-q", "-b", "side", &c0]);
+        fs::write(repo.join("side.txt"), "side\n").expect("side");
+        git(&repo, &["add", "side.txt"]);
+        git(&repo, &["commit", "-q", "-m", "side-commit"]);
+        let side = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-q", "main"]);
+        git(
+            &repo,
+            &["merge", "-q", "--no-ff", "side", "-m", "merge side"],
+        );
+        let merge_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        let driver = GitRepository::default();
+        let cancel = CancellationToken::new();
+        let snapshot = get_reflog(&driver, &repo, None, &cancel)
+            .await
+            .expect("reflog with merged side branch");
+        let find = |sha: &str| {
+            snapshot
+                .entries
+                .iter()
+                .find(|entry| entry.sha == sha)
+                .expect("reflog entry")
+        };
+
+        assert_eq!(
+            find(&side).rewinds_pushed,
+            Some(true),
+            "merged side commit forked before upstream tip must report rewindsPushed = Some(true)"
+        );
+        assert_eq!(
+            target_rewinds_pushed(&driver, &repo, &side, &cancel)
+                .await
+                .expect("side check"),
+            Some(true),
+            "reset guard must agree with reflog on merged side commit"
+        );
+        assert_eq!(find(&merge_sha).rewinds_pushed, Some(false));
+        assert_eq!(
+            target_rewinds_pushed(&driver, &repo, &merge_sha, &cancel)
+                .await
+                .expect("merge check"),
+            Some(false)
+        );
+        assert_eq!(find(&c1).rewinds_pushed, Some(false));
+        assert_eq!(find(&c0).rewinds_pushed, Some(true));
+    }
+
+    #[tokio::test]
+    async fn reflog_reads_true_old_oid_even_after_intermediate_entry_deleted() {
+        let root = TempDir::new().expect("tempdir");
+        let repo = root.path().join("repo");
+        init_repo(&repo);
+
+        fs::write(repo.join("file.txt"), "A\n").expect("A");
+        git(&repo, &["add", "file.txt"]);
+        git(&repo, &["commit", "-q", "-m", "commit A"]);
+        let sha_a = git(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("file.txt"), "B\n").expect("B");
+        git(&repo, &["add", "file.txt"]);
+        git(&repo, &["commit", "-q", "-m", "commit B"]);
+        let sha_b = git(&repo, &["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("file.txt"), "C\n").expect("C");
+        git(&repo, &["add", "file.txt"]);
+        git(&repo, &["commit", "-q", "-m", "commit C"]);
+        let sha_c = git(&repo, &["rev-parse", "HEAD"]);
+
+        // Delete B's reflog row (`HEAD@{1}`); C's row still records B as its true old OID in logs/HEAD.
+        git(&repo, &["reflog", "delete", "HEAD@{1}"]);
+
+        let driver = GitRepository::default();
+        let cancel = CancellationToken::new();
+        let snapshot = get_reflog(&driver, &repo, None, &cancel)
+            .await
+            .expect("reflog after deleting intermediate entry");
+        assert_eq!(snapshot.entries.len(), 2);
+        assert_eq!(snapshot.entries[0].sha, sha_c);
+        assert_eq!(
+            snapshot.entries[0].previous_head_sha.as_deref(),
+            Some(sha_b.as_str()),
+            "must report Git's recorded old OID (B), never fabricate the next surviving row (A)"
+        );
+        assert_eq!(snapshot.entries[1].sha, sha_a);
+        assert_eq!(snapshot.entries[1].previous_head_sha, None);
     }
 }

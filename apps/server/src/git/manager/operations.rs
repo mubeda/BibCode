@@ -1871,6 +1871,13 @@ async fn execute_operation_steps(
                     "The stash message must be trimmed and non-empty.",
                 ));
             }
+            if *keep_index && !paths.is_empty() {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "Keep staged cannot be combined with explicit file paths because preserving the staged index requires stashing the working tree without re-staging files.",
+                ));
+            }
             validate_pathspecs("GitManager.stashPush", cwd, paths).map_err(|_| {
                 operation_error(
                     operation,
@@ -2119,14 +2126,18 @@ async fn execute_operation_steps(
                         ));
                     }
                 }
-                if *allow_dirty == Some(false) && snapshot.is_dirty {
+                let enforce_dirty = *allow_dirty == Some(false)
+                    || (expected_head_sha.is_some() && *allow_dirty != Some(true));
+                if enforce_dirty && snapshot.is_dirty {
                     return Err(operation_error(
                         operation,
                         "dirty-worktree-reset-blocked",
                         "Working tree has uncommitted changes. Confirm handling dirty changes before resetting.",
                     ));
                 }
-                if *allow_pushed == Some(false) {
+                let enforce_pushed = *allow_pushed == Some(false)
+                    || (expected_head_sha.is_some() && *allow_pushed != Some(true));
+                if enforce_pushed {
                     let rewinds =
                         super::reflog::target_rewinds_pushed(repository, cwd, sha, cancellation)
                             .await
@@ -9016,5 +9027,186 @@ mod transfer_gate_tests {
         .await
         .expect("legacy reset without guard fields preserves previous behavior");
         assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), c1);
+    }
+
+    #[tokio::test]
+    async fn stash_push_rejects_keep_index_with_explicit_paths_without_staging_unstaged_files() {
+        let harness = harness().await;
+        let repository = Arc::new(GitRepository::default());
+        std::fs::write(harness.cwd.join("A.txt"), "base A\n").expect("base A");
+        std::fs::write(harness.cwd.join("B.txt"), "base B\n").expect("base B");
+        git(&harness.cwd, &["add", "A.txt", "B.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "add A and B"]);
+
+        std::fs::write(harness.cwd.join("A.txt"), "staged A\n").expect("staged A");
+        git(&harness.cwd, &["add", "A.txt"]);
+        std::fs::write(harness.cwd.join("B.txt"), "unstaged B\n").expect("unstaged B");
+
+        let err = run_branch_or_sync_operation(
+            repository,
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "invalid combo",
+                "paths": ["B.txt"],
+                "keepIndex": true,
+            }))
+            .expect("keepIndex + paths request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("keepIndex: true with non-empty paths must be refused");
+        assert_eq!(err.code, "invalid-request");
+
+        let staged_names = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff --cached");
+        assert_eq!(
+            String::from_utf8_lossy(&staged_names.stdout).trim(),
+            "A.txt",
+            "B.txt must NEVER be left staged when keepIndex is combined with explicit paths"
+        );
+        let unstaged_names = Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff");
+        assert_eq!(
+            String::from_utf8_lossy(&unstaged_names.stdout).trim(),
+            "B.txt",
+            "B.txt unstaged edit must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_bound_reset_blocks_omitted_flags_and_merged_side_branch_history() {
+        let harness = harness().await;
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let remote_root = tempfile::tempdir().expect("remote tempdir");
+        let remote_dir = remote_root.path().join("origin.git");
+        std::fs::create_dir_all(&remote_dir).expect("remote dir");
+        run_git(&remote_dir, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(
+            &harness.cwd,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                remote_dir.to_str().expect("remote path"),
+            ],
+        );
+
+        let c0 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        std::fs::write(harness.cwd.join("README.md"), "pushed c1\n").expect("c1");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "pushed c1"]);
+        run_git(&harness.cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        // Fork a side branch from c0 (before pushed c1) and merge it into main.
+        run_git(&harness.cwd, &["checkout", "-q", "-b", "side", &c0]);
+        std::fs::write(harness.cwd.join("side.txt"), "side\n").expect("side");
+        run_git(&harness.cwd, &["add", "side.txt"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "side commit"]);
+        let side_sha = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        run_git(&harness.cwd, &["checkout", "-q", "main"]);
+        run_git(
+            &harness.cwd,
+            &["merge", "-q", "--no-ff", "side", "-m", "merge side"],
+        );
+        let head_sha = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+
+        // 1. Confirmation-bound reset with omitted allowDirty/allowPushed STILL enforces dirty check.
+        std::fs::write(harness.cwd.join("dirty.txt"), "uncommitted\n").expect("dirty");
+        let dirty_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+            }))
+            .expect("omitted flags dirty reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expectedHeadSha without allowDirty must enforce dirty check");
+        assert_eq!(dirty_err.code, "dirty-worktree-reset-blocked");
+        std::fs::remove_file(harness.cwd.join("dirty.txt")).expect("clean dirty");
+
+        // 2. Confirmation-bound reset with omitted allowPushed (and with allowPushed: false)
+        // MUST block resetting to a merged side commit forked before upstream tip.
+        let pushed_omitted_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+            }))
+            .expect("omitted allowPushed reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expectedHeadSha without allowPushed must enforce pushed-history check");
+        assert_eq!(pushed_omitted_err.code, "pushed-history-reset-blocked");
+
+        let pushed_false_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("allowPushed false merged side reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("merged side commit forked before upstream must be blocked");
+        assert_eq!(pushed_false_err.code, "pushed-history-reset-blocked");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), head_sha);
     }
 }
