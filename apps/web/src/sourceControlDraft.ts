@@ -86,8 +86,11 @@ export interface SourceControlDraftBinding {
   readonly coAuthors: ReadonlyArray<GitManagerCoAuthor>;
   readonly setCoAuthors: (coAuthors: ReadonlyArray<GitManagerCoAuthor>) => void;
   readonly restoreUndo: (message: string, coAuthors: ReadonlyArray<GitManagerCoAuthor>) => void;
-  /** A commit of `submitted` landed: clears the message unless it changed since. */
-  readonly clear: (submitted: string) => void;
+  /** A commit of `submitted` (and optional `submittedCoAuthors`) landed: clears the draft unless it changed since. */
+  readonly clear: (
+    submitted: string,
+    submittedCoAuthors?: ReadonlyArray<GitManagerCoAuthor>,
+  ) => void;
 }
 
 export function useSourceControlDraft(scope: SourceControlDraftScope): SourceControlDraftBinding {
@@ -123,7 +126,8 @@ export function useSourceControlDraft(scope: SourceControlDraftScope): SourceCon
     [cwdKey, restoreCwdUndoDraft],
   );
   const clear = useCallback(
-    (submitted: string) => clearCwdDraft(cwdKey, submitted),
+    (submitted: string, submittedCoAuthors?: ReadonlyArray<GitManagerCoAuthor>) =>
+      clearCwdDraft(cwdKey, submitted, submittedCoAuthors),
     [clearCwdDraft, cwdKey],
   );
   const legacyThreadKey = scope.legacyThreadKey;

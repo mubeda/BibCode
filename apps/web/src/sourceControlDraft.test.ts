@@ -763,4 +763,35 @@ describe("SourceControlDraftConflict", () => {
     expect(saved(repo)).toEqual({ message: "Active WIP", coAuthors: [bob] });
     expect(b.store().byCwdKey[repo]).toEqual({ message: "Active WIP", coAuthors: [bob] });
   });
+
+  it("clears submitted message and co-authors atomically only when neither changed in another window", async () => {
+    const repo = "env-a::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    const [a, b] = [await openTab(), await openTab()];
+
+    a.store().setCwdMessage(repo, "First commit");
+    a.store().setCwdCoAuthors(repo, [alice]);
+    await act(async () => hearSaves());
+
+    // Another window starts editing the next commit (new message + new co-author) while A's commit is in flight.
+    b.store().setCwdMessage(repo, "Next commit");
+    b.store().setCwdCoAuthors(repo, [bob]);
+
+    // A's commit finishes and conditionally clears its submitted draft + co-authors.
+    a.store().clearCwdDraft(repo, "First commit", [alice]);
+
+    expect(saved(repo)).toEqual({ message: "Next commit", coAuthors: [bob] });
+    expect(a.store().byCwdKey[repo]).toEqual({ message: "Next commit", coAuthors: [bob] });
+
+    // Even when only co-authors changed on the same message text, newer co-authors stay intact.
+    b.store().setCwdCoAuthors(repo, [alice, bob]);
+    a.store().clearCwdDraft(repo, "Next commit", [bob]);
+    expect(saved(repo)).toEqual({ message: "Next commit", coAuthors: [alice, bob] });
+
+    // Once the exact submitted message and co-authors match, both clear together.
+    b.store().clearCwdDraft(repo, "Next commit", [alice, bob]);
+    expect(saved(repo)).toBeUndefined();
+    expect(b.store().byCwdKey[repo]).toBeUndefined();
+  });
 });

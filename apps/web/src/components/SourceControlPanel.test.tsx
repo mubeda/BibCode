@@ -1659,7 +1659,7 @@ describe("SourceControlPanel", () => {
 
     it("clears the draft only when the message it sent is the one in the box", async () => {
       await settle("Panel message");
-      expect(testState.clearDraft).toHaveBeenCalledWith("Panel message");
+      expect(testState.clearDraft).toHaveBeenCalledWith("Panel message", []);
     });
 
     it("leaves a draft typed meanwhile when no message was sent", async () => {
@@ -1686,7 +1686,8 @@ describe("SourceControlPanel", () => {
       }),
     );
     expect(testState.runAction.mock.calls[0]?.[0]).not.toHaveProperty("filePaths");
-    expect(testState.clearDraft).toHaveBeenCalledWith("Panel message");
+    expect(testState.clearDraft).toHaveBeenCalledWith("Panel message", []);
+    expect(testState.setCoAuthors).not.toHaveBeenCalled();
     expect(testState.toast.add).toHaveBeenCalledWith(expect.objectContaining({ type: "loading" }));
     expect(testState.toast.update).toHaveBeenCalledWith(
       "toast-1",
@@ -2876,8 +2877,11 @@ describe("SourceControlPanel — co-authors restored by Git Manager Undo", () =>
           "Restore undone commit\n\nCo-authored-by: Ada Lovelace <ada@example.test>\nCo-Authored-By: Grace Hopper <grace@example.test>",
       }),
     );
-    expect(testState.clearDraft).toHaveBeenCalledWith(testState.draft.message);
-    expect(testState.setCoAuthors).toHaveBeenCalledWith([]);
+    expect(testState.clearDraft).toHaveBeenCalledWith(testState.draft.message, [
+      { name: "Ada Lovelace", email: "ada@example.test" },
+      { name: "Grace Hopper", email: "grace@example.test" },
+    ]);
+    expect(testState.setCoAuthors).not.toHaveBeenCalled();
   });
 
   it("preserves co-authors when committing through Commit, Push & Create PR and clears the original draft and co-authors after creation", async () => {
@@ -2904,7 +2908,9 @@ describe("SourceControlPanel — co-authors restored by Git Manager Undo", () =>
       pullRequest: null,
     } as never);
 
-    expect(testState.clearDraft).toHaveBeenCalledWith("Ship co-authored change");
-    expect(testState.setCoAuthors).toHaveBeenCalledWith([]);
+    expect(testState.clearDraft).toHaveBeenCalledWith("Ship co-authored change", [
+      { name: "Grace Hopper", email: "grace@example.test" },
+    ]);
+    expect(testState.setCoAuthors).not.toHaveBeenCalled();
   });
 });

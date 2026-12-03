@@ -243,6 +243,48 @@ describe("GitManagerCommitBox", () => {
       "wip: user typed summary",
     );
   });
+
+  it("preserves newer draft message and co-authors edited while a Git Manager commit is in flight", async () => {
+    const cwdKey = "environment-1::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    useSourceControlPanelStore.getState().setCwdMessage(cwdKey, "Initial summary");
+    useSourceControlPanelStore.getState().setCwdCoAuthors(cwdKey, [alice]);
+
+    let resolveCommit: (() => void) | null = null;
+    const onCommit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCommit = resolve;
+        }),
+    );
+
+    await renderCommitBox({
+      includedPaths: ["src/app.ts"],
+      onCommit,
+    });
+
+    await act(async () => buttonWithText("Commit 1 files to main").click());
+    await vi.waitFor(() => expect(onCommit).toHaveBeenCalledOnce());
+
+    // Simulate another window updating the shared draft + co-authors while the commit is in flight.
+    await act(async () => {
+      useSourceControlPanelStore.getState().setCwdMessage(cwdKey, "Follow-up summary");
+      useSourceControlPanelStore.getState().setCwdCoAuthors(cwdKey, [bob]);
+    });
+
+    await act(async () => {
+      resolveCommit?.();
+      await Promise.resolve();
+    });
+
+    expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toEqual(
+      expect.objectContaining({
+        message: "Follow-up summary",
+        coAuthors: [bob],
+      }),
+    );
+  });
 });
 
 describe("GitManagerUndoCommitStrip", () => {

@@ -656,12 +656,9 @@ export default function SourceControlPanel({
         );
         return;
       }
-      // Commit succeeded: clear the drafted message and any restored co-authors.
+      // Commit succeeded: clear the drafted message and co-authors conditionally as one draft operation.
       if (actionCanCommit) {
-        clearDraft(submittedDraft);
-        if (submittedCoAuthors.length > 0) {
-          setDraftCoAuthors?.([]);
-        }
+        clearDraft(submittedDraft, submittedCoAuthors);
       }
       // Refresh the commits list (and the relative-time clock) after any success.
       reloadCommits();
@@ -680,7 +677,6 @@ export default function SourceControlPanel({
       draft.message,
       draftCoAuthors,
       clearDraft,
-      setDraftCoAuthors,
       files,
       hasAreas,
       isDefaultRef,
@@ -1835,14 +1831,11 @@ export default function SourceControlPanel({
             if (!open) setPendingPullRequest(null);
           }}
           onSettled={(result) => {
-            // Clear only the text this commit sent; with none sent, a draft typed since stays.
+            // Clear only the draft (message + co-authors) this commit sent; newer edits stay.
             const submitted =
               pendingPullRequest.submittedDraft ?? pendingPullRequest.commitInput?.commitMessage;
             if (result.commit.status === "created" && submitted !== undefined) {
-              draft.clear(submitted);
-              if ((pendingPullRequest.submittedCoAuthors?.length ?? 0) > 0) {
-                setDraftCoAuthors?.([]);
-              }
+              draft.clear(submitted, pendingPullRequest.submittedCoAuthors ?? []);
             }
             reloadCommits();
           }}

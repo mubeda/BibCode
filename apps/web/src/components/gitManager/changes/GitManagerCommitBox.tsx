@@ -213,23 +213,23 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     submittingRef.current = true;
     setIsSubmitting(true);
     const submittedDraft = message;
+    const submittedCoAuthors = coAuthors;
     try {
       await onCommit({
         message: buildCommitMessage({
           summary: effectiveSummary,
           description,
-          coAuthors,
+          coAuthors: submittedCoAuthors,
         }),
         summary: effectiveSummary,
         description,
-        coAuthors,
+        coAuthors: submittedCoAuthors,
         noVerify,
         signoff,
         allowEmpty,
         amend: isAmending,
       });
-      clearDraft(submittedDraft);
-      setCoAuthors([]);
+      clearDraft(submittedDraft, submittedCoAuthors);
       setCoAuthorInput("");
       setIsAmending(false);
     } catch {
@@ -249,7 +249,6 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     noVerify,
     onCommit,
     placeholderSummary,
-    setCoAuthors,
     signoff,
     summary,
   ]);

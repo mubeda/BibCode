@@ -81,10 +81,14 @@ interface SourceControlPanelStoreState {
     coAuthors: readonly GitManagerCoAuthor[],
   ) => void;
   /**
-   * A commit of `submitted` landed: the message goes only while it is still `submitted`, so text
-   * typed since stays. Alternates stay too.
+   * A commit of `submitted` (and optional `submittedCoAuthors`) landed: the draft goes only while
+   * it still matches what was submitted, so text or co-authors edited since stay. Alternates stay too.
    */
-  clearCwdDraft: (cwdKey: string, submitted: string) => void;
+  clearCwdDraft: (
+    cwdKey: string,
+    submitted: string,
+    submittedCoAuthors?: readonly GitManagerCoAuthor[],
+  ) => void;
   /** Puts an alternate in the box; the message it replaces becomes an alternate. */
   useCwdAlternate: (cwdKey: string, alternate: string) => void;
   dismissCwdAlternate: (cwdKey: string, alternate: string) => void;
@@ -649,19 +653,27 @@ function keepReconciledWhenMissing(
 }
 
 /**
- * The commit of `submitted` landed: its message goes from storage, and from memory only while
- * memory still holds it. Alternates and newer text stay, saved or not.
+ * The commit of `submitted` (and optional `submittedCoAuthors`) landed: its message and
+ * co-authors go from storage, and from memory only while memory still holds the exact submitted
+ * draft. Alternates and newer edits (message or co-authors) stay, saved or not.
  */
 function clearSubmitted(
   state: Pick<SourceControlPanelStoreState, "byCwdKey">,
   cwdKey: string,
   submitted: string,
+  submittedCoAuthors?: readonly GitManagerCoAuthor[],
 ): Record<string, SourceControlDraft> {
   // shortcut: read-then-write is not atomic across windows; a save landing in that gap can still lose one version; upgrade to navigator.locks if users hit it
   const stored = readDraft(cwdKey);
   const local = state.byCwdKey[cwdKey];
   const sent = submitted.trim();
-  const localIsSent = local !== undefined && local.message.trim() === sent;
+  const sentCoAuthors =
+    submittedCoAuthors === undefined ? undefined : sanitizeCoAuthors(submittedCoAuthors);
+  const matchesSubmitted = (candidate: SourceControlDraft | undefined): boolean =>
+    candidate !== undefined &&
+    candidate.message.trim() === sent &&
+    (sentCoAuthors === undefined || coAuthorsEqual(candidate.coAuthors, sentCoAuthors));
+  const localIsSent = matchesSubmitted(local);
   const unsaved = hasUnsavedEdit(cwdKey, local);
   const remaining = (
     alternates: readonly string[] = [],
@@ -670,8 +682,8 @@ function clearSubmitted(
     alternates.length === 0 && alternateDrafts.length === 0
       ? undefined
       : withAlternates("", alternates, [], alternateDrafts);
-  if (stored !== undefined && stored.message.trim() === sent) {
-    const cleared = remaining(stored.alternates, stored.alternateDrafts);
+  if (matchesSubmitted(stored)) {
+    const cleared = remaining(stored?.alternates, stored?.alternateDrafts);
     if (!unsaved || localIsSent) return showWritten(state, cwdKey, cleared);
     writeDraft(cwdKey, cleared); // an edit only in memory stays
     return state.byCwdKey;
@@ -757,8 +769,10 @@ const persistedStore = persist<SourceControlPanelStoreState>(
           [cwdKey]: saveUndoDraft(cwdKey, state.byCwdKey[cwdKey], message, coAuthors),
         },
       })),
-    clearCwdDraft: (cwdKey, submitted) =>
-      set((state) => ({ byCwdKey: clearSubmitted(state, cwdKey, submitted) })),
+    clearCwdDraft: (cwdKey, submitted, submittedCoAuthors) =>
+      set((state) => ({
+        byCwdKey: clearSubmitted(state, cwdKey, submitted, submittedCoAuthors),
+      })),
     useCwdAlternate: (cwdKey, alternate) =>
       set((state) => {
         const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
