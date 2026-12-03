@@ -8,6 +8,7 @@ import {
   GitManagerOperationError,
   type GitManagerCommitEntry,
   type GitManagerRefEntry,
+  type GitManagerReflogSnapshot,
   type GitManagerRefsSnapshot,
   type GitManagerStashEntry,
   type ServerConfig,
@@ -25,7 +26,10 @@ import { textSizesBelowTextXs } from "../../test/uiTypography";
 
 const h = vi.hoisted(() => ({
   getRefsCalls: 0,
+  getReflogCalls: 0,
+  gitManagerReflogEnabled: true,
   refsSnapshot: null as GitManagerRefsSnapshot | null,
+  reflogSnapshot: null as GitManagerReflogSnapshot | null,
   status: null as VcsStatusResult | null,
   stashes: [] as GitManagerStashEntry[],
   commitPage: null as {
@@ -118,7 +122,7 @@ vi.mock("../../state/entities", () => ({
               gitManagerBranchCompare: true,
               gitManagerWorktreeLifecycle: true,
               gitManagerStashKeepIndex: true,
-              gitManagerReflog: true,
+              gitManagerReflog: h.gitManagerReflogEnabled,
               gitManagerRepoOverview: true,
             }),
           },
@@ -234,7 +238,10 @@ vi.mock("../../state/gitManager", () => ({
     },
     getRetainedCommitPages: () => ({ kind: "retained" }),
     getStashes: () => ({ kind: "stashes" }),
-    getReflog: () => ({ kind: "reflog" }),
+    getReflog: () => {
+      h.getReflogCalls += 1;
+      return { kind: "reflog" };
+    },
     getRemoteTags: () => ({ kind: "remote-tags" }),
     getDiff: () => ({ kind: "diff" }),
     listPullRequests: () => ({ kind: "provider" }),
@@ -303,21 +310,7 @@ vi.mock("../../state/query", () => ({
               : kind === "stashes"
                 ? h.stashes
                 : kind === "reflog"
-                  ? {
-                      headSha: "1".repeat(40),
-                      entries: [
-                        {
-                          sha: "1".repeat(40),
-                          shortSha: "1111111",
-                          previousHeadSha: "2".repeat(40),
-                          selector: "HEAD@{0}",
-                          kind: "commit",
-                          message: "commit: latest work",
-                          timestamp: 1_700_000_000_000,
-                          rewindsPushed: false,
-                        },
-                      ],
-                    }
+                  ? h.reflogSnapshot
                   : kind === "commits"
                     ? h.commitPage
                     : kind === "remote-tags"
@@ -388,9 +381,26 @@ beforeEach(() => {
   useGitManagerStore.setState({ byProjectKey: {}, toolbarByProjectKey: {} });
   useSourceControlPanelStore.setState({ byThreadKey: {}, byCwdKey: {} });
   h.getRefsCalls = 0;
+  h.getReflogCalls = 0;
+  h.gitManagerReflogEnabled = true;
   h.commitCalls = [];
   h.compareCalls = [];
   h.compareResult = null;
+  h.reflogSnapshot = {
+    headSha: "1".repeat(40),
+    entries: [
+      {
+        sha: "1".repeat(40),
+        shortSha: "1111111",
+        previousHeadSha: "2".repeat(40),
+        selector: "HEAD@{0}",
+        kind: "commit",
+        message: "commit: latest work",
+        timestamp: 1_700_000_000_000,
+        rewindsPushed: false,
+      },
+    ],
+  };
   h.refsSnapshot = {
     generation: 1,
     headRef: "main",
@@ -484,6 +494,17 @@ beforeEach(() => {
     cancel: vi.fn(),
     result: Promise.resolve({ _tag: "Success", value: { outcome: "signedIn", message: "" } }),
   }));
+  h.commit.mockReset();
+  h.commit.mockResolvedValue({
+    _tag: "Success",
+    value: { sha: "9".repeat(40) },
+  });
+  h.refreshStatus.mockReset();
+  h.refreshStatus.mockImplementation(() => Promise.resolve({ _tag: "Success", value: h.status }));
+  h.stageFiles.mockReset();
+  h.stageFiles.mockResolvedValue({ _tag: "Success", value: undefined });
+  h.unstageFiles.mockReset();
+  h.unstageFiles.mockResolvedValue({ _tag: "Success", value: undefined });
   h.undoCommit.mockReset();
   h.undoCommit.mockResolvedValue({
     _tag: "Success",
@@ -535,6 +556,7 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       expect(findButton("Pull")).not.toBeUndefined();
       expect(findButton("Push")).not.toBeUndefined();
       expect(findButton("Refresh repository")).not.toBeUndefined();
+      expect(findButton("Search Git actions")).not.toBeUndefined();
       expect(findButton("Undo")).not.toBeUndefined();
 
       // Worktrees tab provides full View here checkout-switching parity at both widths.
@@ -628,13 +650,31 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     },
   );
 
-  it("triggers header Undo from Graph tab (Commit Box unmounted) and restores summary, description, and co-authors in Commit", async () => {
+  it("triggers header Undo from Graph tab (Commit Box unmounted) and restores summary, description, and co-authors in Commit and submits them", async () => {
+    const headSha = "a".repeat(40);
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: "b".repeat(40),
+          selector: "HEAD@{0}",
+          kind: "commit",
+          message: "commit: latest work",
+          timestamp: 1_700_000_000_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
     await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
     expect(findTab("Graph")?.getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector('form[aria-label="Commit Changes"]')).toBeNull();
+    expect(h.getReflogCalls).toBe(0);
 
     await act(async () => findButton("Undo")?.click());
-    expect(document.body.textContent).toContain("Undo Latest Commit?");
+    expect(h.getReflogCalls).toBe(1);
+    expect(document.body.textContent).toContain("Undo Recent Action");
     await act(async () => findButton("Undo Commit")?.click());
 
     await vi.waitFor(() => expect(h.undoCommit).toHaveBeenCalledOnce());
@@ -645,6 +685,22 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     expect(summary?.value).toBe("Restored header undo summary");
     expect(description?.value).toBe("Restored header undo body");
     expect(container.textContent).toContain("Ada Lovelace <ada@example.test>");
+
+    await act(async () => {
+      container
+        .querySelector<HTMLFormElement>('form[aria-label="Commit Changes"]')
+        ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await vi.waitFor(() => expect(h.commit).toHaveBeenCalledOnce());
+    expect(h.commit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({
+          summary: "Restored header undo summary",
+          description: "Restored header undo body",
+          coAuthors: [{ name: "Ada Lovelace", email: "ada@example.test" }],
+        }),
+      }),
+    );
   });
 
   it("owns getRefs from a single GitManagerPanel subscriber without duplicates in toolbar, Changes, or PR dialog", async () => {
@@ -849,6 +905,22 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
   });
 
   it("displays typed Undo refusal inside the open header Undo confirmation dialog", async () => {
+    const headSha = "a".repeat(40);
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: "b".repeat(40),
+          selector: "HEAD@{0}",
+          kind: "commit",
+          message: "commit: tagged head",
+          timestamp: 1_700_000_000_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
     h.undoCommit.mockResolvedValueOnce({
       _tag: "Failure",
       cause: Cause.fail(
@@ -866,7 +938,7 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     await act(async () => findButton("Undo Commit")?.click());
 
     const undoDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
-      el.textContent?.includes("Undo Latest Commit?"),
+      el.textContent?.includes("Undo Recent Action"),
     );
     expect(undoDialog).toBeDefined();
     expect(undoDialog?.querySelector('[role="alert"]')?.textContent).toContain(
@@ -1194,7 +1266,7 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
 
     await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
     await act(async () => findButton("Undo")?.click());
-    expect(document.body.textContent).toContain("Undo Latest Commit?");
+    expect(document.body.textContent).toContain("Undo Recent Action");
     expect(document.body.textContent).toContain("feature-a");
 
     h.refsSnapshot = snapshotFor("feature-b");
@@ -1202,7 +1274,7 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       useGitManagerStore.getState().setSelectedRef(projectRef, "feature-b");
     });
 
-    expect(document.body.textContent).not.toContain("Undo Latest Commit?");
+    expect(document.body.textContent).not.toContain("Undo Recent Action");
     expect(h.undoCommit).not.toHaveBeenCalled();
   });
 
@@ -1815,5 +1887,290 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       ),
     );
     expect(findTab("Reflog")?.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("falls back to single-step undoCommit with checkout-keyed draft restoration when gitManagerReflog capability is false", async () => {
+    h.gitManagerReflogEnabled = false;
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    expect(h.getReflogCalls).toBe(0);
+
+    await act(async () => findButton("Undo")?.click());
+    expect(h.getReflogCalls).toBe(0);
+    expect(document.body.textContent).toContain("Undo Latest Commit?");
+    await act(async () => findButton("Undo Commit")?.click());
+
+    await vi.waitFor(() => expect(h.undoCommit).toHaveBeenCalledOnce());
+
+    await act(async () => findTab("Commit")?.click());
+    expect(container.querySelector<HTMLInputElement>("#git-manager-summary")?.value).toBe(
+      "Restored header undo summary",
+    );
+    expect(container.querySelector<HTMLTextAreaElement>("#git-manager-description")?.value).toBe(
+      "Restored header undo body",
+    );
+    expect(container.textContent).toContain("Ada Lovelace <ada@example.test>");
+  });
+
+  it("opens Command Search via / shortcut (never hijacking inputs), enforces edge-case guards for unborn, detached HEAD, in-progress rebase, and zero remotes, and never lists excluded surfaces", async () => {
+    setPanelWidth(1200);
+
+    const typeCommandQuery = async (value: string) => {
+      const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]');
+      expect(combobox).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          combobox!,
+          value,
+        );
+        combobox!.dispatchEvent(new Event("input", { bubbles: true }));
+        combobox!.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      return combobox!;
+    };
+
+    // 1. Unborn repo (no commits yet): Graph/Reflog/Tags stay clean; Undo & Create tag disabled in Command Search.
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: "main",
+      detachedSha: null,
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [],
+      remoteBranches: [],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: null,
+      conflictedPaths: [],
+    };
+    h.reflogSnapshot = { headSha: null, entries: [] };
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [],
+      commits: [],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    expect(findButton("Undo")?.disabled).toBe(true);
+
+    // Pressing "/" inside an editable input MUST NOT open Command Search.
+    await act(async () => findTab("Commit")?.click());
+    const summaryInput = container.querySelector<HTMLInputElement>("#git-manager-summary")!;
+    await act(async () => {
+      summaryInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.querySelector('[role="combobox"]')).toBeNull();
+
+    // Pressing "/" on the panel container opens Command Search.
+    await act(async () => findTab("Graph")?.click());
+    await act(async () => {
+      findTab("Graph")?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.querySelector('[role="combobox"]')).not.toBeNull();
+    expect(textSizesBelowTextXs(document.body.innerHTML)).toEqual([]);
+
+    // Excluded surfaces NEVER appear in Command Search.
+    for (const excluded of ["Pipelines", "MR / PR", "Settings", "Repository selector"]) {
+      await typeCommandQuery(excluded);
+      expect(document.body.querySelectorAll('[role="option"]')).toHaveLength(0);
+    }
+
+    // Unborn repo disables Undo and Create tag with explicit reasons and refuses execution.
+    const combobox = await typeCommandQuery("Create tag");
+    const tagOpt = document.body.querySelector<HTMLElement>(
+      '[data-command-id="action-create-tag"]',
+    );
+    expect(tagOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(tagOpt?.textContent).toContain("Create a commit before creating a tag.");
+    await act(async () => {
+      combobox.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.querySelector('[role="combobox"]')).not.toBeNull();
+
+    await typeCommandQuery("Undo");
+    const undoOpt = document.body.querySelector<HTMLElement>('[data-command-id="action-undo"]');
+    expect(undoOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(undoOpt?.textContent).toContain("Create a commit before undoing one.");
+
+    // Close Command Search via Escape.
+    await act(async () => {
+      combobox.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.querySelector('[role="combobox"]')).toBeNull();
+
+    // 2. Detached HEAD + zero remotes + in-progress rebase edge cases.
+    h.refsSnapshot = {
+      generation: 2,
+      headRef: null,
+      detachedSha: "d".repeat(40),
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: [],
+      localBranches: [makeRef("main", { current: false, isDefault: true })],
+      remoteBranches: [],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: { kind: "rebase", current: 1, total: 2 },
+      conflictedPaths: [],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    await act(async () => findButton("Search Git actions")?.click());
+
+    await typeCommandQuery("Fetch");
+    const fetchOpt = document.body.querySelector<HTMLElement>('[data-command-id="action-fetch"]');
+    expect(fetchOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(fetchOpt?.textContent).toContain("This repository has no configured remote.");
+
+    await typeCommandQuery("Set upstream");
+    const setUpstreamOpt = document.body.querySelector<HTMLElement>(
+      '[data-command-id="action-set-upstream"]',
+    );
+    expect(setUpstreamOpt?.getAttribute("aria-disabled")).toBe("true");
+
+    await typeCommandQuery("Rebase");
+    const rebaseOpt = document.body.querySelector<HTMLElement>('[data-command-id="action-rebase"]');
+    expect(rebaseOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(rebaseOpt?.textContent).toContain("Check out a branch before rebasing.");
+    expect(h.runOperation).not.toHaveBeenCalled();
+
+    // 3. Detached HEAD with a remote: Fetch enabled, Pull/Push/Rebase/Set upstream disabled.
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 3,
+      remotes: ["origin"],
+      inProgressOperation: null,
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    await typeCommandQuery("Pull");
+    const detachedPullOpt = document.body.querySelector<HTMLElement>(
+      '[data-command-id="action-pull"]',
+    );
+    expect(detachedPullOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(detachedPullOpt?.textContent).toContain("Sync is unavailable while HEAD is detached.");
+
+    await typeCommandQuery("Push");
+    const detachedPushOpt = document.body.querySelector<HTMLElement>(
+      '[data-command-id="action-push"]',
+    );
+    expect(detachedPushOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(detachedPushOpt?.textContent).toContain("Sync is unavailable while HEAD is detached.");
+  });
+
+  it("executes multi-step reflog reset undo at HEAD@{1} from header Undo without ejecting the active tab and opens Push confirmation with Also push tags from Command Search", async () => {
+    setPanelWidth(1200);
+    const headSha = "a".repeat(40);
+    const prevSha = "b".repeat(40);
+    const targetSha = "c".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      isDirty: false,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headSha,
+          upstream: "origin/main",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: prevSha,
+          selector: "HEAD@{0}",
+          kind: "commit",
+          message: "commit: top local commit",
+          timestamp: 1_700_000_200_000,
+          rewindsPushed: false,
+        },
+        {
+          sha: prevSha,
+          shortSha: "bbbbbbb",
+          previousHeadSha: targetSha,
+          selector: "HEAD@{1}",
+          kind: "merge",
+          message: "merge feature: Merge branch feature",
+          timestamp: 1_700_000_100_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findTab("Tags")?.click());
+    expect(findTab("Tags")?.getAttribute("aria-selected")).toBe("true");
+
+    // Open header Undo, select HEAD@{1} merge entry, confirm guarded reset -> stays on Tags tab.
+    await act(async () => findButton("Undo")?.click());
+    const mergeOption = document.body.querySelector<HTMLButtonElement>(
+      'button[data-undo-selector="HEAD@{1}"]',
+    );
+    expect(mergeOption).not.toBeNull();
+    await act(async () => mergeOption?.click());
+    expect(document.body.textContent).toContain("ccccccc");
+    await act(async () => findButton("Undo to ccccccc")?.click());
+
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "reset",
+          sha: targetSha,
+          mode: "mixed",
+          expectedHeadSha: headSha,
+          allowDirty: false,
+          allowPushed: false,
+        }),
+      }),
+      expect.any(Function),
+    );
+    expect(findTab("Tags")?.getAttribute("aria-selected")).toBe("true");
+
+    // Execute Push via Command Search -> opens Push confirmation preserving "Also push tags".
+    await act(async () => findButton("Search Git actions")?.click());
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        combobox,
+        "Push",
+      );
+      combobox.dispatchEvent(new Event("input", { bubbles: true }));
+      combobox.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      combobox.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.textContent).toContain("Also push tags");
   });
 });

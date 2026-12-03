@@ -521,6 +521,19 @@ describe("Git Manager zero-telemetry runtime", () => {
     expectNoDirectNetwork();
   });
 
+  it("never calls getReflog while GitManagerUndoDialog is closed even when gitManagerReflog is enabled and panel sits idle", async () => {
+    vi.useFakeTimers();
+    await render(<GitManagerPanel projectRef={projectRef} />);
+
+    expect(h.reflogAtom).not.toHaveBeenCalled();
+    expect(h.queriedAtoms.some((atom) => atom.kind === "reflog")).toBe(false);
+
+    await act(async () => vi.advanceTimersByTimeAsync(60 * 60 * 1_000));
+    expect(h.reflogAtom).not.toHaveBeenCalled();
+    expect(h.queriedAtoms.some((atom) => atom.kind === "reflog")).toBe(false);
+    expectNoDirectNetwork();
+  });
+
   it("never calls getProjectOverview while Repo Overview is closed, never polls while open and idle, and skips calls on older servers", async () => {
     vi.useFakeTimers();
 

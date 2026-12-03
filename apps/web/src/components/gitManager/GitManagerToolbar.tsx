@@ -18,12 +18,14 @@ import {
   MoreHorizontalIcon,
   PanelLeftIcon,
   RefreshCwIcon,
+  SearchIcon,
   TriangleAlertIcon,
   Undo2Icon,
 } from "lucide-react";
 import {
   memo,
   type MouseEvent,
+  type RefObject,
   useCallback,
   useId,
   useLayoutEffect,
@@ -110,6 +112,12 @@ function leaveChangesSwitchFailure(
 const EMPTY_BRANCHES: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
 
+// Built-in theme contrast (from themes/baseTokenValues.ts):
+// Light (#ffffff on #c10007): rest 6.42:1, hover (/90) 5.85:1, active (/85) 5.56:1
+// Dark (#161616 on #ff6467): rest 6.27:1, hover (/90) 5.31:1, active (/85) 4.88:1
+const HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS =
+  "border-destructive-foreground bg-destructive-foreground text-background shadow-xs [:hover,[data-pressed]]:border-destructive-foreground/90 [:hover,[data-pressed]]:bg-destructive-foreground/90 [:active,[data-pressed]]:bg-destructive-foreground/85";
+
 function preventDisabledClick(event: MouseEvent<HTMLButtonElement>) {
   event.preventDefault();
 }
@@ -179,12 +187,15 @@ export interface GitManagerToolbarProps {
   readonly onToggleBranchesSidebar?: () => void;
   readonly onOpenStashTab?: () => void;
   readonly onRefresh?: () => void;
+  readonly onOpenCommandSearch?: (() => void) | undefined;
+  readonly onOpenUndoDialog?: (() => void) | undefined;
   readonly onUndoCommit?: (expected?: {
     readonly cwd: string;
     readonly branch: string | null;
     readonly headSha: string | null;
   }) => Promise<boolean | string>;
   readonly undoDisabledReason?: string | null;
+  readonly headerRef?: RefObject<HTMLElement | null> | undefined;
   readonly providerToggleLabel?: string;
   readonly providerToggleAriaLabel?: string;
   readonly pullRequestsDisabledReason?: string | null;
@@ -221,8 +232,11 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   onToggleBranchesSidebar,
   onOpenStashTab,
   onRefresh,
+  onOpenCommandSearch,
+  onOpenUndoDialog,
   onUndoCommit,
   undoDisabledReason,
+  headerRef,
   providerToggleLabel,
   providerToggleAriaLabel,
   pullRequestsDisabledReason,
@@ -654,6 +668,10 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   }, [onRefresh, revalidateRefs]);
   const openUndoDialog = useCallback(() => {
     if (undoDisabledReason !== null && undoDisabledReason !== undefined) return;
+    if (onOpenUndoDialog !== undefined) {
+      onOpenUndoDialog();
+      return;
+    }
     if (liveUndoContextKey === null) return;
     setUndoState({
       contextKey: liveUndoContextKey,
@@ -675,6 +693,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     liveCheckoutLabel,
     liveHeadSha,
     liveUndoContextKey,
+    onOpenUndoDialog,
     selectedWorktreeCwd,
     undoDisabledReason,
     undoHeadCommit,
@@ -801,7 +820,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   const effectiveUndoDisabledReason =
     repositoryUnavailable !== null
       ? branchSyncDisabledReason
-      : onUndoCommit === undefined
+      : onOpenUndoDialog === undefined && onUndoCommit === undefined
         ? "Undo is unavailable in this view."
         : (undoDisabledReason ?? null);
   const refreshDisabledReason = repositoryUnavailable !== null ? branchSyncDisabledReason : null;
@@ -833,6 +852,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   return (
     <div className="min-w-0 shrink-0">
       <header
+        ref={headerRef}
         className="flex min-h-[var(--workspace-topbar-height)] min-w-0 shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-panel-separator bg-card/20 px-2 py-1"
         data-environment-id={environmentId}
         data-project-id={projectId}
@@ -922,6 +942,18 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
           >
             <RefreshCwIcon aria-hidden="true" className="size-3.5" />
           </Button>
+          {onOpenCommandSearch === undefined ? null : (
+            <Button
+              aria-label="Search Git actions"
+              size="xs"
+              title="Search Git actions (/)"
+              variant="ghost"
+              onClick={onOpenCommandSearch}
+            >
+              <SearchIcon aria-hidden="true" className="size-3.5" />
+              <span className="sr-only">Search Git actions</span>
+            </Button>
+          )}
           <span className="inline-flex" title={effectiveUndoDisabledReason ?? undefined}>
             <Button
               aria-describedby={effectiveUndoDisabledReason === null ? undefined : undoReasonId}
@@ -930,7 +962,9 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               size="xs"
               title={
                 effectiveUndoDisabledReason === null
-                  ? "Undo latest commit into staged changes and commit draft"
+                  ? onOpenUndoDialog !== undefined
+                    ? "Undo recent Git action"
+                    : "Undo latest commit into staged changes and commit draft"
                   : undefined
               }
               variant="ghost"
@@ -1134,6 +1168,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               Cancel
             </Button>
             <Button
+              className={HIGH_CONTRAST_DESTRUCTIVE_BUTTON_CLASS}
               disabled={undoBusy}
               variant="destructive"
               onClick={() => void confirmUndoCommit()}

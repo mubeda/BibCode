@@ -27,6 +27,7 @@ import * as Schema from "effect/Schema";
 import { GitBranchIcon } from "lucide-react";
 import {
   memo,
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -127,10 +128,41 @@ import { GitManagerRepositoryUnavailable } from "./GitManagerRepositoryUnavailab
 import { GitManagerRepoOverviewView } from "./overview/GitManagerRepoOverviewView";
 import { GitManagerWorktreesView } from "./worktrees/GitManagerWorktreesView";
 import {
+  GitManagerCommandSearch,
+  type GitManagerCommandAction,
+} from "./command/GitManagerCommandSearch";
+import { resolveSyncState, type SyncState } from "./toolbar/syncButton.logic";
+import { GitManagerUndoDialog, type GitManagerUndoResetMode } from "./undo/GitManagerUndoDialog";
+import {
   gitManagerRepositoryUnavailableCopy,
   resolveGitManagerRepositoryUnavailable,
   type RepositoryUnavailable,
 } from "./gitManagerRepositoryAvailability";
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function commandSyncGuardedOperation(kind: SyncState["kind"]): string | null {
+  switch (kind) {
+    case "fetch-unborn":
+    case "fetch":
+      return "fetch";
+    case "publish-branch":
+    case "force-push":
+    case "pull":
+    case "push":
+      return kind;
+    case "running":
+    case "no-remote":
+    case "detached":
+    case "unavailable":
+      return null;
+  }
+}
 
 const EMPTY_WORKTREES: ReadonlyArray<VcsWorktreeDescriptor> = Object.freeze([]);
 const EMPTY_ADOPTED_STATUSES: ReadonlyArray<VcsAdoptedWorktreeStatus> = Object.freeze([]);
@@ -317,6 +349,7 @@ interface GitManagerRepositorySurfacesProps {
   readonly worktreeLifecycleDisabledReason: string | null;
   readonly stashKeepIndexDisabledReason: string | null;
   readonly reflogDisabledReason: string | null;
+  readonly reflogCapabilityAvailable: boolean;
   readonly repoOverviewDisabledReason: string | null;
   readonly codeReviewDisabledReason: string | null;
   readonly reviewLauncher: GitManagerReviewLauncher | null;
@@ -368,6 +401,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   worktreeLifecycleDisabledReason,
   stashKeepIndexDisabledReason,
   reflogDisabledReason,
+  reflogCapabilityAvailable,
   repoOverviewDisabledReason,
   codeReviewDisabledReason,
   reviewLauncher,
@@ -432,6 +466,21 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const setProviderPaneOpen = useGitManagerStore((state) => state.setProviderPaneOpen);
   const setSelectedRef = useGitManagerStore((state) => state.setSelectedRef);
   const panelRef = useRef<HTMLDivElement>(null);
+  const toolbarHeaderRef = useRef<HTMLElement>(null);
+  const [commandSearchOpen, setCommandSearchOpen] = useState(false);
+  const undoSessionCounterRef = useRef(0);
+  const [undoDialogSession, setUndoDialogSession] = useState<{
+    readonly sessionToken: number;
+    readonly scopeKey: string;
+    readonly cwd: string;
+    readonly branch: string | null;
+  } | null>(null);
+  const [undoAttemptSessionToken, setUndoAttemptSessionToken] = useState<number | null>(null);
+  const [undoResetError, setUndoResetError] = useState<{
+    readonly sessionToken: number;
+    readonly code: string | null;
+    readonly message: string;
+  } | null>(null);
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
   useLayoutEffect(() => {
     const element = panelRef.current;
@@ -1373,12 +1422,33 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     stashesQuery,
   ]);
   const liveBranch = snapshot?.headRef ?? currentBranchName;
+  const liveCheckoutLabel =
+    cwd === mainCheckoutCwd
+      ? "Main Checkout"
+      : (worktrees.find((worktree) => worktree.path === cwd)?.branch ?? cwd);
+  const activeUndoSession =
+    undoDialogSession !== null &&
+    reflogCapabilityAvailable &&
+    repositoryUnavailable === null &&
+    undoDialogSession.scopeKey === resetScopeKey &&
+    undoDialogSession.cwd === cwd &&
+    undoDialogSession.branch === liveBranch
+      ? undoDialogSession
+      : null;
+  if (undoDialogSession !== null && activeUndoSession === null) {
+    setUndoDialogSession(null);
+    setUndoAttemptSessionToken(null);
+    setUndoResetError(null);
+  }
   const performUndoCommit = useCallback(
-    async (expected?: {
-      readonly cwd: string;
-      readonly branch: string | null;
-      readonly headSha: string | null;
-    }): Promise<
+    async (
+      expected?: {
+        readonly cwd: string;
+        readonly branch: string | null;
+        readonly headSha: string | null;
+      },
+      options?: { readonly restoreDraft?: boolean },
+    ): Promise<
       | { readonly ok: true; readonly value: GitManagerUndoCommitResult }
       | { readonly ok: false; readonly error: string }
     > => {
@@ -1407,13 +1477,15 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
             : "Could not undo the latest commit.";
         return { ok: false, error: message };
       }
-      useSourceControlPanelStore
-        .getState()
-        .restoreCwdUndoDraft(
-          sourceControlDraftKey({ environmentId, cwd: targetCwd }),
-          formatCommitDraftMessage(result.value.summary, result.value.description),
-          result.value.coAuthors,
-        );
+      if (options?.restoreDraft !== false) {
+        useSourceControlPanelStore
+          .getState()
+          .restoreCwdUndoDraft(
+            sourceControlDraftKey({ environmentId, cwd: targetCwd }),
+            formatCommitDraftMessage(result.value.summary, result.value.description),
+            result.value.coAuthors,
+          );
+      }
       revalidateRepositoryReads();
       revalidateStatus();
       return { ok: true, value: result.value };
@@ -1427,6 +1499,79 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       revalidateStatus,
       rewriteDisabledReason,
       undoCommit,
+    ],
+  );
+  const handleUndoDialogCommit = useCallback(
+    async (expected: {
+      readonly cwd: string;
+      readonly branch: string | null;
+      readonly headSha: string | null;
+    }) => {
+      const outcome = await performUndoCommit(expected, { restoreDraft: false });
+      if (!outcome.ok) {
+        setOperationError(outcome.error);
+        return outcome;
+      }
+      setOperationError(null);
+      setHistoryActionMessage(null);
+      return outcome;
+    },
+    [performUndoCommit, setOperationError],
+  );
+  const closeUndoDialog = useCallback(() => {
+    setUndoDialogSession(null);
+    setUndoAttemptSessionToken(null);
+    setUndoResetError(null);
+  }, []);
+  const clearUndoResetError = useCallback(() => {
+    setUndoAttemptSessionToken(null);
+    setUndoResetError(null);
+  }, []);
+  const handleUndoDialogReset = useCallback(
+    async (
+      targetSha: string,
+      mode: GitManagerUndoResetMode,
+      options: GitManagerResetConfirmOptions,
+    ): Promise<boolean> => {
+      if (rewriteDisabledReason !== null) {
+        setHistoryActionMessage(rewriteDisabledReason);
+        return false;
+      }
+      if (activeUndoSession === null) return false;
+      setUndoAttemptSessionToken(activeUndoSession.sessionToken);
+      setUndoResetError(null);
+      const succeeded = await executeOperation({
+        _tag: "reset",
+        cwd,
+        projectId,
+        sha: targetSha,
+        mode,
+        ...(options.expectedHeadSha !== undefined
+          ? { expectedHeadSha: options.expectedHeadSha }
+          : {}),
+        ...(options.allowDirty !== undefined ? { allowDirty: options.allowDirty } : {}),
+        ...(options.allowPushed !== undefined ? { allowPushed: options.allowPushed } : {}),
+      });
+      if (succeeded) {
+        setUndoAttemptSessionToken(null);
+        setUndoResetError(null);
+        revalidateRefs();
+        revalidateStatus();
+        if (reflogTabActive) revalidateReflog();
+        return true;
+      }
+      return false;
+    },
+    [
+      activeUndoSession,
+      cwd,
+      executeOperation,
+      projectId,
+      reflogTabActive,
+      revalidateReflog,
+      revalidateRefs,
+      revalidateStatus,
+      rewriteDisabledReason,
     ],
   );
   const handleUndoCommit = useCallback(async (): Promise<GitManagerUndoCommitResult | null> => {
@@ -1710,6 +1855,45 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       : snapshot !== null && snapshot.detachedSha === null && currentBranch === null
         ? "Create a commit before undoing one."
         : null);
+  const openReflogUndoDialog = useCallback(() => {
+    if (
+      !reflogCapabilityAvailable ||
+      repositoryUnavailable !== null ||
+      undoDisabledReason !== null
+    ) {
+      return;
+    }
+    undoSessionCounterRef.current += 1;
+    setUndoAttemptSessionToken(null);
+    setUndoResetError(null);
+    setUndoDialogSession({
+      sessionToken: undoSessionCounterRef.current,
+      scopeKey: resetScopeKey,
+      cwd,
+      branch: liveBranch,
+    });
+  }, [
+    cwd,
+    liveBranch,
+    reflogCapabilityAvailable,
+    repositoryUnavailable,
+    resetScopeKey,
+    undoDisabledReason,
+  ]);
+  const undoErrorApplies =
+    activeUndoSession !== null && undoAttemptSessionToken === activeUndoSession.sessionToken;
+  const scopedUndoResetError =
+    activeUndoSession !== null && undoResetError?.sessionToken === activeUndoSession.sessionToken
+      ? undoResetError
+      : null;
+  const activeUndoResetErrorCode =
+    undoErrorApplies && operationEvent?._tag === "failed" && operationEvent.operation === "reset"
+      ? operationEvent.code
+      : (scopedUndoResetError?.code ?? null);
+  const activeUndoResetErrorMessage =
+    undoErrorApplies && operationEvent?._tag === "failed" && operationEvent.operation === "reset"
+      ? (operationEvent.blocked?.message ?? operationEvent.message)
+      : (scopedUndoResetError?.message ?? (undoErrorApplies ? operationError : null));
   const sharedToolbarRefs = useMemo(
     () => ({
       data: snapshot,
@@ -2108,14 +2292,409 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     [onSelectedWorktreeChange],
   );
 
+  const openCommandSearch = useCallback(() => setCommandSearchOpen(true), []);
+  const handlePanelKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (commandSearchOpen) return;
+      if (isEditableKeyboardTarget(event.target)) return;
+      if (event.target instanceof Element && event.target.closest('[role="dialog"]') !== null) {
+        return;
+      }
+      if (
+        activeUndoSession !== null ||
+        activeResetTarget !== null ||
+        mergeDialogOpen ||
+        tagDialog !== null ||
+        historyBranchDialog !== null ||
+        switchTarget !== null ||
+        worktreeDialogBranchRef !== null ||
+        setUpstreamBranch !== null ||
+        mergeRequestOpen ||
+        presentedMultiCommitState !== null
+      ) {
+        return;
+      }
+      const isSlash = event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey;
+      const isModK =
+        event.key.toLowerCase() === "k" &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey;
+      if (!isSlash && !isModK) return;
+      event.preventDefault();
+      setCommandSearchOpen(true);
+    },
+    [
+      activeResetTarget,
+      activeUndoSession,
+      commandSearchOpen,
+      historyBranchDialog,
+      mergeDialogOpen,
+      mergeRequestOpen,
+      presentedMultiCommitState,
+      setUpstreamBranch,
+      switchTarget,
+      tagDialog,
+      worktreeDialogBranchRef,
+    ],
+  );
+
+  const isUnbornRepo = snapshot !== null && snapshot.detachedSha === null && currentBranch === null;
+  const isDetachedHead = snapshot?.detachedSha != null;
+  const currentHasUpstream =
+    currentBranch?.upstream !== null && currentBranch?.upstream !== undefined;
+  const currentAhead = currentBranch?.ahead ?? 0;
+  const currentBehind = currentBranch?.behind ?? 0;
+  const commandRemote = resolveUpstreamRemote(currentBranch, remotes) ?? "origin";
+  const commandSyncState = useMemo<SyncState>(
+    () =>
+      snapshot === null && repositoryUnavailable === null
+        ? {
+            kind: "running",
+            label: "Loading repository state…",
+            ahead: 0,
+            behind: 0,
+            disabledReason: "Loading repository state.",
+          }
+        : resolveSyncState({
+            repositoryUnavailableReason:
+              repositoryUnavailable === null ? null : branchSyncDisabledReason,
+            isOperationRunning: operationRunning,
+            hasRemote: remotes.length > 0,
+            isUnborn: isUnbornRepo,
+            isDetached: isDetachedHead,
+            aheadBehind: currentHasUpstream ? { ahead: currentAhead, behind: currentBehind } : null,
+            forcePushRecommended: currentHasUpstream && currentAhead > 0 && currentBehind > 0,
+            remote: commandRemote,
+          }),
+    [
+      branchSyncDisabledReason,
+      commandRemote,
+      currentAhead,
+      currentBehind,
+      currentHasUpstream,
+      isDetachedHead,
+      isUnbornRepo,
+      operationRunning,
+      remotes.length,
+      repositoryUnavailable,
+      snapshot,
+    ],
+  );
+  const commandSyncGuardOp = commandSyncGuardedOperation(commandSyncState.kind);
+  const commandSyncBlocked =
+    commandSyncGuardOp === null
+      ? null
+      : (currentBranch?.blocked.find((reason) => reason.operation === commandSyncGuardOp) ?? null);
+  const commandSharedSyncDisabled =
+    branchSyncDisabledReason ??
+    commandSyncBlocked?.message ??
+    (commandSyncState.kind === "unavailable" ||
+    commandSyncState.kind === "running" ||
+    commandSyncState.kind === "no-remote"
+      ? commandSyncState.disabledReason
+      : null);
+  const commandFetchDisabled = commandSharedSyncDisabled;
+  const commandPullDisabled =
+    commandSharedSyncDisabled ??
+    (commandSyncState.kind === "detached"
+      ? commandSyncState.disabledReason
+      : commandSyncState.kind === "fetch-unborn"
+        ? "Create a commit before pulling."
+        : commandSyncState.kind === "publish-branch"
+          ? `Publish this branch before pulling from ${commandRemote}.`
+          : null);
+  const commandPushKind =
+    commandSyncState.kind === "publish-branch"
+      ? "publish-branch"
+      : commandSyncState.kind === "force-push"
+        ? "force-push"
+        : "push";
+  const commandPushLabel =
+    commandPushKind === "publish-branch"
+      ? "Publish branch"
+      : commandPushKind === "force-push"
+        ? "Force push"
+        : "Push";
+  const commandPushDisabled =
+    commandSharedSyncDisabled ??
+    (commandSyncState.kind === "detached"
+      ? commandSyncState.disabledReason
+      : commandSyncState.kind === "fetch-unborn"
+        ? "Create a commit before pushing."
+        : null);
+  const commandSetUpstreamDisabled =
+    setUpstreamDisabledReason ??
+    inProgressBlockedReason ??
+    (remotes.length === 0 ? "This repository has no configured remote." : null) ??
+    (currentBranch === null
+      ? isUnbornRepo
+        ? "Create a commit before setting an upstream branch."
+        : "Check out a branch before setting an upstream."
+      : (currentBranch.blocked.find((reason) => reason.operation === "set-upstream")?.message ??
+        null));
+  const commandUndoDisabled =
+    repositoryUnavailable !== null ? branchSyncDisabledReason : undoDisabledReason;
+  const commandRefreshDisabled = repositoryUnavailable !== null ? branchSyncDisabledReason : null;
+
+  const commandActions = useMemo<ReadonlyArray<GitManagerCommandAction>>(
+    () => [
+      {
+        id: "nav-graph",
+        label: "Graph",
+        category: "Navigation",
+        keywords: ["history", "commits", "log", "lanes"],
+        disabledReason: null,
+        onSelect: () => onTabChange("history"),
+      },
+      {
+        id: "nav-commit",
+        label: "Commit",
+        category: "Navigation",
+        keywords: ["changes", "stage", "diff", "working tree"],
+        disabledReason: null,
+        onSelect: () => onTabChange("changes"),
+      },
+      {
+        id: "nav-worktrees",
+        label: "Worktrees",
+        category: "Navigation",
+        keywords: ["checkout", "linked"],
+        disabledReason: null,
+        onSelect: () => onTabChange("worktrees"),
+      },
+      {
+        id: "nav-stash",
+        label: "Stash",
+        category: "Navigation",
+        keywords: ["save", "wip", "shelve"],
+        disabledReason: null,
+        onSelect: openStashTab,
+      },
+      {
+        id: "nav-reflog",
+        label: "Reflog",
+        category: "Navigation",
+        keywords: ["recovery", "head"],
+        disabledReason: reflogDisabledReason,
+        onSelect: () => onTabChange("reflog"),
+      },
+      {
+        id: "nav-tags",
+        label: "Tags",
+        category: "Navigation",
+        keywords: ["release", "version"],
+        disabledReason: null,
+        onSelect: () => onTabChange("tags"),
+      },
+      {
+        id: "nav-overview",
+        label: "Repo Overview",
+        category: "Navigation",
+        keywords: ["projects", "health", "batch", "summary"],
+        disabledReason: repoOverviewDisabledReason,
+        onSelect: handleToggleRepoOverview,
+      },
+      {
+        id: "toggle-branches-sidebar",
+        label: branchesSidebarOpen ? "Hide Branches sidebar" : "Show Branches sidebar",
+        category: "Navigation",
+        keywords: ["branches", "sidebar"],
+        disabledReason: null,
+        onSelect: toggleBranchesSidebar,
+      },
+      {
+        id: "action-fetch",
+        label: `Fetch ${commandRemote}`,
+        category: "Sync",
+        keywords: ["fetch", "remote", "sync"],
+        disabledReason: commandFetchDisabled,
+        onSelect: () => {
+          void executeOperation({
+            _tag: "fetch",
+            cwd,
+            projectId,
+            remote: commandRemote,
+          });
+        },
+      },
+      {
+        id: "action-pull",
+        label: `Pull ${commandRemote}`,
+        category: "Sync",
+        keywords: ["pull", "remote", "sync"],
+        disabledReason: commandPullDisabled,
+        onSelect: () => {
+          void executeOperation({
+            _tag: "pull",
+            cwd,
+            projectId,
+            remote: commandRemote,
+          });
+        },
+      },
+      {
+        id: "action-push",
+        label: commandPushLabel,
+        category: "Sync",
+        keywords: ["push", "publish", "force push", "remote"],
+        disabledReason: commandPushDisabled,
+        onSelect: () => {
+          const pushButton = toolbarHeaderRef.current?.querySelector<HTMLButtonElement>(
+            '[aria-label="Remote sync"] button:nth-of-type(3)',
+          );
+          pushButton?.click();
+        },
+      },
+      {
+        id: "action-refresh",
+        label: "Refresh repository",
+        category: "Sync",
+        keywords: ["reload", "status", "refs"],
+        disabledReason: commandRefreshDisabled,
+        onSelect: handleRefreshRepository,
+      },
+      {
+        id: "action-undo",
+        label: "Undo",
+        category: "Actions",
+        keywords: ["reflog", "revert", "rewind", "commit"],
+        disabledReason: commandUndoDisabled,
+        onSelect: () => {
+          if (reflogCapabilityAvailable) {
+            openReflogUndoDialog();
+          } else {
+            const undoButton = toolbarHeaderRef.current?.querySelector<HTMLButtonElement>(
+              'button[aria-label="Undo"]',
+            );
+            undoButton?.click();
+          }
+        },
+      },
+      {
+        id: "action-create-branch",
+        label: "Create branch",
+        category: "Actions",
+        keywords: ["new branch", "checkout"],
+        disabledReason:
+          newBranchDisabledReason ?? branchCreateBlockedReason ?? inProgressBlockedReason,
+        onSelect: openNewBranchDialog,
+      },
+      {
+        id: "action-create-tag",
+        label: "Create tag",
+        category: "Actions",
+        keywords: ["new tag", "release", "version"],
+        disabledReason: createTagDisabledReason,
+        onSelect: openCreateTagFromTagsTab,
+      },
+      {
+        id: "action-merge",
+        label: "Merge…",
+        category: "Actions",
+        keywords: ["branch", "combine"],
+        disabledReason: mergeDisabledReason ?? mergeBlockedReason ?? inProgressBlockedReason,
+        onSelect: openMergeDialog,
+      },
+      {
+        id: "action-merge-into",
+        label: `Merge ${currentBranchName ?? "current branch"} into…`,
+        category: "Actions",
+        keywords: ["merge into", "target"],
+        disabledReason:
+          mergeFromSelectedDisabledReason ?? mergeBlockedReason ?? inProgressBlockedReason,
+        onSelect: openMergeFromSelected,
+      },
+      {
+        id: "action-rebase",
+        label: "Rebase…",
+        category: "Actions",
+        keywords: ["rewrite", "onto"],
+        disabledReason: rebaseDisabledReason ?? inProgressBlockedReason,
+        onSelect: openRebaseDialog,
+      },
+      {
+        id: "action-set-upstream",
+        label: "Set upstream",
+        category: "Sync",
+        keywords: ["tracking", "remote", "publish"],
+        disabledReason: commandSetUpstreamDisabled,
+        onSelect: () => {
+          if (currentBranch === null) return;
+          setSetUpstreamTarget({
+            name: currentBranch.name,
+            fullName: currentBranch.fullName,
+            checkoutCwd: cwd,
+            fallbackBranch: currentBranch,
+          });
+        },
+      },
+      {
+        id: "action-toggle-pull-requests",
+        label: `${providerPaneOpen ? "Hide" : "Show"} ${changeRequest.pluralLongName}`,
+        category: "Actions",
+        keywords: ["pull requests", "merge requests", "open pull requests", "pr"],
+        disabledReason: pullRequestsDisabledReason,
+        onSelect: toggleProviderPane,
+      },
+    ],
+    [
+      branchCreateBlockedReason,
+      branchesSidebarOpen,
+      changeRequest.pluralLongName,
+      commandFetchDisabled,
+      commandPullDisabled,
+      commandPushDisabled,
+      commandPushLabel,
+      commandRefreshDisabled,
+      commandRemote,
+      commandSetUpstreamDisabled,
+      commandUndoDisabled,
+      createTagDisabledReason,
+      currentBranch,
+      currentBranchName,
+      cwd,
+      executeOperation,
+      handleRefreshRepository,
+      handleToggleRepoOverview,
+      inProgressBlockedReason,
+      mergeBlockedReason,
+      mergeDisabledReason,
+      mergeFromSelectedDisabledReason,
+      newBranchDisabledReason,
+      onTabChange,
+      openCreateTagFromTagsTab,
+      openMergeDialog,
+      openMergeFromSelected,
+      openNewBranchDialog,
+      openRebaseDialog,
+      openReflogUndoDialog,
+      openStashTab,
+      projectId,
+      providerPaneOpen,
+      pullRequestsDisabledReason,
+      rebaseDisabledReason,
+      reflogCapabilityAvailable,
+      reflogDisabledReason,
+      repoOverviewDisabledReason,
+      toggleBranchesSidebar,
+      toggleProviderPane,
+    ],
+  );
+
   return (
-    <div ref={panelRef} className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div
+      ref={panelRef}
+      className="@container relative flex min-h-0 min-w-0 flex-1 flex-col"
+      onKeyDown={handlePanelKeyDown}
+    >
       <GitManagerToolbar
         branchMenuContext={branchMenuContext}
         branchSyncDisabledReason={branchSyncDisabledReason}
         branchesSidebarOpen={branchesSidebarOpen}
         catalogError={catalogError}
         catalogPending={catalogPending}
+        headerRef={toolbarHeaderRef}
         mainCheckoutCwd={mainCheckoutCwd}
         mergeCurrentIntoDisabledReason={mergeFromSelectedDisabledReason}
         mergeDisabledReason={mergeDisabledReason}
@@ -2126,6 +2705,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         providerToggleLabel={`${providerPaneOpen ? "Hide" : "Show"} ${changeRequest.pluralLongName}`}
         pullRequestsDisabledReason={pullRequestsDisabledReason}
         rebaseDisabledReason={rebaseDisabledReason}
+        repoOverviewDisabledReason={repoOverviewDisabledReason}
         repoOverviewOpen={activeTab === "overview"}
         repositoryUnavailable={repositoryUnavailable}
         selectedWorktreeCwd={cwd}
@@ -2137,9 +2717,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onBranchMenuAction={handleBranchMenuAction}
         onMergeCurrentIntoBranch={openMergeFromSelected}
         onNewBranch={openNewBranchDialog}
+        onOpenCommandSearch={openCommandSearch}
         onOpenMergeDialog={openMergeDialog}
         onOpenRebaseDialog={openRebaseDialog}
         onOpenStashTab={openStashTab}
+        onOpenUndoDialog={reflogCapabilityAvailable ? openReflogUndoDialog : undefined}
         onRefresh={handleRefreshRepository}
         onSelectedWorktreeChange={handleSelectedWorktreeChangeFromSurface}
         onToggleBranchesSidebar={toggleBranchesSidebar}
@@ -2590,6 +3172,34 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           onSettled={refreshRefs}
         />
       ) : null}
+      {reflogCapabilityAvailable ? (
+        <GitManagerUndoDialog
+          ahead={currentAhead}
+          branch={liveBranch}
+          busy={operationRunning}
+          checkoutLabel={liveCheckoutLabel}
+          disabledReason={undoDisabledReason}
+          hasUpstream={currentHasUpstream}
+          isDetached={isDetachedHead}
+          isDirty={snapshot?.isDirty}
+          open={activeUndoSession !== null}
+          reflogDisabledReason={reflogDisabledReason}
+          resetErrorCode={activeUndoResetErrorCode}
+          resetErrorMessage={activeUndoResetErrorMessage}
+          scope={scope}
+          scopeKey={activeUndoSession?.scopeKey ?? resetScopeKey}
+          sessionToken={activeUndoSession?.sessionToken ?? 0}
+          onClearResetError={clearUndoResetError}
+          onClose={closeUndoDialog}
+          onReset={handleUndoDialogReset}
+          onUndoCommit={handleUndoDialogCommit}
+        />
+      ) : null}
+      <GitManagerCommandSearch
+        actions={commandActions}
+        open={commandSearchOpen}
+        onOpenChange={setCommandSearchOpen}
+      />
     </div>
   );
 });
@@ -2937,6 +3547,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           overviewStashMergeDisabledReason={capabilityDisabledReasons.stashMerge}
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
+          reflogCapabilityAvailable={capabilityDisabledReasons.reflog === null}
           reflogDisabledReason={effectiveDisabledReasons.reflog}
           repoOverviewDisabledReason={capabilityDisabledReasons.repoOverview}
           repositoryUnavailable={repositoryUnavailable}
