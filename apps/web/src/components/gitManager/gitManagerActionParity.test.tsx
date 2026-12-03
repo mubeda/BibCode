@@ -225,6 +225,7 @@ vi.mock("../../state/gitManager", () => ({
     },
     getRetainedCommitPages: () => ({ kind: "retained" }),
     getStashes: () => ({ kind: "stashes" }),
+    getReflog: () => ({ kind: "reflog" }),
     getRemoteTags: () => ({ kind: "remote-tags" }),
     getDiff: () => ({ kind: "diff" }),
     listPullRequests: () => ({ kind: "provider" }),
@@ -265,13 +266,29 @@ vi.mock("../../state/query", () => ({
               ? h.signal
               : kind === "stashes"
                 ? h.stashes
-                : kind === "commits"
-                  ? h.commitPage
-                  : kind === "remote-tags"
-                    ? h.remoteTags
-                    : kind === "compare"
-                      ? h.compareResult
-                      : null;
+                : kind === "reflog"
+                  ? {
+                      headSha: "1".repeat(40),
+                      entries: [
+                        {
+                          sha: "1".repeat(40),
+                          shortSha: "1111111",
+                          previousHeadSha: "2".repeat(40),
+                          selector: "HEAD@{0}",
+                          kind: "commit",
+                          message: "commit: latest work",
+                          timestamp: 1_700_000_000_000,
+                          rewindsPushed: false,
+                        },
+                      ],
+                    }
+                  : kind === "commits"
+                    ? h.commitPage
+                    : kind === "remote-tags"
+                      ? h.remoteTags
+                      : kind === "compare"
+                        ? h.compareResult
+                        : null;
     return {
       data,
       emission: cachedEmission(data),
@@ -1666,5 +1683,103 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     expect(dialog()).not.toBeNull();
     expect(setUpstreamBtn()?.disabled).toBe(true);
     expect(dialog()?.textContent).toContain("Finish or abort the in-progress merge first.");
+  });
+
+  it("stays on Stash and Reflog tabs when mutations clean the working tree and binds expectedHeadSha on Reflog Reset here", async () => {
+    setPanelWidth(1200);
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+
+    // Switch to Stash tab while tree is dirty, submit stash, then clean tree -> stays on Stash tab.
+    await act(async () => findTab("Stash")?.click());
+    expect(findTab("Stash")?.getAttribute("aria-selected")).toBe("true");
+    const stashInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Stash message"]',
+    )!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        stashInput,
+        "keep clean",
+      );
+      stashInput.dispatchEvent(new Event("input", { bubbles: true }));
+      stashInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => findButton("Stash changes")?.click());
+    h.status = {
+      ...h.status!,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+    };
+    h.refsSnapshot = { ...h.refsSnapshot!, isDirty: false, generation: 2 };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    expect(findTab("Stash")?.getAttribute("aria-selected")).toBe("true");
+
+    // Switch to Reflog tab, mark dirty, trigger Reset here, confirm, clean tree -> stays on Reflog tab.
+    h.status = {
+      ...h.status!,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0 }],
+        insertions: 2,
+        deletions: 0,
+      },
+    };
+    h.refsSnapshot = { ...h.refsSnapshot!, isDirty: true, generation: 3 };
+    await act(async () => findTab("Reflog")?.click());
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    expect(findTab("Reflog")?.getAttribute("aria-selected")).toBe("true");
+    expect(container.textContent).toContain("commit: latest work");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Reset to HEAD@{0}"]')?.click();
+    });
+    const dirtyCheckbox = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]');
+    expect(dirtyCheckbox).not.toBeNull();
+    await act(async () => dirtyCheckbox?.click());
+    const resetBtn = [...document.body.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Keep Changes Unstaged",
+    );
+    expect(resetBtn).toBeDefined();
+    await act(async () => resetBtn?.click());
+    expect(h.runOperation).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({
+          _tag: "reset",
+          sha: "1".repeat(40),
+          mode: "mixed",
+          expectedHeadSha: "1".repeat(40),
+          allowDirty: true,
+          allowPushed: false,
+        }),
+      }),
+      expect.any(Function),
+    );
+
+    h.status = {
+      ...h.status!,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+    };
+    h.refsSnapshot = { ...h.refsSnapshot!, isDirty: false, generation: 4 };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    expect(findTab("Reflog")?.getAttribute("aria-selected")).toBe("true");
   });
 });

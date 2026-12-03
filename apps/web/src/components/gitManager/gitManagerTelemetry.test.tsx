@@ -38,6 +38,7 @@ const h = vi.hoisted(() => ({
   signalAtom: vi.fn(() => ({ kind: "signal" })),
   refsAtom: vi.fn(() => ({ kind: "refs" })),
   stashesAtom: vi.fn(() => ({ kind: "stashes" })),
+  reflogAtom: vi.fn(() => ({ kind: "reflog" })),
   remoteTagsAtom: vi.fn(() => ({ kind: "remote-tags" })),
   diffAtom: vi.fn(() => ({ kind: "diff" })),
   listPullRequests: vi.fn(() => ({ kind: "provider" })),
@@ -81,6 +82,7 @@ vi.mock("../../state/query", () => ({
     refresh: h.refresh,
     revalidate: h.refresh,
     requiresRetry: false,
+    emission: { _tag: "Initial", waiting: false },
   }),
 }));
 
@@ -93,6 +95,7 @@ vi.mock("../../state/gitManager", () => ({
     signalWithDegradedFocusRefresh: h.signalAtom,
     getRefs: h.refsAtom,
     getStashes: h.stashesAtom,
+    getReflog: h.reflogAtom,
     getRemoteTags: h.remoteTagsAtom,
     getDiff: h.diffAtom,
     listPullRequests: h.listPullRequests,
@@ -267,6 +270,7 @@ describe("Git Manager zero-telemetry runtime", () => {
     expect(container.textContent).toContain("Commit");
     expect(h.catalogAtom).not.toHaveBeenCalled();
     expect(h.stashesAtom).not.toHaveBeenCalled();
+    expect(h.reflogAtom).not.toHaveBeenCalled();
     expect(h.remoteTagsAtom).not.toHaveBeenCalled();
     expect(h.listPullRequests).not.toHaveBeenCalled();
 
@@ -274,12 +278,41 @@ describe("Git Manager zero-telemetry runtime", () => {
     await render(<GitManagerPanel projectRef={projectRef} />);
     expect(h.catalogAtom).not.toHaveBeenCalled();
     expect(h.stashesAtom).not.toHaveBeenCalled();
+    expect(h.reflogAtom).not.toHaveBeenCalled();
     expect(h.remoteTagsAtom).not.toHaveBeenCalled();
     expect(h.listPullRequests).not.toHaveBeenCalled();
 
     useGitManagerStore.getState().setActiveTab(projectRef, "worktrees");
     await render(<GitManagerPanel projectRef={projectRef} />);
     expect(h.catalogAtom).toHaveBeenCalled();
+    expect(h.stashesAtom).not.toHaveBeenCalled();
+    expect(h.reflogAtom).not.toHaveBeenCalled();
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "stash");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.stashesAtom).toHaveBeenCalled();
+    expect(h.reflogAtom).not.toHaveBeenCalled();
+
+    useGitManagerStore.getState().setActiveTab(projectRef, "reflog");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    expect(h.reflogAtom).toHaveBeenCalled();
+    expectNoDirectNetwork();
+  });
+
+  it("never calls getReflog on older servers without gitManagerReflog even when Reflog tab is active", async () => {
+    h.serverConfig = {
+      environment: {
+        capabilities: makeTestExecutionEnvironmentCapabilities({
+          gitManagerReads: true,
+          gitManagerReflog: false,
+        }),
+      },
+    } as ServerConfig;
+    useGitManagerStore.getState().setActiveTab(projectRef, "reflog");
+    await render(<GitManagerPanel projectRef={projectRef} />);
+
+    expect(h.reflogAtom).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Requires a newer BiBCode server");
     expectNoDirectNetwork();
   });
 

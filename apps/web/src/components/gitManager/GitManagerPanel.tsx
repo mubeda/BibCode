@@ -11,6 +11,7 @@ import {
   type GitManagerOperationEvent,
   type GitManagerOperationRequest,
   type GitManagerRefEntry,
+  type GitManagerReflogEntry,
   type GitManagerRefsSnapshot,
   type GitManagerStashEntry,
   type GitManagerUndoCommitResult,
@@ -28,12 +29,10 @@ import {
   memo,
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type FormEvent,
   type RefObject,
 } from "react";
 
@@ -68,10 +67,9 @@ import {
 } from "./dialogs/GitManagerBranchDialogs";
 import { GitManagerSwitchWithChangesDialog } from "./dialogs/GitManagerSwitchWithChangesDialog";
 import { LoadingState } from "~/components/ui/loading-state";
-import { Input } from "~/components/ui/input";
 import type { RefLike } from "../CreateWorktreeDialog.logic";
-import { GitManagerDisabledReasonButton } from "./GitManagerDisabledReasonButton";
 import { GitManagerBranchesSidebar } from "./branches/GitManagerBranchesSidebar";
+import { GitManagerReflogView } from "./reflog/GitManagerReflogView";
 import {
   type BranchMenuActionId,
   type GitManagerBranchMenuContext,
@@ -89,9 +87,8 @@ import {
   splitRemoteBranchRef,
 } from "./toolbar/remoteBranchRef";
 import { hasMergeSource } from "./merge/GitManagerMergeDialog.logic";
-import { GitManagerStashDiff } from "./stash/GitManagerStashDiff";
-import { GitManagerStashList } from "./stash/GitManagerStashList";
 import { resolveStashIndex } from "./stash/GitManagerStashList.logic";
+import { GitManagerStashView, type GitManagerStashCreateInput } from "./stash/GitManagerStashView";
 import {
   resolveGitManagerAvailability,
   resolveGitManagerCapabilityDisabledReasons,
@@ -109,7 +106,11 @@ import { GitManagerPullRequestPanel } from "./provider/GitManagerPullRequestPane
 import { resolveStatusChangeRequestPresentation } from "./provider/GitManagerPullRequestPanel.logic";
 import { GitManagerToolbar } from "./GitManagerToolbar";
 import { GitManagerMultiCommitOperationDialog } from "./rewrite/GitManagerMultiCommitOperationDialog";
-import { GitManagerResetDialog, type GitManagerResetMode } from "./rewrite/GitManagerResetDialog";
+import {
+  GitManagerResetDialog,
+  type GitManagerResetConfirmOptions,
+  type GitManagerResetMode,
+} from "./rewrite/GitManagerResetDialog";
 import {
   advanceMultiCommitOperation,
   type GitManagerMultiCommitEvent,
@@ -309,6 +310,8 @@ interface GitManagerRepositorySurfacesProps {
   readonly setUpstreamDisabledReason: string | null;
   readonly branchCompareDisabledReason: string | null;
   readonly worktreeLifecycleDisabledReason: string | null;
+  readonly stashKeepIndexDisabledReason: string | null;
+  readonly reflogDisabledReason: string | null;
   readonly codeReviewDisabledReason: string | null;
   readonly reviewLauncher: GitManagerReviewLauncher | null;
   readonly activeTab: GitManagerTab;
@@ -353,6 +356,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   setUpstreamDisabledReason,
   branchCompareDisabledReason,
   worktreeLifecycleDisabledReason,
+  stashKeepIndexDisabledReason,
+  reflogDisabledReason,
   codeReviewDisabledReason,
   reviewLauncher,
   activeTab,
@@ -433,9 +438,6 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const isNarrow = panelWidth !== null && panelWidth > 0 && panelWidth < 640;
   const [branchesSidebarOverride, setBranchesSidebarOverride] = useState<boolean | null>(null);
   const branchesSidebarOpen = branchesSidebarOverride ?? !isNarrow;
-  const stashInputId = useId();
-  const stashRequirementId = useId();
-  const [stashDraftMessage, setStashDraftMessage] = useState("");
   const [switchTarget, setSwitchTarget] = useState<{
     readonly branch: GitManagerRefEntry;
     readonly isRemote: boolean;
@@ -453,6 +455,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const [mergeRequestSourceBranch, setMergeRequestSourceBranch] = useState<string | null>(null);
 
   const stashTabActive = activeTab === "stash";
+  const reflogTabActive = activeTab === "reflog";
   const refsAtom = useMemo(
     () =>
       gitManagerEnvironment.getRefs?.({
@@ -477,6 +480,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           }) ?? null),
     [cwd, environmentId, stashMergeDisabledReason, stashTabActive],
   );
+  const reflogAtom = useMemo(
+    () =>
+      !reflogTabActive || reflogDisabledReason !== null || repositoryUnavailable !== null
+        ? null
+        : (gitManagerEnvironment.getReflog?.({
+            environmentId,
+            input: { cwd },
+          }) ?? null),
+    [cwd, environmentId, reflogDisabledReason, reflogTabActive, repositoryUnavailable],
+  );
   const refsQuery = useEnvironmentQuery(refsAtom);
   const statusQuery = useEnvironmentQuery(statusAtom);
   const undoCommit = useAtomCommand(gitManagerEnvironment.undoCommit, { reportFailure: false });
@@ -486,11 +499,13 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const sourceControlProvider = statusQuery.data?.sourceControlProvider ?? null;
   const changeRequest = resolveStatusChangeRequestPresentation(sourceControlProvider, statusLoaded);
   const stashesQuery = useEnvironmentQuery(stashesAtom);
+  const reflogQuery = useEnvironmentQuery(reflogAtom);
   // Manual Refresh/Retry use refresh; automatic reads (signals, finished operations) revalidate.
   const refreshRefs = refsQuery.refresh;
   const revalidateRefs = refsQuery.revalidate;
   const refsPending = refsQuery.isPending;
   const revalidateStashes = stashesQuery.revalidate;
+  const revalidateReflog = reflogQuery.revalidate;
   const refreshStatus = statusQuery.refresh;
   const revalidateStatus = statusQuery.revalidate;
   const checkout = `${environmentId}\u0000${cwd}`;
@@ -571,6 +586,23 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     if (!stashesEnabled || previous === null || signalGeneration === null) return;
     if (signalGeneration !== previous) revalidateStashes();
   }, [checkout, revalidateStashes, signalGeneration, stashesEnabled]);
+
+  const reflogEnabled =
+    reflogTabActive && reflogDisabledReason === null && repositoryUnavailable === null;
+  const reflogSignalGenerationRef = useRef<{
+    readonly checkout: string;
+    readonly generation: number | null;
+  } | null>(null);
+  useEffect(() => {
+    const baseline = reflogSignalGenerationRef.current;
+    const previous = baseline?.checkout === checkout ? baseline.generation : null;
+    reflogSignalGenerationRef.current = {
+      checkout,
+      generation: reflogEnabled ? signalGeneration : null,
+    };
+    if (!reflogEnabled || previous === null || signalGeneration === null) return;
+    if (signalGeneration !== previous) revalidateReflog();
+  }, [checkout, reflogEnabled, revalidateReflog, signalGeneration]);
 
   const snapshot: GitManagerRefsSnapshot | null = refsQuery.data ?? null;
   const localBranches = snapshot?.localBranches ?? EMPTY_REFS;
@@ -660,7 +692,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly tag: string | null;
     readonly targetSha: string | null;
   } | null>(null);
-  const [resetTargetSha, setResetTargetSha] = useState<string | null>(null);
+  const [resetTarget, setResetTarget] = useState<{
+    readonly sha: string;
+    readonly expectedHeadSha: string | null;
+    readonly isDirty: boolean | undefined;
+    readonly rewindsPushed: boolean | null | undefined;
+  } | null>(null);
+  const [resetError, setResetError] = useState<{
+    readonly code: string | null;
+    readonly message: string;
+  } | null>(null);
   const [historyActionMessage, setHistoryActionMessage] = useState<string | null>(null);
   const [pendingRewriteRequest, setPendingRewriteRequest] =
     useState<GitManagerOperationRequest | null>(null);
@@ -668,7 +709,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const revalidateRepositoryReads = useCallback(() => {
     revalidateRefs();
     if (stashTabActive) revalidateStashes();
-  }, [revalidateRefs, revalidateStashes, stashTabActive]);
+    if (reflogTabActive) revalidateReflog();
+  }, [reflogTabActive, revalidateReflog, revalidateRefs, revalidateStashes, stashTabActive]);
   const historyBranchDialogOwnsSignInRef = useRef(false);
   const operationRunner = useGitManagerOperationRunner({
     environmentId,
@@ -776,7 +818,13 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
             setHistoryActionMessage(rewriteDisabledReason);
             return;
           }
-          setResetTargetSha(action.sha);
+          setResetError(null);
+          setResetTarget({
+            sha: action.sha,
+            expectedHeadSha: liveHeadSha,
+            isDirty: snapshot?.isDirty,
+            rewindsPushed: undefined,
+          });
           return;
         case "revert":
           if (rewriteDisabledReason !== null) {
@@ -852,9 +900,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       branchSyncDisabledReason,
       cwd,
       executeOperation,
+      liveHeadSha,
       projectId,
       rewriteDisabledReason,
       runMultiCommitOperation,
+      snapshot?.isDirty,
       startHistoryRewrite,
       tagDisabledReason,
     ],
@@ -1211,28 +1261,29 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     },
     [checkoutSidebarBranch, switchTarget],
   );
-  const handleCreateStashSubmit = useCallback(
-    async (event: FormEvent<HTMLFormElement>) => {
-      event.preventDefault();
+  const handleCreateStash = useCallback(
+    async (input: GitManagerStashCreateInput): Promise<boolean> => {
       if (stashMergeDisabledReason !== null) {
         setHistoryActionMessage(stashMergeDisabledReason);
-        return;
+        return false;
       }
-      const trimmed = stashDraftMessage.trim();
-      if (trimmed.length === 0) return;
+      const trimmed = input.message.trim();
+      if (trimmed.length === 0) return false;
+      const keepIndexAllowed = stashKeepIndexDisabledReason === null && input.keepIndex === true;
       const succeeded = await executeOperation({
         _tag: "stash-push",
         cwd,
         projectId,
         message: trimmed,
         paths: [],
-        includeUntracked: true,
+        includeUntracked: input.includeUntracked,
+        ...(keepIndexAllowed ? { keepIndex: true } : {}),
       });
       if (succeeded) {
-        setStashDraftMessage("");
         revalidateStashes();
         revalidateStatus();
       }
+      return succeeded;
     },
     [
       cwd,
@@ -1240,7 +1291,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       projectId,
       revalidateStashes,
       revalidateStatus,
-      stashDraftMessage,
+      stashKeepIndexDisabledReason,
       stashMergeDisabledReason,
     ],
   );
@@ -1248,8 +1299,17 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     refreshRefs();
     refreshStatus();
     if (stashTabActive) stashesQuery.refresh();
+    if (reflogTabActive) reflogQuery.refresh();
     if (compareTargetBranch !== null) setCompareRefreshEpoch((current) => current + 1);
-  }, [compareTargetBranch, refreshRefs, refreshStatus, stashTabActive, stashesQuery]);
+  }, [
+    compareTargetBranch,
+    reflogQuery,
+    reflogTabActive,
+    refreshRefs,
+    refreshStatus,
+    stashTabActive,
+    stashesQuery,
+  ]);
   const liveBranch = snapshot?.headRef ?? currentBranchName;
   const performUndoCommit = useCallback(
     async (expected?: {
@@ -1437,19 +1497,75 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const closeHistoryTagDialog = useCallback((open: boolean) => {
     if (!open) setTagDialog(null);
   }, []);
-  const closeResetDialog = useCallback(() => setResetTargetSha(null), []);
-  const confirmReset = useCallback(
-    (mode: GitManagerResetMode) => {
+  const closeResetDialog = useCallback(() => {
+    setResetTarget(null);
+    setResetError(null);
+  }, []);
+  const handleReflogBranchHere = useCallback(
+    (sha: string) => {
+      if (branchSyncDisabledReason !== null) {
+        setHistoryActionMessage(branchSyncDisabledReason);
+        return;
+      }
+      setHistoryBranchDialog({ kind: "create", baseBranch: null, baseCommit: sha });
+    },
+    [branchSyncDisabledReason],
+  );
+  const handleReflogResetHere = useCallback(
+    (entry: GitManagerReflogEntry, headSha: string | null) => {
       if (rewriteDisabledReason !== null) {
         setHistoryActionMessage(rewriteDisabledReason);
         return;
       }
-      const sha = resetTargetSha;
-      if (sha === null) return;
-      setResetTargetSha(null);
-      void executeOperation({ _tag: "reset", cwd, projectId, sha, mode });
+      setResetError(null);
+      setResetTarget({
+        sha: entry.sha,
+        expectedHeadSha: headSha ?? liveHeadSha,
+        isDirty: snapshot?.isDirty,
+        rewindsPushed: entry.rewindsPushed,
+      });
     },
-    [cwd, executeOperation, projectId, resetTargetSha, rewriteDisabledReason],
+    [liveHeadSha, rewriteDisabledReason, snapshot?.isDirty],
+  );
+  const confirmReset = useCallback(
+    async (mode: GitManagerResetMode, options: GitManagerResetConfirmOptions) => {
+      if (rewriteDisabledReason !== null) {
+        setHistoryActionMessage(rewriteDisabledReason);
+        return;
+      }
+      if (resetTarget === null) return;
+      setResetError(null);
+      const succeeded = await executeOperation({
+        _tag: "reset",
+        cwd,
+        projectId,
+        sha: resetTarget.sha,
+        mode,
+        ...(options.expectedHeadSha !== undefined
+          ? { expectedHeadSha: options.expectedHeadSha }
+          : {}),
+        ...(options.allowDirty !== undefined ? { allowDirty: options.allowDirty } : {}),
+        ...(options.allowPushed !== undefined ? { allowPushed: options.allowPushed } : {}),
+      });
+      if (succeeded) {
+        setResetTarget(null);
+        setResetError(null);
+        revalidateRefs();
+        revalidateStatus();
+        if (reflogTabActive) revalidateReflog();
+      }
+    },
+    [
+      cwd,
+      executeOperation,
+      projectId,
+      reflogTabActive,
+      resetTarget,
+      revalidateReflog,
+      revalidateRefs,
+      revalidateStatus,
+      rewriteDisabledReason,
+    ],
   );
   const continueInProgress = useCallback(() => {
     if (resumableOperation === null) return;
@@ -1536,10 +1652,18 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const historyTagScope = useMemo(() => ({ environmentId, cwd }), [cwd, environmentId]);
   const historyTagNames = snapshot?.tags.map((tag) => tag.name) ?? EMPTY_TAG_NAMES;
   const historyTagRemote = resolveUpstreamRemote(currentBranch, snapshot?.remotes ?? EMPTY_REMOTES);
-  const stashMessageEmpty = stashDraftMessage.trim().length === 0;
-  const stashSubmitDisabledReason = operationRunning
-    ? "Wait for the current Git operation to finish."
-    : (stashMergeDisabledReason ?? (stashMessageEmpty ? "Enter a message to save a stash." : null));
+  const activeResetErrorCode =
+    resetTarget !== null &&
+    operationEvent?._tag === "failed" &&
+    operationEvent.operation === "reset"
+      ? operationEvent.code
+      : (resetError?.code ?? null);
+  const activeResetErrorMessage =
+    resetTarget !== null &&
+    operationEvent?._tag === "failed" &&
+    operationEvent.operation === "reset"
+      ? (operationEvent.blocked?.message ?? operationEvent.message)
+      : (resetError?.message ?? (resetTarget !== null ? operationError : null));
   const sharedChangesRefs = useMemo(
     () => ({
       data: refsQuery.data,
@@ -2142,121 +2266,54 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                 onRetry={onRetry}
               />
             ) : activeTab === "stash" ? (
-              <section
-                aria-label="Repository stash browser"
-                className="flex min-h-0 flex-1 flex-col rounded-lg border border-border/70 bg-card/20"
-                data-text-surface="background"
-              >
-                {stashMergeDisabledReason !== null ? (
-                  <p className="p-3 text-xs text-muted-foreground">{stashMergeDisabledReason}</p>
-                ) : (
-                  <>
-                    <form
-                      aria-label="Create stash"
-                      className="flex shrink-0 flex-col gap-1.5 border-b border-panel-separator px-3 py-2"
-                      onSubmit={(event) => void handleCreateStashSubmit(event)}
-                    >
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <label
-                          className="shrink-0 text-xs font-medium text-foreground"
-                          htmlFor={stashInputId}
-                        >
-                          Stash message
-                        </label>
-                        <Input
-                          aria-describedby={stashMessageEmpty ? stashRequirementId : undefined}
-                          aria-label="Stash message"
-                          className="h-7 min-w-36 flex-1 text-xs"
-                          disabled={operationRunning}
-                          id={stashInputId}
-                          placeholder="Stash message…"
-                          required
-                          value={stashDraftMessage}
-                          onChange={(event) => setStashDraftMessage(event.target.value)}
-                        />
-                        <GitManagerDisabledReasonButton
-                          disabledReason={stashSubmitDisabledReason}
-                          enabledTitle="Stash tracked and untracked changes"
-                          size="xs"
-                          type="submit"
-                          variant="outline"
-                        >
-                          Stash changes
-                        </GitManagerDisabledReasonButton>
-                      </div>
-                      {stashMessageEmpty ? (
-                        <p className="text-xs text-muted-foreground" id={stashRequirementId}>
-                          Enter a message to save a stash.
-                        </p>
-                      ) : null}
-                    </form>
-                    <div
-                      className={
-                        isNarrow
-                          ? "flex min-h-0 flex-1 flex-col"
-                          : "flex min-h-0 flex-1 flex-col @[640px]:grid @[640px]:grid-cols-[minmax(14rem,32%)_minmax(0,1fr)]"
-                      }
-                      data-testid="git-manager-stash-split"
-                    >
-                      {/* A flex column gives the virtualized list a bounded height to scroll in. */}
-                      <div
-                        className={
-                          isNarrow
-                            ? "flex min-h-36 max-h-52 shrink-0 flex-col border-b border-panel-separator"
-                            : "flex min-h-36 max-h-52 shrink-0 flex-col border-b border-panel-separator @[640px]:min-h-0 @[640px]:max-h-none @[640px]:border-r @[640px]:border-b-0"
-                        }
-                      >
-                        {stashesQuery.error !== null && stashes.length === 0 ? (
-                          <p className="p-3 text-xs text-destructive">{stashesQuery.error}</p>
-                        ) : (
-                          <GitManagerStashList
-                            blockedReasons={stashBlockedReasons}
-                            disabledReason={stashMergeDisabledReason}
-                            entries={stashes}
-                            operationInFlight={operationRunning}
-                            projectRef={projectRef}
-                            scope={scope}
-                            selectedSha={selectedStashSha}
-                            onApply={runStashApply}
-                            onDrop={runStashDrop}
-                            onPop={runStashPop}
-                            onSelectStash={selectStash}
-                          />
-                        )}
-                      </div>
-                      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                        <GitManagerStashDiff
-                          entries={stashes}
-                          openFileDisabledReason={openCheckoutFileDisabledReason}
-                          projectRef={projectRef}
-                          scope={scope}
-                          selectedPath={selectedFilePath}
-                          selectedStashSha={selectedStashSha}
-                          stacked={isNarrow}
-                          stashesPending={stashesQuery.isPending}
-                          onOpenCheckoutFile={onOpenCheckoutFile}
-                          onRefreshStashes={revalidateStashes}
-                          onSelectPath={selectStashFile}
-                        />
-                      </div>
-                    </div>
-                  </>
-                )}
-              </section>
+              <GitManagerStashView
+                blockedReasons={stashBlockedReasons}
+                entries={stashes}
+                isNarrow={isNarrow}
+                openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
+                operationRunning={operationRunning}
+                projectRef={projectRef}
+                scope={scope}
+                selectedFilePath={selectedFilePath}
+                selectedStashSha={selectedStashSha}
+                stashKeepIndexDisabledReason={stashKeepIndexDisabledReason}
+                stashMergeDisabledReason={stashMergeDisabledReason}
+                stashesError={stashesQuery.error}
+                stashesPending={stashesQuery.isPending}
+                onApply={runStashApply}
+                onCreateStash={handleCreateStash}
+                onDrop={runStashDrop}
+                onOpenCheckoutFile={onOpenCheckoutFile}
+                onPop={runStashPop}
+                onRefreshStashes={revalidateStashes}
+                onSelectFile={selectStashFile}
+                onSelectStash={selectStash}
+              />
             ) : null}
           </TabsPanel>
-          <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="reflog">
-            <section
-              aria-label="Reflog"
-              className="flex h-full min-h-0 flex-col justify-center rounded-lg border border-border/70 bg-card/20 p-6 text-center"
-              data-text-surface="background"
-            >
-              <p className="text-sm font-medium text-foreground">Reflog view arrives in Phase 6</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Use Undo in the header or Git history actions until the dedicated Reflog explorer
-                lands.
-              </p>
-            </section>
+          <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="reflog">
+            {repositoryUnavailable !== null ? (
+              <GitManagerRepositoryUnavailable
+                title="Could not load reflog"
+                reason={repositoryUnavailable}
+                cwd={cwd}
+                retrying={retrying}
+                onRetry={onRetry}
+              />
+            ) : activeTab === "reflog" ? (
+              <GitManagerReflogView
+                branchCreateDisabledReason={branchSyncDisabledReason}
+                error={reflogQuery.error}
+                isPending={reflogQuery.isPending}
+                operationRunning={operationRunning}
+                reflogDisabledReason={reflogDisabledReason}
+                resetDisabledReason={rewriteDisabledReason}
+                snapshot={reflogQuery.data ?? null}
+                onBranchHere={handleReflogBranchHere}
+                onRefresh={() => reflogQuery.refresh()}
+                onResetHere={handleReflogResetHere}
+              />
+            ) : null}
           </TabsPanel>
           <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="tags">
             {repositoryUnavailable !== null ? (
@@ -2334,10 +2391,16 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onOpenChange={closeHistoryTagDialog}
       />
       <GitManagerResetDialog
+        busy={operationRunning}
         disabledReason={rewriteDisabledReason}
-        sha={resetTargetSha}
+        errorCode={activeResetErrorCode}
+        errorMessage={activeResetErrorMessage}
+        expectedHeadSha={resetTarget?.expectedHeadSha ?? null}
+        isDirty={resetTarget?.isDirty}
+        rewindsPushed={resetTarget?.rewindsPushed}
+        sha={resetTarget?.sha ?? null}
         onClose={closeResetDialog}
-        onConfirm={confirmReset}
+        onConfirm={(mode, options) => void confirmReset(mode, options)}
       />
       <GitManagerMergeDialog
         disabledReason={stashMergeDisabledReason}
@@ -2560,6 +2623,8 @@ export const GitManagerPanel = memo(function GitManagerPanel({
     setUpstream: repositoryDisabledReason ?? capabilityDisabledReasons.setUpstream,
     branchCompare: repositoryDisabledReason ?? capabilityDisabledReasons.branchCompare,
     worktreeLifecycle: repositoryDisabledReason ?? capabilityDisabledReasons.worktreeLifecycle,
+    stashKeepIndex: repositoryDisabledReason ?? capabilityDisabledReasons.stashKeepIndex,
+    reflog: repositoryDisabledReason ?? capabilityDisabledReasons.reflog,
     codeReview:
       serverConfig?.environment.capabilities?.codeReviews === true
         ? null
@@ -2667,6 +2732,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           openWorktreeInEditorDisabledReason={openWorktreeInEditorDisabledReason}
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
+          reflogDisabledReason={effectiveDisabledReasons.reflog}
           repositoryUnavailable={repositoryUnavailable}
           reviewLauncher={reviewLauncher ?? null}
           rewriteDisabledReason={effectiveDisabledReasons.rewrite}
@@ -2674,6 +2740,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           setUpstreamDisabledReason={effectiveDisabledReasons.setUpstream}
           signalGeneration={signalGeneration}
           signalPending={signalPending}
+          stashKeepIndexDisabledReason={effectiveDisabledReasons.stashKeepIndex}
           stashMergeDisabledReason={effectiveDisabledReasons.stashMerge}
           tabTransitionBaselineRef={tabTransitionBaselineRef}
           tagDisabledReason={effectiveDisabledReasons.tag}
