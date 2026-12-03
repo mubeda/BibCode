@@ -3508,7 +3508,7 @@ function isArm64UnmodeledSpWrite(insn: number, maxFpSubImm = 0): boolean {
   );
 }
 
-function arm64InsnModifiesSp(insn: number): boolean {
+export function arm64InsnModifiesSp(insn: number): boolean {
   // ADD / SUB (immediate) with S=0 and Rd=31 (SP)
   if ((insn & 0x3f800000) >>> 0 === 0x11000000 && (insn & 0x1f) === 31) {
     return true;
@@ -3571,6 +3571,43 @@ function isArm64HintOrNopInsn(insn: number): boolean {
   return (insn & 0xfffff01f) >>> 0 === 0xd503201f;
 }
 
+/**
+ * ARMv8-A memory/execution barrier and exclusive-monitor clear instructions
+ * (`CLREX`, `DSB`, `DMB`, `ISB`, `SB`). None modify `SP` or transfer control;
+ * LLVM emits `dmb ishld` / `dmb ish` (and `clrex`) inside frameless `Arc::drop`
+ * and atomic leaf functions on Windows ARM64.
+ */
+function isArm64BarrierInsn(insn: number): boolean {
+  const u = insn >>> 0;
+  const masked = (u & 0xfffff0ff) >>> 0;
+  return (
+    masked === 0xd503305f || // CLREX {#imm}
+    masked === 0xd503309f || // DSB <option>
+    masked === 0xd50330bf || // DMB <option> (e.g. dmb ishld = 0xd50339bf, dmb ish = 0xd5033bbf)
+    masked === 0xd50330df || // ISB {<option>}
+    u === 0xd50330ff // SB
+  );
+}
+
+/**
+ * Non-debug ARMv8-A abort trap encodings emitted by LLVM and MSVC on Windows ARM64:
+ * - `brk #0x1` (`0xd4200020`): LLVM `llvm.trap` / Rust `core::intrinsics::abort` (e.g. `Arc::clone` overflow)
+ * - `brk #0xf003` (`0xd43e0060`): Windows ARM64 `__fastfail` (exact counterpart of x64 `int 0x29`)
+ * Excludes debugger breakpoints (`brk #0`, `brk #0xf000`), `SVC`/`HVC`/`SMC`/`HLT`, and `UDF #0`.
+ */
+function isArm64BrkTrapInsn(insn: number): boolean {
+  const u = insn >>> 0;
+  return u === 0xd4200020 || u === 0xd43e0060;
+}
+
+/**
+ * Non-branching ARM64 `op0 = 0xa / 0xb` system/barrier/trap instructions that are
+ * safe inside frameless leaves, tail thunks, and drop-glue dispatchers.
+ */
+export function isArm64FramelessNonBranchSystemInsn(insn: number): boolean {
+  return isArm64HintOrNopInsn(insn) || isArm64BarrierInsn(insn) || isArm64BrkTrapInsn(insn);
+}
+
 function isAllowedArm64FramelessInsn(insn: number): boolean {
   const u = insn >>> 0;
   // Reject SVE instructions (op0 == 0b0010, including addvl sp, sp, #-1 = 0x043f57ff)
@@ -3585,7 +3622,9 @@ function isAllowedArm64FramelessInsn(insn: number): boolean {
     return true;
   }
   if ((op0 & 0xe) === 0xa) {
-    return isArm64DirectBranchInsn(u) || isArm64RetInsn(u) || isArm64HintOrNopInsn(u);
+    return (
+      isArm64DirectBranchInsn(u) || isArm64RetInsn(u) || isArm64FramelessNonBranchSystemInsn(u)
+    );
   }
   return false;
 }
@@ -3829,7 +3868,7 @@ export function resolveVerifiedFramelessTailThunkTarget(
   }
   for (let off = 0; off <= code.length - 4; off += 4) {
     const insn = code.readUInt32LE(off);
-    if (isArm64RetInsn(insn)) {
+    if (isArm64RetInsn(insn) || isArm64BrkTrapInsn(insn)) {
       return undefined;
     }
     if (isArm64DirectBranchInsn(insn)) {

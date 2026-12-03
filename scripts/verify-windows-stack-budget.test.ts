@@ -7278,4 +7278,110 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       expect.objectContaining({ code: "COMMAND_INVENTORY_PARSE_ERROR" }),
     );
   });
+
+  it("verifies frameless ARM64 Stage<BlockingTask<...>> drop_glue containing dmb ishld and follows its direct Arc::drop_slow tail target", async () => {
+    const dir = makeTempDir("arm64-arc-drop-dmb-");
+    const packArm64 = (words: readonly number[]): Buffer => {
+      const buf = Buffer.alloc(words.length * 4);
+      for (let i = 0; i < words.length; i += 1) {
+        buf.writeUInt32LE(words[i]! >>> 0, i * 4);
+      }
+      return buf;
+    };
+    const dropGlueName =
+      "core::ptr::drop_glue<enum2$<tokio::runtime::task::core::Stage<tokio::runtime::blocking::task::BlockingTask<bibcode_server::production::connect_mcp::impl$5::read_secret::async_fn$0::closure_env$0> > > >()";
+
+    const buildArcDropFixture = (subDir: string, dropSlowStackBytes: number, badWord?: number) => {
+      const fixture = buildCompliantFixture({
+        workDir: NodePath.join(dir, subDir),
+        arch: "arm64",
+        useDropGlueCell: true,
+        extraSpecs: [
+          {
+            symName: dropGlueName,
+            stackBytes: 0,
+            framelessLeaf: true,
+            // Placeholder 36 bytes (9 ARM64 instructions), patched below with real relative branch to Arc::drop_slow
+            rawCodeBytes: packArm64([
+              0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+              0xd503201f, 0xd503201f,
+            ]),
+          },
+          {
+            symName: "alloc::sync::Arc<std::path::PathBuf>::drop_slow()",
+            stackBytes: dropSlowStackBytes,
+          },
+        ],
+      });
+      const symText = NodeFS.readFileSync(fixture.symPath, "utf8");
+      const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const glueMatch = new RegExp(
+        `^FUNC ([0-9a-f]+) [0-9a-f]+ 0 ${escapeRegExp(dropGlueName)}$`,
+        "m",
+      ).exec(symText);
+      const slowMatch =
+        /^FUNC ([0-9a-f]+) [0-9a-f]+ 0 alloc::sync::Arc<std::path::PathBuf>::drop_slow\(\)$/m.exec(
+          symText,
+        );
+      expect(glueMatch).not.toBeNull();
+      expect(slowMatch).not.toBeNull();
+      const glueRva = Number.parseInt(glueMatch![1]!, 16);
+      const slowRva = Number.parseInt(slowMatch![1]!, 16);
+      const peBytes = Buffer.from(NodeFS.readFileSync(fixture.binaryPath));
+      const fileOff = parsePeImage(peBytes).rvaToFileOffset(glueRva)!;
+      const deltaToSlow = (slowRva - (glueRva + 24)) / 4;
+      const insns = [
+        0xc85f7c08, // ldxr x8, [x0]
+        0xf1000508, // subs x8, x8, #1
+        0xc809fc08, // stlxr w9, x8, [x0]
+        0x35ffffa9, // cbnz w9, -12
+        0x54000081, // b.ne +16 (ret)
+        badWord ?? 0xd50339bf, // dmb ishld (or injected invalid word)
+        (0x14000000 | (deltaToSlow & 0x03ffffff)) >>> 0, // b Arc::drop_slow
+        0xd61f0020, // br x1 (JoinError dyn Drop vtable tail call)
+        0xd65f03c0, // ret
+      ];
+      packArm64(insns).copy(peBytes, fileOff);
+      NodeFS.writeFileSync(fixture.binaryPath, peBytes);
+      return fixture;
+    };
+
+    // 1. Passes when Arc::drop_slow fits within the worker-single budget
+    const okFixture = buildArcDropFixture("ok", 4_096);
+    const report = await verifyWindowsStackBudget({
+      binary: okFixture.binaryPath,
+      symbolsStore: okFixture.symbolsStore,
+      arch: "arm64",
+      commandsDir: REAL_COMMANDS_DIR,
+    });
+    expect(report.arch).toBe("arm64");
+
+    // 2. Fails with WORKER_SINGLE_STACK_EXCEEDED when Arc::drop_slow breaches 262,144 B (proving tail target is measured!)
+    const overFixture = buildArcDropFixture("over", 300_000);
+    await expect(
+      verifyWindowsStackBudget({
+        binary: overFixture.binaryPath,
+        symbolsStore: overFixture.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "WORKER_SINGLE_STACK_EXCEEDED",
+      category: "worker-single",
+    });
+
+    // 3. Still fails closed with MISSING_PDATA_ENTRY when a non-barrier system op (tcommit) replaces dmb ishld
+    const badSysFixture = buildArcDropFixture("bad-sys", 4_096, 0xd503307f);
+    await expect(
+      verifyWindowsStackBudget({
+        binary: badSysFixture.binaryPath,
+        symbolsStore: badSysFixture.symbolsStore,
+        arch: "arm64",
+        commandsDir: REAL_COMMANDS_DIR,
+      }),
+    ).rejects.toMatchObject({
+      code: "MISSING_PDATA_ENTRY",
+      category: "worker-single",
+    });
+  });
 });

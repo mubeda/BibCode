@@ -4932,4 +4932,124 @@ describe("ARM64 PE stack decoding", () => {
       expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
     }
   });
+
+  it("allows ARM64 barriers (dmb/dsb/isb/clrex/sb) and brk traps in verified frameless leaves and tail thunks while rejecting privileged/unallocated system encodings", () => {
+    const targetDropSlow = SYNTHETIC_PE_TEXT_RVA + 0x400;
+    const armB = (insnRva: number, toRva: number): Buffer =>
+      arm64Insn((0x14000000 | (((toRva - insnRva) / 4) & 0x03ffffff)) >>> 0);
+    const armBCond = (insnRva: number, toRva: number, cond = 1): Buffer =>
+      arm64Insn((0x54000000 | ((((toRva - insnRva) / 4) & 0x7ffff) << 5) | (cond & 0xf)) >>> 0);
+    const armCbnz = (insnRva: number, toRva: number, reg = 9): Buffer =>
+      arm64Insn((0x35000000 | ((((toRva - insnRva) / 4) & 0x7ffff) << 5) | (reg & 0x1f)) >>> 0);
+    const armTbnz = (insnRva: number, toRva: number, bit = 63, reg = 8): Buffer =>
+      arm64Insn(
+        (0x37000000 |
+          (((bit >>> 5) & 1) << 31) |
+          ((bit & 0x1f) << 19) |
+          ((((toRva - insnRva) / 4) & 0x3fff) << 5) |
+          (reg & 0x1f)) >>>
+          0,
+      );
+
+    const text = Buffer.alloc(0x440, 0);
+    for (let i = 0; i < text.length; i += 4) {
+      ARM64_NOP.copy(text, i);
+    }
+
+    // +0x00: exact clang --target=aarch64-pc-windows-msvc -O2 Arc::drop tail-call sequence with dmb ishld
+    const arcDropRva = SYNTHETIC_PE_TEXT_RVA + 0x00;
+    const arcDrop = Buffer.concat([
+      arm64Insn(0xc85f7c08), // ldxr x8, [x0]
+      arm64Insn(0xf1000508), // subs x8, x8, #1
+      arm64Insn(0xc809fc08), // stlxr w9, x8, [x0]
+      armCbnz(arcDropRva + 0x0c, arcDropRva + 0x00, 9), // cbnz w9, loop
+      armBCond(arcDropRva + 0x10, arcDropRva + 0x1c, 1), // b.ne ret
+      arm64Insn(0xd50339bf), // dmb ishld
+      armB(arcDropRva + 0x18, targetDropSlow), // b drop_slow
+      ARM64_RET, // ret
+    ]);
+    arcDrop.copy(text, 0x00);
+
+    // +0x40: exact clang --target=aarch64-pc-windows-msvc -O2 Arc::clone frameless leaf with brk #0x1
+    const arcCloneRva = SYNTHETIC_PE_TEXT_RVA + 0x40;
+    const arcClone = Buffer.concat([
+      arm64Insn(0xc85f7c08), // ldxr x8, [x0]
+      arm64Insn(0x91000509), // add x9, x8, #1
+      arm64Insn(0xc80a7c09), // stxr w10, x9, [x0]
+      armCbnz(arcCloneRva + 0x0c, arcCloneRva + 0x00, 10), // cbnz w10, loop
+      armTbnz(arcCloneRva + 0x10, arcCloneRva + 0x18, 63, 8), // tbnz x8, #63, trap
+      ARM64_RET, // ret
+      arm64Insn(0xd4200020), // brk #0x1
+    ]);
+    arcClone.copy(text, 0x40);
+
+    // +0x80: frameless leaf exercising clrex, dsb ish, dmb ish, isb, sb, and __fastfail brk #0xf003
+    const barriersRva = SYNTHETIC_PE_TEXT_RVA + 0x80;
+    const barriersLeaf = Buffer.concat([
+      arm64Insn(0xd5033f5f), // clrex
+      arm64Insn(0xd5033b9f), // dsb ish
+      arm64Insn(0xd5033bbf), // dmb ish
+      arm64Insn(0xd5033fdf), // isb
+      arm64Insn(0xd50330ff), // sb
+      armBCond(barriersRva + 0x14, barriersRva + 0x1c, 0), // b.eq fastfail
+      ARM64_RET, // ret
+      arm64Insn(0xd43e0060), // brk #0xf003 (__fastfail)
+    ]);
+    barriersLeaf.copy(text, 0x80);
+
+    // +0xc0: allowed brk-only stub (no ret) MUST still be rejected as a frameless leaf
+    const brkOnlyRva = SYNTHETIC_PE_TEXT_RVA + 0xc0;
+    Buffer.concat([arm64Insn(0xd4200020), arm64Insn(0xd43e0060)]).copy(text, 0xc0);
+
+    // +0xd0: straight-line trapping thunk (brk #0x1; b target) MUST be rejected by single-thunk resolver
+    const trappingThunkRva = SYNTHETIC_PE_TEXT_RVA + 0xd0;
+    Buffer.concat([arm64Insn(0xd4200020), armB(trappingThunkRva + 4, targetDropSlow)]).copy(
+      text,
+      0xd0,
+    );
+
+    // Negative system / exception instructions that MUST stay rejected
+    const badCases: ReadonlyArray<readonly [number, number, string]> = [
+      [0x100, 0xd503307f, "tcommit"],
+      [0x110, 0xd503301f, "unallocated-barrier-op2-0"],
+      [0x120, 0xd50331ff, "non-zero-crm-sb"],
+      [0x130, 0xd4200000, "brk-0"],
+      [0x140, 0xd43e0000, "brk-f000-debugbreak"],
+      [0x150, 0xd4400000, "hlt"],
+      [0x160, 0xd4000001, "svc"],
+      [0x170, 0xd4000002, "hvc"],
+      [0x180, 0xd4000003, "smc"],
+      [0x190, 0x00000000, "udf-zero"],
+    ];
+    for (const [off, word] of badCases) {
+      Buffer.concat([arm64Insn(word), armB(SYNTHETIC_PE_TEXT_RVA + off + 4, targetDropSlow)]).copy(
+        text,
+        off,
+      );
+      Buffer.concat([arm64Insn(word), ARM64_RET]).copy(text, off + 0x100);
+    }
+
+    ARM64_RET.copy(text, 0x400);
+    const img = parsePeImage(syntheticPeArm64({ text }));
+
+    expect(resolveVerifiedFramelessTailTargets(img, arcDropRva, arcDrop.length)).toEqual([
+      targetDropSlow,
+    ]);
+    expect(isVerifiedFramelessLeaf(img, arcDropRva, arcDrop.length)).toBe(false);
+    expect(isVerifiedFramelessLeaf(img, arcCloneRva, arcClone.length)).toBe(true);
+    expect(isVerifiedFramelessLeaf(img, barriersRva, barriersLeaf.length)).toBe(true);
+    expect(isVerifiedFramelessLeaf(img, brkOnlyRva, 8)).toBe(false);
+    expect(resolveVerifiedFramelessTailThunkTarget(img, trappingThunkRva, 8)).toBeUndefined();
+
+    for (const [off, , label] of badCases) {
+      expect(
+        resolveVerifiedFramelessTailTargets(img, SYNTHETIC_PE_TEXT_RVA + off, 8),
+        `${label} tail`,
+      ).toBeUndefined();
+      expect(
+        isVerifiedFramelessLeaf(img, SYNTHETIC_PE_TEXT_RVA + off + 0x100, 8),
+        `${label} leaf`,
+      ).toBe(false);
+    }
+  });
 });

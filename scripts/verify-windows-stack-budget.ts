@@ -11,8 +11,10 @@ import {
   type PeArchitecture,
   type PeFunctionStackMeasurement,
   PeStackDecodeError,
+  arm64InsnModifiesSp,
   decodeX64Instruction,
   findCoveringPdataCandidate,
+  isArm64FramelessNonBranchSystemInsn,
   isExecutableCodeRva,
   isVerifiedFramelessLeaf,
   measurePeFunctionStackBytes,
@@ -2757,25 +2759,6 @@ export function functionDirectlyCallsAnyRva(
   return inspectFunctionCallsToRvas(image, funcBeginRva, funcEndRva, targetRvas).hasDirectCall;
 }
 
-function arm64DropDispatchInsnModifiesSp(u: number): boolean {
-  if ((u & 0x3f800000) >>> 0 === 0x11000000 && (u & 0x1f) === 31) return true;
-  if ((u & 0x3fe00000) >>> 0 === 0x0b200000 && (u & 0x1f) === 31) return true;
-  if (
-    (u & 0x1f800000) >>> 0 === 0x12000000 &&
-    (u & 0x60000000) >>> 0 !== 0x60000000 &&
-    (u & 0x1f) === 31
-  ) {
-    return true;
-  }
-  if ((u & 0xbfc00000) >>> 0 === 0x91800000 && (u & 0x1f) === 31) return true;
-  if ((u & 0x3a800000) >>> 0 === 0x28800000 && ((u >>> 5) & 0x1f) === 31) return true;
-  if ((u & 0x3b200400) >>> 0 === 0x38000400 && ((u >>> 5) & 0x1f) === 31) return true;
-  if ((u & 0xff200c00) >>> 0 === 0xf8200c00 && ((u >>> 5) & 0x1f) === 31) return true;
-  if ((u & 0xbf800000) >>> 0 === 0x0c800000 && ((u >>> 5) & 0x1f) === 31) return true;
-  if ((u & 0xbf800000) >>> 0 === 0x0d800000 && ((u >>> 5) & 0x1f) === 31) return true;
-  return false;
-}
-
 function inspectVerifiedFramelessArm64DropDispatch(
   image: ParsedPeImage,
   rva: number,
@@ -2800,7 +2783,7 @@ function inspectVerifiedFramelessArm64DropDispatch(
   for (let off = 0; off <= code.length - 4; off += 4) {
     const insn = code.readUInt32LE(off);
     const u = insn >>> 0;
-    if ((u & 0x1e000000) >>> 0 === 0x04000000 || arm64DropDispatchInsnModifiesSp(u)) {
+    if ((u & 0x1e000000) >>> 0 === 0x04000000 || arm64InsnModifiesSp(u)) {
       return undefined;
     }
     const op0 = (u >>> 25) & 0xf;
@@ -2812,7 +2795,7 @@ function inspectVerifiedFramelessArm64DropDispatch(
     if ((op0 & 0xe) !== 0xa) {
       return undefined;
     }
-    if ((u & 0xfffff01f) >>> 0 === 0xd503201f) {
+    if (isArm64FramelessNonBranchSystemInsn(u)) {
       continue;
     }
     if ((u & 0xfffffc1f) >>> 0 === 0xd65f0000 || u === 0xd65f0bff || u === 0xd65f0fff) {
