@@ -4436,4 +4436,500 @@ describe("ARM64 PE stack decoding", () => {
       resolveVerifiedFramelessTailTargets(armImg, SYNTHETIC_PE_TEXT_RVA + 0x140, 12),
     ).toBeUndefined();
   });
+
+  it("measures LLVM Windows ARM64 FP-prologue local frames after SEH_PrologEnd alongside jump-table br xN (fixed sub sp, bl __chkstk, ORR MOVi64imm, and stack realignment)", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x400, 0);
+    ARM64_RET.copy(text, 0);
+
+    // 1) Exact LLVM SEH + jump-table pattern (bibcode_desktop_lib::run::closure$2):
+    //    Prologue ends at `add x29, sp, #24` (.seh_add_fp 24; .seh_endprologue),
+    //    followed by `sub sp, sp, #3584` and jump-table `br x10`, restored in packed epilogue `alloc_m 3584`.
+    const fnSeh3584Rva = chkstkRva + 0x20;
+    const fnSeh3584Insns = Buffer.concat([
+      arm64Insn(0xa9bc53f3), // +0:  stp x19, x20, [sp, #-64]!
+      arm64Insn(0xf9000bfc), // +4:  str x28, [sp, #16]
+      arm64Insn(0xa901fbfd), // +8:  stp x29, x30, [sp, #24]
+      arm64Insn(0x910063fd), // +12: add x29, sp, #24 (prolog = 16 B, save = 64 B)
+      arm64Insn(0xd13803ff), // +16: sub sp, sp, #3584
+      arm64Insn(0x910003f3), // +20: mov x19, sp
+      arm64Insn(0x1000004a), // +24: adr x10, +8 (-> +32)
+      arm64Insn(0xd61f0140), // +28: br x10
+      arm64Insn(0x11000400), // +32: add w0, w0, #1 (jump-table arm)
+      arm64Insn(0x913803ff), // +36: add sp, sp, #3584 (epilogue)
+      arm64Insn(0xa941fbfd), // +40: ldp x29, x30, [sp, #24]
+      arm64Insn(0xf9400bfc), // +44: ldr x28, [sp, #16]
+      arm64Insn(0xa8c453f3), // +48: ldp x19, x20, [sp], #64
+      ARM64_RET, // +52
+    ]);
+    fnSeh3584Insns.copy(text, fnSeh3584Rva - chkstkRva);
+
+    // 2) Unpacked EpilogueScopes (e=false) + FP-prologue `bl __chkstk` (20,000 B) + callee-save `alloc_s 64`
+    //    Proves additive measurement (zero false CHKSTK_ALLOC_MISMATCH) alongside jump-table `br x10`.
+    const fnChkstkJtRva = chkstkRva + 0x80;
+    const fnChkstkJtInsns = Buffer.concat([
+      arm64Insn(0xd10103ff), // +0:  sub sp, sp, #64 (alloc_s 64 -> fixedAllocBytes = 64)
+      arm64Insn(0xa9037bfd), // +4:  stp x29, x30, [sp, #48]
+      arm64Insn(0x9100c3fd), // +8:  add x29, sp, #48 (prolog = 12 B)
+      arm64MovzX15(1250), // +12: 1250 * 16 = 20,000 B
+      arm64Bl(fnChkstkJtRva + 16, chkstkRva), // +16
+      ARM64_SUB_SP_X15_LSL4, // +20
+      arm64Insn(0x1000004a), // +24: adr x10, +8 (-> +32)
+      arm64Insn(0xd61f0140), // +28: br x10
+      arm64Insn(0x914013ff), // +32: add sp, sp, #4, lsl #12 (16,384)
+      arm64Insn(0x913883ff), // +36: add sp, sp, #3616
+      arm64Insn(0xa9437bfd), // +40: ldp x29, x30, [sp, #48]
+      arm64Insn(0x910103ff), // +44: add sp, sp, #64
+      ARM64_RET, // +48
+    ]);
+    fnChkstkJtInsns.copy(text, fnChkstkJtRva - chkstkRva);
+
+    // 3) LLVM MOVi64imm emitting `ORR x15, xzr, #0x1ff00` (0xb27823ef -> 2,093,056 B) before `bl __chkstk`.
+    const fnOrr64Rva = chkstkRva + 0xe0;
+    const fnOrr64Insns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16 (prolog = 12 B, save = 32 B)
+      arm64Insn(0xb27823ef), // +12: orr x15, xzr, #0x1ff00 (130,816 * 16 = 2,093,056 B)
+      arm64Bl(fnOrr64Rva + 16, chkstkRva), // +16
+      ARM64_SUB_SP_X15_LSL4, // +20
+      arm64Insn(0x9147ffff), // +24: add sp, sp, #0x1ff, lsl #12
+      arm64Insn(0xa9417bfd), // +28: ldp x29, x30, [sp, #16]
+      arm64Insn(0xf84207f3), // +32: ldr x19, [sp], #32
+      ARM64_RET, // +36
+    ]);
+    fnOrr64Insns.copy(text, fnOrr64Rva - chkstkRva);
+
+    // 4) 32-bit `ORR w15, wzr, #0x100` (0x321803ef -> 4,096 B) + `MOVK w15, #1, lsl #16` (0x10100 * 16 = 1,052,672 B).
+    const fnOrr32MovkRva = chkstkRva + 0x130;
+    const fnOrr32MovkInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0:  stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4:  mov x29, sp (prolog = 8 B, save = 16 B)
+      arm64Insn(0x321803ef), // +8:  orr w15, wzr, #0x100
+      arm64MovkX15(1, 1, true), // +12: movk w15, #1, lsl #16 -> 0x10100
+      arm64Bl(fnOrr32MovkRva + 16, chkstkRva), // +16
+      ARM64_SUB_SP_X15_LSL4, // +20
+      arm64Insn(0x910003bf), // +24: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +28: ldp x29, x30, [sp], #16
+      ARM64_RET, // +32
+    ]);
+    fnOrr32MovkInsns.copy(text, fnOrr32MovkRva - chkstkRva);
+
+    // 5) Small realigned FP-frame (`sub x9, sp, #288; and sp, x9, #-64`) + jump-table `br x10`
+    //    + `sub sp, x29, #16` epilogue matching `add_fp 16` (E=1, EpilogueOffset=0).
+    //    Worst-case stack: 32 (save) + 288 + (64 - 16) = 368 B.
+    const fnRealignSmallRva = chkstkRva + 0x180;
+    const fnRealignSmallInsns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16 (prolog = 12 B, save = 32 B)
+      arm64Insn(0xd10483e9), // +12: sub x9, sp, #288
+      arm64Insn(0x927ae53f), // +16: and sp, x9, #~63
+      arm64Insn(0x1000004a), // +20: adr x10, +8 (-> +28)
+      arm64Insn(0xd61f0140), // +24: br x10
+      arm64Insn(0xd10043bf), // +28: sub sp, x29, #16 (valid FP restore matching add_fp 16)
+      arm64Insn(0xa9417bfd), // +32: ldp x29, x30, [sp, #16]
+      arm64Insn(0xf84207f3), // +36: ldr x19, [sp], #32
+      ARM64_RET, // +40
+    ]);
+    fnRealignSmallInsns.copy(text, fnRealignSmallRva - chkstkRva);
+
+    // 6) Large realigned FP-frame (`bl __chkstk` 16,464 B + `add x15, sp, #48; and sp, x15, #-64`) + `br x10`
+    //    + `sub sp, x29, #16` epilogue. No double-count of alignment padding: 32 + 16,464 = 16,496 B.
+    const fnRealignLargeRva = chkstkRva + 0x1e0;
+    const fnRealignLargeInsns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16 (prolog = 12 B, save = 32 B)
+      arm64MovzX15(1029), // +12: 1029 * 16 = 16,464 B (16,384 + 32 + 48)
+      arm64Bl(fnRealignLargeRva + 16, chkstkRva), // +16
+      ARM64_SUB_SP_X15_LSL4, // +20
+      arm64Insn(0x9100c3ef), // +24: add x15, sp, #48
+      arm64Insn(0x927ae5ff), // +28: and sp, x15, #~63
+      arm64Insn(0x1000004a), // +32: adr x10, +8 (-> +40)
+      arm64Insn(0xd61f0140), // +36: br x10
+      arm64Insn(0xd10043bf), // +40: sub sp, x29, #16
+      arm64Insn(0xa9417bfd), // +44: ldp x29, x30, [sp, #16]
+      arm64Insn(0xf84207f3), // +48: ldr x19, [sp], #32
+      ARM64_RET, // +52
+    ]);
+    fnRealignLargeInsns.copy(text, fnRealignLargeRva - chkstkRva);
+
+    // 7) Extra-large realigned FP-frame (Align = 8192, RealignmentPadding = 8176 >= 4096):
+    //    `movz x16, #8176; add x15, sp, x16, uxtx #0; and sp, x15, #~8191` after `bl __chkstk` (24,560 B).
+    const fnRealign8kRva = chkstkRva + 0x240;
+    const fnRealign8kInsns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16 (prolog = 12 B, save = 32 B)
+      arm64MovzX15(1535), // +12: 1535 * 16 = 24,560 B (16,384 + 8,176)
+      arm64Bl(fnRealign8kRva + 16, chkstkRva), // +16
+      ARM64_SUB_SP_X15_LSL4, // +20
+      arm64Insn((0xd2800010 | (8176 << 5)) >>> 0), // +24: movz x16, #8176
+      arm64Insn(0x8b3063ef), // +28: add x15, sp, x16, uxtx #0
+      arm64Insn(0x9273c9ff), // +32: and sp, x15, #~8191
+      arm64Insn(0xd10043bf), // +36: sub sp, x29, #16
+      arm64Insn(0xa9417bfd), // +40: ldp x29, x30, [sp, #16]
+      arm64Insn(0xf84207f3), // +44: ldr x19, [sp], #32
+      ARM64_RET, // +48
+    ]);
+    fnRealign8kInsns.copy(text, fnRealign8kRva - chkstkRva);
+
+    const xdatas = [
+      // 1) Packed epilogue at byte index 7: alloc_m 3584 (0xc0, 0xe0), save_fplr 24 (0x43), save_reg x28 16 (0xd2, 0x42), save_regp_x 64 (0x28), end
+      packArm64Xdata({
+        functionLengthBytes: fnSeh3584Insns.length,
+        e: true,
+        epilogCount: 7,
+        opcodes: [
+          0xe2, 0x03, 0x43, 0xd2, 0x42, 0x28, 0xe4, 0xc0, 0xe0, 0x43, 0xd2, 0x42, 0x28, 0xe4,
+        ],
+      }),
+      // 2) Unpacked epilogue scope starting at byte index 5: alloc_l 16384, alloc_m 3616, save_fplr 48, alloc_s 64, end
+      packArm64Xdata({
+        functionLengthBytes: fnChkstkJtInsns.length,
+        e: false,
+        epilogScopes: [(5 << 22) | 8],
+        opcodes: [
+          0xe2, 0x06, 0x46, 0x04, 0xe4, 0xe0, 0x00, 0x04, 0x00, 0xc0, 0xe2, 0x46, 0x04, 0xe4,
+        ],
+      }),
+      // 3) Packed epilogue at byte index 6: alloc_l 2,093,056 (0x01ff00), save_fplr 16, save_reg_x 32, end
+      packArm64Xdata({
+        functionLengthBytes: fnOrr64Insns.length,
+        e: true,
+        epilogCount: 6,
+        opcodes: [
+          0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4, 0xe0, 0x01, 0xff, 0x00, 0x42, 0xd4, 0x03, 0xe4,
+        ],
+      }),
+      // 4) E=1, EpilogueOffset=0 (set_fp)
+      packArm64Xdata({
+        functionLengthBytes: fnOrr32MovkInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      // 5) E=1, EpilogueOffset=0 (add_fp 16)
+      packArm64Xdata({
+        functionLengthBytes: fnRealignSmallInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4],
+      }),
+      // 6) E=1, EpilogueOffset=0 (add_fp 16)
+      packArm64Xdata({
+        functionLengthBytes: fnRealignLargeInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4],
+      }),
+      // 7) E=1, EpilogueOffset=0 (add_fp 16)
+      packArm64Xdata({
+        functionLengthBytes: fnRealign8kInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4],
+      }),
+    ];
+    let xOff = 0;
+    const rvas = [
+      fnSeh3584Rva,
+      fnChkstkJtRva,
+      fnOrr64Rva,
+      fnOrr32MovkRva,
+      fnRealignSmallRva,
+      fnRealignLargeRva,
+      fnRealign8kRva,
+    ];
+    const pdata = Buffer.concat(
+      rvas.map((rva, idx) => {
+        const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+        xOff += xdatas[idx]!.length;
+        return entry;
+      }),
+    );
+    const image = parsePeImage(syntheticPeArm64({ text, pdata, xdata: Buffer.concat(xdatas) }));
+    const chkstkSet = new Set([chkstkRva]);
+
+    const mSeh3584 = measurePeFunctionStackBytes(
+      image,
+      fnSeh3584Rva,
+      "llvm_seh_jt_3584",
+      chkstkSet,
+    );
+    expect(mSeh3584.prologueSaveBytes).toBe(64);
+    expect(mSeh3584.fixedAllocBytes).toBe(3584);
+    expect(mSeh3584.probedBytes).toBeUndefined();
+    expect(mSeh3584.totalBytes).toBe(3648);
+
+    const mChkstkJt = measurePeFunctionStackBytes(
+      image,
+      fnChkstkJtRva,
+      "llvm_fp_chkstk_jt_20000",
+      chkstkSet,
+    );
+    expect(mChkstkJt.fixedAllocBytes).toBe(64);
+    expect(mChkstkJt.probedBytes).toBe(20_000);
+    expect(mChkstkJt.hasChkstkProbe).toBe(true);
+    expect(mChkstkJt.totalBytes).toBe(20_064);
+
+    const mOrr64 = measurePeFunctionStackBytes(image, fnOrr64Rva, "llvm_orr64_chkstk", chkstkSet);
+    expect(mOrr64.probedBytes).toBe(2_093_056);
+    expect(mOrr64.totalBytes).toBe(2_093_088);
+
+    const mOrr32Movk = measurePeFunctionStackBytes(
+      image,
+      fnOrr32MovkRva,
+      "llvm_orr32_movk_chkstk",
+      chkstkSet,
+    );
+    expect(mOrr32Movk.probedBytes).toBe(1_052_672);
+    expect(mOrr32Movk.totalBytes).toBe(1_052_688);
+
+    const mRealignSmall = measurePeFunctionStackBytes(
+      image,
+      fnRealignSmallRva,
+      "llvm_realign_small_jt",
+      chkstkSet,
+    );
+    expect(mRealignSmall.prologueSaveBytes).toBe(32);
+    expect(mRealignSmall.fixedAllocBytes).toBe(336);
+    expect(mRealignSmall.totalBytes).toBe(368);
+
+    const mRealignLarge = measurePeFunctionStackBytes(
+      image,
+      fnRealignLargeRva,
+      "llvm_realign_large_jt",
+      chkstkSet,
+    );
+    expect(mRealignLarge.prologueSaveBytes).toBe(32);
+    expect(mRealignLarge.probedBytes).toBe(16_464);
+    expect(mRealignLarge.totalBytes).toBe(16_496);
+
+    const mRealign8k = measurePeFunctionStackBytes(
+      image,
+      fnRealign8kRva,
+      "llvm_realign_8k",
+      chkstkSet,
+    );
+    expect(mRealign8k.prologueSaveBytes).toBe(32);
+    expect(mRealign8k.probedBytes).toBe(24_560);
+    expect(mRealign8k.totalBytes).toBe(24_592);
+  });
+
+  it("fails closed on adversarial ARM64 FP-prologue loops, ADR/ADRP prologue targets, mismatched epilogues, jump-table body allocs, unbacked AND SP, and excess sub sp, x29", () => {
+    const chkstkRva = SYNTHETIC_PE_TEXT_RVA;
+    const text = Buffer.alloc(0x400, 0);
+    ARM64_RET.copy(text, 0);
+
+    // 1) Direct branch from jump-table arm targeting entry-block `sub sp, sp, #3584`
+    const fnBackedgeRva = chkstkRva + 0x20;
+    const fnBackedgeInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0:  stp x29, x30, [sp, #-16]!
+      arm64Insn(0x910003fd), // +4:  mov x29, sp (prolog = 8 B)
+      arm64Insn(0xd13803ff), // +8:  sub sp, sp, #3584
+      arm64Insn(0xd61f0140), // +12: br x10
+      arm64Insn((0x14000000 | (-2 & 0x03ffffff)) >>> 0), // +16: b -8 (-> +8!)
+      arm64Insn(0x913803ff), // +20: add sp, sp, #3584
+      arm64Insn(0xa8c17bfd), // +24: ldp x29, x30, [sp], #16
+      ARM64_RET, // +28
+    ]);
+    fnBackedgeInsns.copy(text, fnBackedgeRva - chkstkRva);
+
+    // 2) ADR targeting FP-prologue `bl __chkstk` even with matching `mov sp, x29` epilogue
+    const fnAdrLoopRva = chkstkRva + 0x60;
+    const fnAdrLoopInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64MovzX15(256), // +8:  4,096 B
+      arm64Bl(fnAdrLoopRva + 12, chkstkRva), // +12
+      ARM64_SUB_SP_X15_LSL4, // +16
+      arm64Insn(0xb4000060), // +20: cbz x0, +12 (-> +32)
+      arm64Insn((0x10000008 | (((-16 >> 2) & 0x7ffff) << 5) | ((-16 & 3) << 29)) >>> 0), // +24: adr x8, -16 (-> +8)
+      arm64Insn(0xd61f0100), // +28: br x8
+      arm64Insn(0x910003bf), // +32: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +36: ldp x29, x30, [sp], #16
+      ARM64_RET, // +40
+    ]);
+    fnAdrLoopInsns.copy(text, fnAdrLoopRva - chkstkRva);
+
+    // 3) ADRP + ADD targeting FP-prologue `sub sp, sp, #3584`
+    const fnAdrpLoopRva = chkstkRva + 0xc0;
+    const adrpTargetOffInPage = (fnAdrpLoopRva + 8) & 0xfff;
+    const fnAdrpLoopInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64Insn(0xd13803ff), // +8:  sub sp, sp, #3584
+      arm64Insn(0x90000008), // +12: adrp x8, +0 (same 4KiB page as +8)
+      ARM64_NOP, // +16
+      arm64Insn((0x91000108 | (adrpTargetOffInPage << 10)) >>> 0), // +20: add x8, x8, #(rva+8 & 0xfff)
+      arm64Insn(0xd61f0100), // +24: br x8
+      arm64Insn(0x913803ff), // +28: add sp, sp, #3584
+      arm64Insn(0xa8c17bfd), // +32: ldp x29, x30, [sp], #16
+      ARM64_RET, // +36
+    ]);
+    fnAdrpLoopInsns.copy(text, fnAdrpLoopRva - chkstkRva);
+
+    // 4) Entry-block `sub sp, sp, #3584` + hidden `sub sp, sp, #64` in jump-table arm
+    const fnJtArmSubRva = chkstkRva + 0x110;
+    const fnJtArmSubInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64Insn(0xd13803ff), // +8:  sub sp, sp, #3584
+      arm64Insn(0xd61f0140), // +12: br x10
+      arm64Insn(0xd10103ff), // +16: sub sp, sp, #64 (unreachable body alloc!)
+      arm64Insn(0x910103ff), // +20: add sp, sp, #64
+      arm64Insn(0x913803ff), // +24: add sp, sp, #3584
+      arm64Insn(0xa8c17bfd), // +28: ldp x29, x30, [sp], #16
+      ARM64_RET, // +32
+    ]);
+    fnJtArmSubInsns.copy(text, fnJtArmSubRva - chkstkRva);
+
+    // 5) Mismatched `.xdata` epilogue (`alloc_m 1024` vs `sub sp, sp, #3584`) before `br x10`
+    const fnMismatchEpilogRva = chkstkRva + 0x160;
+    const fnMismatchEpilogInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4 (prolog = 8 B)
+      arm64Insn(0xd13803ff), // +8:  sub sp, sp, #3584
+      arm64Insn(0xd61f0140), // +12: br x10
+      arm64Insn(0x913803ff), // +16: add sp, sp, #3584
+      arm64Insn(0xa8c17bfd), // +20: ldp x29, x30, [sp], #16
+      ARM64_RET, // +24
+    ]);
+    fnMismatchEpilogInsns.copy(text, fnMismatchEpilogRva - chkstkRva);
+
+    // 6) `and sp, x9, #-64` where x9 is NOT derived from sp
+    const fnBadAndSpRva = chkstkRva + 0x1a0;
+    const fnBadAndSpInsns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16
+      arm64Insn(0xaa0003e9), // +12: mov x9, x0 (untrusted!)
+      arm64Insn(0x927ae53f), // +16: and sp, x9, #~63
+      arm64Insn(0xd10043bf), // +20: sub sp, x29, #16
+      arm64Insn(0xa9417bfd), // +24: ldp x29, x30, [sp, #16]
+      arm64Insn(0xf84207f3), // +28: ldr x19, [sp], #32
+      ARM64_RET, // +32
+    ]);
+    fnBadAndSpInsns.copy(text, fnBadAndSpRva - chkstkRva);
+
+    // 7) `sub sp, x29, #32` exceeding `add_fp 16` MUST still fail closed
+    const fnExcessSubFpRva = chkstkRva + 0x1f0;
+    const fnExcessSubFpInsns = Buffer.concat([
+      arm64Insn(0xf81e0ff3), // +0:  str x19, [sp, #-32]!
+      arm64Insn(0xa9017bfd), // +4:  stp x29, x30, [sp, #16]
+      arm64Insn(0x910043fd), // +8:  add x29, sp, #16
+      arm64Insn(0xd10083bf), // +12: sub sp, x29, #32 (> fpOffsetBytes=16!)
+      arm64Insn(0xa9417bfd), // +16
+      arm64Insn(0xf84207f3), // +20
+      ARM64_RET, // +24
+    ]);
+    fnExcessSubFpInsns.copy(text, fnExcessSubFpRva - chkstkRva);
+
+    // 8) Entry-block `sub sp, sp, #3584` + `x29` clobber before `br x10` with FP-relative restore
+    const fnX29ClobberJtRva = chkstkRva + 0x230;
+    const fnX29ClobberJtInsns = Buffer.concat([
+      arm64Insn(0xa9bf7bfd), // +0
+      arm64Insn(0x910003fd), // +4
+      arm64Insn(0xd13803ff), // +8:  sub sp, sp, #3584
+      arm64Insn(0xd10043fd), // +12: sub x29, sp, #16 (clobbers x29!)
+      arm64Insn(0xd61f0140), // +16: br x10
+      arm64Insn(0x910003bf), // +20: mov sp, x29
+      arm64Insn(0xa8c17bfd), // +24
+      ARM64_RET, // +28
+    ]);
+    fnX29ClobberJtInsns.copy(text, fnX29ClobberJtRva - chkstkRva);
+
+    const xdatas = [
+      packArm64Xdata({
+        functionLengthBytes: fnBackedgeInsns.length,
+        e: true,
+        epilogCount: 3,
+        opcodes: [0xe1, 0x81, 0xe4, 0xc0, 0xe0, 0x81, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnAdrLoopInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnAdrpLoopInsns.length,
+        e: true,
+        epilogCount: 3,
+        opcodes: [0xe1, 0x81, 0xe4, 0xc0, 0xe0, 0x81, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnJtArmSubInsns.length,
+        e: true,
+        epilogCount: 3,
+        opcodes: [0xe1, 0x81, 0xe4, 0xc0, 0xe0, 0x81, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnMismatchEpilogInsns.length,
+        e: true,
+        epilogCount: 3,
+        opcodes: [0xe1, 0x81, 0xe4, 0xc0, 0x40, 0x81, 0xe4], // alloc_m 1024 != 3584
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnBadAndSpInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnExcessSubFpInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe2, 0x02, 0x42, 0xd4, 0x03, 0xe4],
+      }),
+      packArm64Xdata({
+        functionLengthBytes: fnX29ClobberJtInsns.length,
+        e: true,
+        epilogCount: 0,
+        opcodes: [0xe1, 0x81, 0xe4],
+      }),
+    ];
+    let xOff = 0;
+    const rvas = [
+      fnBackedgeRva,
+      fnAdrLoopRva,
+      fnAdrpLoopRva,
+      fnJtArmSubRva,
+      fnMismatchEpilogRva,
+      fnBadAndSpRva,
+      fnExcessSubFpRva,
+      fnX29ClobberJtRva,
+    ];
+    const pdata = Buffer.concat(
+      rvas.map((rva, idx) => {
+        const entry = packArm64PdataXdata(rva, SYNTHETIC_PE_XDATA_RVA + xOff);
+        xOff += xdatas[idx]!.length;
+        return entry;
+      }),
+    );
+    const image = parsePeImage(syntheticPeArm64({ text, pdata, xdata: Buffer.concat(xdatas) }));
+    const chkstkSet = new Set([chkstkRva]);
+
+    for (const [rva, name] of [
+      [fnBackedgeRva, "fp_prolog_direct_backedge"],
+      [fnAdrLoopRva, "fp_prolog_adr_loop"],
+      [fnAdrpLoopRva, "fp_prolog_adrp_loop"],
+      [fnJtArmSubRva, "fp_prolog_jt_arm_sub_sp"],
+      [fnMismatchEpilogRva, "fp_prolog_mismatched_epilog"],
+      [fnBadAndSpRva, "fp_prolog_unbacked_and_sp"],
+      [fnExcessSubFpRva, "fp_prolog_excess_sub_sp_x29"],
+      [fnX29ClobberJtRva, "fp_prolog_x29_clobber_jt"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        measurePeFunctionStackBytes(image, rva, name, chkstkSet);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, name).toBeInstanceOf(PeStackDecodeError);
+      expect((caught as PeStackDecodeError).code, name).toBe("UNRESOLVED_CHKSTK_PROBE");
+    }
+  });
 });

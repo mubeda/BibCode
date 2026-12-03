@@ -1669,12 +1669,21 @@ function scanX64ChkstkProbe(
   return probedBytes;
 }
 
+interface Arm64EpilogSummary {
+  readonly preIndexedSaveBytes: number;
+  readonly fixedAllocBytes: number;
+  readonly hasFpRestore: boolean;
+}
+
 interface Arm64UnwindResult {
   readonly endAddress: number;
   readonly preIndexedSaveBytes: number;
   readonly fixedAllocBytes: number;
   readonly prologByteLength: number | undefined;
   readonly isPacked: boolean;
+  readonly hasFpSetup: boolean;
+  readonly fpOffsetBytes: number;
+  readonly epilogs: readonly Arm64EpilogSummary[];
 }
 
 function decodeArm64OpcodeStream(
@@ -1682,47 +1691,42 @@ function decodeArm64OpcodeStream(
   startIndex: number,
   symbolName: string,
   rva: number,
-  accumulateProlog: boolean,
 ): {
   readonly preIndexedSaveBytes: number;
   readonly fixedAllocBytes: number;
   readonly prologInsns: number;
+  readonly hasFpSetup: boolean;
+  readonly fpOffsetBytes: number;
 } {
   let preIndexedSaveBytes = 0;
   let fixedAllocBytes = 0;
   let prologInsns = 0;
+  let hasFpSetup = false;
+  let fpOffsetBytes = 0;
   let cursor = startIndex;
 
   while (cursor < codes.length) {
     const b0 = codes[cursor]!;
     if (b0 <= 0x1f) {
-      if (accumulateProlog) {
-        fixedAllocBytes += (b0 & 0x1f) * 16;
-        prologInsns += 1;
-      }
+      fixedAllocBytes += (b0 & 0x1f) * 16;
+      prologInsns += 1;
       cursor += 1;
       continue;
     }
     if (b0 <= 0x3f) {
-      if (accumulateProlog) {
-        preIndexedSaveBytes += (b0 & 0x1f) * 8;
-        prologInsns += 1;
-      }
+      preIndexedSaveBytes += (b0 & 0x1f) * 8;
+      prologInsns += 1;
       cursor += 1;
       continue;
     }
     if (b0 <= 0x7f) {
-      if (accumulateProlog) {
-        prologInsns += 1;
-      }
+      prologInsns += 1;
       cursor += 1;
       continue;
     }
     if (b0 <= 0xbf) {
-      if (accumulateProlog) {
-        preIndexedSaveBytes += ((b0 & 0x3f) + 1) * 8;
-        prologInsns += 1;
-      }
+      preIndexedSaveBytes += ((b0 & 0x3f) + 1) * 8;
+      prologInsns += 1;
       cursor += 1;
       continue;
     }
@@ -1742,20 +1746,18 @@ function decodeArm64OpcodeStream(
         );
       }
       const b1 = codes[cursor + 1]!;
-      if (accumulateProlog) {
-        if (b0 <= 0xc7) {
-          fixedAllocBytes += (((b0 & 0x07) << 8) | b1) * 16;
-        } else if (b0 >= 0xcc && b0 <= 0xcf) {
-          preIndexedSaveBytes += ((b1 & 0x3f) + 1) * 8;
-        } else if (b0 >= 0xd4 && b0 <= 0xd5) {
-          preIndexedSaveBytes += ((b1 & 0x1f) + 1) * 8;
-        } else if (b0 >= 0xda && b0 <= 0xdb) {
-          preIndexedSaveBytes += ((b1 & 0x3f) + 1) * 8;
-        } else if (b0 === 0xde) {
-          preIndexedSaveBytes += ((b1 & 0x1f) + 1) * 8;
-        }
-        prologInsns += 1;
+      if (b0 <= 0xc7) {
+        fixedAllocBytes += (((b0 & 0x07) << 8) | b1) * 16;
+      } else if (b0 >= 0xcc && b0 <= 0xcf) {
+        preIndexedSaveBytes += ((b1 & 0x3f) + 1) * 8;
+      } else if (b0 >= 0xd4 && b0 <= 0xd5) {
+        preIndexedSaveBytes += ((b1 & 0x1f) + 1) * 8;
+      } else if (b0 >= 0xda && b0 <= 0xdb) {
+        preIndexedSaveBytes += ((b1 & 0x3f) + 1) * 8;
+      } else if (b0 === 0xde) {
+        preIndexedSaveBytes += ((b1 & 0x1f) + 1) * 8;
       }
+      prologInsns += 1;
       cursor += 2;
       continue;
     }
@@ -1769,20 +1771,23 @@ function decodeArm64OpcodeStream(
             { symbolName, rva },
           );
         }
-        if (accumulateProlog) {
-          fixedAllocBytes +=
-            ((codes[cursor + 1]! << 16) | (codes[cursor + 2]! << 8) | codes[cursor + 3]!) * 16;
-          prologInsns += 1;
-        }
+        fixedAllocBytes +=
+          ((codes[cursor + 1]! << 16) | (codes[cursor + 2]! << 8) | codes[cursor + 3]!) * 16;
+        prologInsns += 1;
         cursor += 4;
         break;
       case 0xe1: // set_fp
+        if (!hasFpSetup) {
+          hasFpSetup = true;
+          fpOffsetBytes = 0;
+        }
+        prologInsns += 1;
+        cursor += 1;
+        break;
       case 0xe3: // nop
       case 0xe6: // save_next
       case 0xfc: // pac_sign_lr
-        if (accumulateProlog) {
-          prologInsns += 1;
-        }
+        prologInsns += 1;
         cursor += 1;
         break;
       case 0xe2: // add_fp
@@ -1793,13 +1798,15 @@ function decodeArm64OpcodeStream(
             { symbolName, rva },
           );
         }
-        if (accumulateProlog) {
-          prologInsns += 1;
+        if (!hasFpSetup) {
+          hasFpSetup = true;
+          fpOffsetBytes = codes[cursor + 1]! * 8;
         }
+        prologInsns += 1;
         cursor += 2;
         break;
       case 0xe4: // end
-        return { preIndexedSaveBytes, fixedAllocBytes, prologInsns };
+        return { preIndexedSaveBytes, fixedAllocBytes, prologInsns, hasFpSetup, fpOffsetBytes };
       case 0xe5: // end_c
         cursor += 1;
         break;
@@ -1821,12 +1828,10 @@ function decodeArm64OpcodeStream(
             { symbolName, rva },
           );
         }
-        if (accumulateProlog && (b1 & 0x20) !== 0) {
+        if ((b1 & 0x20) !== 0) {
           preIndexedSaveBytes += ((b2 & 0x3f) + 1) * 16;
         }
-        if (accumulateProlog) {
-          prologInsns += 1;
-        }
+        prologInsns += 1;
         cursor += 3;
         break;
       }
@@ -1910,6 +1915,9 @@ function decodeArm64UnwindInfo(
         fixedAllocBytes: frameSizeBytes,
         prologByteLength: 0,
         isPacked: true,
+        hasFpSetup: false,
+        fpOffsetBytes: 0,
+        epilogs: [],
       };
     }
     const canonicalPrologBytes = computePackedArm64PrologBytes(entry.unwindInfo);
@@ -1919,6 +1927,9 @@ function decodeArm64UnwindInfo(
       fixedAllocBytes: frameSizeBytes,
       prologByteLength: canonicalPrologBytes <= funcLenBytes ? canonicalPrologBytes : undefined,
       isPacked: true,
+      hasFpSetup: false,
+      fpOffsetBytes: 0,
+      epilogs: [],
     };
   }
   if (flag !== 0) {
@@ -1997,20 +2008,37 @@ function decodeArm64UnwindInfo(
       fixedAllocBytes: 0,
       prologByteLength: 0,
       isPacked: false,
+      hasFpSetup: false,
+      fpOffsetBytes: 0,
+      epilogs: [],
     };
   }
 
-  const prolog = decodeArm64OpcodeStream(codes, 0, symbolName, entry.beginAddress, true);
-  if (eBit && epilogCount > 0) {
-    if (epilogCount >= codeByteLen) {
-      throw new PeStackDecodeError(
-        "TRUNCATED_ARM64_XDATA",
-        `ARM64 packed epilog index ${epilogCount} exceeds unwind bytecode length ${codeByteLen} in ${symbolName}`,
-        { symbolName, rva: entry.beginAddress },
-      );
+  const prolog = decodeArm64OpcodeStream(codes, 0, symbolName, entry.beginAddress);
+  const epilogs: Arm64EpilogSummary[] = [];
+  if (eBit) {
+    if (epilogCount === 0) {
+      epilogs.push({
+        preIndexedSaveBytes: prolog.preIndexedSaveBytes,
+        fixedAllocBytes: prolog.fixedAllocBytes,
+        hasFpRestore: prolog.hasFpSetup,
+      });
+    } else {
+      if (epilogCount >= codeByteLen) {
+        throw new PeStackDecodeError(
+          "TRUNCATED_ARM64_XDATA",
+          `ARM64 packed epilog index ${epilogCount} exceeds unwind bytecode length ${codeByteLen} in ${symbolName}`,
+          { symbolName, rva: entry.beginAddress },
+        );
+      }
+      const ep = decodeArm64OpcodeStream(codes, epilogCount, symbolName, entry.beginAddress);
+      epilogs.push({
+        preIndexedSaveBytes: ep.preIndexedSaveBytes,
+        fixedAllocBytes: ep.fixedAllocBytes,
+        hasFpRestore: ep.hasFpSetup,
+      });
     }
-    decodeArm64OpcodeStream(codes, epilogCount, symbolName, entry.beginAddress, false);
-  } else if (!eBit) {
+  } else {
     for (let i = 0; i < epilogCount; i += 1) {
       const scope = fullSlice.readUInt32LE(bodyOffset + i * 4);
       const startIndex = (scope >>> 22) & 0x3ff;
@@ -2021,7 +2049,12 @@ function decodeArm64UnwindInfo(
           { symbolName, rva: entry.beginAddress },
         );
       }
-      decodeArm64OpcodeStream(codes, startIndex, symbolName, entry.beginAddress, false);
+      const ep = decodeArm64OpcodeStream(codes, startIndex, symbolName, entry.beginAddress);
+      epilogs.push({
+        preIndexedSaveBytes: ep.preIndexedSaveBytes,
+        fixedAllocBytes: ep.fixedAllocBytes,
+        hasFpRestore: ep.hasFpSetup,
+      });
     }
   }
 
@@ -2031,6 +2064,9 @@ function decodeArm64UnwindInfo(
     fixedAllocBytes: prolog.fixedAllocBytes,
     prologByteLength: Math.min(funcLenBytes, prolog.prologInsns * 4),
     isPacked: false,
+    hasFpSetup: prolog.hasFpSetup,
+    fpOffsetBytes: prolog.fpOffsetBytes,
+    epilogs,
   };
 }
 
@@ -2074,6 +2110,263 @@ function arm64InsnCanSkipForX15BackwardWalk(insn: number): boolean {
   // Non-writeback unsigned-offset ldr/ldrb/ldrh writing Rt != 15
   if ((insn & 0x3fc00000) >>> 0 === 0x39400000 && (insn & 0x1f) !== 15) {
     return true;
+  }
+  // Non-writeback GPR load pair (ldp/ldnp) writing Rt != 15 && Rt2 != 15
+  if (
+    (insn & 0x3ec00000) >>> 0 === 0x28400000 &&
+    (insn & 0x1f) !== 15 &&
+    ((insn >>> 10) & 0x1f) !== 15
+  ) {
+    return true;
+  }
+  // SIMD/FP load/store pair (V=1) without writeback onto Rn=15
+  if (
+    (insn & 0x3e000000) >>> 0 === 0x2c000000 &&
+    (insn & 0xc0000000) >>> 0 !== 0xc0000000 &&
+    ((insn & 0x00800000) === 0 || ((insn >>> 5) & 0x1f) !== 15)
+  ) {
+    return true;
+  }
+  // SIMD/FP load/store single (V=1) without writeback onto Rn=15
+  if (
+    (insn & 0x3f000000) >>> 0 === 0x3d000000 ||
+    (insn & 0x3f200c00) >>> 0 === 0x3c000000 ||
+    ((insn & 0x3f200400) >>> 0 === 0x3c000400 && ((insn >>> 5) & 0x1f) !== 15)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function decodeArm64LogicalImmediate(
+  sf: 0 | 1,
+  n: number,
+  immr: number,
+  imms: number,
+): bigint | undefined {
+  if (sf === 0 && n !== 0) {
+    return undefined;
+  }
+  const combined = ((n & 1) << 6) | (~imms & 0x3f);
+  let len = -1;
+  for (let bit = 6; bit >= 1; bit -= 1) {
+    if ((combined & (1 << bit)) !== 0) {
+      len = bit;
+      break;
+    }
+  }
+  if (len < 1) {
+    return undefined;
+  }
+  const levels = (1 << len) - 1;
+  const s = imms & levels;
+  if (s === levels) {
+    return undefined;
+  }
+  const r = immr & levels;
+  const esize = 1 << len;
+  const esizeBig = BigInt(esize);
+  const elemMask = (1n << esizeBig) - 1n;
+  const welem = (1n << BigInt(s + 1)) - 1n;
+  const rBig = BigInt(r);
+  const rotated =
+    r === 0 ? welem : ((welem >> rBig) | ((welem << (esizeBig - rBig)) & elemMask)) & elemMask;
+  const regSize = sf === 1 ? 64 : 32;
+  let result = 0n;
+  for (let shift = 0; shift < regSize; shift += esize) {
+    result |= rotated << BigInt(shift);
+  }
+  return result;
+}
+
+function decodeArm64AndSpAlignBytes(
+  insn: number,
+): { readonly rn: number; readonly alignBytes: number } | undefined {
+  const u = insn >>> 0;
+  // AND SP, Xn, #AndMask (64-bit logical immediate, opc=00, Rd=31=SP)
+  if ((u & 0xff80001f) >>> 0 !== 0x9200001f) {
+    return undefined;
+  }
+  const rn = (u >>> 5) & 0x1f;
+  if (rn === 31) {
+    return undefined;
+  }
+  const n = (u >>> 22) & 1;
+  const immr = (u >>> 16) & 0x3f;
+  const imms = (u >>> 10) & 0x3f;
+  const mask = decodeArm64LogicalImmediate(1, n, immr, imms);
+  if (mask === undefined) {
+    return undefined;
+  }
+  const lowMask = ~mask & 0xffffffffffffffffn;
+  if (lowMask < 15n || lowMask > 65535n || ((lowMask + 1n) & lowMask) !== 0n) {
+    return undefined;
+  }
+  return { rn, alignBytes: Number(lowMask + 1n) };
+}
+
+function tryApplyArm64GprConstInsn(u: number, regConst: Map<number, bigint>): number | undefined {
+  const rd = u & 0x1f;
+  if (rd === 31) {
+    return undefined;
+  }
+  const is32Bit = (u & 0x80000000) === 0;
+  const hw = (u >>> 21) & 0x3;
+  const imm16 = (u >>> 5) & 0xffff;
+  if ((u & 0x7f800000) >>> 0 === 0x52800000) {
+    // MOVZ wD/xD, #imm16{, lsl #shift}
+    if (is32Bit && hw >= 2) {
+      regConst.delete(rd);
+      return rd;
+    }
+    regConst.set(rd, BigInt(imm16) << BigInt(hw * 16));
+    return rd;
+  }
+  if ((u & 0x7f800000) >>> 0 === 0x72800000) {
+    // MOVK wD/xD, #imm16{, lsl #shift}
+    if (is32Bit && hw >= 2) {
+      regConst.delete(rd);
+      return rd;
+    }
+    const prev = regConst.get(rd);
+    if (prev !== undefined) {
+      const shift = BigInt(hw * 16);
+      const cleared = prev & ~(0xffffn << shift);
+      const updated = cleared | (BigInt(imm16) << shift);
+      regConst.set(rd, is32Bit ? updated & 0xffffffffn : updated);
+    }
+    return rd;
+  }
+  if ((u & 0x7f8003e0) >>> 0 === 0x320003e0) {
+    // ORR wD/xD, wzr/xzr, #logical_imm
+    const sf = ((u >>> 31) & 1) as 0 | 1;
+    const n = (u >>> 22) & 1;
+    const immr = (u >>> 16) & 0x3f;
+    const imms = (u >>> 10) & 0x3f;
+    const val = decodeArm64LogicalImmediate(sf, n, immr, imms);
+    if (val !== undefined) {
+      regConst.set(rd, val);
+    } else {
+      regConst.delete(rd);
+    }
+    return rd;
+  }
+  return undefined;
+}
+
+function arm64InsnCannotWriteGpr(u: number, reg: number): boolean {
+  if (u === 0xd503201f) {
+    return true;
+  }
+  if ((u & 0x1c000000) >>> 0 === 0x10000000 && (u & 0x1f) !== reg) {
+    return true;
+  }
+  if ((u & 0x0e000000) >>> 0 === 0x0a000000 && (u & 0x1f) !== reg) {
+    return true;
+  }
+  if (
+    (u & 0x3e400000) >>> 0 === 0x28000000 &&
+    (u & 0x40000000) === 0 &&
+    ((u & 0x00800000) === 0 || ((u >>> 5) & 0x1f) !== reg)
+  ) {
+    return true;
+  }
+  if (
+    (u & 0x3fc00000) >>> 0 === 0x39000000 ||
+    (u & 0x3fe00c00) >>> 0 === 0x38000000 ||
+    ((u & 0x3fe00400) >>> 0 === 0x38000400 && ((u >>> 5) & 0x1f) !== reg)
+  ) {
+    return true;
+  }
+  if ((u & 0x3fc00000) >>> 0 === 0x39400000 && (u & 0x1f) !== reg) {
+    return true;
+  }
+  if ((u & 0x3ec00000) >>> 0 === 0x28400000 && (u & 0x1f) !== reg && ((u >>> 10) & 0x1f) !== reg) {
+    return true;
+  }
+  if (
+    (u & 0x3e000000) >>> 0 === 0x2c000000 &&
+    (u & 0xc0000000) >>> 0 !== 0xc0000000 &&
+    ((u & 0x00800000) === 0 || ((u >>> 5) & 0x1f) !== reg)
+  ) {
+    return true;
+  }
+  if (
+    (u & 0x3f000000) >>> 0 === 0x3d000000 ||
+    (u & 0x3f200c00) >>> 0 === 0x3c000000 ||
+    ((u & 0x3f200400) >>> 0 === 0x3c000400 && ((u >>> 5) & 0x1f) !== reg)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function arm64HasPcRelAddressIntoRange(
+  funcBytes: Buffer,
+  beginAddress: number,
+  rangeStartOff: number,
+  rangeEndOff: number,
+): boolean {
+  const rangeStartRva = (beginAddress + rangeStartOff) >>> 0;
+  const rangeEndRva = (beginAddress + rangeEndOff) >>> 0;
+  const adrpPageByReg = new Map<number, number>();
+  for (let off = 0; off + 4 <= funcBytes.length; off += 4) {
+    const u = funcBytes.readUInt32LE(off);
+    // ADR Xd, label
+    if ((u & 0x9f000000) >>> 0 === 0x10000000) {
+      const immhi = (u >>> 5) & 0x7ffff;
+      const immlo = (u >>> 29) & 0x3;
+      const imm21 = (immhi << 2) | immlo;
+      const deltaBytes = (imm21 << 11) >> 11;
+      const targetOff = off + deltaBytes;
+      if (targetOff >= rangeStartOff && targetOff < rangeEndOff) {
+        return true;
+      }
+      adrpPageByReg.delete(u & 0x1f);
+      continue;
+    }
+    // ADRP Xd, page
+    if ((u & 0x9f000000) >>> 0 === 0x90000000) {
+      const rd = u & 0x1f;
+      if (rd !== 31) {
+        const immhi = (u >>> 5) & 0x7ffff;
+        const immlo = (u >>> 29) & 0x3;
+        const imm21 = (immhi << 2) | immlo;
+        const pageDelta = ((imm21 << 11) >> 11) * 4096;
+        const pcPage = ((beginAddress + off) >>> 0) & ~0xfff;
+        adrpPageByReg.set(rd, (pcPage + pageDelta) >>> 0);
+      }
+      continue;
+    }
+    // ADD Xd, Xn, #imm12{, lsl #12} completing an earlier ADRP in the same straight-line block
+    if ((u & 0xff800000) >>> 0 === 0x91000000) {
+      const rd = u & 0x1f;
+      const rn = (u >>> 5) & 0x1f;
+      const page = adrpPageByReg.get(rn);
+      if (page !== undefined) {
+        const imm = ((u >>> 10) & 0xfff) << ((u >>> 22) & 1 ? 12 : 0);
+        const targetRva = (page + imm) >>> 0;
+        if (targetRva >= rangeStartRva && targetRva < rangeEndRva) {
+          return true;
+        }
+      }
+      adrpPageByReg.delete(rd);
+      continue;
+    }
+    const cf = decodeArm64ControlFlow(u, off);
+    if (!cf.fallsThrough || cf.targetOffset !== undefined || cf.isIndirectBranch) {
+      adrpPageByReg.clear();
+      continue;
+    }
+    if ((u & 0xfc000000) >>> 0 === 0x94000000) {
+      adrpPageByReg.clear();
+      continue;
+    }
+    for (const reg of adrpPageByReg.keys()) {
+      if (!arm64InsnCannotWriteGpr(u, reg)) {
+        adrpPageByReg.delete(reg);
+      }
+    }
   }
   return false;
 }
@@ -2262,6 +2555,39 @@ function resolveArm64X15MaxProbeAtBl(
       continue;
     }
 
+    if ((insn & 0x7f8003ff) >>> 0 === 0x320003ef) {
+      // ORR w15/x15, wzr/xzr, #logical_imm (emitted by LLVM MOVi64imm when NeedsWinCFI=false)
+      const sf = ((insn >>> 31) & 1) as 0 | 1;
+      const n = (insn >>> 22) & 1;
+      const immr = (insn >>> 16) & 0x3f;
+      const imms = (insn >>> 10) & 0x3f;
+      const baseUnits = decodeArm64LogicalImmediate(sf, n, immr, imms);
+      if (baseUnits === undefined) {
+        throw new PeStackDecodeError(
+          "UNSUPPORTED_CHKSTK_PROBE",
+          `Invalid ARM64 logical immediate ORR x15 in ${symbolName}`,
+          { symbolName, rva: blRva },
+        );
+      }
+      let units = 0n;
+      for (let lane = 0; lane < 4; lane += 1) {
+        const baseLane = Number((baseUnits >> BigInt(lane * 16)) & 0xffffn);
+        const laneVal = state.lanes[lane] !== undefined ? state.lanes[lane]! : baseLane;
+        units |= BigInt(laneVal) << BigInt(lane * 16);
+      }
+      const bytes = units * 16n;
+      if (bytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new PeStackDecodeError(
+          "UNSUPPORTED_CHKSTK_PROBE",
+          `ARM64 __chkstk probe exceeds safe integer in ${symbolName}`,
+          { symbolName, rva: blRva },
+        );
+      }
+      const bytesNum = Number(bytes);
+      maxBytes = maxBytes === undefined ? bytesNum : Math.max(maxBytes, bytesNum);
+      continue;
+    }
+
     if ((insn & 0x7f80001f) === 0x7280000f) {
       if (is32Bit && hw >= 2) {
         throw new PeStackDecodeError(
@@ -2370,20 +2696,23 @@ function decodeArm64ControlFlow(insn: number, off: number): Arm64ControlFlowEdge
 function scanArm64ChkstkProbe(
   image: ParsedPeImage,
   beginAddress: number,
-  endAddress: number,
-  prologByteLength: number | undefined,
-  isPacked: boolean,
+  decoded: Arm64UnwindResult,
   chkstkRvas: ReadonlySet<number>,
   symbolName: string,
 ): {
   readonly inPrologProbedBytes: number | undefined;
+  readonly fpPrologFixedAllocBytes: number | undefined;
+  readonly fpPrologProbedBytes: number | undefined;
   readonly postPrologProbedBytes: number | undefined;
   readonly postPrologBodyAllocBytes: number | undefined;
 } {
+  const { endAddress, prologByteLength, isPacked, fpOffsetBytes } = decoded;
   const funcLenBytes = Math.max(0, endAddress - beginAddress);
   if (funcLenBytes < 4) {
     return {
       inPrologProbedBytes: undefined,
+      fpPrologFixedAllocBytes: undefined,
+      fpPrologProbedBytes: undefined,
       postPrologProbedBytes: undefined,
       postPrologBodyAllocBytes: undefined,
     };
@@ -2397,17 +2726,17 @@ function scanArm64ChkstkProbe(
     );
   }
 
-  const effectivePrologLen = prologByteLength ?? 0;
+  let effectivePrologLen = prologByteLength ?? 0;
 
   // Build ARM64 direct CFG and predecessor graphs BEFORE resolving probes so x15 can trace across branches.
   const succsByOffset = new Map<number, number[]>();
   const predsByOffsetAll = new Map<number, number[]>();
-  const indirectBranchOffsets = new Set<number>();
+  const allIndirectBranchOffsets: number[] = [];
   for (let off = 0; off <= funcBytes.length - 4; off += 4) {
     const insn = funcBytes.readUInt32LE(off);
     const cf = decodeArm64ControlFlow(insn, off);
-    if (cf.isIndirectBranch && off >= effectivePrologLen) {
-      indirectBranchOffsets.add(off);
+    if (cf.isIndirectBranch) {
+      allIndirectBranchOffsets.push(off);
     }
     const succs: number[] = [];
     if (cf.fallsThrough && off + 4 < funcBytes.length) {
@@ -2536,6 +2865,298 @@ function scanArm64ChkstkProbe(
     }
   }
 
+  // On aarch64-pc-windows-msvc, LLVM emits SEH_PrologEnd immediately after set_fp/add_fp
+  // and places the one-time entry-block local frame allocation (sub sp, bl __chkstk, and/or
+  // stack realignment) straight after .seh_endprologue while describing its matching restore
+  // in the .xdata epilogue(s). Recognize that straight-line entry-block local frame prefix
+  // when verified against .xdata epilogue metadata and free of incoming branch/ADR edges.
+  let fpPrologFixedAllocBytes: number | undefined;
+  let fpPrologProbedBytes: number | undefined;
+  if (
+    !isPacked &&
+    decoded.hasFpSetup &&
+    prologByteLength !== undefined &&
+    prologByteLength > 0 &&
+    prologByteLength < funcBytes.length &&
+    decoded.epilogs.length > 0
+  ) {
+    const resolvedPrologAlloc =
+      decoded.fixedAllocBytes === 0 && inPrologProbedBytes !== undefined
+        ? inPrologProbedBytes
+        : decoded.fixedAllocBytes;
+    const prologTotalBytes = decoded.preIndexedSaveBytes + resolvedPrologAlloc;
+    const allEpilogsUseFpRestore = decoded.epilogs.every((ep) => ep.hasFpRestore);
+    let expectedFixedFpLocalBytes: number | undefined;
+    let epilogsConsistent = true;
+    if (!allEpilogsUseFpRestore) {
+      for (const ep of decoded.epilogs) {
+        if (ep.hasFpRestore) {
+          continue;
+        }
+        const epDelta = ep.preIndexedSaveBytes + ep.fixedAllocBytes - prologTotalBytes;
+        if (epDelta <= 0) {
+          epilogsConsistent = false;
+          break;
+        }
+        if (expectedFixedFpLocalBytes === undefined) {
+          expectedFixedFpLocalBytes = epDelta;
+        } else if (expectedFixedFpLocalBytes !== epDelta) {
+          epilogsConsistent = false;
+          break;
+        }
+      }
+    }
+
+    if (epilogsConsistent && (allEpilogsUseFpRestore || expectedFixedFpLocalBytes !== undefined)) {
+      let curFixedAlloc = 0;
+      let curProbedAlloc = 0;
+      let sawRealign = false;
+      const curProbeOffsets: number[] = [];
+      let spRelReg: { readonly reg: number; readonly deltaBytes: number } | undefined;
+      const regConst = new Map<number, bigint>();
+      let bestCandidate:
+        | {
+            readonly endOff: number;
+            readonly fixedAlloc: number;
+            readonly probedAlloc: number;
+            readonly probeOffsets: readonly number[];
+            readonly sawRealign: boolean;
+          }
+        | undefined;
+
+      const recordCandidate = (endOff: number): boolean => {
+        const total = curFixedAlloc + curProbedAlloc;
+        if (total <= 0) {
+          return false;
+        }
+        if (sawRealign) {
+          if (!allEpilogsUseFpRestore) {
+            return false;
+          }
+          bestCandidate = {
+            endOff,
+            fixedAlloc: curFixedAlloc,
+            probedAlloc: curProbedAlloc,
+            probeOffsets: [...curProbeOffsets],
+            sawRealign: true,
+          };
+          return false;
+        }
+        if (allEpilogsUseFpRestore) {
+          bestCandidate = {
+            endOff,
+            fixedAlloc: curFixedAlloc,
+            probedAlloc: curProbedAlloc,
+            probeOffsets: [...curProbeOffsets],
+            sawRealign: false,
+          };
+          return false;
+        }
+        if (expectedFixedFpLocalBytes !== undefined && total === expectedFixedFpLocalBytes) {
+          bestCandidate = {
+            endOff,
+            fixedAlloc: curFixedAlloc,
+            probedAlloc: curProbedAlloc,
+            probeOffsets: [...curProbeOffsets],
+            sawRealign: false,
+          };
+          return true;
+        }
+        return false;
+      };
+
+      for (let off = prologByteLength; off + 4 <= funcBytes.length; off += 4) {
+        const predsAll = predsByOffsetAll.get(off) ?? [];
+        if (predsAll.some((p) => p !== off - 4)) {
+          break;
+        }
+        const insn = funcBytes.readUInt32LE(off);
+        const cf = decodeArm64ControlFlow(insn, off);
+        if (!cf.fallsThrough || cf.targetOffset !== undefined || cf.isIndirectBranch) {
+          break;
+        }
+        if ((insn & 0xfffffc1f) >>> 0 === 0xd63f0000 || (insn & 0xfefff800) >>> 0 === 0xd63f0800) {
+          break;
+        }
+        if ((insn & 0xfc000000) >>> 0 === 0x94000000) {
+          const subOff = off + 4;
+          const probe = postPrologProbes.get(subOff);
+          const subPredsAll = predsByOffsetAll.get(subOff) ?? [];
+          if (probe === undefined || subPredsAll.some((p) => p !== off)) {
+            break;
+          }
+          curProbedAlloc += probe;
+          curProbeOffsets.push(subOff);
+          spRelReg = undefined;
+          regConst.clear();
+          off = subOff;
+          if (recordCandidate(subOff + 4)) {
+            break;
+          }
+          continue;
+        }
+        if (arm64InsnWritesX29(insn)) {
+          break;
+        }
+        if (isArm64SubSpImm(insn)) {
+          const sh = (insn >>> 22) & 1;
+          const imm12 = (insn >>> 10) & 0xfff;
+          curFixedAlloc += imm12 << (sh ? 12 : 0);
+          spRelReg = undefined;
+          if (recordCandidate(off + 4)) {
+            break;
+          }
+          continue;
+        }
+        const andSpAlign = decodeArm64AndSpAlignBytes(insn);
+        if (andSpAlign !== undefined) {
+          if (spRelReg === undefined || spRelReg.reg !== andSpAlign.rn) {
+            break;
+          }
+          const delta = spRelReg.deltaBytes;
+          const alignSlack =
+            delta % 16 === 0 ? andSpAlign.alignBytes - 16 : andSpAlign.alignBytes - 1;
+          curFixedAlloc += Math.max(0, -delta + alignSlack);
+          sawRealign = true;
+          spRelReg = undefined;
+          if (recordCandidate(off + 4)) {
+            break;
+          }
+          continue;
+        }
+        if (arm64InsnModifiesSp(insn)) {
+          break;
+        }
+
+        const u = insn >>> 0;
+        if ((u & 0xff8003e0) >>> 0 === 0xd10003e0 && (u & 0x1f) !== 31) {
+          const rd = u & 0x1f;
+          const imm = ((u >>> 10) & 0xfff) << ((u >>> 22) & 1 ? 12 : 0);
+          spRelReg = { reg: rd, deltaBytes: -imm };
+          regConst.delete(rd);
+          continue;
+        }
+        if ((u & 0xff8003e0) >>> 0 === 0x910003e0 && (u & 0x1f) !== 31) {
+          const rd = u & 0x1f;
+          const imm = ((u >>> 10) & 0xfff) << ((u >>> 22) & 1 ? 12 : 0);
+          spRelReg = { reg: rd, deltaBytes: imm };
+          regConst.delete(rd);
+          continue;
+        }
+        if (
+          spRelReg !== undefined &&
+          ((u & 0xff800000) >>> 0 === 0xd1000000 || (u & 0xff800000) >>> 0 === 0x91000000) &&
+          (u & 0x1f) === spRelReg.reg &&
+          ((u >>> 5) & 0x1f) === spRelReg.reg
+        ) {
+          const imm = ((u >>> 10) & 0xfff) << ((u >>> 22) & 1 ? 12 : 0);
+          const isSub = (u & 0x40000000) !== 0;
+          spRelReg = {
+            reg: spRelReg.reg,
+            deltaBytes: spRelReg.deltaBytes + (isSub ? -imm : imm),
+          };
+          continue;
+        }
+        if ((u & 0xffe0ffe0) >>> 0 === 0x8b2063e0 && (u & 0x1f) !== 31) {
+          const rd = u & 0x1f;
+          const rm = (u >>> 16) & 0x1f;
+          const pad = regConst.get(rm);
+          if (pad !== undefined && pad <= BigInt(Number.MAX_SAFE_INTEGER)) {
+            spRelReg = { reg: rd, deltaBytes: Number(pad) };
+          } else if (spRelReg?.reg === rd) {
+            spRelReg = undefined;
+          }
+          regConst.delete(rd);
+          continue;
+        }
+        const constReg = tryApplyArm64GprConstInsn(u, regConst);
+        if (constReg !== undefined) {
+          if (spRelReg?.reg === constReg) {
+            spRelReg = undefined;
+          }
+          continue;
+        }
+        if (spRelReg !== undefined && !arm64InsnCannotWriteGpr(u, spRelReg.reg)) {
+          spRelReg = undefined;
+        }
+        regConst.clear();
+      }
+
+      if (
+        bestCandidate !== undefined &&
+        !arm64HasPcRelAddressIntoRange(funcBytes, beginAddress, 0, bestCandidate.endOff)
+      ) {
+        let codeMatchesEpilogRestore = false;
+        if (allEpilogsUseFpRestore) {
+          const needsPromotion =
+            bestCandidate.sawRealign ||
+            allIndirectBranchOffsets.some((off) => off >= bestCandidate!.endOff);
+          if (needsPromotion) {
+            const fpRestoreOffsets: number[] = [];
+            for (let off = bestCandidate.endOff; off + 4 <= funcBytes.length; off += 4) {
+              if (isArm64FpRelativeSpRestore(funcBytes.readUInt32LE(off), fpOffsetBytes)) {
+                fpRestoreOffsets.push(off);
+              }
+            }
+            if (fpRestoreOffsets.length > 0) {
+              // Ensure FP restores act as epilogue teardowns rather than mid-body resets
+              // followed by subsequent stack allocations.
+              let allocAfterFpRestore = false;
+              const visitedAfterRestore = new Set<number>(fpRestoreOffsets);
+              const restoreQueue = [...fpRestoreOffsets];
+              for (let i = 0; i < restoreQueue.length; i += 1) {
+                const curr = restoreQueue[i]!;
+                for (const succ of succsByOffset.get(curr) ?? []) {
+                  if (visitedAfterRestore.has(succ)) {
+                    continue;
+                  }
+                  visitedAfterRestore.add(succ);
+                  const succInsn = funcBytes.readUInt32LE(succ);
+                  if (postPrologProbes.has(succ) || isArm64SubSpImm(succInsn)) {
+                    allocAfterFpRestore = true;
+                    break;
+                  }
+                  restoreQueue.push(succ);
+                }
+                if (allocAfterFpRestore) {
+                  break;
+                }
+              }
+              codeMatchesEpilogRestore = !allocAfterFpRestore;
+            }
+          }
+        } else {
+          for (let off = bestCandidate.endOff; off + 4 <= funcBytes.length; off += 4) {
+            if (isArm64AddSpImm(funcBytes.readUInt32LE(off))) {
+              codeMatchesEpilogRestore = true;
+              break;
+            }
+          }
+        }
+
+        if (codeMatchesEpilogRestore) {
+          effectivePrologLen = bestCandidate.endOff;
+          if (bestCandidate.fixedAlloc > 0) {
+            fpPrologFixedAllocBytes = bestCandidate.fixedAlloc;
+          }
+          if (bestCandidate.probedAlloc > 0) {
+            fpPrologProbedBytes = bestCandidate.probedAlloc;
+          }
+          for (const probeOff of bestCandidate.probeOffsets) {
+            postPrologProbes.delete(probeOff);
+          }
+        }
+      }
+    }
+  }
+
+  const indirectBranchOffsets = new Set<number>();
+  for (const off of allIndirectBranchOffsets) {
+    if (off >= effectivePrologLen) {
+      indirectBranchOffsets.add(off);
+    }
+  }
+
   const reachableFromProlog = new Set<number>();
   if (effectivePrologLen < funcBytes.length) {
     reachableFromProlog.add(effectivePrologLen);
@@ -2566,9 +3187,9 @@ function scanArm64ChkstkProbe(
       const sh = (insn >>> 22) & 1;
       const imm12 = (insn >>> 10) & 0xfff;
       sumAllPostPrologImmAllocs += imm12 << (sh ? 12 : 0);
-    } else if (isArm64FpRelativeSpRestore(insn)) {
+    } else if (isArm64FpRelativeSpRestore(insn, fpOffsetBytes)) {
       hasReachableFpRelativeSpRestore = true;
-    } else if (isArm64UnmodeledSpWrite(insn)) {
+    } else if (isArm64UnmodeledSpWrite(insn, fpOffsetBytes)) {
       hasReachableUnmodeledBodySpWrite = true;
     }
     if (indirectBranchOffsets.has(off)) {
@@ -2602,12 +3223,14 @@ function scanArm64ChkstkProbe(
     const unreachableX29WriteOffsets: number[] = [];
     for (let off = effectivePrologLen; off + 4 <= funcBytes.length; off += 4) {
       const insn = funcBytes.readUInt32LE(off);
-      if (isArm64FpRelativeSpRestore(insn)) {
+      if (isArm64FpRelativeSpRestore(insn, fpOffsetBytes)) {
         anyPostPrologFpRestore = true;
       }
       if (
         !reachableFromProlog.has(off) &&
-        (postPrologProbes.has(off) || isArm64SubSpImm(insn) || isArm64UnmodeledSpWrite(insn))
+        (postPrologProbes.has(off) ||
+          isArm64SubSpImm(insn) ||
+          isArm64UnmodeledSpWrite(insn, fpOffsetBytes))
       ) {
         throw new PeStackDecodeError(
           "UNRESOLVED_CHKSTK_PROBE",
@@ -2647,7 +3270,10 @@ function scanArm64ChkstkProbe(
         for (let i = 0; i < x29Queue.length; i += 1) {
           const curr = x29Queue[i]!;
           const currInsn = funcBytes.readUInt32LE(curr);
-          if (isArm64FpRelativeSpRestore(currInsn) || indirectBranchOffsets.has(curr)) {
+          if (
+            isArm64FpRelativeSpRestore(currInsn, fpOffsetBytes) ||
+            indirectBranchOffsets.has(curr)
+          ) {
             throw new PeStackDecodeError(
               "UNRESOLVED_CHKSTK_PROBE",
               `ARM64 function ${symbolName} contains unreachable x29 write at RVA 0x${(beginAddress + x29Off).toString(16)} reaching FP-relative SP restore or indirect branch at RVA 0x${(beginAddress + curr).toString(16)}`,
@@ -2673,6 +3299,8 @@ function scanArm64ChkstkProbe(
   ) {
     return {
       inPrologProbedBytes,
+      fpPrologFixedAllocBytes,
+      fpPrologProbedBytes,
       postPrologProbedBytes: undefined,
       postPrologBodyAllocBytes: undefined,
     };
@@ -2723,7 +3351,7 @@ function scanArm64ChkstkProbe(
       if (liveAfter > peak) {
         peak = liveAfter;
       }
-    } else if (isArm64FpRelativeSpRestore(insn)) {
+    } else if (isArm64FpRelativeSpRestore(insn, fpOffsetBytes)) {
       // Fail closed when mov/sub/add sp, x29 is reached with x29 potentially clobbered post-prologue.
       if (x29ClobberedIn.has(off)) {
         throw new PeStackDecodeError(
@@ -2752,7 +3380,7 @@ function scanArm64ChkstkProbe(
       const postIndexRestoreBytes = decodeArm64PostIndexSpRestoreBytes(insn);
       if (postIndexRestoreBytes !== undefined) {
         liveAfter = Math.max(0, live - postIndexRestoreBytes);
-      } else if (isArm64UnmodeledSpWrite(insn)) {
+      } else if (isArm64UnmodeledSpWrite(insn, fpOffsetBytes)) {
         throw new PeStackDecodeError(
           "UNRESOLVED_CHKSTK_PROBE",
           `ARM64 post-prologue unmodeled SP write at RVA 0x${(beginAddress + off).toString(16)} in ${symbolName}`,
@@ -2816,6 +3444,8 @@ function scanArm64ChkstkProbe(
 
   return {
     inPrologProbedBytes,
+    fpPrologFixedAllocBytes,
+    fpPrologProbedBytes,
     postPrologProbedBytes: postPrologProbes.size > 0 ? peak : undefined,
     postPrologBodyAllocBytes: postPrologProbes.size === 0 && peak > 0 ? peak : undefined,
   };
@@ -2829,9 +3459,17 @@ function isArm64AddSpImm(insn: number): boolean {
   return (insn & 0xff8003ff) >>> 0 === 0x910003ff;
 }
 
-function isArm64FpRelativeSpRestore(insn: number): boolean {
+function isArm64FpRelativeSpRestore(insn: number, maxSubImm = 0): boolean {
   const u = insn >>> 0;
-  return (u & 0xff8003ff) >>> 0 === 0x910003bf || u === 0xd10003bf || u === 0xd14003bf;
+  if ((u & 0xff8003ff) >>> 0 === 0x910003bf) {
+    return true;
+  }
+  if ((u & 0xff8003ff) >>> 0 === 0xd10003bf) {
+    const sh = (u >>> 22) & 1;
+    const imm12 = (u >>> 10) & 0xfff;
+    return imm12 << (sh ? 12 : 0) <= maxSubImm;
+  }
+  return false;
 }
 
 function decodeArm64PostIndexSpRestoreBytes(insn: number): number | undefined {
@@ -2859,11 +3497,11 @@ function isArm64PostIndexSpRestore(insn: number): boolean {
   return decodeArm64PostIndexSpRestoreBytes(insn) !== undefined;
 }
 
-function isArm64UnmodeledSpWrite(insn: number): boolean {
+function isArm64UnmodeledSpWrite(insn: number, maxFpSubImm = 0): boolean {
   const u = insn >>> 0;
   return (
     arm64InsnModifiesSp(u) &&
-    !isArm64FpRelativeSpRestore(u) &&
+    !isArm64FpRelativeSpRestore(u, maxFpSubImm) &&
     !isArm64SubSpImm(u) &&
     !isArm64AddSpImm(u) &&
     !isArm64PostIndexSpRestore(u)
@@ -3246,16 +3884,13 @@ export function measurePeFunctionStackBytes(
   }
 
   const decoded = decodeArm64UnwindInfo(image, entry, symbolName);
-  const { inPrologProbedBytes, postPrologProbedBytes, postPrologBodyAllocBytes } =
-    scanArm64ChkstkProbe(
-      image,
-      entry.beginAddress,
-      decoded.endAddress,
-      decoded.prologByteLength,
-      decoded.isPacked,
-      chkstkRvas,
-      symbolName,
-    );
+  const {
+    inPrologProbedBytes,
+    fpPrologFixedAllocBytes,
+    fpPrologProbedBytes,
+    postPrologProbedBytes,
+    postPrologBodyAllocBytes,
+  } = scanArm64ChkstkProbe(image, entry.beginAddress, decoded, chkstkRvas, symbolName);
   let resolvedAllocBytes = decoded.fixedAllocBytes;
   if (inPrologProbedBytes !== undefined) {
     if (decoded.fixedAllocBytes === 0) {
@@ -3269,8 +3904,10 @@ export function measurePeFunctionStackBytes(
     }
   }
   const probedBytes =
-    inPrologProbedBytes !== undefined || postPrologProbedBytes !== undefined
-      ? (inPrologProbedBytes ?? 0) + (postPrologProbedBytes ?? 0)
+    inPrologProbedBytes !== undefined ||
+    fpPrologProbedBytes !== undefined ||
+    postPrologProbedBytes !== undefined
+      ? (inPrologProbedBytes ?? 0) + (fpPrologProbedBytes ?? 0) + (postPrologProbedBytes ?? 0)
       : undefined;
   return {
     symbolName,
@@ -3278,11 +3915,13 @@ export function measurePeFunctionStackBytes(
     beginAddress: entry.beginAddress,
     endAddress: decoded.endAddress,
     prologueSaveBytes: decoded.preIndexedSaveBytes,
-    fixedAllocBytes: decoded.fixedAllocBytes,
+    fixedAllocBytes: decoded.fixedAllocBytes + (fpPrologFixedAllocBytes ?? 0),
     probedBytes,
     totalBytes:
       decoded.preIndexedSaveBytes +
       resolvedAllocBytes +
+      (fpPrologFixedAllocBytes ?? 0) +
+      (fpPrologProbedBytes ?? 0) +
       (postPrologProbedBytes ?? 0) +
       (postPrologBodyAllocBytes ?? 0),
     hasChkstkProbe: probedBytes !== undefined,
