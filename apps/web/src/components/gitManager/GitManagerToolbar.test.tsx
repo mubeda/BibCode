@@ -590,7 +590,7 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain('aria-label="Choose branch"');
     expect(markup).toContain("Loading repository state.");
     expect(markup).toContain('title="Loading repository state."');
-    expect(markup).toContain("Repo Overview arrives in Phase 5.");
+    expect(markup).toContain("Repo Overview is unavailable in this view.");
   });
 
   it("exposes overflow menu actions and Undo dialog from the redesigned header", async () => {
@@ -1523,7 +1523,7 @@ describe("GitManagerToolbar", () => {
       const describedBy = overviewBtn?.getAttribute("aria-describedby") ?? "";
       expect(describedBy).not.toBe("");
       expect(document.getElementById(describedBy)?.textContent).toContain(
-        "Repo Overview arrives in Phase 5.",
+        "Repo Overview is unavailable in this view.",
       );
 
       // Focus triggers visible tooltip and click is a no-op.
@@ -1533,6 +1533,37 @@ describe("GitManagerToolbar", () => {
       });
       expect(h.runOperation).not.toHaveBeenCalled();
       expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+      // When wired with onToggleRepoOverview, Repo Overview becomes an interactive toggle button.
+      const onToggleRepoOverview = vi.fn();
+      await act(async () =>
+        root.render(
+          <GitManagerToolbar
+            projectRef={currentProject}
+            mainCheckoutCwd="/opaque/main"
+            selectedWorktreeCwd="/opaque/main"
+            worktrees={worktrees}
+            catalogPending={false}
+            catalogError={null}
+            repositoryUnavailable={null}
+            branchSyncDisabledReason={null}
+            stashMergeDisabledReason={null}
+            tagDisabledReason={null}
+            repoOverviewOpen={false}
+            onSelectedWorktreeChange={() => undefined}
+            onToggleRepoOverview={onToggleRepoOverview}
+          />,
+        ),
+      );
+      const enabledOverviewBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Repo Overview"]',
+      );
+      expect(enabledOverviewBtn?.getAttribute("aria-disabled")).toBeNull();
+      expect(enabledOverviewBtn?.getAttribute("aria-pressed")).toBe("false");
+      await act(async () => {
+        enabledOverviewBtn?.click();
+      });
+      expect(onToggleRepoOverview).toHaveBeenCalledTimes(1);
     } finally {
       await act(async () => root.unmount());
       container.remove();

@@ -8664,7 +8664,25 @@ function ChatViewContent(props: ChatViewProps) {
           reviewLauncher={gitManagerReviewLauncher}
           openCheckoutFileDisabledReason={gitManagerOpenCheckoutFileDisabledReason}
           onOpenCheckoutFile={openGitManagerCheckoutFile}
+          onOpenProject={(targetProjectRef) => {
+            void navigate({
+              to: "/project/$environmentId/$projectId/git",
+              params: {
+                environmentId: targetProjectRef.environmentId,
+                projectId: targetProjectRef.projectId,
+              },
+            });
+          }}
           onOpenPullRequest={openEmbeddedGitManagerPullRequest}
+          onOpenPullRequestsSurface={(targetProjectRef) => {
+            void navigate({
+              to: "/project/$environmentId/$projectId/pull-requests",
+              params: {
+                environmentId: targetProjectRef.environmentId,
+                projectId: targetProjectRef.projectId,
+              },
+            });
+          }}
           onOpenThread={(targetThreadRef) => {
             void navigate({
               to: "/$environmentId/$threadId",

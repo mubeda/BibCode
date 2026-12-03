@@ -1,0 +1,1296 @@
+import type { EnvironmentProject } from "@bibcode/client-runtime/state/shell";
+import type {
+  EnvironmentId,
+  GitManagerOperationEvent,
+  GitManagerOperationRequest,
+  GitManagerProjectOverview,
+  GitManagerRefsSnapshot,
+  ProjectId,
+  ScopedProjectRef,
+} from "@bibcode/contracts";
+import { RegistryContext } from "@effect/atom-react";
+import * as Cause from "effect/Cause";
+import type { AtomRegistry } from "effect/reactivity";
+import {
+  AlertTriangleIcon,
+  ArrowDownIcon,
+  ArrowLeftIcon,
+  ArrowUpIcon,
+  CheckCircle2Icon,
+  ChevronDownIcon,
+  CopyIcon,
+  ExternalLinkIcon,
+  FolderGit2Icon,
+  GitBranchIcon,
+  GitPullRequestIcon,
+  Loader2Icon,
+  MoreHorizontalIcon,
+  RefreshCwIcon,
+  TagIcon,
+  XIcon,
+} from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import { useProjects } from "../../../state/entities";
+import {
+  readGitManagerProjectOverview,
+  readGitManagerRefs,
+  runGitManagerOperation,
+  runGitSignIn,
+  type GitSignInHandle,
+} from "../../../state/gitManager";
+import { GitSignInPrompt } from "../../gitSignIn/GitSignInPrompt";
+import {
+  SIGN_IN_CANCELLED_MESSAGE,
+  SIGN_IN_DECLINED_MESSAGE,
+} from "../../gitSignIn/gitSignIn.logic";
+import { Button } from "../../ui/button";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../../ui/menu";
+import { GitManagerSwitchWithChangesDialog } from "../dialogs/GitManagerSwitchWithChangesDialog";
+import {
+  type BatchGitSyncAction,
+  type BatchGitSyncRowInput,
+  type BatchGitSyncRowOutcome,
+  type BatchOperationResult,
+  type BatchSignInOfferContext,
+  type BatchSignInResolution,
+  createBatchSignInGate,
+  runBatchGitSync,
+  runBoundedProjectReads,
+} from "./gitManagerBatchRunner";
+
+type OverviewFilterId = "all" | "attention" | "changes" | "pull" | "push";
+
+interface RowOverviewState {
+  readonly status: "idle" | "loading" | "loaded" | "error";
+  readonly data: GitManagerProjectOverview | null;
+  readonly error: string | null;
+}
+
+interface RowBranchDropdownState {
+  readonly projectId: ProjectId;
+  readonly loading: boolean;
+  readonly refs: GitManagerRefsSnapshot | null;
+  readonly error: string | null;
+}
+
+interface PendingRowBranchSwitch {
+  readonly projectId: ProjectId;
+  readonly projectName: string;
+  readonly cwd: string;
+  readonly branchName: string;
+  readonly errorMessage: string | null;
+}
+
+interface ActiveBatchSignIn {
+  readonly context: BatchSignInOfferContext;
+  readonly phase: "approval" | "waiting";
+  readonly resolve: (resolution: BatchSignInResolution) => void;
+}
+
+export interface GitManagerRepoOverviewViewProps {
+  readonly environmentId: EnvironmentId;
+  readonly connected: boolean;
+  readonly repoOverviewDisabledReason: string | null;
+  readonly branchSyncDisabledReason: string | null;
+  readonly stashMergeDisabledReason: string | null;
+  readonly onClose: () => void;
+  readonly onOpenProject: (projectRef: ScopedProjectRef) => void;
+  readonly onOpenPullRequests: () => void;
+}
+
+function errorMessageFromCause(cause: Cause.Cause<unknown>, fallback: string): string {
+  const squashed = Cause.squash(cause);
+  return squashed instanceof Error && squashed.message.trim().length > 0
+    ? squashed.message
+    : fallback;
+}
+
+function healthLabel(overview: GitManagerProjectOverview): string {
+  if (!overview.isRepo) return "Not a Git repo";
+  if (overview.health === "needs-fixing") {
+    if (overview.hasConflicts) return "Conflicts";
+    if (overview.inProgressKind !== null) return `In-progress ${overview.inProgressKind}`;
+    return "Needs fixing";
+  }
+  if (overview.health === "something-to-do") {
+    if (overview.detached) return "Detached HEAD";
+    if (overview.isDirty) {
+      return `${overview.changedCount} ${overview.changedCount === 1 ? "change" : "changes"}`;
+    }
+    return "Pending sync";
+  }
+  return "Clean";
+}
+
+function healthDotClass(overview: GitManagerProjectOverview): string {
+  switch (overview.health) {
+    case "needs-fixing":
+      return "bg-destructive";
+    case "something-to-do":
+      return "bg-warning";
+    case "clean":
+      return "bg-success";
+  }
+}
+
+function readSingleOverview(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  signal?: AbortSignal,
+): Promise<GitManagerProjectOverview> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Overview read cancelled."));
+  }
+  const handle = readGitManagerProjectOverview(registry, {
+    environmentId,
+    input: { projectId },
+  });
+  const onAbort = () => {
+    handle.cancel();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  return handle.result.then((result) => {
+    signal?.removeEventListener("abort", onAbort);
+    if (result._tag === "Success") {
+      return result.value;
+    }
+    throw new Error(errorMessageFromCause(result.cause, "Could not inspect repository overview."));
+  });
+}
+
+function executeSingleOperation(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  request: GitManagerOperationRequest,
+  signal?: AbortSignal,
+): Promise<BatchOperationResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, code: "cancelled", message: "Cancelled." });
+  }
+  let terminalEvent: GitManagerOperationEvent | null = null;
+  const handle = runGitManagerOperation(registry, { environmentId, input: request }, (event) => {
+    if (event._tag === "finished" || event._tag === "failed") {
+      terminalEvent = event;
+    }
+  });
+  const onAbort = () => {
+    handle.cancel();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  return handle.result.then((result) => {
+    signal?.removeEventListener("abort", onAbort);
+    const event = terminalEvent;
+    if (event !== null) {
+      if (event._tag === "finished") {
+        return { ok: true, message: event.message };
+      }
+      if (event._tag === "failed") {
+        return {
+          ok: false,
+          code: event.code,
+          message: event.message,
+          signIn: event.signIn,
+        };
+      }
+    }
+    if (result._tag === "Success") {
+      return { ok: true, message: "Completed." };
+    }
+    if (Cause.hasInterruptsOnly(result.cause)) {
+      return { ok: false, code: "cancelled", message: "Cancelled." };
+    }
+    return {
+      ok: false,
+      code: "operation-failed",
+      message: errorMessageFromCause(result.cause, "Git operation failed."),
+    };
+  });
+}
+
+export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewView({
+  environmentId,
+  connected,
+  repoOverviewDisabledReason,
+  branchSyncDisabledReason,
+  stashMergeDisabledReason,
+  onClose,
+  onOpenProject,
+  onOpenPullRequests,
+}: GitManagerRepoOverviewViewProps) {
+  const registry = useContext(RegistryContext);
+  const allProjects = useProjects();
+  const currentEnvProjects = useMemo(
+    () => allProjects.filter((project) => project.environmentId === environmentId),
+    [allProjects, environmentId],
+  );
+  const projectsRef = useRef<ReadonlyArray<EnvironmentProject>>(currentEnvProjects);
+  useLayoutEffect(() => {
+    projectsRef.current = currentEnvProjects;
+  }, [currentEnvProjects]);
+  const projectIdsKey = useMemo(
+    () => currentEnvProjects.map((project) => project.id).join("\0"),
+    [currentEnvProjects],
+  );
+
+  const [rowStates, setRowStates] = useState<Record<string, RowOverviewState>>({});
+  const [refreshing, setRefreshing] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<OverviewFilterId>("all");
+  const [checkedIds, setCheckedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [batchRunning, setBatchRunning] = useState<BatchGitSyncAction | null>(null);
+  const [batchOutcomes, setBatchOutcomes] = useState<Record<string, BatchGitSyncRowOutcome>>({});
+  const [batchAnnouncement, setBatchAnnouncement] = useState<string | null>(null);
+  const [branchDropdown, setBranchDropdown] = useState<RowBranchDropdownState | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<PendingRowBranchSwitch | null>(null);
+  const [switchBusy, setSwitchBusy] = useState(false);
+  const [activeSignIn, setActiveSignIn] = useState<ActiveBatchSignIn | null>(null);
+
+  const readAbortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const refsCancelRef = useRef<(() => void) | null>(null);
+  const signInHandleRef = useRef<GitSignInHandle | null>(null);
+  const activeSignInRef = useRef<ActiveBatchSignIn | null>(null);
+  useLayoutEffect(() => {
+    activeSignInRef.current = activeSignIn;
+  }, [activeSignIn]);
+  const signInGateRef = useRef(createBatchSignInGate());
+
+  const cancelActiveSignIn = useCallback((message: string) => {
+    signInHandleRef.current?.cancel();
+    signInHandleRef.current = null;
+    const current = activeSignInRef.current;
+    if (current !== null) {
+      activeSignInRef.current = null;
+      setActiveSignIn(null);
+      current.resolve({ outcome: "cancelled", message });
+    }
+  }, []);
+
+  const runOverviewBatch = useCallback(
+    (
+      projectsToLoad: ReadonlyArray<EnvironmentProject>,
+      markLoadingImmediately: boolean,
+    ): Promise<void> => {
+      if (repoOverviewDisabledReason !== null || !connected) return Promise.resolve();
+      readAbortRef.current?.abort();
+      const controller = new AbortController();
+      readAbortRef.current = controller;
+
+      if (markLoadingImmediately) {
+        setRefreshing(true);
+        setRowStates((previous) => {
+          const next: Record<string, RowOverviewState> = { ...previous };
+          for (const project of projectsToLoad) {
+            const existing = previous[project.id];
+            next[project.id] = {
+              status: "loading",
+              data: existing?.data ?? null,
+              error: null,
+            };
+          }
+          return next;
+        });
+      }
+
+      return runBoundedProjectReads(
+        projectsToLoad,
+        (project, signal) => readSingleOverview(registry, environmentId, project.id, signal),
+        4,
+        controller.signal,
+        (project, _index, settled) => {
+          if (controller.signal.aborted) return;
+          setRowStates((previous) => ({
+            ...previous,
+            [project.id]:
+              settled.status === "fulfilled"
+                ? { status: "loaded", data: settled.value, error: null }
+                : {
+                    status: "error",
+                    data: previous[project.id]?.data ?? null,
+                    error:
+                      settled.reason instanceof Error
+                        ? settled.reason.message
+                        : "Could not inspect repository overview.",
+                  },
+          }));
+        },
+      )
+        .then(() => undefined)
+        .finally(() => {
+          if (readAbortRef.current === controller) {
+            readAbortRef.current = null;
+            setRefreshing(false);
+          }
+        });
+    },
+    [connected, environmentId, registry, repoOverviewDisabledReason],
+  );
+
+  // On-demand load on opening Repo Overview (or project roster change while open). Zero polling!
+  useEffect(() => {
+    if (repoOverviewDisabledReason !== null || !connected) {
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+      batchAbortRef.current?.abort();
+      batchAbortRef.current = null;
+      refsCancelRef.current?.();
+      refsCancelRef.current = null;
+      cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
+      return;
+    }
+    if (projectIdsKey.length === 0) return;
+    void runOverviewBatch(projectsRef.current, false);
+    return () => {
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+    };
+  }, [cancelActiveSignIn, connected, projectIdsKey, repoOverviewDisabledReason, runOverviewBatch]);
+
+  // Cancel everything cleanly when Repo Overview closes/unmounts.
+  useEffect(
+    () => () => {
+      readAbortRef.current?.abort();
+      readAbortRef.current = null;
+      batchAbortRef.current?.abort();
+      batchAbortRef.current = null;
+      refsCancelRef.current?.();
+      refsCancelRef.current = null;
+      cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
+    },
+    [cancelActiveSignIn],
+  );
+
+  const handleRefreshAll = useCallback(() => {
+    void runOverviewBatch(projectsRef.current, true);
+  }, [runOverviewBatch]);
+
+  const handleRefreshSingleProject = useCallback(
+    (project: EnvironmentProject) => {
+      if (repoOverviewDisabledReason !== null || !connected) return;
+      setRowStates((previous) => ({
+        ...previous,
+        [project.id]: {
+          status: "loading",
+          data: previous[project.id]?.data ?? null,
+          error: null,
+        },
+      }));
+      void readSingleOverview(registry, environmentId, project.id)
+        .then((data) => {
+          setRowStates((previous) => ({
+            ...previous,
+            [project.id]: { status: "loaded", data, error: null },
+          }));
+        })
+        .catch((error: unknown) => {
+          setRowStates((previous) => ({
+            ...previous,
+            [project.id]: {
+              status: "error",
+              data: previous[project.id]?.data ?? null,
+              error:
+                error instanceof Error ? error.message : "Could not inspect repository overview.",
+            },
+          }));
+        });
+    },
+    [connected, environmentId, registry, repoOverviewDisabledReason],
+  );
+
+  const requestBatchSignIn = useCallback(
+    (context: BatchSignInOfferContext, signal?: AbortSignal): Promise<BatchSignInResolution> => {
+      if (signal?.aborted) {
+        return Promise.resolve({ outcome: "cancelled", message: SIGN_IN_CANCELLED_MESSAGE });
+      }
+      return new Promise<BatchSignInResolution>((resolve) => {
+        const onAbort = () => {
+          signInHandleRef.current?.cancel();
+          signInHandleRef.current = null;
+          if (activeSignInRef.current?.resolve === finish) {
+            activeSignInRef.current = null;
+            setActiveSignIn(null);
+          }
+          resolve({ outcome: "cancelled", message: SIGN_IN_CANCELLED_MESSAGE });
+        };
+        const finish = (resolution: BatchSignInResolution) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(resolution);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        const next: ActiveBatchSignIn = { context, phase: "approval", resolve: finish };
+        activeSignInRef.current = next;
+        setActiveSignIn(next);
+      });
+    },
+    [],
+  );
+
+  const handleApproveSignIn = useCallback(() => {
+    const current = activeSignInRef.current;
+    if (current === null || signInHandleRef.current !== null) return;
+    setActiveSignIn({ ...current, phase: "waiting" });
+    const handle = runGitSignIn(registry, {
+      environmentId,
+      input: {
+        projectId: current.context.projectId,
+        cwd: current.context.cwd,
+        remote: current.context.offer.remote,
+        direction: current.context.offer.direction,
+        destination: current.context.offer.destination,
+      },
+    });
+    signInHandleRef.current = handle;
+    void handle.result.then((result) => {
+      if (signInHandleRef.current !== handle) return;
+      signInHandleRef.current = null;
+      activeSignInRef.current = null;
+      setActiveSignIn(null);
+      if (result._tag === "Success") {
+        if (result.value.outcome === "signedIn") {
+          current.resolve({ outcome: "signed-in" });
+          return;
+        }
+        if (result.value.outcome === "cancelled") {
+          current.resolve({ outcome: "cancelled", message: result.value.message });
+          return;
+        }
+        current.resolve({ outcome: "failed", message: result.value.message });
+        return;
+      }
+      if (Cause.hasInterruptsOnly(result.cause)) {
+        current.resolve({ outcome: "cancelled", message: SIGN_IN_CANCELLED_MESSAGE });
+        return;
+      }
+      current.resolve({
+        outcome: "failed",
+        message: errorMessageFromCause(result.cause, "Sign-in failed."),
+      });
+    });
+  }, [environmentId, registry]);
+
+  const handleDeclineSignIn = useCallback(() => {
+    const current = activeSignInRef.current;
+    if (current === null) return;
+    signInHandleRef.current?.cancel();
+    signInHandleRef.current = null;
+    activeSignInRef.current = null;
+    setActiveSignIn(null);
+    current.resolve({ outcome: "declined", message: SIGN_IN_DECLINED_MESSAGE });
+  }, []);
+
+  const handleCancelSignIn = useCallback(() => {
+    cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
+  }, [cancelActiveSignIn]);
+
+  const stats = useMemo(() => {
+    let needsFixing = 0;
+    let somethingToDo = 0;
+    let clean = 0;
+    let withChanges = 0;
+    let toPull = 0;
+    let toPush = 0;
+    for (const project of currentEnvProjects) {
+      const state = rowStates[project.id];
+      const data = state?.data ?? null;
+      if (data === null) continue;
+      if (data.health === "needs-fixing") needsFixing += 1;
+      else if (data.health === "something-to-do") somethingToDo += 1;
+      else clean += 1;
+      if (data.isDirty) withChanges += 1;
+      if (data.behind > 0) toPull += 1;
+      if (data.ahead > 0) toPush += 1;
+    }
+    return {
+      total: currentEnvProjects.length,
+      needsFixing,
+      somethingToDo,
+      clean,
+      needAttention: needsFixing + somethingToDo,
+      withChanges,
+      toPull,
+      toPush,
+    };
+  }, [currentEnvProjects, rowStates]);
+
+  const filteredProjects = useMemo(() => {
+    if (activeFilter === "all") return currentEnvProjects;
+    return currentEnvProjects.filter((project) => {
+      const data = rowStates[project.id]?.data ?? null;
+      if (data === null) return false;
+      switch (activeFilter) {
+        case "attention":
+          return data.health === "needs-fixing" || data.health === "something-to-do";
+        case "changes":
+          return data.isDirty;
+        case "pull":
+          return data.behind > 0;
+        case "push":
+          return data.ahead > 0;
+      }
+    });
+  }, [activeFilter, currentEnvProjects, rowStates]);
+
+  const selectedCount = useMemo(() => {
+    let count = 0;
+    for (const project of currentEnvProjects) {
+      if (checkedIds.has(project.id)) count += 1;
+    }
+    return count;
+  }, [checkedIds, currentEnvProjects]);
+
+  const allVisibleChecked =
+    filteredProjects.length > 0 && filteredProjects.every((project) => checkedIds.has(project.id));
+
+  const toggleProjectChecked = useCallback((projectId: string) => {
+    setCheckedIds((previous) => {
+      const next = new Set(previous);
+      if (next.has(projectId)) next.delete(projectId);
+      else next.add(projectId);
+      return next;
+    });
+  }, []);
+
+  const toggleAllVisibleChecked = useCallback(() => {
+    setCheckedIds((previous) => {
+      const next = new Set(previous);
+      if (allVisibleChecked) {
+        for (const project of filteredProjects) {
+          next.delete(project.id);
+        }
+      } else {
+        for (const project of filteredProjects) {
+          next.add(project.id);
+        }
+      }
+      return next;
+    });
+  }, [allVisibleChecked, filteredProjects]);
+
+  const handleRunBatch = useCallback(
+    (action: BatchGitSyncAction): void => {
+      if (batchRunning !== null || branchSyncDisabledReason !== null || !connected) return;
+      const rows: BatchGitSyncRowInput[] = currentEnvProjects.map((project) => ({
+        projectId: project.id,
+        projectName: project.title,
+        cwd: project.workspaceRoot,
+        overview: rowStates[project.id]?.data ?? null,
+        checked: checkedIds.has(project.id),
+      }));
+      const tickedCount = rows.filter((row) => row.checked).length;
+      if (tickedCount === 0) return;
+
+      const controller = new AbortController();
+      batchAbortRef.current = controller;
+      setBatchRunning(action);
+      setBatchAnnouncement(
+        `Running batch ${action} on ${tickedCount} ${tickedCount === 1 ? "project" : "projects"}.`,
+      );
+      void runBatchGitSync({
+        rows,
+        action,
+        maxConcurrent: 4,
+        signInGate: signInGateRef.current,
+        signal: controller.signal,
+        executeOperation: (request, signal) =>
+          executeSingleOperation(registry, environmentId, request, signal),
+        requestSignIn: requestBatchSignIn,
+        onRowUpdate: (outcome) => {
+          setBatchOutcomes((previous) => ({ ...previous, [outcome.projectId]: outcome }));
+        },
+      })
+        .then((outcomes) => {
+          const succeeded = outcomes.filter((item) => item.status === "succeeded").length;
+          const skipped = outcomes.filter((item) => item.status === "skipped").length;
+          const failed = outcomes.filter((item) => item.status === "failed").length;
+          const cancelled = outcomes.filter((item) => item.status === "cancelled").length;
+          setBatchAnnouncement(
+            `Batch ${action} finished: ${succeeded} succeeded, ${skipped} skipped, ${failed} failed${cancelled > 0 ? `, ${cancelled} cancelled` : ""}.`,
+          );
+          const refreshedProjects = currentEnvProjects.filter((project) =>
+            outcomes.some(
+              (outcome) => outcome.projectId === project.id && outcome.status === "succeeded",
+            ),
+          );
+          if (refreshedProjects.length > 0 && !controller.signal.aborted) {
+            void runOverviewBatch(refreshedProjects, true);
+          }
+        })
+        .finally(() => {
+          if (batchAbortRef.current === controller) {
+            batchAbortRef.current = null;
+          }
+          setBatchRunning(null);
+        });
+    },
+    [
+      batchRunning,
+      branchSyncDisabledReason,
+      checkedIds,
+      connected,
+      currentEnvProjects,
+      environmentId,
+      registry,
+      requestBatchSignIn,
+      rowStates,
+      runOverviewBatch,
+    ],
+  );
+
+  const handleCancelBatch = useCallback(() => {
+    batchAbortRef.current?.abort();
+    cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
+    setBatchAnnouncement("Batch sync cancelled.");
+  }, [cancelActiveSignIn]);
+
+  const handleToggleBranchDropdown = useCallback(
+    (project: EnvironmentProject) => {
+      if (branchDropdown?.projectId === project.id) {
+        refsCancelRef.current?.();
+        refsCancelRef.current = null;
+        setBranchDropdown(null);
+        return;
+      }
+      refsCancelRef.current?.();
+      setBranchDropdown({
+        projectId: project.id,
+        loading: true,
+        refs: null,
+        error: null,
+      });
+      const handle = readGitManagerRefs(registry, {
+        environmentId,
+        input: { cwd: project.workspaceRoot },
+      });
+      refsCancelRef.current = handle.cancel;
+      void handle.result.then((result) => {
+        if (refsCancelRef.current !== handle.cancel) return;
+        refsCancelRef.current = null;
+        if (result._tag === "Success") {
+          setBranchDropdown({
+            projectId: project.id,
+            loading: false,
+            refs: result.value,
+            error: null,
+          });
+          return;
+        }
+        setBranchDropdown({
+          projectId: project.id,
+          loading: false,
+          refs: null,
+          error: errorMessageFromCause(result.cause, "Could not load branches."),
+        });
+      });
+    },
+    [branchDropdown?.projectId, environmentId, registry],
+  );
+
+  const executeRowBranchCheckout = useCallback(
+    (
+      project: EnvironmentProject,
+      branchName: string,
+      strategy: "stash" | "bring" | null,
+    ): Promise<string | null> => {
+      setSwitchBusy(true);
+      return executeSingleOperation(registry, environmentId, {
+        _tag: "branch-checkout",
+        cwd: project.workspaceRoot,
+        projectId: project.id,
+        name: branchName,
+        strategy,
+      })
+        .then((result) => {
+          if (!result.ok) {
+            return result.message;
+          }
+          setBranchDropdown(null);
+          setPendingSwitch(null);
+          handleRefreshSingleProject(project);
+          return null;
+        })
+        .finally(() => {
+          setSwitchBusy(false);
+        });
+    },
+    [environmentId, handleRefreshSingleProject, registry],
+  );
+
+  const handleSelectRowBranch = useCallback(
+    (project: EnvironmentProject, branchName: string) => {
+      const overview = rowStates[project.id]?.data ?? null;
+      const isDirty = overview?.isDirty === true || branchDropdown?.refs?.isDirty === true;
+      if (isDirty) {
+        setBranchDropdown(null);
+        setPendingSwitch({
+          projectId: project.id,
+          projectName: project.title,
+          cwd: project.workspaceRoot,
+          branchName,
+          errorMessage: null,
+        });
+        return;
+      }
+      void executeRowBranchCheckout(project, branchName, null).then((errorMessage) => {
+        if (errorMessage !== null) {
+          setBatchOutcomes((previous) => ({
+            ...previous,
+            [project.id]: {
+              projectId: project.id,
+              projectName: project.title,
+              status: "failed",
+              message: errorMessage,
+            },
+          }));
+        }
+      });
+    },
+    [branchDropdown?.refs?.isDirty, executeRowBranchCheckout, rowStates],
+  );
+
+  const handleResolveDirtySwitch = useCallback(
+    async ({ strategy }: { readonly strategy: "stash" | "bring" }) => {
+      if (pendingSwitch === null) return;
+      const targetProject = currentEnvProjects.find(
+        (candidate) => candidate.id === pendingSwitch.projectId,
+      );
+      if (targetProject === undefined) return;
+      const errorMessage = await executeRowBranchCheckout(
+        targetProject,
+        pendingSwitch.branchName,
+        strategy,
+      );
+      if (errorMessage !== null) {
+        setPendingSwitch((previous) => (previous === null ? null : { ...previous, errorMessage }));
+      }
+    },
+    [currentEnvProjects, executeRowBranchCheckout, pendingSwitch],
+  );
+
+  const handleCopyPath = useCallback((workspaceRoot: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
+      void navigator.clipboard.writeText(workspaceRoot);
+    }
+  }, []);
+
+  if (repoOverviewDisabledReason !== null) {
+    return (
+      <section
+        aria-label="Repo Overview"
+        className="flex min-h-0 flex-1 flex-col bg-background"
+        data-testid="git-manager-repo-overview"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-panel-separator px-4 py-2">
+          <div className="flex items-center gap-2">
+            <Button size="xs" variant="ghost" onClick={onClose}>
+              <ArrowLeftIcon aria-hidden="true" className="size-3.5" />
+              <span>Back</span>
+            </Button>
+            <h2 className="text-sm font-medium text-foreground">Repo Overview</h2>
+          </div>
+          <Button
+            data-testid="overview-pull-requests-link"
+            size="xs"
+            variant="outline"
+            onClick={onOpenPullRequests}
+          >
+            <GitPullRequestIcon aria-hidden="true" className="size-3.5" />
+            <span>Pull Requests</span>
+          </Button>
+        </div>
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div className="max-w-md rounded-xl border border-border bg-card px-5 py-4 text-center">
+            <FolderGit2Icon
+              aria-hidden="true"
+              className="mx-auto mb-2 size-5 text-muted-foreground"
+            />
+            <p className="text-sm font-medium text-foreground">{repoOverviewDisabledReason}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Upgrade this environment&apos;s BiBCode server to inspect and batch-sync repositories
+              in Repo Overview.
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const healthDenominator = Math.max(1, stats.needsFixing + stats.somethingToDo + stats.clean);
+  const needsFixingPct = Math.round((stats.needsFixing / healthDenominator) * 100);
+  const somethingToDoPct = Math.round((stats.somethingToDo / healthDenominator) * 100);
+  const cleanPct = Math.max(0, 100 - needsFixingPct - somethingToDoPct);
+  const batchDisabledReason =
+    branchSyncDisabledReason ??
+    (!connected
+      ? "Connect to this environment to sync repositories."
+      : selectedCount === 0
+        ? "Select one or more projects to run batch sync."
+        : batchRunning !== null
+          ? "A batch sync is already running."
+          : null);
+
+  const statTiles: ReadonlyArray<{
+    readonly id: OverviewFilterId;
+    readonly label: string;
+    readonly count: number;
+  }> = [
+    { id: "all", label: "projects", count: stats.total },
+    { id: "attention", label: "need attention", count: stats.needAttention },
+    { id: "changes", label: "with changes", count: stats.withChanges },
+    { id: "pull", label: "to pull", count: stats.toPull },
+    { id: "push", label: "to push", count: stats.toPush },
+  ];
+
+  return (
+    <section
+      aria-label="Repo Overview"
+      className="flex min-h-0 flex-1 flex-col bg-background"
+      data-testid="git-manager-repo-overview"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-panel-separator px-4 py-2">
+        <div className="flex items-center gap-2">
+          <Button size="xs" variant="ghost" onClick={onClose}>
+            <ArrowLeftIcon aria-hidden="true" className="size-3.5" />
+            <span>Back</span>
+          </Button>
+          <h2 className="text-sm font-medium text-foreground">Repo Overview</h2>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            data-testid="overview-pull-requests-link"
+            size="xs"
+            variant="outline"
+            onClick={onOpenPullRequests}
+          >
+            <GitPullRequestIcon aria-hidden="true" className="size-3.5" />
+            <span>Pull Requests</span>
+          </Button>
+          <Button
+            aria-label="Refresh overview"
+            disabled={refreshing || !connected}
+            size="xs"
+            variant="outline"
+            onClick={handleRefreshAll}
+          >
+            <RefreshCwIcon
+              aria-hidden="true"
+              className={refreshing ? "size-3.5 animate-spin" : "size-3.5"}
+            />
+            <span>Refresh</span>
+          </Button>
+        </div>
+      </div>
+
+      <div className="space-y-3 border-b border-border px-4 py-3">
+        <div
+          className="grid grid-cols-2 gap-2 sm:grid-cols-5"
+          role="group"
+          aria-label="Filter repositories"
+        >
+          {statTiles.map((tile) => {
+            const pressed = activeFilter === tile.id;
+            return (
+              <button
+                key={tile.id}
+                aria-pressed={pressed}
+                className={
+                  pressed
+                    ? "flex flex-col items-start rounded-lg border border-primary bg-accent px-3 py-2 text-left text-foreground ring-1 ring-primary transition-colors"
+                    : "flex flex-col items-start rounded-lg border border-border bg-card px-3 py-2 text-left text-foreground transition-colors hover:bg-muted"
+                }
+                data-testid={`overview-tile-${tile.id}`}
+                type="button"
+                onClick={() =>
+                  setActiveFilter((current) =>
+                    current === tile.id && tile.id !== "all" ? "all" : tile.id,
+                  )
+                }
+              >
+                <span className="font-mono text-base font-semibold leading-tight text-foreground">
+                  {tile.count}
+                </span>
+                <span className="text-xs text-muted-foreground">{tile.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-1.5" data-testid="overview-health-bar">
+          <div
+            aria-label={`Repository health: ${stats.needsFixing} needs fixing, ${stats.somethingToDo} something to do, ${stats.clean} clean`}
+            className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
+            role="img"
+          >
+            {stats.needsFixing > 0 ? (
+              <div
+                className="h-full bg-destructive"
+                data-testid="overview-health-needs-fixing"
+                style={{ width: `${needsFixingPct}%` }}
+              />
+            ) : null}
+            {stats.somethingToDo > 0 ? (
+              <div
+                className="h-full bg-warning"
+                data-testid="overview-health-something-to-do"
+                style={{ width: `${somethingToDoPct}%` }}
+              />
+            ) : null}
+            {stats.clean > 0 ? (
+              <div
+                className="h-full bg-success"
+                data-testid="overview-health-clean"
+                style={{ width: `${cleanPct}%` }}
+              />
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="size-2 rounded-full bg-destructive" />
+              <span>Needs fixing: {stats.needsFixing}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="size-2 rounded-full bg-warning" />
+              <span>Something to do: {stats.somethingToDo}</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span aria-hidden="true" className="size-2 rounded-full bg-success" />
+              <span>Clean: {stats.clean}</span>
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground">
+            <input
+              aria-label="Select all visible projects for batch sync"
+              checked={allVisibleChecked}
+              className="size-3.5 rounded border-border accent-primary"
+              type="checkbox"
+              onChange={toggleAllVisibleChecked}
+            />
+            <span>
+              {selectedCount > 0 ? `${selectedCount} selected` : "Select projects to sync"}
+            </span>
+          </label>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              data-testid="overview-batch-fetch"
+              disabled={batchDisabledReason !== null}
+              size="xs"
+              title={batchDisabledReason ?? "Fetch selected repositories"}
+              variant="outline"
+              onClick={() => void handleRunBatch("fetch")}
+            >
+              <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+              <span>Fetch</span>
+            </Button>
+            <Button
+              data-testid="overview-batch-pull"
+              disabled={batchDisabledReason !== null}
+              size="xs"
+              title={batchDisabledReason ?? "Pull selected repositories"}
+              variant="outline"
+              onClick={() => void handleRunBatch("pull")}
+            >
+              <ArrowDownIcon aria-hidden="true" className="size-3.5" />
+              <span>Pull</span>
+            </Button>
+            <Button
+              data-testid="overview-batch-push"
+              disabled={batchDisabledReason !== null}
+              size="xs"
+              title={batchDisabledReason ?? "Push selected repositories"}
+              variant="outline"
+              onClick={() => void handleRunBatch("push")}
+            >
+              <ArrowUpIcon aria-hidden="true" className="size-3.5" />
+              <span>Push</span>
+            </Button>
+            {batchRunning === null ? null : (
+              <Button size="xs" variant="destructive" onClick={handleCancelBatch}>
+                <XIcon aria-hidden="true" className="size-3.5" />
+                <span>Cancel</span>
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {activeSignIn === null ? null : (
+        <div
+          className="border-b border-border bg-card px-4 py-2"
+          data-testid="overview-batch-sign-in"
+        >
+          <p className="mb-1 text-xs font-medium text-foreground">
+            Sign in required for {activeSignIn.context.projectName}
+          </p>
+          <GitSignInPrompt
+            offer={activeSignIn.context.offer}
+            phase={activeSignIn.phase}
+            onCancel={handleCancelSignIn}
+            onNotNow={handleDeclineSignIn}
+            onSignIn={handleApproveSignIn}
+          />
+        </div>
+      )}
+
+      {batchAnnouncement === null ? null : (
+        <p
+          aria-live="polite"
+          className="border-b border-border bg-muted/40 px-4 py-1.5 text-xs text-foreground"
+          role="status"
+        >
+          {batchAnnouncement}
+        </p>
+      )}
+
+      <div className="min-h-0 flex-1 overflow-auto p-4" data-text-surface>
+        {filteredProjects.length === 0 ? (
+          <div className="rounded-lg border border-border bg-card px-4 py-6 text-center text-xs text-muted-foreground">
+            {currentEnvProjects.length === 0
+              ? "No projects in this environment yet."
+              : "No projects match the active filter."}
+          </div>
+        ) : (
+          <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+            {filteredProjects.map((project) => {
+              const rowState = rowStates[project.id];
+              const data = rowState?.data ?? null;
+              const loading =
+                connected &&
+                repoOverviewDisabledReason === null &&
+                (rowState === undefined || (rowState.status === "loading" && data === null));
+              const outcome = batchOutcomes[project.id] ?? null;
+              const dropdownOpen = branchDropdown?.projectId === project.id;
+              const branchLabel =
+                data === null
+                  ? loading
+                    ? "Loading..."
+                    : "Unavailable"
+                  : !data.isRepo
+                    ? "Not a repo"
+                    : data.detached
+                      ? "Detached HEAD"
+                      : (data.branch ?? "No commits yet");
+
+              return (
+                <li
+                  key={project.id}
+                  className="flex flex-col gap-2 px-3 py-2.5"
+                  data-testid={`overview-row-${project.id}`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+                      <input
+                        aria-label={`Select ${project.title} for batch sync`}
+                        checked={checkedIds.has(project.id)}
+                        className="size-3.5 shrink-0 rounded border-border accent-primary"
+                        type="checkbox"
+                        onChange={() => toggleProjectChecked(project.id)}
+                      />
+                      <span className="truncate text-[13px] font-medium text-foreground">
+                        {project.title}
+                      </span>
+
+                      <div className="relative">
+                        <Button
+                          aria-expanded={dropdownOpen}
+                          aria-label={`Switch branch for ${project.title}`}
+                          disabled={
+                            data === null ||
+                            !data.isRepo ||
+                            branchSyncDisabledReason !== null ||
+                            switchBusy
+                          }
+                          size="xs"
+                          variant="outline"
+                          onClick={() => handleToggleBranchDropdown(project)}
+                        >
+                          <GitBranchIcon aria-hidden="true" className="size-3.5" />
+                          <span className="max-w-36 truncate">{branchLabel}</span>
+                          <ChevronDownIcon aria-hidden="true" className="size-3.5" />
+                        </Button>
+                        {dropdownOpen ? (
+                          <div
+                            className="absolute left-0 z-20 mt-1 w-60 rounded-lg border border-border bg-popover p-1 shadow-md"
+                            role="menu"
+                          >
+                            {branchDropdown.loading ? (
+                              <div className="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground">
+                                <Loader2Icon aria-hidden="true" className="size-3.5 animate-spin" />
+                                <span>Loading branches...</span>
+                              </div>
+                            ) : branchDropdown.error !== null ? (
+                              <p className="px-2 py-1.5 text-xs text-destructive">
+                                {branchDropdown.error}
+                              </p>
+                            ) : (branchDropdown.refs?.localBranches.length ?? 0) === 0 ? (
+                              <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                                No local branches found.
+                              </p>
+                            ) : (
+                              <div className="max-h-56 overflow-auto">
+                                {branchDropdown.refs?.localBranches.map((branch) => (
+                                  <button
+                                    key={branch.name}
+                                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent hover:text-accent-foreground disabled:opacity-60"
+                                    disabled={branch.current || switchBusy}
+                                    role="menuitem"
+                                    type="button"
+                                    onClick={() => handleSelectRowBranch(project, branch.name)}
+                                  >
+                                    <span className="truncate">{branch.name}</span>
+                                    {branch.current ? (
+                                      <span className="text-xs text-muted-foreground">current</span>
+                                    ) : null}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {data === null ? (
+                        rowState?.error !== null && rowState?.error !== undefined ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 text-xs text-foreground">
+                            <AlertTriangleIcon
+                              aria-hidden="true"
+                              className="size-3.5 text-destructive"
+                            />
+                            <span>{rowState.error}</span>
+                          </span>
+                        ) : null
+                      ) : (
+                        <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted px-2 py-0.5 text-xs text-foreground">
+                          <span
+                            aria-hidden="true"
+                            className={`size-2 rounded-full ${healthDotClass(data)}`}
+                          />
+                          <span>{healthLabel(data)}</span>
+                        </span>
+                      )}
+
+                      {data !== null && data.behind > 0 ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-foreground">
+                          <ArrowDownIcon aria-hidden="true" className="size-3" />
+                          <span>{data.behind}</span>
+                        </span>
+                      ) : null}
+                      {data !== null && data.ahead > 0 ? (
+                        <span className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-foreground">
+                          <ArrowUpIcon aria-hidden="true" className="size-3" />
+                          <span>{data.ahead}</span>
+                        </span>
+                      ) : null}
+
+                      {data?.latestTag !== null && data?.latestTag !== undefined ? (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-xs text-foreground">
+                          <TagIcon aria-hidden="true" className="size-3 text-muted-foreground" />
+                          <span>{data.latestTag}</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        aria-label={`Open ${project.title} in Git Manager`}
+                        size="xs"
+                        variant="outline"
+                        onClick={() =>
+                          onOpenProject({
+                            environmentId,
+                            projectId: project.id,
+                          } as ScopedProjectRef)
+                        }
+                      >
+                        <ExternalLinkIcon aria-hidden="true" className="size-3.5" />
+                        <span>Open</span>
+                      </Button>
+                      <Menu>
+                        <MenuTrigger
+                          aria-label={`More actions for ${project.title}`}
+                          className="inline-flex h-6 items-center justify-center rounded-md px-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                        >
+                          <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
+                          <span className="sr-only">More actions for {project.title}</span>
+                        </MenuTrigger>
+                        <MenuPopup align="end" side="bottom" className="min-w-44">
+                          <MenuItem
+                            onClick={() =>
+                              onOpenProject({
+                                environmentId,
+                                projectId: project.id,
+                              } as ScopedProjectRef)
+                            }
+                          >
+                            <ExternalLinkIcon aria-hidden="true" className="size-3.5" />
+                            <span>Open in Git Manager</span>
+                          </MenuItem>
+                          <MenuItem onClick={() => handleRefreshSingleProject(project)}>
+                            <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+                            <span>Refresh project</span>
+                          </MenuItem>
+                          <MenuItem onClick={() => handleCopyPath(project.workspaceRoot)}>
+                            <CopyIcon aria-hidden="true" className="size-3.5" />
+                            <span>Copy path</span>
+                          </MenuItem>
+                        </MenuPopup>
+                      </Menu>
+                    </div>
+                  </div>
+
+                  {data?.errorMessage !== null && data?.errorMessage !== undefined ? (
+                    <p className="pl-6 text-xs text-muted-foreground">{data.errorMessage}</p>
+                  ) : null}
+
+                  {outcome === null ? null : (
+                    <div
+                      className="flex items-center gap-1.5 pl-6 text-xs text-foreground"
+                      data-testid={`overview-row-outcome-${project.id}`}
+                    >
+                      {outcome.status === "succeeded" ? (
+                        <CheckCircle2Icon aria-hidden="true" className="size-3.5 text-success" />
+                      ) : outcome.status === "running" || outcome.status === "waiting-sign-in" ? (
+                        <Loader2Icon
+                          aria-hidden="true"
+                          className="size-3.5 animate-spin text-muted-foreground"
+                        />
+                      ) : (
+                        <AlertTriangleIcon aria-hidden="true" className="size-3.5 text-warning" />
+                      )}
+                      <span className="capitalize">{outcome.status.replace("-", " ")}:</span>
+                      <span className="text-muted-foreground">{outcome.message}</span>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      <GitManagerSwitchWithChangesDialog
+        branchDisabledReason={branchSyncDisabledReason}
+        branchName={pendingSwitch?.branchName ?? "branch"}
+        busy={switchBusy}
+        errorMessage={pendingSwitch?.errorMessage ?? null}
+        open={pendingSwitch !== null}
+        stashDisabledReason={stashMergeDisabledReason}
+        onOpenChange={(open) => {
+          if (!open && !switchBusy) setPendingSwitch(null);
+        }}
+        onResolve={handleResolveDirtySwitch}
+      />
+    </section>
+  );
+});

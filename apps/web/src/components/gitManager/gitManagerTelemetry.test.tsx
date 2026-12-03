@@ -50,6 +50,35 @@ const h = vi.hoisted(() => ({
   remoteTagsAtom: vi.fn(() => ({ kind: "remote-tags" })),
   diffAtom: vi.fn(() => ({ kind: "diff" })),
   listPullRequests: vi.fn(() => ({ kind: "provider" })),
+  readProjectOverview: vi.fn(() => ({
+    result: Promise.resolve({
+      _tag: "Success",
+      value: {
+        isRepo: true,
+        branch: "main",
+        detached: false,
+        remoteName: "origin",
+        upstream: "origin/main",
+        upstreamRemoteBranch: "main",
+        isDirty: false,
+        changedCount: 0,
+        ahead: 0,
+        behind: 0,
+        inProgressKind: null,
+        hasConflicts: false,
+        latestTag: null,
+        health: "clean",
+        errorMessage: null,
+      },
+    }),
+    cancel: vi.fn(),
+  })),
+  readRefs: vi.fn(() => ({
+    result: Promise.resolve({ _tag: "Success", value: null }),
+    cancel: vi.fn(),
+  })),
+  runOperation: vi.fn(),
+  runSignIn: vi.fn(),
   refresh: vi.fn(),
 }));
 
@@ -73,6 +102,7 @@ vi.mock("../../hooks/useTheme", () => ({
 
 vi.mock("../../state/entities", () => ({
   useProject: () => h.project,
+  useProjects: () => (h.project === null ? [] : [h.project]),
   useServerConfigs: () =>
     new Map(h.serverConfig === null ? [] : [["environment-1", h.serverConfig]]),
 }));
@@ -116,6 +146,10 @@ vi.mock("../../state/gitManager", () => ({
     undoCommit: { label: "test:undo-commit" },
     discard: { label: "test:discard" },
   },
+  readGitManagerProjectOverview: h.readProjectOverview,
+  readGitManagerRefs: h.readRefs,
+  runGitManagerOperation: h.runOperation,
+  runGitSignIn: h.runSignIn,
 }));
 
 vi.mock("../../state/sourceControlActions", () => ({
@@ -196,6 +230,7 @@ function config(): ServerConfig {
         gitManagerWorktreeLifecycle: true,
         gitManagerStashKeepIndex: true,
         gitManagerReflog: true,
+        gitManagerRepoOverview: true,
       }),
     },
   } as ServerConfig;
@@ -313,6 +348,7 @@ describe("Git Manager zero-telemetry runtime", () => {
     useGitManagerStore.getState().setActiveTab(projectRef, "reflog");
     await render(<GitManagerPanel projectRef={projectRef} />);
     expect(h.reflogAtom).toHaveBeenCalled();
+    expect(h.readProjectOverview).not.toHaveBeenCalled();
     expectNoDirectNetwork();
   });
 
@@ -481,6 +517,48 @@ describe("Git Manager zero-telemetry runtime", () => {
     await render(<GitManagerPanel projectRef={projectRef} />);
 
     expect(h.reflogAtom).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Requires a newer BiBCode server");
+    expectNoDirectNetwork();
+  });
+
+  it("never calls getProjectOverview while Repo Overview is closed, never polls while open and idle, and skips calls on older servers", async () => {
+    vi.useFakeTimers();
+
+    // Closed across standard tabs + 1 hour idle -> ZERO getProjectOverview calls.
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    await act(async () => vi.advanceTimersByTimeAsync(60 * 60 * 1_000));
+    expect(h.readProjectOverview).not.toHaveBeenCalled();
+
+    // Open Repo Overview -> exactly ONE on-demand read per current-environment project, then ZERO polling over an idle hour.
+    await act(async () => {
+      useGitManagerStore.getState().setActiveTab(projectRef, "overview");
+    });
+    await render(<GitManagerPanel projectRef={projectRef} />);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(h.readProjectOverview).toHaveBeenCalledTimes(1);
+
+    await act(async () => vi.advanceTimersByTimeAsync(60 * 60 * 1_000));
+    expect(h.readProjectOverview).toHaveBeenCalledTimes(1);
+
+    // Older server without gitManagerRepoOverview -> ZERO getProjectOverview calls even when open.
+    h.readProjectOverview.mockClear();
+    h.serverConfig = {
+      environment: {
+        capabilities: makeTestExecutionEnvironmentCapabilities({
+          gitManagerReads: true,
+          gitManagerRepoOverview: false,
+        }),
+      },
+    } as ServerConfig;
+    await render(
+      <GitManagerPanel
+        projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+      />,
+    );
+    expect(h.readProjectOverview).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Requires a newer BiBCode server");
     expectNoDirectNetwork();
   });

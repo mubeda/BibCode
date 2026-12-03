@@ -8,8 +8,11 @@ import {
 import {
   WS_METHODS,
   type EnvironmentId,
+  type GitManagerGetProjectOverviewInput,
   type GitManagerOperationEvent,
   type GitManagerOperationRequest,
+  type GitManagerProjectOverview,
+  type GitManagerRefsSnapshot,
   type GitSignInInput,
   type GitSignInResult,
 } from "@bibcode/contracts";
@@ -70,6 +73,46 @@ export function runGitSignIn(
     registry,
     connectionAtomRuntime.atom(
       runInEnvironment(target.environmentId, request(WS_METHODS.gitSignIn, target.input)),
+    ),
+  );
+}
+
+export interface GitManagerReadHandle<T> {
+  readonly result: Promise<AtomCommandResult<T, unknown>>;
+  readonly cancel: () => void;
+}
+
+/** Runs one on-demand `gitManager.getProjectOverview` read with explicit cancellation. */
+export function readGitManagerProjectOverview(
+  registry: AtomRegistry.AtomRegistry,
+  target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: GitManagerGetProjectOverviewInput;
+  },
+): GitManagerReadHandle<GitManagerProjectOverview> {
+  return runAtomUntilSettled(
+    registry,
+    connectionAtomRuntime.atom(
+      runInEnvironment(
+        target.environmentId,
+        request(WS_METHODS.gitManagerGetProjectOverview, target.input),
+      ),
+    ),
+  );
+}
+
+/** Runs one on-demand `gitManager.getRefs` read (used by Repo Overview row branch dropdowns). */
+export function readGitManagerRefs(
+  registry: AtomRegistry.AtomRegistry,
+  target: {
+    readonly environmentId: EnvironmentId;
+    readonly input: { readonly cwd: string };
+  },
+): GitManagerReadHandle<GitManagerRefsSnapshot> {
+  return runAtomUntilSettled(
+    registry,
+    connectionAtomRuntime.atom(
+      runInEnvironment(target.environmentId, request(WS_METHODS.gitManagerGetRefs, target.input)),
     ),
   );
 }

@@ -201,6 +201,9 @@ export interface GitManagerToolbarProps {
   readonly onBranchMenuAction?:
     | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
     | undefined;
+  readonly repoOverviewOpen?: boolean | undefined;
+  readonly repoOverviewDisabledReason?: string | null | undefined;
+  readonly onToggleRepoOverview?: (() => void) | undefined;
 }
 
 export const GitManagerToolbar = memo(function GitManagerToolbar({
@@ -234,6 +237,9 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   rebaseDisabledReason,
   branchMenuContext,
   onBranchMenuAction,
+  repoOverviewOpen = false,
+  repoOverviewDisabledReason = null,
+  onToggleRepoOverview,
 }: GitManagerToolbarProps) {
   const { environmentId, projectId } = projectRef;
   const stableProjectRef = useMemo(
@@ -799,7 +805,9 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         ? "Undo is unavailable in this view."
         : (undoDisabledReason ?? null);
   const refreshDisabledReason = repositoryUnavailable !== null ? branchSyncDisabledReason : null;
-  const repoOverviewDisabledReason = "Repo Overview arrives in Phase 5.";
+  const effectiveRepoOverviewDisabledReason =
+    repoOverviewDisabledReason ??
+    (onToggleRepoOverview === undefined ? "Repo Overview is unavailable in this view." : null);
   const newBranchDisabledReason = newBranchDisabledReasonProp ?? branchSyncDisabledReason;
   const effectiveMergeCurrentDisabledReason =
     mergeCurrentIntoDisabledReason ?? stashMergeDisabledReason;
@@ -937,29 +945,45 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               {effectiveUndoDisabledReason}
             </span>
           )}
-          <Tooltip>
-            {/* Stays focusable while disabled, so its tooltip and aria-describedby explain why. */}
-            <TooltipTrigger
-              render={
-                <Button
-                  aria-describedby={repoOverviewReasonId}
-                  aria-disabled="true"
-                  aria-label="Repo Overview"
-                  className="cursor-not-allowed opacity-64"
-                  size="xs"
-                  variant="ghost"
-                  onClick={preventDisabledClick}
-                />
-              }
+          {effectiveRepoOverviewDisabledReason === null ? (
+            <Button
+              aria-label="Repo Overview"
+              aria-pressed={repoOverviewOpen}
+              size="xs"
+              title={repoOverviewOpen ? "Close Repo Overview" : "Repo Overview"}
+              variant={repoOverviewOpen ? "secondary" : "ghost"}
+              onClick={onToggleRepoOverview}
             >
               <BarChart3Icon aria-hidden="true" className="size-3.5" />
               <span className="sr-only">Repo Overview</span>
-            </TooltipTrigger>
-            <TooltipPopup side="bottom">{repoOverviewDisabledReason}</TooltipPopup>
-          </Tooltip>
-          <span className="sr-only" id={repoOverviewReasonId}>
-            {repoOverviewDisabledReason}
-          </span>
+            </Button>
+          ) : (
+            <>
+              <Tooltip>
+                {/* Stays focusable while disabled, so its tooltip and aria-describedby explain why. */}
+                <TooltipTrigger
+                  render={
+                    <Button
+                      aria-describedby={repoOverviewReasonId}
+                      aria-disabled="true"
+                      aria-label="Repo Overview"
+                      className="cursor-not-allowed opacity-64"
+                      size="xs"
+                      variant="ghost"
+                      onClick={preventDisabledClick}
+                    />
+                  }
+                >
+                  <BarChart3Icon aria-hidden="true" className="size-3.5" />
+                  <span className="sr-only">Repo Overview</span>
+                </TooltipTrigger>
+                <TooltipPopup side="bottom">{effectiveRepoOverviewDisabledReason}</TooltipPopup>
+              </Tooltip>
+              <span className="sr-only" id={repoOverviewReasonId}>
+                {effectiveRepoOverviewDisabledReason}
+              </span>
+            </>
+          )}
           <Menu>
             <MenuTrigger
               aria-label="More Git actions"

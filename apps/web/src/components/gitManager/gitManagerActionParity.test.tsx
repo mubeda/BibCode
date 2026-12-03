@@ -87,6 +87,14 @@ vi.mock("../../state/entities", () => ({
     title: "SecretProjectName",
     workspaceRoot: "/opaque/main",
   }),
+  useProjects: () => [
+    {
+      id: "project-1",
+      environmentId: "environment-1",
+      title: "SecretProjectName",
+      workspaceRoot: "/opaque/main",
+    },
+  ],
   useServerConfigs: () =>
     new Map([
       [
@@ -111,6 +119,7 @@ vi.mock("../../state/entities", () => ({
               gitManagerWorktreeLifecycle: true,
               gitManagerStashKeepIndex: true,
               gitManagerReflog: true,
+              gitManagerRepoOverview: true,
             }),
           },
         } as unknown as ServerConfig,
@@ -238,6 +247,33 @@ vi.mock("../../state/gitManager", () => ({
   },
   runGitManagerOperation: h.runOperation,
   runGitSignIn: h.runSignIn,
+  readGitManagerProjectOverview: () => ({
+    result: Promise.resolve({
+      _tag: "Success",
+      value: {
+        isRepo: true,
+        branch: "main",
+        detached: false,
+        remoteName: "origin",
+        upstream: "origin/main",
+        upstreamRemoteBranch: "main",
+        isDirty: false,
+        changedCount: 0,
+        ahead: 0,
+        behind: 0,
+        inProgressKind: null,
+        hasConflicts: false,
+        latestTag: null,
+        health: "clean",
+        errorMessage: null,
+      },
+    }),
+    cancel: vi.fn(),
+  }),
+  readGitManagerRefs: () => ({
+    result: Promise.resolve({ _tag: "Success", value: h.refsSnapshot }),
+    cancel: vi.fn(),
+  }),
 }));
 
 const INITIAL_EMISSION = { _tag: "Initial", waiting: false } as const;
@@ -486,13 +522,11 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       }
       expect(container.querySelector('[aria-label="Language selector"]')).toBeNull();
 
-      // Repo Overview button is keyboard-focusable with aria-disabled and explanation until Phase 5.2.
+      // Repo Overview button is enabled in Phase 5 and opens the current-environment Repo Overview view.
       const overviewBtn = findButton("Repo Overview");
       expect(overviewBtn?.disabled).toBe(false);
-      expect(overviewBtn?.getAttribute("aria-disabled")).toBe("true");
-      const overviewDescribedBy = overviewBtn?.getAttribute("aria-describedby") ?? "";
-      expect(overviewDescribedBy).not.toBe("");
-      expect(document.getElementById(overviewDescribedBy)?.textContent).toContain("Phase 5");
+      expect(overviewBtn?.getAttribute("aria-disabled")).toBeNull();
+      expect(overviewBtn?.getAttribute("aria-pressed")).toBe("false");
 
       // Phase 4 retires the header worktree selector (replaced by Worktrees tab "View here").
       expect(container.querySelector('[aria-label="Worktree"]')).toBeNull();

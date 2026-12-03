@@ -124,6 +124,7 @@ import { GitSignInPrompt } from "../gitSignIn/GitSignInPrompt";
 import { useCheckoutStatusRereads } from "./useCheckoutStatusRereads";
 import { useGitManagerOperationRunner } from "./useGitManagerOperationRunner";
 import { GitManagerRepositoryUnavailable } from "./GitManagerRepositoryUnavailable";
+import { GitManagerRepoOverviewView } from "./overview/GitManagerRepoOverviewView";
 import { GitManagerWorktreesView } from "./worktrees/GitManagerWorktreesView";
 import {
   gitManagerRepositoryUnavailableCopy,
@@ -224,6 +225,8 @@ export interface GitManagerPanelProps {
   readonly onOpenCheckoutFile?: ((checkoutCwd: string, relativePath: string) => void) | undefined;
   readonly openCheckoutFileDisabledReason?: ((checkoutCwd: string) => string | null) | undefined;
   readonly onOpenThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  readonly onOpenProject?: ((projectRef: ScopedProjectRef) => void) | undefined;
+  readonly onOpenPullRequestsSurface?: ((projectRef: ScopedProjectRef) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -312,6 +315,7 @@ interface GitManagerRepositorySurfacesProps {
   readonly worktreeLifecycleDisabledReason: string | null;
   readonly stashKeepIndexDisabledReason: string | null;
   readonly reflogDisabledReason: string | null;
+  readonly repoOverviewDisabledReason: string | null;
   readonly codeReviewDisabledReason: string | null;
   readonly reviewLauncher: GitManagerReviewLauncher | null;
   readonly activeTab: GitManagerTab;
@@ -323,6 +327,8 @@ interface GitManagerRepositorySurfacesProps {
   readonly onOpenWorktreeInEditor: (path: string) => void;
   readonly openWorktreeInEditorDisabledReason: string | null;
   readonly onOpenThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  readonly onOpenProject?: ((projectRef: ScopedProjectRef) => void) | undefined;
+  readonly onOpenPullRequestsSurface?: ((projectRef: ScopedProjectRef) => void) | undefined;
   readonly onOpenPullRequest?:
     | ((target: {
         readonly number: number;
@@ -358,6 +364,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   worktreeLifecycleDisabledReason,
   stashKeepIndexDisabledReason,
   reflogDisabledReason,
+  repoOverviewDisabledReason,
   codeReviewDisabledReason,
   reviewLauncher,
   activeTab,
@@ -369,6 +376,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   onOpenWorktreeInEditor,
   openWorktreeInEditorDisabledReason,
   onOpenThread,
+  onOpenProject,
+  onOpenPullRequestsSurface,
   onOpenPullRequest,
 }: GitManagerRepositorySurfacesProps) {
   const { environmentId, cwd } = scope;
@@ -453,6 +462,37 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const [setUpstreamTarget, setSetUpstreamTarget] = useState<SetUpstreamTarget | null>(null);
   const [mergeRequestOpen, setMergeRequestOpen] = useState(false);
   const [mergeRequestSourceBranch, setMergeRequestSourceBranch] = useState<string | null>(null);
+  const lastNonOverviewTabRef = useRef<Exclude<GitManagerTab, "overview">>("history");
+  useLayoutEffect(() => {
+    if (activeTab !== "overview") {
+      lastNonOverviewTabRef.current = activeTab;
+    }
+  }, [activeTab]);
+  const handleToggleRepoOverview = useCallback(() => {
+    if (activeTab === "overview") {
+      onTabChange(lastNonOverviewTabRef.current);
+    } else {
+      onTabChange("overview");
+    }
+  }, [activeTab, onTabChange]);
+  const handleCloseRepoOverview = useCallback(() => {
+    onTabChange(lastNonOverviewTabRef.current);
+  }, [onTabChange]);
+  const handleOpenProjectFromOverview = useCallback(
+    (targetRef: ScopedProjectRef) => {
+      onTabChange(lastNonOverviewTabRef.current);
+      onOpenProject?.(targetRef);
+    },
+    [onOpenProject, onTabChange],
+  );
+  const handleOpenPullRequestsFromOverview = useCallback(() => {
+    if (onOpenPullRequestsSurface !== undefined) {
+      onOpenPullRequestsSurface(projectRef);
+      return;
+    }
+    setProviderPaneOpen(projectRef, true);
+    onTabChange(lastNonOverviewTabRef.current);
+  }, [onOpenPullRequestsSurface, onTabChange, projectRef, setProviderPaneOpen]);
 
   const stashTabActive = activeTab === "stash";
   const reflogTabActive = activeTab === "reflog";
@@ -2082,6 +2122,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         providerToggleLabel={`${providerPaneOpen ? "Hide" : "Show"} ${changeRequest.pluralLongName}`}
         pullRequestsDisabledReason={pullRequestsDisabledReason}
         rebaseDisabledReason={rebaseDisabledReason}
+        repoOverviewOpen={activeTab === "overview"}
         repositoryUnavailable={repositoryUnavailable}
         selectedWorktreeCwd={cwd}
         sharedRefs={sharedToolbarRefs}
@@ -2099,6 +2140,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onSelectedWorktreeChange={handleSelectedWorktreeChangeFromSurface}
         onToggleBranchesSidebar={toggleBranchesSidebar}
         onToggleProviderPane={toggleProviderPane}
+        onToggleRepoOverview={handleToggleRepoOverview}
         onUndoCommit={handleToolbarUndoCommit}
       />
       {liveSignalDisabledReason === null ? null : (
@@ -2143,267 +2185,280 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           />
         </div>
       ) : null}
-      <div className="relative flex min-h-0 flex-1">
-        <GitManagerBranchesSidebar
-          branchDisabledReason={branchSyncDisabledReason}
-          branchMenuContext={branchMenuContext}
-          localBranches={localBranches}
-          open={branchesSidebarOpen}
-          overlay={isNarrow}
-          refsPending={refsPending && snapshot === null}
-          remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
-          selectedWorktreeCwd={cwd}
-          onBranchMenuAction={handleBranchMenuAction}
-          onCreateBranch={openNewBranchDialog}
-          onDeleteBranch={openDeleteLocalBranchDialog}
-          onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
-          onSelectBranch={handleSelectSidebarBranch}
-          onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
-          onToggleOpen={toggleBranchesSidebar}
+      {activeTab === "overview" ? (
+        <GitManagerRepoOverviewView
+          branchSyncDisabledReason={branchSyncDisabledReason}
+          connected
+          environmentId={environmentId}
+          repoOverviewDisabledReason={repoOverviewDisabledReason}
+          stashMergeDisabledReason={stashMergeDisabledReason}
+          onClose={handleCloseRepoOverview}
+          onOpenProject={handleOpenProjectFromOverview}
+          onOpenPullRequests={handleOpenPullRequestsFromOverview}
         />
-        <Tabs
-          className="flex min-h-0 min-w-0 flex-1 flex-col gap-0"
-          value={activeTab}
-          onValueChange={onTabChange}
-        >
-          <div className="min-w-0 overflow-x-auto border-b border-panel-separator px-4 py-2">
-            <TabsList className="w-fit shrink-0 gap-1 rounded-lg bg-muted/60 p-1">
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="history"
-              >
-                Graph
-              </TabsTab>
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="changes"
-              >
-                <span>Commit</span>
-                {changedFileCount > 0 ? (
-                  <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
-                    {changedFileCount}
-                  </span>
-                ) : null}
-              </TabsTab>
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="worktrees"
-              >
-                Worktrees
-              </TabsTab>
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="stash"
-              >
-                Stash
-              </TabsTab>
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="reflog"
-              >
-                Reflog
-              </TabsTab>
-              <TabsTab
-                className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
-                value="tags"
-              >
-                Tags
-              </TabsTab>
-            </TabsList>
-          </div>
-          <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="changes">
-            <GitManagerChangesView
-              codeReviewDisabledReason={codeReviewDisabledReason}
-              openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
-              repositoryUnavailable={repositoryUnavailable}
-              refsRecovering={refsRecovering}
-              retrying={retrying}
-              reviewLauncher={reviewLauncher}
-              scope={scope}
-              projectRef={projectRef}
-              sharedRefs={sharedChangesRefs}
-              onOpenCheckoutFile={onOpenCheckoutFile}
-              onRetry={onRetry}
-              onUndoCommit={handleUndoCommit}
-            />
-          </TabsPanel>
-          <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="history">
-            {repositoryUnavailable !== null ? (
-              <GitManagerRepositoryUnavailable
-                title="Could not load history"
-                reason={repositoryUnavailable}
-                cwd={cwd}
-                retrying={retrying}
-                onRetry={onRetry}
-              />
-            ) : activeTab === "history" ? (
-              <GitManagerHistoryView
-                blockedReasons={repositoryBlockedReasons}
-                branchCompareDisabledReason={branchCompareDisabledReason}
-                branchSyncDisabledReason={branchSyncDisabledReason}
-                commitSearchDisabledReason={commitSearchDisabledReason}
-                compareRefreshEpoch={compareRefreshEpoch}
-                compareTargetBranch={compareTargetBranch}
-                historyScope={historyScope}
+      ) : (
+        <div className="relative flex min-h-0 flex-1">
+          <GitManagerBranchesSidebar
+            branchDisabledReason={branchSyncDisabledReason}
+            branchMenuContext={branchMenuContext}
+            localBranches={localBranches}
+            open={branchesSidebarOpen}
+            overlay={isNarrow}
+            refsPending={refsPending && snapshot === null}
+            remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
+            selectedWorktreeCwd={cwd}
+            onBranchMenuAction={handleBranchMenuAction}
+            onCreateBranch={openNewBranchDialog}
+            onDeleteBranch={openDeleteLocalBranchDialog}
+            onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
+            onSelectBranch={handleSelectSidebarBranch}
+            onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
+            onToggleOpen={toggleBranchesSidebar}
+          />
+          <Tabs
+            className="flex min-h-0 min-w-0 flex-1 flex-col gap-0"
+            value={activeTab}
+            onValueChange={onTabChange}
+          >
+            <div className="min-w-0 overflow-x-auto border-b border-panel-separator px-4 py-2">
+              <TabsList className="w-fit shrink-0 gap-1 rounded-lg bg-muted/60 p-1">
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="history"
+                >
+                  Graph
+                </TabsTab>
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="changes"
+                >
+                  <span>Commit</span>
+                  {changedFileCount > 0 ? (
+                    <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
+                      {changedFileCount}
+                    </span>
+                  ) : null}
+                </TabsTab>
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="worktrees"
+                >
+                  Worktrees
+                </TabsTab>
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="stash"
+                >
+                  Stash
+                </TabsTab>
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="reflog"
+                >
+                  Reflog
+                </TabsTab>
+                <TabsTab
+                  className="shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium data-active:bg-background data-active:text-foreground data-active:shadow-xs"
+                  value="tags"
+                >
+                  Tags
+                </TabsTab>
+              </TabsList>
+            </div>
+            <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="changes">
+              <GitManagerChangesView
+                codeReviewDisabledReason={codeReviewDisabledReason}
                 openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
-                refsSnapshot={snapshot}
-                repositoryGeneration={snapshot?.generation ?? null}
-                selectedBranchName={historySelectedBranch}
-                signalGeneration={signalGeneration}
-                signalPending={signalPending}
-                projectRef={projectRef}
-                rewriteDisabledReason={rewriteDisabledReason}
+                repositoryUnavailable={repositoryUnavailable}
+                refsRecovering={refsRecovering}
+                retrying={retrying}
+                reviewLauncher={reviewLauncher}
                 scope={scope}
-                tagDisabledReason={tagDisabledReason}
-                onAction={handleHistoryAction}
-                onCloseCompare={() => setCompareTargetBranch(null)}
-                onHistoryScopeChange={setHistoryScope}
-                onOpenCheckoutFile={onOpenCheckoutFile}
-                onRefreshRefs={refreshRefs}
-              />
-            ) : null}
-          </TabsPanel>
-          <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="worktrees">
-            {activeTab === "worktrees" ? (
-              <GitManagerWorktreesView
-                adoptedStatuses={adoptedStatuses}
-                catalogError={catalogError}
-                catalogPending={catalogPending}
-                catalogWorktrees={worktrees}
-                environmentId={environmentId}
-                mainCheckoutCwd={mainCheckoutCwd}
-                openInEditorDisabledReason={openWorktreeInEditorDisabledReason}
-                operationRunning={operationRunning}
-                projectId={projectId}
-                refsWorktrees={snapshot?.worktrees ?? EMPTY_REFS_WORKTREES}
-                selectedWorktreeCwd={cwd}
-                worktreeLifecycleDisabledReason={worktreeLifecycleDisabledReason}
-                onLockWorktree={async (path, reason) => {
-                  await executeOperation({
-                    _tag: "worktree-lock",
-                    cwd,
-                    projectId,
-                    path,
-                    ...(reason !== undefined ? { reason } : {}),
-                  });
-                  onRefreshCatalog();
-                }}
-                onOpenInEditor={onOpenWorktreeInEditor}
-                onOpenThread={onOpenThread}
-                onQuiescePath={onQuiesceRemovalPath}
-                onRefresh={() => {
-                  refreshRefs();
-                  onRefreshCatalog();
-                }}
-                onUnlockWorktree={async (path) => {
-                  await executeOperation({
-                    _tag: "worktree-unlock",
-                    cwd,
-                    projectId,
-                    path,
-                  });
-                  onRefreshCatalog();
-                }}
-                onViewHere={onSelectedWorktreeChange}
-                onWorktreeRemoved={(removedPath) => {
-                  if (removedPath === cwd) {
-                    onSelectedWorktreeChange(mainCheckoutCwd);
-                  }
-                  refreshRefs();
-                  onRefreshCatalog();
-                }}
-              />
-            ) : null}
-          </TabsPanel>
-          <TabsPanel className="flex min-h-0 flex-1 flex-col gap-3 p-4" value="stash">
-            {repositoryUnavailable !== null ? (
-              <GitManagerRepositoryUnavailable
-                title="Could not load stashes"
-                reason={repositoryUnavailable}
-                cwd={cwd}
-                retrying={retrying}
-                onRetry={onRetry}
-              />
-            ) : activeTab === "stash" ? (
-              <GitManagerStashView
-                blockedReasons={stashBlockedReasons}
-                entries={stashes}
-                isNarrow={isNarrow}
-                openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
-                operationRunning={operationRunning}
                 projectRef={projectRef}
-                scope={scope}
-                selectedFilePath={selectedFilePath}
-                selectedStashSha={selectedStashSha}
-                stashKeepIndexDisabledReason={stashKeepIndexDisabledReason}
-                stashMergeDisabledReason={stashMergeDisabledReason}
-                stashesError={stashesQuery.error}
-                stashesPending={stashesQuery.isPending}
-                onApply={runStashApply}
-                onCreateStash={handleCreateStash}
-                onDrop={runStashDrop}
+                sharedRefs={sharedChangesRefs}
                 onOpenCheckoutFile={onOpenCheckoutFile}
-                onPop={runStashPop}
-                onRefreshStashes={revalidateStashes}
-                onSelectFile={selectStashFile}
-                onSelectStash={selectStash}
-              />
-            ) : null}
-          </TabsPanel>
-          <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="reflog">
-            {repositoryUnavailable !== null ? (
-              <GitManagerRepositoryUnavailable
-                title="Could not load reflog"
-                reason={repositoryUnavailable}
-                cwd={cwd}
-                retrying={retrying}
                 onRetry={onRetry}
+                onUndoCommit={handleUndoCommit}
               />
-            ) : activeTab === "reflog" ? (
-              <GitManagerReflogView
-                branchCreateDisabledReason={branchSyncDisabledReason}
-                error={reflogQuery.error}
-                isPending={reflogQuery.isPending}
-                operationRunning={operationRunning}
-                reflogDisabledReason={reflogDisabledReason}
-                resetDisabledReason={rewriteDisabledReason}
-                snapshot={reflogQuery.data ?? null}
-                onBranchHere={handleReflogBranchHere}
-                onRefresh={() => reflogQuery.refresh()}
-                onResetHere={handleReflogResetHere}
-              />
-            ) : null}
-          </TabsPanel>
-          <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="tags">
-            {repositoryUnavailable !== null ? (
-              <GitManagerRepositoryUnavailable
-                title="Could not load tags"
-                reason={repositoryUnavailable}
-                cwd={cwd}
-                retrying={retrying}
-                onRetry={onRetry}
-              />
-            ) : activeTab === "tags" ? (
-              <GitManagerTagsView
-                collapsedSections={collapsedTagSections}
-                createTagDisabledReason={createTagDisabledReason}
-                refsPending={snapshot === null && refsQuery.error === null}
-                refsError={refsQuery.error}
-                refsLoaded={snapshot !== null}
-                refsRefreshing={refsQuery.isPending}
-                onCreateTag={openCreateTagFromTagsTab}
-                onRetryRefs={refreshRefs}
-                remotes={snapshot?.remotes ?? EMPTY_REMOTES}
-                scope={historyTagScope}
-                tagDisabledReason={tagDisabledReason}
-                tags={snapshot?.tags ?? EMPTY_TAGS}
-                onSectionCollapsedChange={handleTagSectionCollapsedChange}
-                onTagAction={handleTagRowAction}
-              />
-            ) : null}
-          </TabsPanel>
-        </Tabs>
-      </div>
+            </TabsPanel>
+            <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="history">
+              {repositoryUnavailable !== null ? (
+                <GitManagerRepositoryUnavailable
+                  title="Could not load history"
+                  reason={repositoryUnavailable}
+                  cwd={cwd}
+                  retrying={retrying}
+                  onRetry={onRetry}
+                />
+              ) : activeTab === "history" ? (
+                <GitManagerHistoryView
+                  blockedReasons={repositoryBlockedReasons}
+                  branchCompareDisabledReason={branchCompareDisabledReason}
+                  branchSyncDisabledReason={branchSyncDisabledReason}
+                  commitSearchDisabledReason={commitSearchDisabledReason}
+                  compareRefreshEpoch={compareRefreshEpoch}
+                  compareTargetBranch={compareTargetBranch}
+                  historyScope={historyScope}
+                  openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
+                  refsSnapshot={snapshot}
+                  repositoryGeneration={snapshot?.generation ?? null}
+                  selectedBranchName={historySelectedBranch}
+                  signalGeneration={signalGeneration}
+                  signalPending={signalPending}
+                  projectRef={projectRef}
+                  rewriteDisabledReason={rewriteDisabledReason}
+                  scope={scope}
+                  tagDisabledReason={tagDisabledReason}
+                  onAction={handleHistoryAction}
+                  onCloseCompare={() => setCompareTargetBranch(null)}
+                  onHistoryScopeChange={setHistoryScope}
+                  onOpenCheckoutFile={onOpenCheckoutFile}
+                  onRefreshRefs={refreshRefs}
+                />
+              ) : null}
+            </TabsPanel>
+            <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="worktrees">
+              {activeTab === "worktrees" ? (
+                <GitManagerWorktreesView
+                  adoptedStatuses={adoptedStatuses}
+                  catalogError={catalogError}
+                  catalogPending={catalogPending}
+                  catalogWorktrees={worktrees}
+                  environmentId={environmentId}
+                  mainCheckoutCwd={mainCheckoutCwd}
+                  openInEditorDisabledReason={openWorktreeInEditorDisabledReason}
+                  operationRunning={operationRunning}
+                  projectId={projectId}
+                  refsWorktrees={snapshot?.worktrees ?? EMPTY_REFS_WORKTREES}
+                  selectedWorktreeCwd={cwd}
+                  worktreeLifecycleDisabledReason={worktreeLifecycleDisabledReason}
+                  onLockWorktree={async (path, reason) => {
+                    await executeOperation({
+                      _tag: "worktree-lock",
+                      cwd,
+                      projectId,
+                      path,
+                      ...(reason !== undefined ? { reason } : {}),
+                    });
+                    onRefreshCatalog();
+                  }}
+                  onOpenInEditor={onOpenWorktreeInEditor}
+                  onOpenThread={onOpenThread}
+                  onQuiescePath={onQuiesceRemovalPath}
+                  onRefresh={() => {
+                    refreshRefs();
+                    onRefreshCatalog();
+                  }}
+                  onUnlockWorktree={async (path) => {
+                    await executeOperation({
+                      _tag: "worktree-unlock",
+                      cwd,
+                      projectId,
+                      path,
+                    });
+                    onRefreshCatalog();
+                  }}
+                  onViewHere={onSelectedWorktreeChange}
+                  onWorktreeRemoved={(removedPath) => {
+                    if (removedPath === cwd) {
+                      onSelectedWorktreeChange(mainCheckoutCwd);
+                    }
+                    refreshRefs();
+                    onRefreshCatalog();
+                  }}
+                />
+              ) : null}
+            </TabsPanel>
+            <TabsPanel className="flex min-h-0 flex-1 flex-col gap-3 p-4" value="stash">
+              {repositoryUnavailable !== null ? (
+                <GitManagerRepositoryUnavailable
+                  title="Could not load stashes"
+                  reason={repositoryUnavailable}
+                  cwd={cwd}
+                  retrying={retrying}
+                  onRetry={onRetry}
+                />
+              ) : activeTab === "stash" ? (
+                <GitManagerStashView
+                  blockedReasons={stashBlockedReasons}
+                  entries={stashes}
+                  isNarrow={isNarrow}
+                  openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
+                  operationRunning={operationRunning}
+                  projectRef={projectRef}
+                  scope={scope}
+                  selectedFilePath={selectedFilePath}
+                  selectedStashSha={selectedStashSha}
+                  stashKeepIndexDisabledReason={stashKeepIndexDisabledReason}
+                  stashMergeDisabledReason={stashMergeDisabledReason}
+                  stashesError={stashesQuery.error}
+                  stashesPending={stashesQuery.isPending}
+                  onApply={runStashApply}
+                  onCreateStash={handleCreateStash}
+                  onDrop={runStashDrop}
+                  onOpenCheckoutFile={onOpenCheckoutFile}
+                  onPop={runStashPop}
+                  onRefreshStashes={revalidateStashes}
+                  onSelectFile={selectStashFile}
+                  onSelectStash={selectStash}
+                />
+              ) : null}
+            </TabsPanel>
+            <TabsPanel className="flex min-h-0 flex-1 flex-col gap-0 p-4" value="reflog">
+              {repositoryUnavailable !== null ? (
+                <GitManagerRepositoryUnavailable
+                  title="Could not load reflog"
+                  reason={repositoryUnavailable}
+                  cwd={cwd}
+                  retrying={retrying}
+                  onRetry={onRetry}
+                />
+              ) : activeTab === "reflog" ? (
+                <GitManagerReflogView
+                  branchCreateDisabledReason={branchSyncDisabledReason}
+                  error={reflogQuery.error}
+                  isPending={reflogQuery.isPending}
+                  operationRunning={operationRunning}
+                  reflogDisabledReason={reflogDisabledReason}
+                  resetDisabledReason={rewriteDisabledReason}
+                  snapshot={reflogQuery.data ?? null}
+                  onBranchHere={handleReflogBranchHere}
+                  onRefresh={() => reflogQuery.refresh()}
+                  onResetHere={handleReflogResetHere}
+                />
+              ) : null}
+            </TabsPanel>
+            <TabsPanel className="min-h-0 flex-1 gap-0 p-4" value="tags">
+              {repositoryUnavailable !== null ? (
+                <GitManagerRepositoryUnavailable
+                  title="Could not load tags"
+                  reason={repositoryUnavailable}
+                  cwd={cwd}
+                  retrying={retrying}
+                  onRetry={onRetry}
+                />
+              ) : activeTab === "tags" ? (
+                <GitManagerTagsView
+                  collapsedSections={collapsedTagSections}
+                  createTagDisabledReason={createTagDisabledReason}
+                  refsPending={snapshot === null && refsQuery.error === null}
+                  refsError={refsQuery.error}
+                  refsLoaded={snapshot !== null}
+                  refsRefreshing={refsQuery.isPending}
+                  onCreateTag={openCreateTagFromTagsTab}
+                  onRetryRefs={refreshRefs}
+                  remotes={snapshot?.remotes ?? EMPTY_REMOTES}
+                  scope={historyTagScope}
+                  tagDisabledReason={tagDisabledReason}
+                  tags={snapshot?.tags ?? EMPTY_TAGS}
+                  onSectionCollapsedChange={handleTagSectionCollapsedChange}
+                  onTagAction={handleTagRowAction}
+                />
+              ) : null}
+            </TabsPanel>
+          </Tabs>
+        </div>
+      )}
       {presentedMultiCommitState === null ? null : (
         <GitManagerMultiCommitOperationDialog
           disabledReason={multiCommitDisabledReason}
@@ -2551,6 +2606,8 @@ export const GitManagerPanel = memo(function GitManagerPanel({
   onOpenCheckoutFile,
   openCheckoutFileDisabledReason: openCheckoutFileDisabledReasonProp,
   onOpenThread,
+  onOpenProject,
+  onOpenPullRequestsSurface,
   onOpenPullRequest,
 }: GitManagerPanelProps) {
   // Reconnecting unmounts the surfaces, not the route: keep their transition memory here
@@ -2861,7 +2918,9 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           mainCheckoutCwd={mainCheckoutCwd}
           mergeIntoDisabledReason={capabilityDisabledReasons.mergeInto}
           onOpenCheckoutFile={handleOpenCheckoutFile}
+          onOpenProject={onOpenProject}
           onOpenPullRequest={onOpenPullRequest}
+          onOpenPullRequestsSurface={onOpenPullRequestsSurface}
           onOpenThread={onOpenThread}
           onOpenWorktreeInEditor={handleOpenWorktreeInEditor}
           onQuiesceRemovalPath={handleQuiesceRemovalPath}
@@ -2873,6 +2932,7 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
           reflogDisabledReason={effectiveDisabledReasons.reflog}
+          repoOverviewDisabledReason={capabilityDisabledReasons.repoOverview}
           repositoryUnavailable={repositoryUnavailable}
           reviewLauncher={reviewLauncher ?? null}
           rewriteDisabledReason={effectiveDisabledReasons.rewrite}

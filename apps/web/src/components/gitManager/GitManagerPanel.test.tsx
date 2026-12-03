@@ -338,6 +338,7 @@ function config(
         gitManagerWorktreeLifecycle: true,
         gitManagerStashKeepIndex: true,
         gitManagerReflog: true,
+        gitManagerRepoOverview: true,
         ...overrides,
       }),
     },

@@ -5463,6 +5463,222 @@ mod tests {
         assert_eq!(detached["upstream"], Value::Null);
         assert_eq!(detached["health"], "something-to-do");
     }
+
+    #[tokio::test]
+    async fn multi_worktree_dispatcher_exercises_overview_search_compare_reflog_and_guarded_reset()
+    {
+        let root = TempDir::new().expect("tempdir");
+        let bare = root.path().join("origin.git");
+        fs::create_dir(&bare).expect("bare");
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+
+        let main_repo = root.path().join("main-repo");
+        fs::create_dir(&main_repo).expect("main repo");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test User"]);
+        git(&main_repo, &["config", "user.email", "user@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial base commit"]);
+        git(&main_repo, &["tag", "v0.1.0"]);
+        git(
+            &main_repo,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        git(&main_repo, &["push", "-q", "-u", "origin", "main"]);
+
+        let linked_wt = root.path().join("linked-feature-wt");
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/overview-integration",
+                linked_wt.to_str().expect("wt"),
+            ],
+        );
+        fs::write(linked_wt.join("feature.txt"), "feature one\n").expect("feature one");
+        git(&linked_wt, &["add", "feature.txt"]);
+        git(&linked_wt, &["commit", "-q", "-m", "add overview sentinel"]);
+        let feature_first_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&linked_wt)
+                .output()
+                .expect("rev-parse first")
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        fs::write(linked_wt.join("feature.txt"), "feature two\n").expect("feature two");
+        git(&linked_wt, &["add", "feature.txt"]);
+        git(&linked_wt, &["commit", "-q", "-m", "second feature commit"]);
+        let feature_head_sha = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&linked_wt)
+                .output()
+                .expect("rev-parse head")
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        let (repositories, _availability, services) = overview_test_services().await;
+        insert_overview_test_project(&repositories, "multi-wt-project", &main_repo, None).await;
+
+        // 1. `gitManager.getProjectOverview` on the registered project.
+        let overview = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "multi-wt-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("overview rpc");
+        assert_eq!(overview["isRepo"], true);
+        assert_eq!(overview["branch"], "main");
+        assert_eq!(overview["remoteName"], "origin");
+        assert_eq!(overview["upstream"], "origin/main");
+        assert_eq!(overview["latestTag"], "v0.1.0");
+        assert_eq!(overview["health"], "clean");
+
+        // 2. `gitManager.searchCommits` on the linked worktree finds our commit message.
+        let search = services
+            .handle_read_unary(
+                request(
+                    "gitManager.searchCommits",
+                    json!({ "cwd": linked_wt, "query": "overview sentinel" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("searchCommits rpc");
+        let matches = search["commits"].as_array().expect("commits array");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["sha"], feature_first_sha);
+
+        // 3. `gitManager.compareBranch` (`main...feat/overview-integration`) on the linked worktree.
+        let compare = services
+            .handle_read_unary(
+                request(
+                    "gitManager.compareBranch",
+                    json!({
+                        "cwd": linked_wt,
+                        "baseBranch": "main",
+                        "targetBranch": "feat/overview-integration",
+                    }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compareBranch rpc");
+        assert_eq!(compare["status"], "ok");
+        assert_eq!(compare["aheadCount"], 2);
+        assert_eq!(compare["behindCount"], 0);
+        let compared_files = compare["files"].as_array().expect("files array");
+        assert!(
+            compared_files
+                .iter()
+                .any(|file| file["path"] == "feature.txt")
+        );
+
+        // 4. `gitManager.getReflog` on the linked worktree returns bounded entries.
+        let reflog = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getReflog",
+                    json!({ "cwd": linked_wt, "limit": 20 }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("getReflog rpc");
+        assert_eq!(reflog["headSha"], feature_head_sha);
+        assert!(
+            reflog["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.len() >= 2),
+            "reflog should include recent feature commits: {reflog}"
+        );
+
+        // 5. Confirmation-bound guarded `reset` on the linked worktree:
+        //    unconfirmed dirty reset must be refused, and explicit `allowDirty` + `expectedHeadSha` succeeds.
+        fs::write(linked_wt.join("dirty.txt"), "uncommitted\n").expect("dirty file");
+        let mut refused_stream = services.operation_stream(
+            request(
+                "gitManager.runOperation",
+                json!({
+                    "_tag": "reset",
+                    "cwd": linked_wt,
+                    "projectId": "multi-wt-project",
+                    "sha": feature_first_sha,
+                    "mode": "mixed",
+                    "expectedHeadSha": feature_head_sha,
+                }),
+            ),
+            CancellationToken::new(),
+        );
+        let mut refused_code = None;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(15), refused_stream.recv())
+            .await
+            .expect("refused reset chunk")
+        {
+            for event in chunk.expect("refused reset stream ok") {
+                if event["_tag"] == "failed" {
+                    refused_code = event["code"].as_str().map(str::to_owned);
+                }
+            }
+        }
+        assert_eq!(
+            refused_code.as_deref(),
+            Some("dirty-worktree-reset-blocked")
+        );
+
+        let mut confirmed_stream = services.operation_stream(
+            request(
+                "gitManager.runOperation",
+                json!({
+                    "_tag": "reset",
+                    "cwd": linked_wt,
+                    "projectId": "multi-wt-project",
+                    "sha": feature_first_sha,
+                    "mode": "mixed",
+                    "expectedHeadSha": feature_head_sha,
+                    "allowDirty": true,
+                }),
+            ),
+            CancellationToken::new(),
+        );
+        let mut reset_finished = false;
+        while let Some(chunk) =
+            tokio::time::timeout(Duration::from_secs(15), confirmed_stream.recv())
+                .await
+                .expect("confirmed reset chunk")
+        {
+            for event in chunk.expect("confirmed reset stream ok") {
+                assert_ne!(event["_tag"], "failed", "confirmed reset failed: {event}");
+                reset_finished |= event["_tag"] == "finished";
+            }
+        }
+        assert!(reset_finished, "confirmed reset should finish");
+        let post_reset_head = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&linked_wt)
+                .output()
+                .expect("post reset head")
+                .stdout,
+        )
+        .trim()
+        .to_owned();
+        assert_eq!(post_reset_head, feature_first_sha);
+    }
 }
 
 #[cfg(test)]
