@@ -2773,7 +2773,14 @@ fn shell_echo_command(token: &str) -> String {
     if cfg!(windows) {
         format!("echo {token}\r\n")
     } else {
-        format!("echo {token}\n")
+        // Split the token in the command text so PTY input echo never matches the expected
+        // stdout token before the shell finishes executing the command.
+        let split = token
+            .char_indices()
+            .nth(token.chars().count() / 2)
+            .map_or(0, |(idx, _)| idx);
+        let (head, tail) = token.split_at(split);
+        format!("printf '%s%s\\n' '{head}' '{tail}'\n")
     }
 }
 
