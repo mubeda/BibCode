@@ -64,6 +64,7 @@ const h = vi.hoisted(() => ({
   })),
   toolbarProps: [] as Array<Record<string, unknown>>,
   historyProps: [] as Array<Record<string, unknown>>,
+  overviewProps: [] as Array<Record<string, unknown>>,
 
   tagsViewProps: [] as Array<Record<string, unknown>>,
   refsSnapshot: null as GitManagerRefsSnapshot | null,
@@ -309,6 +310,13 @@ vi.mock("./tags/GitManagerTagDialog", () => ({
   },
 }));
 
+vi.mock("./overview/GitManagerRepoOverviewView", () => ({
+  GitManagerRepoOverviewView: (props: Record<string, unknown>) => {
+    h.overviewProps.push(props);
+    return <div data-testid="git-manager-repo-overview" />;
+  },
+}));
+
 import { GitManagerPanel } from "./GitManagerPanel";
 import { expectLoadingModel } from "~/components/ui/loading-state.testing";
 
@@ -354,6 +362,7 @@ function renderPanel(): string {
   h.queryAtoms.length = 0;
   h.toolbarProps.length = 0;
   h.historyProps.length = 0;
+  h.overviewProps.length = 0;
   h.tagsViewProps.length = 0;
   return renderToStaticMarkup(<GitManagerPanel projectRef={projectRef} />);
 }
@@ -453,6 +462,7 @@ beforeEach(() => {
   h.listPullRequests.mockClear();
   h.runOperation.mockClear();
   h.historyProps.length = 0;
+  h.overviewProps.length = 0;
   h.tagsViewProps.length = 0;
   h.branchDialogProps.length = 0;
   h.historyTagDialogProps.length = 0;
@@ -1706,6 +1716,35 @@ describe("GitManagerPanel", () => {
         }),
         expect.any(Function),
       );
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
+  });
+
+  it("keeps Repo Overview environment-level capabilities enabled even when the host checkout is unavailable", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    h.status = {
+      ...vcsStatus(false),
+      isRepo: false,
+    };
+    useGitManagerStore.getState().setActiveTab(projectRef, "overview");
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+      const toolbarProps = h.toolbarProps.at(-1);
+      const overviewProps = h.overviewProps.at(-1);
+      // Host checkout toolbar actions are disabled because the host checkout is not a Git repo.
+      expect(typeof toolbarProps?.branchSyncDisabledReason).toBe("string");
+      // Repo Overview receives environment-level capability gates (not the host checkout failure).
+      expect(overviewProps).toBeDefined();
+      expect(overviewProps?.repoOverviewDisabledReason).toBeNull();
+      expect(overviewProps?.branchSyncDisabledReason).toBeNull();
+      expect(overviewProps?.stashMergeDisabledReason).toBeNull();
     } finally {
       await act(async () => root.unmount());
       container.remove();

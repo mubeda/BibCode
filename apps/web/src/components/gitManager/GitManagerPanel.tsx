@@ -303,6 +303,8 @@ interface GitManagerRepositorySurfacesProps {
   readonly signalPending: boolean;
   readonly branchSyncDisabledReason: string | null;
   readonly stashMergeDisabledReason: string | null;
+  readonly overviewBranchSyncDisabledReason: string | null;
+  readonly overviewStashMergeDisabledReason: string | null;
   /** The environment can merge into a branch that is not checked out. */
   readonly mergeIntoDisabledReason: string | null;
   readonly rewriteDisabledReason: string | null;
@@ -353,6 +355,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   signalPending,
   branchSyncDisabledReason,
   stashMergeDisabledReason,
+  overviewBranchSyncDisabledReason,
+  overviewStashMergeDisabledReason,
   mergeIntoDisabledReason,
   rewriteDisabledReason,
   tagDisabledReason,
@@ -2187,11 +2191,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       ) : null}
       {activeTab === "overview" ? (
         <GitManagerRepoOverviewView
-          branchSyncDisabledReason={branchSyncDisabledReason}
+          branchSyncDisabledReason={overviewBranchSyncDisabledReason}
           connected
           environmentId={environmentId}
           repoOverviewDisabledReason={repoOverviewDisabledReason}
-          stashMergeDisabledReason={stashMergeDisabledReason}
+          stashMergeDisabledReason={overviewStashMergeDisabledReason}
           onClose={handleCloseRepoOverview}
           onOpenProject={handleOpenProjectFromOverview}
           onOpenPullRequests={handleOpenPullRequestsFromOverview}
@@ -2929,6 +2933,8 @@ export const GitManagerPanel = memo(function GitManagerPanel({
           onTabChange={handleTabChange}
           openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
           openWorktreeInEditorDisabledReason={openWorktreeInEditorDisabledReason}
+          overviewBranchSyncDisabledReason={capabilityDisabledReasons.branchSync}
+          overviewStashMergeDisabledReason={capabilityDisabledReasons.stashMerge}
           projectRef={stableProjectRef}
           pullRequestsDisabledReason={capabilityDisabledReasons.pullRequests}
           reflogDisabledReason={effectiveDisabledReasons.reflog}

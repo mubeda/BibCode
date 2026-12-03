@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   GitManagerOperationEvent,
   GitManagerOperationRequest,
   GitManagerProjectOverview,
@@ -7,6 +8,13 @@ import type {
 
 import { SIGN_IN_REPEATED_MESSAGE } from "../../gitSignIn/gitSignIn.logic";
 
+export const MAX_OVERVIEW_CONCURRENCY = 4;
+
+function clampConcurrency(limit: number): number {
+  if (!Number.isFinite(limit)) return MAX_OVERVIEW_CONCURRENCY;
+  return Math.min(MAX_OVERVIEW_CONCURRENCY, Math.max(1, Math.floor(limit)));
+}
+
 export type BatchGitSyncAction = "fetch" | "pull" | "push";
 
 export interface BatchGitSyncRowInput {
@@ -14,6 +22,7 @@ export interface BatchGitSyncRowInput {
   readonly projectName: string;
   readonly cwd: string;
   readonly overview: GitManagerProjectOverview | null;
+  readonly readError?: string | null | undefined;
   readonly checked: boolean;
 }
 
@@ -142,21 +151,128 @@ export function createBatchSignInGate(): BatchSignInGate {
   };
 }
 
+const environmentSignInGates = new Map<string, BatchSignInGate>();
+
 /**
- * Runs per-project read functions with strictly bounded concurrency (default: 4) and
+ * Returns the environment-scoped shared sign-in mutex so multiple mounted views in the
+ * same environment never collide on the server's single interactive sign-in slot.
+ */
+export function getEnvironmentBatchSignInGate(environmentId: EnvironmentId): BatchSignInGate {
+  const existing = environmentSignInGates.get(environmentId);
+  if (existing !== undefined) return existing;
+  const created = createBatchSignInGate();
+  environmentSignInGates.set(environmentId, created);
+  return created;
+}
+
+/** Test-only helper to isolate environment-scoped sign-in gates between test cases. */
+export function resetEnvironmentBatchSignInGatesForTest(): void {
+  environmentSignInGates.clear();
+}
+
+export interface BoundedReadScheduler {
+  readonly schedule: <R>(
+    task: (signal?: AbortSignal) => Promise<R>,
+    signal?: AbortSignal,
+  ) => Promise<R>;
+}
+
+interface PendingScheduledRead {
+  readonly run: () => void;
+  readonly cleanupAbort: () => void;
+}
+
+/**
+ * Shared capped FIFO read scheduler (strictly clamped to `[1, 4]`) so initial load,
+ * Refresh all, and single-row Refresh share one concurrency budget.
+ */
+export function createBoundedReadScheduler(
+  maxConcurrent = MAX_OVERVIEW_CONCURRENCY,
+): BoundedReadScheduler {
+  const cap = clampConcurrency(maxConcurrent);
+  let active = 0;
+  const queue: PendingScheduledRead[] = [];
+
+  const pump = () => {
+    while (active < cap && queue.length > 0) {
+      const next = queue.shift();
+      if (next === undefined) break;
+      next.cleanupAbort();
+      active += 1;
+      next.run();
+    }
+  };
+
+  return {
+    schedule<R>(task: (signal?: AbortSignal) => Promise<R>, signal?: AbortSignal): Promise<R> {
+      if (signal?.aborted) {
+        return Promise.reject(abortError("Read cancelled."));
+      }
+      return new Promise<R>((resolve, reject) => {
+        const execute = () => {
+          if (signal?.aborted) {
+            active -= 1;
+            pump();
+            reject(abortError("Read cancelled."));
+            return;
+          }
+          Promise.resolve()
+            .then(() => task(signal))
+            .then(
+              (value) => {
+                active -= 1;
+                pump();
+                resolve(value);
+              },
+              (reason: unknown) => {
+                active -= 1;
+                pump();
+                reject(reason);
+              },
+            );
+        };
+
+        if (active < cap) {
+          active += 1;
+          execute();
+          return;
+        }
+
+        const onAbort = () => {
+          const index = queue.indexOf(entry);
+          if (index >= 0) {
+            queue.splice(index, 1);
+            reject(abortError("Read cancelled."));
+          }
+        };
+        const entry: PendingScheduledRead = {
+          run: execute,
+          cleanupAbort: () => {
+            signal?.removeEventListener("abort", onAbort);
+          },
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        queue.push(entry);
+      });
+    },
+  };
+}
+
+/**
+ * Runs per-project read functions with strictly bounded concurrency (clamped to `[1, 4]`) and
  * preserves input ordering while respecting `AbortSignal` before starting unstarted items.
  */
 export async function runBoundedProjectReads<T, R>(
   items: ReadonlyArray<T>,
   readFn: (item: T, signal?: AbortSignal) => Promise<R>,
-  limit = 4,
+  limit = MAX_OVERVIEW_CONCURRENCY,
   signal?: AbortSignal,
   onItemSettled?: (item: T, index: number, result: PromiseSettledResult<R>) => void,
 ): Promise<Array<PromiseSettledResult<R>>> {
   const count = items.length;
   if (count === 0) return [];
   const results = Array.from<PromiseSettledResult<R>>({ length: count });
-  const workerCount = Math.max(1, Math.min(limit, count));
+  const workerCount = Math.min(clampConcurrency(limit), count);
   let nextIndex = 0;
 
   const worker = async () => {
@@ -202,7 +318,7 @@ function resolvePushRemoteBranch(overview: GitManagerProjectOverview): string | 
       return overview.upstream.slice(prefix.length);
     }
   }
-  return overview.branch;
+  return null;
 }
 
 /**
@@ -213,6 +329,9 @@ export function evaluateBatchSyncRow(
   row: BatchGitSyncRowInput,
   action: BatchGitSyncAction,
 ): BatchRowEvaluation {
+  if (row.readError !== undefined && row.readError !== null && row.readError.length > 0) {
+    return { eligible: false, skipReason: row.readError };
+  }
   const { overview } = row;
   if (overview === null) {
     return { eligible: false, skipReason: "Overview has not loaded yet." };
@@ -271,8 +390,9 @@ export function evaluateBatchSyncRow(
   if (overview.remoteName === null) {
     return { eligible: false, skipReason: "No remote configured for this repository." };
   }
-  if (overview.upstream === null) {
-    return { eligible: false, skipReason: "No upstream tracking branch configured." };
+  const remoteBranch = resolvePushRemoteBranch(overview);
+  if (overview.upstream === null || remoteBranch === null) {
+    return { eligible: false, skipReason: "No remote upstream configured." };
   }
 
   if (action === "pull") {
@@ -283,6 +403,8 @@ export function evaluateBatchSyncRow(
         cwd: row.cwd,
         projectId: row.projectId,
         remote: overview.remoteName,
+        expectedBranch: overview.branch,
+        requireClean: true,
       },
     };
   }
@@ -295,7 +417,9 @@ export function evaluateBatchSyncRow(
       projectId: row.projectId,
       remote: overview.remoteName,
       localBranch: overview.branch,
-      remoteBranch: resolvePushRemoteBranch(overview),
+      remoteBranch,
+      expectedBranch: overview.branch,
+      expectedUpstream: overview.upstream,
     },
   };
 }
@@ -371,7 +495,7 @@ export async function runBatchGitSync({
     return outcomes;
   }
 
-  const workerCount = Math.max(1, Math.min(maxConcurrent, eligibleWork.length));
+  const workerCount = Math.min(clampConcurrency(maxConcurrent), eligibleWork.length);
   let nextWorkIndex = 0;
 
   const runRow = async (work: (typeof eligibleWork)[number]) => {

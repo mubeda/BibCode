@@ -4,6 +4,7 @@ import type {
   GitManagerOperationEvent,
   GitManagerOperationRequest,
   GitManagerProjectOverview,
+  GitManagerProjectOverviewHealth,
   GitManagerRefsSnapshot,
   ProjectId,
   ScopedProjectRef,
@@ -63,9 +64,10 @@ import {
   type BatchOperationResult,
   type BatchSignInOfferContext,
   type BatchSignInResolution,
-  createBatchSignInGate,
+  createBoundedReadScheduler,
+  getEnvironmentBatchSignInGate,
+  MAX_OVERVIEW_CONCURRENCY,
   runBatchGitSync,
-  runBoundedProjectReads,
 } from "./gitManagerBatchRunner";
 
 type OverviewFilterId = "all" | "attention" | "changes" | "pull" | "push";
@@ -94,7 +96,23 @@ interface PendingRowBranchSwitch {
 interface ActiveBatchSignIn {
   readonly context: BatchSignInOfferContext;
   readonly phase: "approval" | "waiting";
+}
+
+interface ActiveSignInAttempt {
+  readonly context: BatchSignInOfferContext;
   readonly resolve: (resolution: BatchSignInResolution) => void;
+  handle: GitSignInHandle | null;
+  pendingCancelOutcome: BatchSignInResolution | null;
+  cancelRequested: boolean;
+  settled: boolean;
+}
+
+function effectiveRowHealth(
+  state: RowOverviewState | undefined,
+): GitManagerProjectOverviewHealth | null {
+  if (state === undefined) return null;
+  if (state.status === "error") return "needs-fixing";
+  return state.data?.health ?? null;
 }
 
 export interface GitManagerRepoOverviewViewProps {
@@ -156,16 +174,37 @@ function readSingleOverview(
     environmentId,
     input: { projectId },
   });
-  const onAbort = () => {
-    handle.cancel();
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  return handle.result.then((result) => {
-    signal?.removeEventListener("abort", onAbort);
-    if (result._tag === "Success") {
-      return result.value;
-    }
-    throw new Error(errorMessageFromCause(result.cause, "Could not inspect repository overview."));
+  return new Promise<GitManagerProjectOverview>((resolve, reject) => {
+    let finished = false;
+    const onAbort = () => {
+      if (finished) return;
+      finished = true;
+      handle.cancel();
+      reject(new Error("Overview read cancelled."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    void handle.result.then(
+      (result) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (finished) return;
+        finished = true;
+        if (result._tag === "Success") {
+          resolve(result.value);
+          return;
+        }
+        reject(
+          new Error(errorMessageFromCause(result.cause, "Could not inspect repository overview.")),
+        );
+      },
+      (error: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (finished) return;
+        finished = true;
+        reject(
+          error instanceof Error ? error : new Error("Could not inspect repository overview."),
+        );
+      },
+    );
   });
 }
 
@@ -255,26 +294,71 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   const [switchBusy, setSwitchBusy] = useState(false);
   const [activeSignIn, setActiveSignIn] = useState<ActiveBatchSignIn | null>(null);
 
+  const mountedRef = useRef(true);
+  const readSchedulerRef = useRef(createBoundedReadScheduler(MAX_OVERVIEW_CONCURRENCY));
+  const nextReadGenRef = useRef(0);
+  const rowGenerationRef = useRef(new Map<string, number>());
+  const envGenerationRef = useRef(0);
   const readAbortRef = useRef<AbortController | null>(null);
+  const singleRowAbortRefs = useRef(new Map<string, AbortController>());
   const batchAbortRef = useRef<AbortController | null>(null);
   const refsCancelRef = useRef<(() => void) | null>(null);
-  const signInHandleRef = useRef<GitSignInHandle | null>(null);
-  const activeSignInRef = useRef<ActiveBatchSignIn | null>(null);
-  useLayoutEffect(() => {
-    activeSignInRef.current = activeSignIn;
-  }, [activeSignIn]);
-  const signInGateRef = useRef(createBatchSignInGate());
+  const activeSignInAttemptRef = useRef<ActiveSignInAttempt | null>(null);
 
-  const cancelActiveSignIn = useCallback((message: string) => {
-    signInHandleRef.current?.cancel();
-    signInHandleRef.current = null;
-    const current = activeSignInRef.current;
-    if (current !== null) {
-      activeSignInRef.current = null;
-      setActiveSignIn(null);
-      current.resolve({ outcome: "cancelled", message });
+  const abortAllOverviewReads = useCallback(() => {
+    envGenerationRef.current += 1;
+    readAbortRef.current?.abort();
+    readAbortRef.current = null;
+    for (const controller of singleRowAbortRefs.current.values()) {
+      controller.abort();
     }
+    singleRowAbortRefs.current.clear();
   }, []);
+
+  const settleSignInAttempt = useCallback(
+    (attempt: ActiveSignInAttempt, resolution: BatchSignInResolution) => {
+      if (attempt.settled) return;
+      attempt.settled = true;
+      if (activeSignInAttemptRef.current === attempt) {
+        activeSignInAttemptRef.current = null;
+      }
+      if (mountedRef.current) {
+        setActiveSignIn((current) => (current?.context === attempt.context ? null : current));
+      }
+      attempt.resolve(resolution);
+    },
+    [],
+  );
+
+  const cancelSignInAttempt = useCallback(
+    (attempt: ActiveSignInAttempt, outcome: "cancelled" | "declined", message: string) => {
+      if (attempt.settled) return;
+      if (mountedRef.current) {
+        setActiveSignIn((current) => (current?.context === attempt.context ? null : current));
+      }
+      if (attempt.handle === null) {
+        settleSignInAttempt(attempt, { outcome, message });
+        return;
+      }
+      // Keep the environment-scoped sign-in gate held until the server cancel RPC settles.
+      attempt.pendingCancelOutcome = { outcome, message };
+      if (!attempt.cancelRequested) {
+        attempt.cancelRequested = true;
+        attempt.handle.cancel();
+      }
+    },
+    [settleSignInAttempt],
+  );
+
+  const cancelActiveSignIn = useCallback(
+    (message: string) => {
+      const current = activeSignInAttemptRef.current;
+      if (current !== null) {
+        cancelSignInAttempt(current, "cancelled", message);
+      }
+    },
+    [cancelSignInAttempt],
+  );
 
   const runOverviewBatch = useCallback(
     (
@@ -283,8 +367,13 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
     ): Promise<void> => {
       if (repoOverviewDisabledReason !== null || !connected) return Promise.resolve();
       readAbortRef.current?.abort();
+      for (const project of projectsToLoad) {
+        singleRowAbortRefs.current.get(project.id)?.abort();
+        singleRowAbortRefs.current.delete(project.id);
+      }
       const controller = new AbortController();
       readAbortRef.current = controller;
+      const capturedEnvGen = envGenerationRef.current;
 
       if (markLoadingImmediately) {
         setRefreshing(true);
@@ -302,34 +391,61 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
         });
       }
 
-      return runBoundedProjectReads(
-        projectsToLoad,
-        (project, signal) => readSingleOverview(registry, environmentId, project.id, signal),
-        4,
-        controller.signal,
-        (project, _index, settled) => {
-          if (controller.signal.aborted) return;
-          setRowStates((previous) => ({
-            ...previous,
-            [project.id]:
-              settled.status === "fulfilled"
-                ? { status: "loaded", data: settled.value, error: null }
-                : {
-                    status: "error",
-                    data: previous[project.id]?.data ?? null,
-                    error:
-                      settled.reason instanceof Error
-                        ? settled.reason.message
-                        : "Could not inspect repository overview.",
-                  },
-          }));
-        },
-      )
+      const tasks = projectsToLoad.map((project) => {
+        const generation = (nextReadGenRef.current += 1);
+        rowGenerationRef.current.set(project.id, generation);
+        return readSchedulerRef.current
+          .schedule(
+            (signal) => readSingleOverview(registry, environmentId, project.id, signal),
+            controller.signal,
+          )
+          .then(
+            (data) => {
+              if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                envGenerationRef.current !== capturedEnvGen ||
+                rowGenerationRef.current.get(project.id) !== generation
+              ) {
+                return;
+              }
+              setRowStates((previous) => ({
+                ...previous,
+                [project.id]: { status: "loaded", data, error: null },
+              }));
+            },
+            (reason: unknown) => {
+              if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                envGenerationRef.current !== capturedEnvGen ||
+                rowGenerationRef.current.get(project.id) !== generation
+              ) {
+                return;
+              }
+              setRowStates((previous) => ({
+                ...previous,
+                [project.id]: {
+                  status: "error",
+                  data: previous[project.id]?.data ?? null,
+                  error:
+                    reason instanceof Error
+                      ? reason.message
+                      : "Could not inspect repository overview.",
+                },
+              }));
+            },
+          );
+      });
+
+      return Promise.all(tasks)
         .then(() => undefined)
         .finally(() => {
           if (readAbortRef.current === controller) {
             readAbortRef.current = null;
-            setRefreshing(false);
+            if (mountedRef.current) {
+              setRefreshing(false);
+            }
           }
         });
     },
@@ -339,8 +455,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   // On-demand load on opening Repo Overview (or project roster change while open). Zero polling!
   useEffect(() => {
     if (repoOverviewDisabledReason !== null || !connected) {
-      readAbortRef.current?.abort();
-      readAbortRef.current = null;
+      abortAllOverviewReads();
       batchAbortRef.current?.abort();
       batchAbortRef.current = null;
       refsCancelRef.current?.();
@@ -351,24 +466,30 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
     if (projectIdsKey.length === 0) return;
     void runOverviewBatch(projectsRef.current, false);
     return () => {
-      readAbortRef.current?.abort();
-      readAbortRef.current = null;
+      abortAllOverviewReads();
     };
-  }, [cancelActiveSignIn, connected, projectIdsKey, repoOverviewDisabledReason, runOverviewBatch]);
+  }, [
+    abortAllOverviewReads,
+    cancelActiveSignIn,
+    connected,
+    projectIdsKey,
+    repoOverviewDisabledReason,
+    runOverviewBatch,
+  ]);
 
   // Cancel everything cleanly when Repo Overview closes/unmounts.
-  useEffect(
-    () => () => {
-      readAbortRef.current?.abort();
-      readAbortRef.current = null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortAllOverviewReads();
       batchAbortRef.current?.abort();
       batchAbortRef.current = null;
       refsCancelRef.current?.();
       refsCancelRef.current = null;
       cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
-    },
-    [cancelActiveSignIn],
-  );
+    };
+  }, [abortAllOverviewReads, cancelActiveSignIn]);
 
   const handleRefreshAll = useCallback(() => {
     void runOverviewBatch(projectsRef.current, true);
@@ -377,6 +498,13 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   const handleRefreshSingleProject = useCallback(
     (project: EnvironmentProject) => {
       if (repoOverviewDisabledReason !== null || !connected) return;
+      singleRowAbortRefs.current.get(project.id)?.abort();
+      const controller = new AbortController();
+      singleRowAbortRefs.current.set(project.id, controller);
+      const capturedEnvGen = envGenerationRef.current;
+      const generation = (nextReadGenRef.current += 1);
+      rowGenerationRef.current.set(project.id, generation);
+
       setRowStates((previous) => ({
         ...previous,
         [project.id]: {
@@ -385,23 +513,50 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
           error: null,
         },
       }));
-      void readSingleOverview(registry, environmentId, project.id)
-        .then((data) => {
-          setRowStates((previous) => ({
-            ...previous,
-            [project.id]: { status: "loaded", data, error: null },
-          }));
-        })
-        .catch((error: unknown) => {
-          setRowStates((previous) => ({
-            ...previous,
-            [project.id]: {
-              status: "error",
-              data: previous[project.id]?.data ?? null,
-              error:
-                error instanceof Error ? error.message : "Could not inspect repository overview.",
-            },
-          }));
+      void readSchedulerRef.current
+        .schedule(
+          (signal) => readSingleOverview(registry, environmentId, project.id, signal),
+          controller.signal,
+        )
+        .then(
+          (data) => {
+            if (
+              controller.signal.aborted ||
+              !mountedRef.current ||
+              envGenerationRef.current !== capturedEnvGen ||
+              rowGenerationRef.current.get(project.id) !== generation
+            ) {
+              return;
+            }
+            setRowStates((previous) => ({
+              ...previous,
+              [project.id]: { status: "loaded", data, error: null },
+            }));
+          },
+          (error: unknown) => {
+            if (
+              controller.signal.aborted ||
+              !mountedRef.current ||
+              envGenerationRef.current !== capturedEnvGen ||
+              rowGenerationRef.current.get(project.id) !== generation
+            ) {
+              return;
+            }
+            setRowStates((previous) => ({
+              ...previous,
+              [project.id]: {
+                status: "error",
+                data: previous[project.id]?.data ?? null,
+                error:
+                  error instanceof Error ? error.message : "Could not inspect repository overview.",
+              },
+            }));
+          },
+        )
+        .finally(() => {
+          if (singleRowAbortRefs.current.get(project.id) === controller) {
+            singleRowAbortRefs.current.delete(project.id);
+          }
         });
     },
     [connected, environmentId, registry, repoOverviewDisabledReason],
@@ -414,79 +569,103 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
       }
       return new Promise<BatchSignInResolution>((resolve) => {
         const onAbort = () => {
-          signInHandleRef.current?.cancel();
-          signInHandleRef.current = null;
-          if (activeSignInRef.current?.resolve === finish) {
-            activeSignInRef.current = null;
-            setActiveSignIn(null);
-          }
-          resolve({ outcome: "cancelled", message: SIGN_IN_CANCELLED_MESSAGE });
+          cancelSignInAttempt(attempt, "cancelled", SIGN_IN_CANCELLED_MESSAGE);
         };
         const finish = (resolution: BatchSignInResolution) => {
           signal?.removeEventListener("abort", onAbort);
           resolve(resolution);
         };
+        const attempt: ActiveSignInAttempt = {
+          context,
+          resolve: finish,
+          handle: null,
+          pendingCancelOutcome: null,
+          cancelRequested: false,
+          settled: false,
+        };
         signal?.addEventListener("abort", onAbort, { once: true });
-        const next: ActiveBatchSignIn = { context, phase: "approval", resolve: finish };
-        activeSignInRef.current = next;
-        setActiveSignIn(next);
+        activeSignInAttemptRef.current = attempt;
+        if (mountedRef.current) {
+          setActiveSignIn({ context, phase: "approval" });
+        }
       });
     },
-    [],
+    [cancelSignInAttempt],
   );
 
   const handleApproveSignIn = useCallback(() => {
-    const current = activeSignInRef.current;
-    if (current === null || signInHandleRef.current !== null) return;
-    setActiveSignIn({ ...current, phase: "waiting" });
+    const attempt = activeSignInAttemptRef.current;
+    if (attempt === null || attempt.settled || attempt.handle !== null) return;
+    if (mountedRef.current) {
+      setActiveSignIn((current) =>
+        current !== null && current.context === attempt.context
+          ? { ...current, phase: "waiting" }
+          : current,
+      );
+    }
     const handle = runGitSignIn(registry, {
       environmentId,
       input: {
-        projectId: current.context.projectId,
-        cwd: current.context.cwd,
-        remote: current.context.offer.remote,
-        direction: current.context.offer.direction,
-        destination: current.context.offer.destination,
+        projectId: attempt.context.projectId,
+        cwd: attempt.context.cwd,
+        remote: attempt.context.offer.remote,
+        direction: attempt.context.offer.direction,
+        destination: attempt.context.offer.destination,
       },
     });
-    signInHandleRef.current = handle;
-    void handle.result.then((result) => {
-      if (signInHandleRef.current !== handle) return;
-      signInHandleRef.current = null;
-      activeSignInRef.current = null;
-      setActiveSignIn(null);
-      if (result._tag === "Success") {
-        if (result.value.outcome === "signedIn") {
-          current.resolve({ outcome: "signed-in" });
+    attempt.handle = handle;
+    void handle.result.then(
+      (result) => {
+        if (attempt.pendingCancelOutcome !== null) {
+          settleSignInAttempt(attempt, attempt.pendingCancelOutcome);
           return;
         }
-        if (result.value.outcome === "cancelled") {
-          current.resolve({ outcome: "cancelled", message: result.value.message });
+        if (result._tag === "Success") {
+          if (result.value.outcome === "signedIn") {
+            settleSignInAttempt(attempt, { outcome: "signed-in" });
+            return;
+          }
+          if (result.value.outcome === "cancelled") {
+            settleSignInAttempt(attempt, {
+              outcome: "cancelled",
+              message: result.value.message,
+            });
+            return;
+          }
+          settleSignInAttempt(attempt, { outcome: "failed", message: result.value.message });
           return;
         }
-        current.resolve({ outcome: "failed", message: result.value.message });
-        return;
-      }
-      if (Cause.hasInterruptsOnly(result.cause)) {
-        current.resolve({ outcome: "cancelled", message: SIGN_IN_CANCELLED_MESSAGE });
-        return;
-      }
-      current.resolve({
-        outcome: "failed",
-        message: errorMessageFromCause(result.cause, "Sign-in failed."),
-      });
-    });
-  }, [environmentId, registry]);
+        if (Cause.hasInterruptsOnly(result.cause)) {
+          settleSignInAttempt(attempt, {
+            outcome: "cancelled",
+            message: SIGN_IN_CANCELLED_MESSAGE,
+          });
+          return;
+        }
+        settleSignInAttempt(attempt, {
+          outcome: "failed",
+          message: errorMessageFromCause(result.cause, "Sign-in failed."),
+        });
+      },
+      (error: unknown) => {
+        if (attempt.pendingCancelOutcome !== null) {
+          settleSignInAttempt(attempt, attempt.pendingCancelOutcome);
+          return;
+        }
+        settleSignInAttempt(attempt, {
+          outcome: "failed",
+          message:
+            error instanceof Error && error.message !== "" ? error.message : "Sign-in failed.",
+        });
+      },
+    );
+  }, [environmentId, registry, settleSignInAttempt]);
 
   const handleDeclineSignIn = useCallback(() => {
-    const current = activeSignInRef.current;
-    if (current === null) return;
-    signInHandleRef.current?.cancel();
-    signInHandleRef.current = null;
-    activeSignInRef.current = null;
-    setActiveSignIn(null);
-    current.resolve({ outcome: "declined", message: SIGN_IN_DECLINED_MESSAGE });
-  }, []);
+    const attempt = activeSignInAttemptRef.current;
+    if (attempt === null) return;
+    cancelSignInAttempt(attempt, "declined", SIGN_IN_DECLINED_MESSAGE);
+  }, [cancelSignInAttempt]);
 
   const handleCancelSignIn = useCallback(() => {
     cancelActiveSignIn(SIGN_IN_CANCELLED_MESSAGE);
@@ -501,11 +680,12 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
     let toPush = 0;
     for (const project of currentEnvProjects) {
       const state = rowStates[project.id];
+      const health = effectiveRowHealth(state);
+      if (health === "needs-fixing") needsFixing += 1;
+      else if (health === "something-to-do") somethingToDo += 1;
+      else if (health === "clean") clean += 1;
       const data = state?.data ?? null;
       if (data === null) continue;
-      if (data.health === "needs-fixing") needsFixing += 1;
-      else if (data.health === "something-to-do") somethingToDo += 1;
-      else clean += 1;
       if (data.isDirty) withChanges += 1;
       if (data.behind > 0) toPull += 1;
       if (data.ahead > 0) toPush += 1;
@@ -525,11 +705,14 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   const filteredProjects = useMemo(() => {
     if (activeFilter === "all") return currentEnvProjects;
     return currentEnvProjects.filter((project) => {
-      const data = rowStates[project.id]?.data ?? null;
+      const state = rowStates[project.id];
+      if (activeFilter === "attention") {
+        const health = effectiveRowHealth(state);
+        return health === "needs-fixing" || health === "something-to-do";
+      }
+      const data = state?.data ?? null;
       if (data === null) return false;
       switch (activeFilter) {
-        case "attention":
-          return data.health === "needs-fixing" || data.health === "something-to-do";
         case "changes":
           return data.isDirty;
         case "pull":
@@ -579,13 +762,17 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   const handleRunBatch = useCallback(
     (action: BatchGitSyncAction): void => {
       if (batchRunning !== null || branchSyncDisabledReason !== null || !connected) return;
-      const rows: BatchGitSyncRowInput[] = currentEnvProjects.map((project) => ({
-        projectId: project.id,
-        projectName: project.title,
-        cwd: project.workspaceRoot,
-        overview: rowStates[project.id]?.data ?? null,
-        checked: checkedIds.has(project.id),
-      }));
+      const rows: BatchGitSyncRowInput[] = currentEnvProjects.map((project) => {
+        const state = rowStates[project.id];
+        return {
+          projectId: project.id,
+          projectName: project.title,
+          cwd: project.workspaceRoot,
+          overview: state?.data ?? null,
+          readError: state?.status === "error" ? state.error : null,
+          checked: checkedIds.has(project.id),
+        };
+      });
       const tickedCount = rows.filter((row) => row.checked).length;
       if (tickedCount === 0) return;
 
@@ -598,8 +785,8 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
       void runBatchGitSync({
         rows,
         action,
-        maxConcurrent: 4,
-        signInGate: signInGateRef.current,
+        maxConcurrent: MAX_OVERVIEW_CONCURRENCY,
+        signInGate: getEnvironmentBatchSignInGate(environmentId),
         signal: controller.signal,
         executeOperation: (request, signal) =>
           executeSingleOperation(registry, environmentId, request, signal),
@@ -652,12 +839,14 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
     setBatchAnnouncement("Batch sync cancelled.");
   }, [cancelActiveSignIn]);
 
-  const handleToggleBranchDropdown = useCallback(
-    (project: EnvironmentProject) => {
-      if (branchDropdown?.projectId === project.id) {
-        refsCancelRef.current?.();
-        refsCancelRef.current = null;
-        setBranchDropdown(null);
+  const handleBranchDropdownOpenChange = useCallback(
+    (project: EnvironmentProject, open: boolean) => {
+      if (!open) {
+        if (branchDropdown?.projectId === project.id) {
+          refsCancelRef.current?.();
+          refsCancelRef.current = null;
+          setBranchDropdown(null);
+        }
         return;
       }
       refsCancelRef.current?.();
@@ -814,7 +1003,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
               className="mx-auto mb-2 size-5 text-muted-foreground"
             />
             <p className="text-sm font-medium text-foreground">{repoOverviewDisabledReason}</p>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p className="mt-1 text-xs text-foreground">
               Upgrade this environment&apos;s BiBCode server to inspect and batch-sync repositories
               in Repo Overview.
             </p>
@@ -918,7 +1107,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                 <span className="font-mono text-base font-semibold leading-tight text-foreground">
                   {tile.count}
                 </span>
-                <span className="text-xs text-muted-foreground">{tile.label}</span>
+                <span className="text-xs text-foreground">{tile.label}</span>
               </button>
             );
           })}
@@ -1016,7 +1205,13 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
               <span>Push</span>
             </Button>
             {batchRunning === null ? null : (
-              <Button size="xs" variant="destructive" onClick={handleCancelBatch}>
+              <Button
+                className="border-destructive-foreground bg-destructive-foreground text-background [:hover,[data-pressed]]:bg-destructive-foreground/90 [:active,[data-pressed]]:bg-destructive-foreground/85"
+                data-testid="overview-batch-cancel"
+                size="xs"
+                variant="destructive"
+                onClick={handleCancelBatch}
+              >
                 <XIcon aria-hidden="true" className="size-3.5" />
                 <span>Cancel</span>
               </Button>
@@ -1055,7 +1250,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
 
       <div className="min-h-0 flex-1 overflow-auto p-4" data-text-surface>
         {filteredProjects.length === 0 ? (
-          <div className="rounded-lg border border-border bg-card px-4 py-6 text-center text-xs text-muted-foreground">
+          <div className="rounded-lg border border-border bg-card px-4 py-6 text-center text-xs text-foreground">
             {currentEnvProjects.length === 0
               ? "No projects in this environment yet."
               : "No projects match the active filter."}
@@ -1101,76 +1296,80 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                         {project.title}
                       </span>
 
-                      <div className="relative">
-                        <Button
-                          aria-expanded={dropdownOpen}
-                          aria-label={`Switch branch for ${project.title}`}
+                      <Menu
+                        modal={false}
+                        open={dropdownOpen}
+                        onOpenChange={(open) => handleBranchDropdownOpenChange(project, open)}
+                      >
+                        <MenuTrigger
                           disabled={
                             data === null ||
                             !data.isRepo ||
+                            rowState?.status === "error" ||
                             branchSyncDisabledReason !== null ||
                             switchBusy
                           }
-                          size="xs"
-                          variant="outline"
-                          onClick={() => handleToggleBranchDropdown(project)}
-                        >
-                          <GitBranchIcon aria-hidden="true" className="size-3.5" />
-                          <span className="max-w-36 truncate">{branchLabel}</span>
-                          <ChevronDownIcon aria-hidden="true" className="size-3.5" />
-                        </Button>
-                        {dropdownOpen ? (
-                          <div
-                            className="absolute left-0 z-20 mt-1 w-60 rounded-lg border border-border bg-popover p-1 shadow-md"
-                            role="menu"
-                          >
-                            {branchDropdown.loading ? (
-                              <div className="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground">
-                                <Loader2Icon aria-hidden="true" className="size-3.5 animate-spin" />
-                                <span>Loading branches...</span>
-                              </div>
-                            ) : branchDropdown.error !== null ? (
-                              <p className="px-2 py-1.5 text-xs text-destructive">
-                                {branchDropdown.error}
-                              </p>
-                            ) : (branchDropdown.refs?.localBranches.length ?? 0) === 0 ? (
-                              <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                                No local branches found.
-                              </p>
-                            ) : (
-                              <div className="max-h-56 overflow-auto">
-                                {branchDropdown.refs?.localBranches.map((branch) => (
-                                  <button
-                                    key={branch.name}
-                                    className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs text-foreground hover:bg-accent hover:text-accent-foreground disabled:opacity-60"
-                                    disabled={branch.current || switchBusy}
-                                    role="menuitem"
-                                    type="button"
-                                    onClick={() => handleSelectRowBranch(project, branch.name)}
-                                  >
-                                    <span className="truncate">{branch.name}</span>
-                                    {branch.current ? (
-                                      <span className="text-xs text-muted-foreground">current</span>
-                                    ) : null}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ) : null}
-                      </div>
+                          render={
+                            <Button
+                              aria-label={`Switch branch for ${project.title}`}
+                              size="xs"
+                              variant="outline"
+                            >
+                              <GitBranchIcon aria-hidden="true" className="size-3.5" />
+                              <span className="max-w-36 truncate">{branchLabel}</span>
+                              <ChevronDownIcon aria-hidden="true" className="size-3.5" />
+                            </Button>
+                          }
+                        />
+                        <MenuPopup align="start" className="w-60" side="bottom">
+                          {branchDropdown?.projectId === project.id && branchDropdown.loading ? (
+                            <div className="flex items-center gap-2 px-2 py-1.5 text-xs text-foreground">
+                              <Loader2Icon aria-hidden="true" className="size-3.5 animate-spin" />
+                              <span>Loading branches...</span>
+                            </div>
+                          ) : branchDropdown?.projectId === project.id &&
+                            branchDropdown.error !== null ? (
+                            <p className="px-2 py-1.5 text-xs text-destructive-foreground">
+                              {branchDropdown.error}
+                            </p>
+                          ) : branchDropdown?.projectId === project.id &&
+                            (branchDropdown.refs?.localBranches.length ?? 0) === 0 ? (
+                            <p className="px-2 py-1.5 text-xs text-foreground">
+                              No local branches found.
+                            </p>
+                          ) : (
+                            (branchDropdown?.projectId === project.id
+                              ? (branchDropdown.refs?.localBranches ?? [])
+                              : []
+                            ).map((branch) => (
+                              <MenuItem
+                                key={branch.name}
+                                className="justify-between text-xs"
+                                disabled={branch.current || switchBusy}
+                                onClick={() => handleSelectRowBranch(project, branch.name)}
+                              >
+                                <span className="truncate">{branch.name}</span>
+                                {branch.current ? (
+                                  <span className="text-xs text-foreground">current</span>
+                                ) : null}
+                              </MenuItem>
+                            ))
+                          )}
+                        </MenuPopup>
+                      </Menu>
 
-                      {data === null ? (
-                        rowState?.error !== null && rowState?.error !== undefined ? (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 text-xs text-foreground">
-                            <AlertTriangleIcon
-                              aria-hidden="true"
-                              className="size-3.5 text-destructive"
-                            />
-                            <span>{rowState.error}</span>
-                          </span>
-                        ) : null
-                      ) : (
+                      {rowState?.status === "error" ? (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-muted px-2 py-0.5 text-xs text-foreground"
+                          data-testid={`overview-row-error-${project.id}`}
+                        >
+                          <AlertTriangleIcon
+                            aria-hidden="true"
+                            className="size-3.5 text-destructive-foreground"
+                          />
+                          <span>Needs fixing</span>
+                        </span>
+                      ) : data !== null ? (
                         <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-muted px-2 py-0.5 text-xs text-foreground">
                           <span
                             aria-hidden="true"
@@ -1178,7 +1377,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                           />
                           <span>{healthLabel(data)}</span>
                         </span>
-                      )}
+                      ) : null}
 
                       {data !== null && data.behind > 0 ? (
                         <span className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-1.5 py-0.5 font-mono text-xs text-foreground">
@@ -1249,8 +1448,15 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                     </div>
                   </div>
 
-                  {data?.errorMessage !== null && data?.errorMessage !== undefined ? (
-                    <p className="pl-6 text-xs text-muted-foreground">{data.errorMessage}</p>
+                  {rowState?.status === "error" && rowState.error !== null ? (
+                    <p
+                      className="pl-6 text-xs text-destructive-foreground"
+                      data-testid={`overview-row-error-message-${project.id}`}
+                    >
+                      {rowState.error}
+                    </p>
+                  ) : data?.errorMessage !== null && data?.errorMessage !== undefined ? (
+                    <p className="pl-6 text-xs text-foreground">{data.errorMessage}</p>
                   ) : null}
 
                   {outcome === null ? null : (
@@ -1269,7 +1475,7 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
                         <AlertTriangleIcon aria-hidden="true" className="size-3.5 text-warning" />
                       )}
                       <span className="capitalize">{outcome.status.replace("-", " ")}:</span>
-                      <span className="text-muted-foreground">{outcome.message}</span>
+                      <span className="text-foreground">{outcome.message}</span>
                     </div>
                   )}
                 </li>

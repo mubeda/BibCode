@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   GitManagerOperationRequest,
   GitManagerProjectOverview,
   ProjectId,
@@ -10,6 +11,8 @@ import {
   type BatchGitSyncRowOutcome,
   createBatchSignInGate,
   evaluateBatchSyncRow,
+  getEnvironmentBatchSignInGate,
+  resetEnvironmentBatchSignInGatesForTest,
   runBatchGitSync,
   runBoundedProjectReads,
 } from "./gitManagerBatchRunner";
@@ -145,10 +148,41 @@ describe("runBoundedProjectReads", () => {
     expect(results).toHaveLength(6);
     expect(results.every((entry) => entry.status === "rejected")).toBe(true);
   });
+
+  it("clamps limit values above 4 to at most 4 concurrent reads", async () => {
+    const projects = Array.from({ length: 8 }, (_, index) => `clamp-${index + 1}`);
+    let active = 0;
+    let peak = 0;
+    const gates = projects.map(() => deferred<string>());
+
+    const promise = runBoundedProjectReads(
+      projects,
+      async (project) => {
+        const idx = projects.indexOf(project);
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          return await gates[idx]!.promise;
+        } finally {
+          active -= 1;
+        }
+      },
+      6,
+    );
+
+    await Promise.resolve();
+    expect(active).toBe(4);
+    expect(peak).toBe(4);
+    for (let index = 0; index < gates.length; index += 1) {
+      gates[index]!.resolve(`ok-${index}`);
+    }
+    await promise;
+    expect(peak).toBe(4);
+  });
 });
 
 describe("evaluateBatchSyncRow", () => {
-  it("resolves differing remotes and custom upstream remote branches without opening a dropdown", () => {
+  it("resolves differing remotes, custom upstream remote branches, and lock preconditions without opening a dropdown", () => {
     const customRow = row("custom", {
       overview: overview({
         branch: "main",
@@ -168,8 +202,68 @@ describe("evaluateBatchSyncRow", () => {
         remote: "upstream",
         localBranch: "main",
         remoteBranch: "release",
+        expectedBranch: "main",
+        expectedUpstream: "aliased/release",
       },
     });
+    expect(evaluateBatchSyncRow(customRow, "pull")).toEqual({
+      eligible: true,
+      request: {
+        _tag: "pull",
+        cwd: "/opaque/custom",
+        projectId: "custom",
+        remote: "upstream",
+        expectedBranch: "main",
+        requireClean: true,
+      },
+    });
+  });
+
+  it("never invents a remote push or pull destination for a branch tracking a local branch while Fetch still targets origin", () => {
+    // Case A: Hardened server clears upstream/upstreamRemoteBranch for `.` local tracking.
+    const localTrackedCleared = row("local-cleared", {
+      overview: overview({
+        branch: "feature",
+        remoteName: "origin",
+        upstream: null,
+        upstreamRemoteBranch: null,
+        ahead: 0,
+        behind: 0,
+        health: "clean",
+      }),
+    });
+    // Case B: Older server or malformed payload reports upstream="main" without matching remote prefix.
+    const localTrackedLegacy = row("local-legacy", {
+      overview: overview({
+        branch: "feature",
+        remoteName: "origin",
+        upstream: "main",
+        upstreamRemoteBranch: null,
+        ahead: 1,
+        behind: 0,
+        health: "something-to-do",
+      }),
+    });
+
+    for (const candidate of [localTrackedCleared, localTrackedLegacy]) {
+      expect(evaluateBatchSyncRow(candidate, "fetch")).toEqual({
+        eligible: true,
+        request: {
+          _tag: "fetch",
+          cwd: candidate.cwd,
+          projectId: candidate.projectId,
+          remote: "origin",
+        },
+      });
+      expect(evaluateBatchSyncRow(candidate, "pull")).toEqual({
+        eligible: false,
+        skipReason: "No remote upstream configured.",
+      });
+      expect(evaluateBatchSyncRow(candidate, "push")).toEqual({
+        eligible: false,
+        skipReason: "No remote upstream configured.",
+      });
+    }
   });
 
   it("emits explicit skip reasons for dirty pull, detached HEAD, no upstream (0/0), no remote, and needs-fixing", () => {
@@ -218,7 +312,7 @@ describe("evaluateBatchSyncRow", () => {
       ),
     ).toEqual({
       eligible: false,
-      skipReason: "No upstream tracking branch configured.",
+      skipReason: "No remote upstream configured.",
     });
 
     expect(
@@ -341,7 +435,7 @@ describe("runBatchGitSync", () => {
         expect.objectContaining({
           projectId: "skip-no-upstream",
           status: "skipped",
-          message: "No upstream tracking branch configured.",
+          message: "No remote upstream configured.",
         }),
         expect.objectContaining({ projectId: "p1", status: "succeeded" }),
         expect.objectContaining({ projectId: "p5", status: "succeeded" }),
@@ -515,5 +609,69 @@ describe("runBatchGitSync", () => {
         message: "Cancelled before starting.",
       },
     ]);
+  });
+
+  it("clamps maxConcurrent above 4 to at most 4 concurrent batch operations", async () => {
+    let active = 0;
+    let peak = 0;
+    const rows = Array.from({ length: 7 }, (_, index) => row(`b-${index + 1}`));
+    const gates = new Map(rows.map((item) => [item.projectId, deferred<void>()]));
+
+    const promise = runBatchGitSync({
+      rows,
+      action: "fetch",
+      maxConcurrent: 6,
+      signInGate: createBatchSignInGate(),
+      executeOperation: async (request) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await gates.get(request.projectId)!.promise;
+        active -= 1;
+        return { ok: true, message: "Fetched." };
+      },
+      requestSignIn: vi.fn(),
+    });
+
+    await Promise.resolve();
+    expect(active).toBe(4);
+    expect(peak).toBe(4);
+    for (const gate of gates.values()) {
+      gate.resolve();
+    }
+    await promise;
+    expect(peak).toBe(4);
+  });
+
+  it("shares an environment-scoped sign-in gate and holds the slot until delayed server cancellation settles", async () => {
+    resetEnvironmentBatchSignInGatesForTest();
+    const envId = "env-shared" as EnvironmentId;
+    const gateA = getEnvironmentBatchSignInGate(envId);
+    const gateB = getEnvironmentBatchSignInGate(envId);
+    expect(gateA).toBe(gateB);
+
+    const firstCancelSettlement = deferred<void>();
+    const secondAcquired = vi.fn();
+    let secondDone = false;
+
+    const firstTask = gateA.runSerialized("row-1", async () => {
+      // Simulate awaiting the server's cancel RPC settlement before releasing the slot.
+      await firstCancelSettlement.promise;
+      return "cancelled";
+    });
+
+    const secondTask = gateB.runSerialized("row-2", async () => {
+      secondAcquired();
+      secondDone = true;
+      return "acquired";
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(secondAcquired).not.toHaveBeenCalled();
+    expect(secondDone).toBe(false);
+
+    firstCancelSettlement.resolve();
+    expect(await firstTask).toBe("cancelled");
+    expect(await secondTask).toBe("acquired");
+    expect(secondAcquired).toHaveBeenCalledTimes(1);
   });
 });
