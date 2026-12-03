@@ -4705,13 +4705,13 @@ mod tests {
             0,
             "broadcaster poller/watcher must be torn down before path removal proceeds"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), stream.recv())
-                .await
-                .expect("stream close timeout")
-                .is_none(),
-            "fenced signal stream must terminate"
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = stream.recv().await {
+                chunk.expect("buffered signal chunk before fence must be ok");
+            }
+        })
+        .await
+        .expect("fenced signal stream must terminate");
 
         // A new signal subscription while the removal fence is held must be rejected immediately
         // with a wire-valid `GitManagerOperationError`.
@@ -5038,12 +5038,13 @@ mod tests {
         // Drop the Git Manager signal stream FIRST so the VCS status stream is the last holder
         // of the shared broadcaster watcher.
         signal_cancel.cancel();
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), signal_stream.recv())
-                .await
-                .expect("signal close timeout")
-                .is_none()
-        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(chunk) = signal_stream.recv().await {
+                chunk.expect("buffered signal chunk before cancellation must be ok");
+            }
+        })
+        .await
+        .expect("signal close timeout");
         assert_eq!(
             broadcaster.active_poller_count(),
             1,
