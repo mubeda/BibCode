@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -223,6 +224,180 @@ pub struct GitManagerHeadCommit {
     pub sha: String,
     pub parents: Vec<String>,
     pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitManagerProjectOverviewHealth {
+    NeedsFixing,
+    SomethingToDo,
+    Clean,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitManagerProjectOverview {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub remote_name: Option<String>,
+    pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_remote_branch: Option<String>,
+    pub is_dirty: bool,
+    pub changed_count: u64,
+    pub ahead: u64,
+    pub behind: u64,
+    pub in_progress_kind: Option<super::GitManagerInProgressKind>,
+    pub has_conflicts: bool,
+    pub latest_tag: Option<String>,
+    pub health: GitManagerProjectOverviewHealth,
+    pub error_message: Option<String>,
+}
+
+impl GitManagerProjectOverview {
+    fn non_repo(message: impl Into<String>) -> Self {
+        Self {
+            is_repo: false,
+            branch: None,
+            detached: false,
+            remote_name: None,
+            upstream: None,
+            upstream_remote_branch: None,
+            is_dirty: false,
+            changed_count: 0,
+            ahead: 0,
+            behind: 0,
+            in_progress_kind: None,
+            has_conflicts: false,
+            latest_tag: None,
+            health: GitManagerProjectOverviewHealth::NeedsFixing,
+            error_message: Some(message.into()),
+        }
+    }
+
+    fn unreadable_repo(message: impl Into<String>) -> Self {
+        Self {
+            is_repo: true,
+            ..Self::non_repo(message)
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverviewPorcelainStatus {
+    branch: Option<String>,
+    detached: bool,
+    upstream: Option<String>,
+    ahead: u64,
+    behind: u64,
+    changed_count: u64,
+    has_conflicts: bool,
+}
+
+fn parse_overview_porcelain_v2_z(stdout: &str) -> OverviewPorcelainStatus {
+    let mut parsed = OverviewPorcelainStatus::default();
+    let entries = stdout.split('\0').collect::<Vec<_>>();
+    let mut index = 0;
+    while index < entries.len() {
+        let entry = entries[index];
+        if entry.is_empty() {
+            index += 1;
+            continue;
+        }
+        if let Some(head) = entry.strip_prefix("# branch.head ") {
+            let trimmed = head.trim();
+            if trimmed == "(detached)" {
+                parsed.detached = true;
+                parsed.branch = None;
+            } else if !trimmed.is_empty() {
+                parsed.detached = false;
+                parsed.branch = Some(trimmed.to_owned());
+            }
+        } else if let Some(upstream) = entry.strip_prefix("# branch.upstream ") {
+            let trimmed = upstream.trim();
+            if !trimmed.is_empty() {
+                parsed.upstream = Some(trimmed.to_owned());
+            }
+        } else if let Some(ab) = entry.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            if let (Some(ahead_raw), Some(behind_raw)) = (parts.next(), parts.next()) {
+                if let Some(ahead) = ahead_raw
+                    .strip_prefix('+')
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    parsed.ahead = ahead;
+                }
+                if let Some(behind) = behind_raw
+                    .strip_prefix('-')
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    parsed.behind = behind;
+                }
+            }
+        } else if entry.starts_with("2 ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+            // Porcelain v2 `-z` emits `origPath` as the next NUL-delimited field.
+            index += 1;
+        } else if entry.starts_with("u ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+            parsed.has_conflicts = true;
+        } else if entry.starts_with("1 ") || entry.starts_with("? ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+        }
+        index += 1;
+    }
+    parsed
+}
+
+fn parse_overview_upstream_meta(stdout: &str) -> (Option<String>, Option<String>) {
+    let Some(line) = stdout.lines().next() else {
+        return (None, None);
+    };
+    let mut fields = line.split('\t');
+    let remote = fields
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != ".")
+        .map(str::to_owned);
+    let remote_branch = if remote.is_some() {
+        fields
+            .next()
+            .map(str::trim)
+            .map(|value| value.strip_prefix("refs/heads/").unwrap_or(value).trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    (remote, remote_branch)
+}
+
+fn match_remote_prefix_for_upstream(
+    remotes: &[String],
+    upstream: &str,
+) -> Option<(String, Option<String>)> {
+    let mut best: Option<(&str, &str)> = None;
+    for remote in remotes {
+        if let Some(rest) = upstream.strip_prefix(remote.as_str())
+            && let Some(branch) = rest.strip_prefix('/')
+            && !branch.is_empty()
+            && best.is_none_or(|(current, _)| remote.len() > current.len())
+        {
+            best = Some((remote.as_str(), branch));
+        }
+    }
+    best.map(|(remote, branch)| (remote.to_owned(), Some(branch.to_owned())))
+}
+
+fn default_overview_remote(remotes: &[String]) -> Option<String> {
+    if remotes.len() == 1 {
+        return remotes.first().cloned();
+    }
+    remotes
+        .iter()
+        .find(|remote| remote.as_str() == "origin")
+        .cloned()
 }
 
 impl GitProcessRunner for ProcessRunner {
@@ -7154,6 +7329,247 @@ impl GitRepository {
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    pub async fn git_manager_project_overview(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<GitManagerProjectOverview, GitCommandError> {
+        match tokio::fs::metadata(cwd).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Ok(GitManagerProjectOverview::non_repo(
+                    "Project path is not a directory.",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(GitManagerProjectOverview::non_repo(
+                    "Repository directory does not exist.",
+                ));
+            }
+            Err(_) => {
+                return Ok(GitManagerProjectOverview::non_repo(
+                    "Repository directory could not be read.",
+                ));
+            }
+        }
+
+        let work_tree = match self
+            .git_manager_bounded_read(
+                "GitManager.getProjectOverview.workTree",
+                cwd,
+                &strings(&["rev-parse", "--is-inside-work-tree"]),
+                true,
+                64 * 1024,
+                cancellation,
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerProjectOverview::non_repo(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git repository could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        if work_tree.exit_code != 0 || work_tree.stdout.trim() != "true" {
+            return Ok(GitManagerProjectOverview::non_repo(
+                "Directory is not a Git repository.",
+            ));
+        }
+
+        let status_args = strings(&[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ]);
+        let describe_args = strings(&["describe", "--tags", "--abbrev=0"]);
+        let (status_res, remotes_res, in_progress_res, describe_res) = tokio::join!(
+            self.git_manager_bounded_read(
+                "GitManager.getProjectOverview.status",
+                cwd,
+                &status_args,
+                false,
+                WORKTREE_REMOVAL_STATUS_OUTPUT_LIMIT,
+                cancellation,
+            ),
+            self.git_manager_remotes(cwd, cancellation),
+            detect_in_progress_operation(self, cwd, cancellation),
+            self.git_manager_bounded_read(
+                "GitManager.getProjectOverview.latestTag",
+                cwd,
+                &describe_args,
+                true,
+                64 * 1024,
+                cancellation,
+            ),
+        );
+
+        let status = match status_res {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git status could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        let remotes_output = match remotes_res {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git remotes could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        let in_progress_kind = match in_progress_res {
+            Ok(operation) => operation.map(|op| op.kind),
+            Err(super::manager::in_progress::GitManagerInProgressError::Git(error))
+                if cancellation.is_cancelled() =>
+            {
+                return Err(error);
+            }
+            Err(_) if cancellation.is_cancelled() => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    "Git repository inspection was cancelled.",
+                ));
+            }
+            Err(_) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    "Git repository operation state could not be inspected.",
+                ));
+            }
+        };
+
+        let mut latest_tag = match describe_res {
+            Ok(output) if output.exit_code == 0 => {
+                let tag = output.stdout.trim();
+                (!tag.is_empty()).then(|| tag.to_owned())
+            }
+            Ok(_) => None,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(_) => None,
+        };
+        if latest_tag.is_none() {
+            match self
+                .git_manager_bounded_read(
+                    "GitManager.getProjectOverview.latestTagFallback",
+                    cwd,
+                    &strings(&[
+                        "for-each-ref",
+                        "--sort=-creatordate",
+                        "--sort=-version:refname",
+                        "--count=1",
+                        "--format=%(refname:short)",
+                        "refs/tags",
+                    ]),
+                    true,
+                    64 * 1024,
+                    cancellation,
+                )
+                .await
+            {
+                Ok(output) if output.exit_code == 0 => {
+                    let tag = output.stdout.trim();
+                    latest_tag = (!tag.is_empty()).then(|| tag.to_owned());
+                }
+                Ok(_) => {}
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(_) => {}
+            }
+        }
+
+        let parsed = parse_overview_porcelain_v2_z(&status.stdout);
+        let remotes = remotes_output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        let (mut remote_name, mut upstream_remote_branch) = if !parsed.detached
+            && let Some(branch_name) = parsed.branch.as_deref()
+            && parsed.upstream.is_some()
+        {
+            let full_ref = format!("refs/heads/{branch_name}");
+            match self
+                .git_manager_bounded_read(
+                    "GitManager.getProjectOverview.upstreamMeta",
+                    cwd,
+                    &[
+                        "for-each-ref".to_owned(),
+                        "--format=%(upstream:remotename)%09%(upstream:remoteref)".to_owned(),
+                        full_ref,
+                    ],
+                    true,
+                    64 * 1024,
+                    cancellation,
+                )
+                .await
+            {
+                Ok(output) if output.exit_code == 0 => parse_overview_upstream_meta(&output.stdout),
+                Ok(_) => (None, None),
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        if remote_name.is_none()
+            && let Some(upstream_name) = parsed.upstream.as_deref()
+            && let Some((matched_remote, matched_branch)) =
+                match_remote_prefix_for_upstream(&remotes, upstream_name)
+        {
+            remote_name = Some(matched_remote);
+            if upstream_remote_branch.is_none() {
+                upstream_remote_branch = matched_branch;
+            }
+        }
+        if remote_name.is_none() {
+            remote_name = default_overview_remote(&remotes);
+        }
+
+        let is_dirty = parsed.changed_count > 0;
+        let health = if parsed.has_conflicts || in_progress_kind.is_some() {
+            GitManagerProjectOverviewHealth::NeedsFixing
+        } else if is_dirty || parsed.behind > 0 || parsed.ahead > 0 || parsed.detached {
+            GitManagerProjectOverviewHealth::SomethingToDo
+        } else {
+            GitManagerProjectOverviewHealth::Clean
+        };
+
+        Ok(GitManagerProjectOverview {
+            is_repo: true,
+            branch: parsed.branch,
+            detached: parsed.detached,
+            remote_name,
+            upstream: parsed.upstream,
+            upstream_remote_branch,
+            is_dirty,
+            changed_count: parsed.changed_count,
+            ahead: parsed.ahead,
+            behind: parsed.behind,
+            in_progress_kind,
+            has_conflicts: parsed.has_conflicts,
+            latest_tag,
+            health,
+            error_message: None,
+        })
     }
 
     pub async fn push_current_branch(

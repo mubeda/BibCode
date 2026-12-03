@@ -27,6 +27,7 @@ export const GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON = "Requires a newer BiBC
 export const GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON = "Requires a newer BiBCode server";
 export const GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON = "Requires a newer BiBCode server";
 export const GIT_MANAGER_REFLOG_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_REPO_OVERVIEW_DISABLED_REASON = "Requires a newer BiBCode server";
 
 export interface GitManagerCapabilityDisabledReasons {
   readonly branchSync: string | null;
@@ -42,6 +43,7 @@ export interface GitManagerCapabilityDisabledReasons {
   readonly worktreeLifecycle: string | null;
   readonly stashKeepIndex: string | null;
   readonly reflog: string | null;
+  readonly repoOverview: string | null;
 }
 
 export function resolveGitManagerCapabilityDisabledReasons(
@@ -93,6 +95,10 @@ export function resolveGitManagerCapabilityDisabledReasons(
         ? null
         : GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON,
     reflog: capabilities?.gitManagerReflog === true ? null : GIT_MANAGER_REFLOG_DISABLED_REASON,
+    repoOverview:
+      capabilities?.gitManagerRepoOverview === true
+        ? null
+        : GIT_MANAGER_REPO_OVERVIEW_DISABLED_REASON,
   };
 }
 

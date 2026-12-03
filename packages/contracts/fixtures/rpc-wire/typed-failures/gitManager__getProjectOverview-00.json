@@ -1,0 +1,23 @@
+{
+  "_tag": "Exit",
+  "requestId": "900719925474099312345",
+  "exit": {
+    "_tag": "Failure",
+    "cause": [
+      {
+        "_tag": "Fail",
+        "error": {
+          "_tag": "GitManagerOperationError",
+          "operation": "C*|)u\\-hwQ",
+          "code": ":",
+          "message": "pPd3JAYbfB",
+          "blocked": {
+            "operation": "",
+            "code": "default-branch",
+            "message": "7r&cTYWC2"
+          }
+        }
+      }
+    ]
+  }
+}

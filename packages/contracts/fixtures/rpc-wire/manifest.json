@@ -142,6 +142,10 @@
       "mode": "unary"
     },
     {
+      "name": "gitManager.getProjectOverview",
+      "mode": "unary"
+    },
+    {
       "name": "gitManager.getReflog",
       "mode": "unary"
     },
@@ -1022,6 +1026,7 @@
     "typed-failures/gitManager__discardPartial-00.json",
     "typed-failures/gitManager__getCommits-00.json",
     "typed-failures/gitManager__getDiff-00.json",
+    "typed-failures/gitManager__getProjectOverview-00.json",
     "typed-failures/gitManager__getReflog-00.json",
     "typed-failures/gitManager__getRefs-00.json",
     "typed-failures/gitManager__getRemoteTags-00.json",
@@ -1475,6 +1480,7 @@
     "typed-failures/gitManager__discardPartial-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__getCommits-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__getDiff-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
+    "typed-failures/gitManager__getProjectOverview-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__getReflog-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__getRefs-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
     "typed-failures/gitManager__getRemoteTags-00.json": "d5a39daf7ea7879fb6386bc2c2639a790ab6a9d69b9dcf4c24aa162ef4b6c3af",
@@ -1748,12 +1754,12 @@
     "stream-shapes/subscribePreviewEvents-04.json": "0e8bac1a898590398b306a6611fd4676d2c1d122d5029999c62a462fdf938ea5",
     "stream-shapes/subscribePreviewEvents-05.json": "e90b7e4ce2b85d04010ece2f05878ca18fcfc97a7e00e6675717aea37f63da1c",
     "stream-shapes/subscribeProjectEntries-00.json": "fb0eccee51b5c2656e762ae9e52783c5c9a78ef4b3f7c46a9a1dcdfa609c8670",
-    "stream-shapes/subscribeServerConfig-00.json": "94b137f98009c3c1c1d3dfd1da76d356c67588b82c1c6e4db9563ce824a965fa",
+    "stream-shapes/subscribeServerConfig-00.json": "4bf5eb65ecc6da25b915a6f7487e5776c236a288c7b786fdbac244d60a868aee",
     "stream-shapes/subscribeServerConfig-01.json": "630aff37bb077d82770c10ac3fed259e867d2ba2da1a26fe833f7728e716dd20",
     "stream-shapes/subscribeServerConfig-02.json": "800e8403e4a6bdc41fdc2335d07080b0c0e39951013686421aceeefcf1f564f0",
     "stream-shapes/subscribeServerConfig-03.json": "bc1f769189e6ff9643fab00d3d68e7d5cb25e6e3ea9ea9329aba8dfb09b79461",
-    "stream-shapes/subscribeServerLifecycle-00.json": "74d7b800ede1bce0c06aa348f795a15a97cd7527212e69906e693b1135d337c8",
-    "stream-shapes/subscribeServerLifecycle-01.json": "0c300f3a5af0836f361df3b2100c9c16b5c4bac17b354c8d09c57858b4e2b974",
+    "stream-shapes/subscribeServerLifecycle-00.json": "05ffc5f0a3837b5cf4408374e520bfcd7ea3f2478cf9bfad9dc2a7d119ababc7",
+    "stream-shapes/subscribeServerLifecycle-01.json": "88e19f564fd29d31b91de2068797310229e6c5cf59b7afe5ee3cb728b1b89b56",
     "stream-shapes/subscribeTerminalEvents-00.json": "2994f80689f0cbc3ee9a446d35074c45ba83e09f140a7f1f702f3a700e311bf2",
     "stream-shapes/subscribeTerminalEvents-01.json": "c65433f5ba3ebe8e6f7017398c99dff865f351e8c3b9708f4be20b73f8bdff81",
     "stream-shapes/subscribeTerminalEvents-02.json": "aaff8e749312754dd2a469d963a51326ab310fa0ad3989ffa1afb24e0ef85336",
@@ -2136,6 +2142,7 @@
     "typed-failures/gitManager__discardPartial-00.json",
     "typed-failures/gitManager__getCommits-00.json",
     "typed-failures/gitManager__getDiff-00.json",
+    "typed-failures/gitManager__getProjectOverview-00.json",
     "typed-failures/gitManager__getReflog-00.json",
     "typed-failures/gitManager__getRefs-00.json",
     "typed-failures/gitManager__getRemoteTags-00.json",

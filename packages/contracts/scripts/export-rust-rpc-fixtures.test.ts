@@ -98,20 +98,20 @@ describe("RPC wire fixture exporter", () => {
         },
       },
     ]);
-    expect(manifest.methods).toHaveLength(212);
+    expect(manifest.methods).toHaveLength(213);
     expect(manifest.protocolVersion).toBe("effect-4.0.0-beta.107");
     expect(manifest.methods.filter(({ mode }) => mode === "stream")).toHaveLength(31);
     expect(manifest.streamMethodCount).toBe(31);
     expect(manifest.expectedTopLevelStreamShapes).toBe(100);
     expect(manifest.expectedOrchestrationEventShapes).toBe(27);
     expect(manifest.streamShapeFixtures).toHaveLength(100);
-    expect(manifest.typedFailureFixtures).toHaveLength(440);
+    expect(manifest.typedFailureFixtures).toHaveLength(441);
     expect(manifest.staleMethodIdentifiers).toEqual([
       "projects.add",
       "projects.list",
       "projects.remove",
     ]);
-    expect(manifest.fixtures).toHaveLength(582);
+    expect(manifest.fixtures).toHaveLength(583);
     expect(manifest.fixtures).toContain(
       "contract-shapes/orchestration__session-line-too-long-event.json",
     );
@@ -131,7 +131,7 @@ describe("RPC wire fixture exporter", () => {
       ]),
     );
     expect(manifest.fixtures).toEqual([...manifest.fixtures].toSorted());
-    expect(Object.keys(manifest.schemaFingerprints)).toHaveLength(540);
+    expect(Object.keys(manifest.schemaFingerprints)).toHaveLength(541);
 
     for (const relativePath of manifest.fixtures) {
       const contents = io.writes.get(NodePath.join(outputDirectory, relativePath));

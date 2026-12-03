@@ -212,6 +212,7 @@ import {
   GitManagerDiscardResult,
   GitManagerGetCommitsInput,
   GitManagerGetDiffInput,
+  GitManagerGetProjectOverviewInput,
   GitManagerGetReflogInput,
   GitManagerMergePreview,
   GitManagerOperationError,
@@ -220,6 +221,7 @@ import {
   GitManagerPartialSelectionInput,
   GitManagerPartialSelectionResult,
   GitManagerPreviewMergeInput,
+  GitManagerProjectOverview,
   GitManagerPullRequestsResult,
   GitManagerReflogSnapshot,
   GitManagerRefsSnapshot,
@@ -636,6 +638,7 @@ export const WS_METHODS = {
   gitManagerSearchCommits: "gitManager.searchCommits",
   gitManagerCompareBranch: "gitManager.compareBranch",
   gitManagerGetDiff: "gitManager.getDiff",
+  gitManagerGetProjectOverview: "gitManager.getProjectOverview",
   gitManagerGetReflog: "gitManager.getReflog",
   gitManagerGetStashes: "gitManager.getStashes",
   gitManagerGetRemoteTags: "gitManager.getRemoteTags",
@@ -1711,6 +1714,12 @@ export const WsGitManagerGetDiffRpc = Rpc.make(WS_METHODS.gitManagerGetDiff, {
   error: GitManagerOperationError,
 });
 
+export const WsGitManagerGetProjectOverviewRpc = Rpc.make(WS_METHODS.gitManagerGetProjectOverview, {
+  payload: GitManagerGetProjectOverviewInput,
+  success: GitManagerProjectOverview,
+  error: GitManagerOperationError,
+});
+
 export const WsGitManagerGetReflogRpc = Rpc.make(WS_METHODS.gitManagerGetReflog, {
   payload: GitManagerGetReflogInput,
   success: GitManagerReflogSnapshot,
@@ -2664,6 +2673,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsGitManagerSearchCommitsRpc,
   WsGitManagerCompareBranchRpc,
   WsGitManagerGetDiffRpc,
+  WsGitManagerGetProjectOverviewRpc,
   WsGitManagerGetReflogRpc,
   WsGitManagerGetStashesRpc,
   WsGitManagerGetRemoteTagsRpc,

@@ -72,6 +72,7 @@ pub const GIT_MANAGER_UNARY_METHODS: &[&str] = &[
     "gitManager.discardPartial",
     "gitManager.getCommits",
     "gitManager.getDiff",
+    "gitManager.getProjectOverview",
     "gitManager.getReflog",
     "gitManager.getRefs",
     "gitManager.getRemoteTags",
@@ -797,6 +798,12 @@ impl ConfiguredGitManagerRpcServices {
                 let input: GitManagerGetDiffInput = decode(request.payload, &request.tag)?;
                 get_diff(&self.repository, input, &cancellation).await
             }
+            "gitManager.getProjectOverview" => {
+                let input: GitManagerGetProjectOverviewInput =
+                    decode(request.payload, &request.tag)?;
+                self.project_overview(&input.project_id, &cancellation)
+                    .await
+            }
             "gitManager.getReflog" => {
                 let input: GitManagerGetReflogInput = decode(request.payload, &request.tag)?;
                 encode_result(
@@ -1294,6 +1301,70 @@ impl ConfiguredGitManagerRpcServices {
         result
     }
 
+    async fn project_overview(
+        &self,
+        project_id: &str,
+        cancellation: &CancellationToken,
+    ) -> RpcResult {
+        let trimmed_id = project_id.trim();
+        if trimmed_id.is_empty() || trimmed_id != project_id {
+            return Err(operation_error(
+                "gitManager.getProjectOverview",
+                "invalid-request",
+                "The requested project identifier must be trimmed and non-empty.",
+            ));
+        }
+        let Some(repositories) = self.repositories.as_ref() else {
+            return Err(operation_error(
+                "gitManager.getProjectOverview",
+                "service-unavailable",
+                "Project overview is unavailable in this server runtime.",
+            ));
+        };
+        let workspace_root = resolve_registered_project_root(repositories, trimmed_id).await?;
+        let admission = match self.availability.as_ref() {
+            Some(availability) => Some(
+                availability
+                    .acquire_path_admission([workspace_root.as_path()])
+                    .await
+                    .map_err(|_| {
+                        operation_error(
+                            "gitManager.getProjectOverview",
+                            "workspace-unavailable",
+                            "The project workspace is currently unavailable.",
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        let read_cancellation = cancellation.child_token();
+        let overview_future = self
+            .repository
+            .git_manager_project_overview(&workspace_root, &read_cancellation);
+        tokio::pin!(overview_future);
+        let result = match admission
+            .as_ref()
+            .map(WorkspaceAdmissionLease::loss_cancellation)
+        {
+            Some(loss) => tokio::select! {
+                biased;
+                () = loss.cancelled() => {
+                    read_cancellation.cancel();
+                    let _ = overview_future.await;
+                    return Err(operation_error(
+                        "gitManager.getProjectOverview",
+                        "workspace-unavailable",
+                        "The project workspace became unavailable during inspection.",
+                    ));
+                }
+                result = &mut overview_future => result,
+            },
+            None => overview_future.await,
+        };
+        drop(admission);
+        encode_result(result.map_err(|error| git_error("gitManager.getProjectOverview", error)))
+    }
+
     async fn list_pull_requests(
         &self,
         cwd: &std::path::Path,
@@ -1389,6 +1460,7 @@ pub fn register_git_manager_rpc(
                 | "gitManager.searchCommits"
                 | "gitManager.compareBranch"
                 | "gitManager.getDiff"
+                | "gitManager.getProjectOverview"
                 | "gitManager.getReflog"
                 | "gitManager.getStashes"
                 | "gitManager.getRemoteTags"
@@ -1414,6 +1486,7 @@ pub fn register_git_manager_rpc(
         "gitManager.searchCommits",
         "gitManager.compareBranch",
         "gitManager.getDiff",
+        "gitManager.getProjectOverview",
         "gitManager.getReflog",
         "gitManager.getStashes",
         "gitManager.getRemoteTags",
@@ -1597,6 +1670,12 @@ struct GitManagerCompareBranchInput {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GitManagerGetProjectOverviewInput {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GitManagerGetReflogInput {
     cwd: PathBuf,
     limit: Option<usize>,
@@ -1723,6 +1802,30 @@ fn validate_commit_input(input: &GitManagerCommitInput) -> Result<(), Value> {
         ));
     }
     Ok(())
+}
+
+async fn resolve_registered_project_root(
+    repositories: &Repositories,
+    project_id: &str,
+) -> Result<PathBuf, Value> {
+    let project = repositories
+        .get_project(project_id.to_owned())
+        .await
+        .map_err(|_| {
+            operation_error(
+                "gitManager.getProjectOverview",
+                "project-resolution-failed",
+                "The requested project could not be resolved.",
+            )
+        })?;
+    let Some(project) = project.filter(|project| project.deleted_at.is_none()) else {
+        return Err(operation_error(
+            "gitManager.getProjectOverview",
+            "project-not-found",
+            "The requested project was not found.",
+        ));
+    };
+    Ok(PathBuf::from(project.workspace_root))
 }
 
 pub(crate) async fn resolve_project_id(
@@ -4992,6 +5095,373 @@ mod tests {
         drop(status_stream);
         guard.release();
         broadcaster.shutdown().await;
+    }
+
+    async fn insert_overview_test_project(
+        repositories: &Repositories,
+        project_id: &str,
+        workspace_root: &std::path::Path,
+        deleted_at: Option<&str>,
+    ) {
+        repositories
+            .upsert_project(ProjectionProject {
+                project_id: project_id.to_owned(),
+                title: project_id.to_owned(),
+                workspace_root: workspace_root.to_string_lossy().into_owned(),
+                default_model_selection: None,
+                scripts: json!([]),
+                worktree_discovery: json!({}),
+                worktree_repository_key: None,
+                created_at: "2026-08-23T00:00:00Z".to_owned(),
+                updated_at: "2026-08-23T00:00:00Z".to_owned(),
+                deleted_at: deleted_at.map(str::to_owned),
+                repository_identity: None,
+                code_review_prompt: String::new(),
+            })
+            .await
+            .expect("upsert overview test project");
+    }
+
+    async fn overview_test_services() -> (
+        Repositories,
+        WorkspaceAvailabilityRegistry,
+        ConfiguredGitManagerRpcServices,
+    ) {
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let repository = Arc::new(GitRepository::default());
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+        let availability = WorkspaceAvailabilityRegistry::new();
+        let catalog = WorktreeCatalogService::new_with_availability_registry(
+            Arc::new(repositories.clone()),
+            repository.clone(),
+            availability.clone(),
+        );
+        let services = GitManagerRpcServices::with_dependencies(
+            repository,
+            broadcaster,
+            catalog,
+            repositories.clone(),
+            availability.clone(),
+            Arc::new(NativeFileTrash::default()),
+        );
+        (repositories, availability, services)
+    }
+
+    #[tokio::test]
+    async fn get_project_overview_rejects_unregistered_project_before_admission() {
+        let root = TempDir::new().expect("tempdir");
+        let unregistered_repo = root.path().join("unregistered-repo");
+        fs::create_dir(&unregistered_repo).expect("unregistered repo dir");
+        git(&unregistered_repo, &["init", "-q", "-b", "main"]);
+        git(&unregistered_repo, &["config", "user.name", "Test User"]);
+        git(
+            &unregistered_repo,
+            &["config", "user.email", "user@example.test"],
+        );
+
+        let deleted_repo = root.path().join("deleted-repo");
+        fs::create_dir(&deleted_repo).expect("deleted repo dir");
+        git(&deleted_repo, &["init", "-q", "-b", "main"]);
+
+        let missing_repo = root.path().join("does-not-exist");
+
+        let (repositories, availability, services) = overview_test_services().await;
+        insert_overview_test_project(
+            &repositories,
+            "deleted-project",
+            &deleted_repo,
+            Some("2026-08-24T00:00:00Z"),
+        )
+        .await;
+        insert_overview_test_project(&repositories, "missing-project", &missing_repo, None).await;
+
+        // Even if the path is actively fenced in availability, an unregistered projectId
+        // must fail ownership resolution with `project-not-found` BEFORE path admission.
+        let fence = availability
+            .mark_removing_path(&unregistered_repo)
+            .await
+            .expect("install fence");
+
+        for bogus_id in [
+            "unknown-project".to_owned(),
+            unregistered_repo.to_string_lossy().into_owned(),
+            "deleted-project".to_owned(),
+        ] {
+            let error = services
+                .handle_read_unary(
+                    request(
+                        "gitManager.getProjectOverview",
+                        json!({ "projectId": bogus_id }),
+                    ),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect_err("unregistered or deleted project must be rejected");
+            assert_eq!(error["_tag"], "GitManagerOperationError");
+            assert_eq!(error["operation"], "gitManager.getProjectOverview");
+            assert_eq!(error["code"], "project-not-found");
+        }
+        fence.release();
+
+        // A registered project whose directory is missing returns `isRepo: false` and
+        // `health: "needs-fixing"` rather than an ownership error.
+        let missing = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "missing-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("missing registered repo returns overview");
+        assert_eq!(missing["isRepo"], false);
+        assert_eq!(missing["health"], "needs-fixing");
+        assert!(
+            missing["errorMessage"]
+                .as_str()
+                .is_some_and(|message| !message.is_empty()),
+            "missing registered repo must explain why it needs fixing: {missing}"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_project_overview_classifies_health_edge_cases_and_authoritative_remotes() {
+        assert!(GIT_MANAGER_UNARY_METHODS.contains(&"gitManager.getProjectOverview"));
+        assert_eq!(
+            crate::auth::required_scope("gitManager.getProjectOverview"),
+            Some(crate::auth::SCOPE_ORCHESTRATION_READ)
+        );
+        assert!(!crate::diagnostics::profiler::latency::is_long_running(
+            "gitManager.getProjectOverview"
+        ));
+
+        let root = TempDir::new().expect("tempdir");
+        let (repositories, _availability, services) = overview_test_services().await;
+
+        // 1. Non-git directory.
+        let plain_dir = root.path().join("plain-dir");
+        fs::create_dir(&plain_dir).expect("plain dir");
+        insert_overview_test_project(&repositories, "plain-project", &plain_dir, None).await;
+        let plain = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "plain-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("plain dir overview");
+        assert_eq!(plain["isRepo"], false);
+        assert_eq!(plain["health"], "needs-fixing");
+        assert!(plain["errorMessage"].as_str().is_some());
+
+        // 2. Unborn repo (no commits, no remotes).
+        let unborn_dir = root.path().join("unborn");
+        fs::create_dir(&unborn_dir).expect("unborn dir");
+        git(&unborn_dir, &["init", "-q", "-b", "main"]);
+        insert_overview_test_project(&repositories, "unborn-project", &unborn_dir, None).await;
+        let unborn = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "unborn-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unborn overview");
+        assert_eq!(unborn["isRepo"], true);
+        assert_eq!(unborn["branch"], "main");
+        assert_eq!(unborn["detached"], false);
+        assert_eq!(unborn["remoteName"], Value::Null);
+        assert_eq!(unborn["upstream"], Value::Null);
+        assert_eq!(unborn["isDirty"], false);
+        assert_eq!(unborn["changedCount"], 0);
+        assert_eq!(unborn["ahead"], 0);
+        assert_eq!(unborn["behind"], 0);
+        assert_eq!(unborn["inProgressKind"], Value::Null);
+        assert_eq!(unborn["hasConflicts"], false);
+        assert_eq!(unborn["latestTag"], Value::Null);
+        assert_eq!(unborn["health"], "clean");
+        assert_eq!(unborn["errorMessage"], Value::Null);
+
+        // 3. Repo with non-origin remote `upstream`, custom fetch refspec, and tag `v1.2.0`.
+        let bare = root.path().join("remote.git");
+        fs::create_dir(&bare).expect("bare");
+        git(&bare, &["init", "-q", "--bare", "-b", "release"]);
+
+        let tracked = root.path().join("tracked");
+        fs::create_dir(&tracked).expect("tracked");
+        git(&tracked, &["init", "-q", "-b", "main"]);
+        git(&tracked, &["config", "user.name", "Test User"]);
+        git(&tracked, &["config", "user.email", "user@example.test"]);
+        fs::write(tracked.join("README.md"), "base\n").expect("readme");
+        fs::write(tracked.join("old.txt"), "rename me\n").expect("old");
+        git(&tracked, &["add", "."]);
+        git(&tracked, &["commit", "-q", "-m", "initial"]);
+        git(&tracked, &["tag", "v1.2.0"]);
+        git(
+            &tracked,
+            &["remote", "add", "upstream", bare.to_str().expect("bare")],
+        );
+        git(
+            &tracked,
+            &[
+                "config",
+                "remote.upstream.fetch",
+                "+refs/heads/*:refs/remotes/aliased/*",
+            ],
+        );
+        git(&tracked, &["push", "-q", "upstream", "main:release"]);
+        git(&tracked, &["fetch", "-q", "upstream"]);
+        git(
+            &tracked,
+            &["branch", "--set-upstream-to=aliased/release", "main"],
+        );
+        insert_overview_test_project(&repositories, "tracked-project", &tracked, None).await;
+
+        let clean = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("clean tracked overview");
+        assert_eq!(clean["isRepo"], true);
+        assert_eq!(clean["branch"], "main");
+        assert_eq!(clean["detached"], false);
+        assert_eq!(clean["remoteName"], "upstream");
+        assert_eq!(clean["upstream"], "aliased/release");
+        assert_eq!(clean["upstreamRemoteBranch"], "release");
+        assert_eq!(clean["isDirty"], false);
+        assert_eq!(clean["changedCount"], 0);
+        assert_eq!(clean["ahead"], 0);
+        assert_eq!(clean["behind"], 0);
+        assert_eq!(clean["latestTag"], "v1.2.0");
+        assert_eq!(clean["health"], "clean");
+
+        // 4. Dirty (modified + untracked + staged rename -> changedCount == 3, not 4!).
+        fs::write(tracked.join("README.md"), "dirty\n").expect("modify");
+        fs::write(tracked.join("new.txt"), "untracked\n").expect("untracked");
+        git(&tracked, &["mv", "old.txt", "renamed.txt"]);
+        let dirty = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("dirty overview");
+        assert_eq!(dirty["isDirty"], true);
+        assert_eq!(dirty["changedCount"], 3);
+        assert_eq!(dirty["health"], "something-to-do");
+
+        // 5. Commit dirty changes -> ahead == 1 -> something-to-do.
+        git(&tracked, &["add", "."]);
+        git(&tracked, &["commit", "-q", "-m", "local ahead"]);
+        let ahead = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("ahead overview");
+        assert_eq!(ahead["isDirty"], false);
+        assert_eq!(ahead["changedCount"], 0);
+        assert_eq!(ahead["ahead"], 1);
+        assert_eq!(ahead["behind"], 0);
+        assert_eq!(ahead["health"], "something-to-do");
+
+        // 6. Peer pushes another commit to bare -> fetch -> behind == 1, ahead == 1.
+        let peer = root.path().join("peer");
+        git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().expect("bare"),
+                peer.to_str().expect("peer"),
+            ],
+        );
+        git(&peer, &["config", "user.name", "Test User"]);
+        git(&peer, &["config", "user.email", "user@example.test"]);
+        fs::write(peer.join("README.md"), "peer conflict\n").expect("peer edit");
+        git(&peer, &["add", "README.md"]);
+        git(&peer, &["commit", "-q", "-m", "peer change"]);
+        git(&peer, &["push", "-q", "origin", "release"]);
+        git(&tracked, &["fetch", "-q", "upstream"]);
+
+        let diverged = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("diverged overview");
+        assert_eq!(diverged["ahead"], 1);
+        assert_eq!(diverged["behind"], 1);
+        assert_eq!(diverged["health"], "something-to-do");
+
+        // 7. Trigger merge conflict -> hasConflicts: true, inProgressKind: "merge", health: "needs-fixing".
+        let merge_output = Command::new("git")
+            .args(["merge", "aliased/release"])
+            .current_dir(&tracked)
+            .output()
+            .expect("merge conflict command");
+        assert!(!merge_output.status.success(), "merge should conflict");
+        let conflicted = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("conflicted overview");
+        assert_eq!(conflicted["hasConflicts"], true);
+        assert_eq!(conflicted["inProgressKind"], "merge");
+        assert_eq!(conflicted["health"], "needs-fixing");
+        git(&tracked, &["merge", "--abort"]);
+
+        // 8. Detached HEAD -> detached: true, branch: null, health: "something-to-do".
+        git(&tracked, &["checkout", "-q", "--detach", "HEAD"]);
+        let detached = services
+            .handle_read_unary(
+                request(
+                    "gitManager.getProjectOverview",
+                    json!({ "projectId": "tracked-project" }),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("detached overview");
+        assert_eq!(detached["detached"], true);
+        assert_eq!(detached["branch"], Value::Null);
+        assert_eq!(detached["remoteName"], "upstream");
+        assert_eq!(detached["upstream"], Value::Null);
+        assert_eq!(detached["health"], "something-to-do");
     }
 }
 

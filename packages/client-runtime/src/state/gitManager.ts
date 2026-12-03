@@ -176,6 +176,13 @@ export function createGitManagerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.gitManagerGetDiff,
       staleTimeMs: 5_000,
     }),
+    // Project overview is read on demand when Repo Overview opens or refreshes.
+    getProjectOverview: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:get-project-overview",
+      tag: WS_METHODS.gitManagerGetProjectOverview,
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+    }),
     // Reflog is read only while the Reflog tab (or Undo picker) is active.
     getReflog: refreshOnDegradedFocus(
       createEnvironmentRpcQueryAtomFamily(runtime, {

@@ -28,6 +28,7 @@ const gitManagerCapabilities = [
   "gitManagerWorktreeLifecycle",
   "gitManagerStashKeepIndex",
   "gitManagerReflog",
+  "gitManagerRepoOverview",
   "gitManagerLiveSignal",
   "gitManagerPullRequests",
 ] as const;

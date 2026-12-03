@@ -46,7 +46,8 @@ pub(crate) use repository::git_environment;
 pub(crate) use repository::git_environment_inheriting_unread;
 pub(crate) use repository::git_read_environment;
 pub use repository::{
-    BoxWorktreeBaseDirectoryFuture, GitManagerCommitOutcome, GitManagerHeadCommit, GitRepository,
+    BoxWorktreeBaseDirectoryFuture, GitManagerCommitOutcome, GitManagerHeadCommit,
+    GitManagerProjectOverview, GitManagerProjectOverviewHealth, GitRepository,
     WorktreeBaseDirectoryProvider,
 };
 pub(crate) use repository::{

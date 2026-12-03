@@ -56,8 +56,17 @@ export const GitManagerRefEntry = Schema.Struct({
 });
 export type GitManagerRefEntry = typeof GitManagerRefEntry.Type;
 
+export const GitManagerInProgressKind = Schema.Literals([
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "revert",
+  "squash",
+]);
+export type GitManagerInProgressKind = typeof GitManagerInProgressKind.Type;
+
 export const GitManagerInProgressOperation = Schema.Struct({
-  kind: Schema.Literals(["merge", "rebase", "cherry-pick", "revert", "squash"]),
+  kind: GitManagerInProgressKind,
   current: Schema.NullOr(NonNegativeInt),
   total: Schema.NullOr(NonNegativeInt),
 });
@@ -498,6 +507,37 @@ export const GitManagerCompareBranchResult = Schema.Struct({
   files: Schema.Array(GitManagerChangedFile),
 });
 export type GitManagerCompareBranchResult = typeof GitManagerCompareBranchResult.Type;
+
+export const GitManagerGetProjectOverviewInput = Schema.Struct({
+  projectId: ProjectId,
+});
+export type GitManagerGetProjectOverviewInput = typeof GitManagerGetProjectOverviewInput.Type;
+
+export const GitManagerProjectOverviewHealth = Schema.Literals([
+  "needs-fixing",
+  "something-to-do",
+  "clean",
+]);
+export type GitManagerProjectOverviewHealth = typeof GitManagerProjectOverviewHealth.Type;
+
+export const GitManagerProjectOverview = Schema.Struct({
+  isRepo: Schema.Boolean,
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  detached: Schema.Boolean,
+  remoteName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstreamRemoteBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  isDirty: Schema.Boolean,
+  changedCount: NonNegativeInt,
+  ahead: NonNegativeInt,
+  behind: NonNegativeInt,
+  inProgressKind: Schema.NullOr(GitManagerInProgressKind),
+  hasConflicts: Schema.Boolean,
+  latestTag: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  health: GitManagerProjectOverviewHealth,
+  errorMessage: Schema.NullOr(Schema.String),
+});
+export type GitManagerProjectOverview = typeof GitManagerProjectOverview.Type;
 
 export const GitManagerGetReflogInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
