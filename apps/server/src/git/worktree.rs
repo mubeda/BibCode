@@ -297,8 +297,14 @@ pub(crate) struct PhysicalEntryIdentity {
     ino: u64,
     #[cfg(not(unix))]
     canonical_path: String,
-    #[cfg(not(unix))]
     created_nanos: Option<u128>,
+}
+
+fn system_time_nanos(result: io::Result<std::time::SystemTime>) -> Option<u128> {
+    result
+        .ok()
+        .and_then(|timestamp| timestamp.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
 }
 
 impl PhysicalEntryIdentity {
@@ -308,19 +314,15 @@ impl PhysicalEntryIdentity {
         Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
+            created_nanos: system_time_nanos(metadata.created()),
         }
     }
 
     #[cfg(not(unix))]
     fn from_metadata(canonical_path: &Path, metadata: &std::fs::Metadata) -> Self {
-        let created_nanos = metadata
-            .created()
-            .ok()
-            .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos());
         Self {
             canonical_path: normalize_worktree_path_key(canonical_path, host_path_platform()),
-            created_nanos,
+            created_nanos: system_time_nanos(metadata.created()),
         }
     }
 }
@@ -328,11 +330,13 @@ impl PhysicalEntryIdentity {
 /// Physical directory and Git registration identity of a linked worktree checkout.
 ///
 /// Comparing two snapshots across an admission drain detects a replacement checkout created at the
-/// same path, branch, and HEAD commit while allowing in-place metadata changes such as locking.
+/// same path, branch, and HEAD commit (even if the filesystem recycles freed inodes) while
+/// allowing in-place metadata changes such as locking.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorktreeCheckoutIdentity {
     pub(crate) directory: PhysicalEntryIdentity,
     pub(crate) dot_git_file: PhysicalEntryIdentity,
+    pub(crate) dot_git_modified_nanos: Option<u128>,
     pub(crate) dot_git_gitdir: String,
     pub(crate) admin_dir: PhysicalEntryIdentity,
     pub(crate) admin_dir_path: String,
@@ -360,6 +364,7 @@ pub(crate) async fn capture_worktree_checkout_identity(
         ));
     }
     let dot_git_file = PhysicalEntryIdentity::from_metadata(&dot_git_path, &dot_git_meta);
+    let dot_git_modified_nanos = system_time_nanos(dot_git_meta.modified());
 
     let dot_git_content = tokio::fs::read_to_string(&dot_git_path).await?;
     let dot_git_gitdir = dot_git_content
@@ -395,6 +400,7 @@ pub(crate) async fn capture_worktree_checkout_identity(
     Ok(WorktreeCheckoutIdentity {
         directory,
         dot_git_file,
+        dot_git_modified_nanos,
         dot_git_gitdir,
         admin_dir,
         admin_dir_path,
