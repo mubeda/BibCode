@@ -2808,10 +2808,8 @@ fn verify_expected_upstream_target(
         target_branch.and_then(|branch| branch.upstream_remote_branch.as_deref());
     let remote_matches = live_remote == Some(remote) && live_remote != Some(".");
     let upstream_matches = expected_upstream.is_none_or(|expected| live_upstream == Some(expected));
-    let remote_branch_matches = expected_remote_branch.is_none_or(|expected| {
-        let normalized = expected.strip_prefix("refs/heads/").unwrap_or(expected);
-        live_remote_branch == Some(normalized)
-    });
+    let remote_branch_matches =
+        expected_remote_branch.is_none_or(|expected| live_remote_branch == Some(expected));
     if !remote_matches || !upstream_matches || !remote_branch_matches {
         let branch_label = branch_name.unwrap_or("the current branch");
         return Some(operation_error(
@@ -9963,5 +9961,86 @@ mod transfer_gate_tests {
             bare_release_before,
             "remapped push must not touch bare release"
         );
+    }
+
+    #[test]
+    fn verify_expected_upstream_target_preserves_literal_refs_heads_branch_prefix() {
+        let snapshot = GitManagerRefsSnapshot {
+            generation: 1,
+            head_ref: Some("topic".to_owned()),
+            detached_sha: None,
+            is_dirty: false,
+            default_branch: Some("main".to_owned()),
+            remotes: vec!["origin".to_owned()],
+            local_branches: vec![crate::git::manager::refs::GitManagerRefEntry {
+                name: "topic".to_owned(),
+                full_name: Some("refs/heads/topic".to_owned()),
+                tip_sha: "1111111111111111111111111111111111111111".to_owned(),
+                upstream: Some("origin/refs/heads/release".to_owned()),
+                upstream_remote: Some("origin".to_owned()),
+                upstream_remote_branch: Some("refs/heads/release".to_owned()),
+                ahead: 1,
+                behind: 1,
+                current: true,
+                is_default: false,
+                worktree_path: Some("/repo".to_owned()),
+                blocked: Vec::new(),
+                last_commit_at: None,
+            }],
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
+            worktrees: Vec::new(),
+            in_progress_operation: None,
+            conflicted_paths: Vec::new(),
+        };
+
+        let matching_pull: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "pull",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "refs/heads/release",
+            "requireClean": true,
+        }))
+        .expect("matching pull request");
+        assert!(
+            refuse_stale_sync_preconditions(&snapshot, &matching_pull).is_none(),
+            "batch pull must accept normalized literal refs/heads/ branch names"
+        );
+
+        let matching_push: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "push",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "localBranch": "topic",
+            "remoteBranch": "refs/heads/release",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "refs/heads/release",
+        }))
+        .expect("matching push request");
+        assert!(
+            refuse_stale_sync_preconditions(&snapshot, &matching_push).is_none(),
+            "batch push must accept normalized literal refs/heads/ branch names"
+        );
+
+        let mismatched_push: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "push",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "localBranch": "topic",
+            "remoteBranch": "release",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "release",
+        }))
+        .expect("mismatched push request");
+        let err = refuse_stale_sync_preconditions(&snapshot, &mismatched_push)
+            .expect("stripped name must not match literal refs/heads/release");
+        assert_eq!(err.code, "head-moved");
     }
 }
