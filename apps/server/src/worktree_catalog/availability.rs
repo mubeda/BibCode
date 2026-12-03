@@ -518,7 +518,12 @@ impl WorkspaceAvailabilityRegistry {
     ) -> Result<WorkspaceAdmissionLease, WorkspaceAdmissionError> {
         let mut path_keys = HashSet::new();
         for path in paths {
-            path_keys.insert(self.live_physical_path_key(path).await?);
+            let key = if thread_id.is_some() {
+                self.physical_path_key(path).await?
+            } else {
+                self.live_physical_path_key(path).await?
+            };
+            path_keys.insert(key);
         }
         let mut state = lock(&self.inner);
         if let Some(thread_id) = thread_id

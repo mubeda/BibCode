@@ -254,6 +254,25 @@ pub struct AuthService {
     test_hooks: Arc<AuthTestHooks>,
 }
 
+/// Minimal signed JWT envelope decoded before full `SessionClaims` deserialization.
+///
+/// Kept at module scope (not nested inside `async fn authenticate_e2ee_bearer`) so
+/// `serde::Deserialize` visitor leaf helpers do not inherit an `::async_fn$` symbol
+/// path under Windows PE stack-budget verification.
+#[derive(serde::Deserialize)]
+struct MinimalTokenEnvelope {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    sub: Option<String>,
+    #[serde(default)]
+    #[allow(
+        dead_code,
+        reason = "Part of the minimal signed envelope contract before full SessionClaims decode"
+    )]
+    exp: Option<i64>,
+}
+
 /// Reached, then resumed: where a test holds an exchange.
 #[cfg(test)]
 pub(crate) type TestHold = (
@@ -1392,20 +1411,6 @@ impl AuthService {
         &self,
         token: &str,
     ) -> Result<Principal, E2eeAuthRejection> {
-        #[derive(serde::Deserialize)]
-        struct MinimalTokenEnvelope {
-            #[serde(default)]
-            kind: Option<String>,
-            #[serde(default)]
-            sub: Option<String>,
-            #[serde(default)]
-            #[allow(
-                dead_code,
-                reason = "Part of the minimal signed envelope contract before full SessionClaims decode"
-            )]
-            exp: Option<i64>,
-        }
-
         let envelope: MinimalTokenEnvelope = match self.signer.verify(token) {
             Ok(envelope) => envelope,
             Err(TokenError::Malformed | TokenError::InvalidSignature) => {
