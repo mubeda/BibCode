@@ -7632,9 +7632,7 @@ exit /b 9
 
         stop_managed_backend(
             ManagedBackend::Runtime(Box::new(runtime)),
-            BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            },
+            BackendShutdownConfig::default(),
         )
         .await
         .expect("managed runtime should stop");
@@ -7660,9 +7658,7 @@ exit /b 9
             started.http_base_url()
         );
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("ephemeral-port runtime should stop");
     }
@@ -8017,9 +8013,7 @@ $client.Dispose()
         }
 
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("supervisor should stop runtime");
 
@@ -8137,9 +8131,7 @@ $client.Dispose()
         );
 
         supervisor
-            .stop(BackendShutdownConfig {
-                timeout: Duration::from_secs(2),
-            })
+            .stop(BackendShutdownConfig::default())
             .await
             .expect("supervisor should stop replacement runtime");
     }
