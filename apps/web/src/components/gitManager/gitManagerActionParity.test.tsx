@@ -2173,4 +2173,257 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     });
     expect(document.body.textContent).toContain("Also push tags");
   });
+
+  it("refuses to dispatch Undo commit or Undo reset when live refs HEAD drifts before confirm and prompts Refresh Reflog", async () => {
+    setPanelWidth(1200);
+    const headA = "a".repeat(40);
+    const prevSha = "b".repeat(40);
+    const olderSha = "c".repeat(40);
+    const headB = "9".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      isDirty: false,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headA,
+          upstream: "origin/main",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    h.reflogSnapshot = {
+      headSha: headA,
+      entries: [
+        {
+          sha: headA,
+          shortSha: "aaaaaaa",
+          previousHeadSha: prevSha,
+          selector: "HEAD@{0}",
+          kind: "commit",
+          message: "commit: top local commit",
+          timestamp: 1_700_000_200_000,
+          rewindsPushed: false,
+        },
+        {
+          sha: prevSha,
+          shortSha: "bbbbbbb",
+          previousHeadSha: olderSha,
+          selector: "HEAD@{1}",
+          kind: "reset",
+          message: "reset: moving to HEAD~1",
+          timestamp: 1_700_000_100_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Undo")?.click());
+    expect(document.body.textContent).toContain("Undo Recent Action");
+
+    // Externally move live HEAD in refs before confirming Undo Commit at HEAD@{0}.
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 2,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headB,
+          upstream: "origin/main",
+          ahead: 2,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+
+    await act(async () => findButton("Undo Commit")?.click());
+    expect(h.undoCommit).not.toHaveBeenCalled();
+    expect(h.runOperation).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toMatch(/Refresh reflog/i);
+    expect(findButton("Undo Commit")?.disabled).toBe(true);
+
+    // Switching to HEAD@{1} (reset route) on the same stale snapshot stays locked too.
+    const resetEntryBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[data-undo-selector="HEAD@{1}"]',
+    );
+    expect(resetEntryBtn).not.toBeNull();
+    await act(async () => resetEntryBtn?.click());
+    expect(findButton("Undo to ccccccc")?.disabled).toBe(true);
+    await act(async () => findButton("Undo to ccccccc")?.click());
+    expect(h.runOperation).not.toHaveBeenCalled();
+    expect(h.undoCommit).not.toHaveBeenCalled();
+  });
+
+  it("disables Fetch in Command Search during a paused interactive rebase on detached HEAD with a configured remote and refuses Enter", async () => {
+    setPanelWidth(1200);
+    h.refsSnapshot = {
+      generation: 1,
+      headRef: null,
+      detachedSha: "d".repeat(40),
+      isDirty: false,
+      defaultBranch: "main",
+      remotes: ["origin"],
+      localBranches: [
+        makeRef("main", {
+          current: false,
+          isDefault: true,
+          blocked: [
+            {
+              operation: "fetch",
+              code: "merge-in-progress",
+              message: "Blocked: a rebase is in progress; resolve or abort it first.",
+            },
+          ],
+        }),
+      ],
+      remoteBranches: [makeRef("origin/main", { isDefault: true })],
+      tags: [],
+      worktrees: [],
+      inProgressOperation: { kind: "rebase", current: 1, total: 2 },
+      conflictedPaths: [],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findButton("Search Git actions")?.click());
+
+    const combobox = document.body.querySelector<HTMLInputElement>('[role="combobox"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+        combobox,
+        "Fetch",
+      );
+      combobox.dispatchEvent(new Event("input", { bubbles: true }));
+      combobox.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const fetchOpt = document.body.querySelector<HTMLElement>('[data-command-id="action-fetch"]');
+    expect(fetchOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(fetchOpt?.textContent).toContain(
+      "Blocked: a rebase is in progress; resolve or abort it first.",
+    );
+
+    await act(async () => {
+      combobox.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(h.runOperation).not.toHaveBeenCalled();
+
+    // Even when branch blocked arrays are empty, inProgressOperation still blocks Fetch on detached HEAD.
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      generation: 2,
+      localBranches: [makeRef("main", { current: false, isDefault: true, blocked: [] })],
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+    const fallbackFetchOpt = document.body.querySelector<HTMLElement>(
+      '[data-command-id="action-fetch"]',
+    );
+    expect(fallbackFetchOpt?.getAttribute("aria-disabled")).toBe("true");
+    expect(fallbackFetchOpt?.textContent).toMatch(/rebase/i);
+    await act(async () => {
+      combobox.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(h.runOperation).not.toHaveBeenCalled();
+  });
+
+  it("stays on the Commit tab after a successful Undo reset makes the working tree clean", async () => {
+    setPanelWidth(1200);
+    const headSha = "a".repeat(40);
+    const prevSha = "b".repeat(40);
+    h.refsSnapshot = {
+      ...h.refsSnapshot!,
+      isDirty: true,
+      localBranches: [
+        makeRef("main", {
+          current: true,
+          isDefault: true,
+          tipSha: headSha,
+          upstream: "origin/main",
+          ahead: 1,
+          behind: 0,
+          worktreePath: "/opaque/main",
+        }),
+      ],
+    };
+    h.reflogSnapshot = {
+      headSha,
+      entries: [
+        {
+          sha: headSha,
+          shortSha: "aaaaaaa",
+          previousHeadSha: prevSha,
+          selector: "HEAD@{0}",
+          kind: "reset",
+          message: "reset: moving to HEAD~1",
+          timestamp: 1_700_000_200_000,
+          rewindsPushed: false,
+        },
+      ],
+    };
+
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    await act(async () => findTab("Commit")?.click());
+    expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
+
+    // Open header Undo from Commit tab, confirm dirty reset.
+    await act(async () => findButton("Undo")?.click());
+    const undoDialog = [...document.body.querySelectorAll('[role="dialog"]')].find((el) =>
+      el.textContent?.includes("Undo Recent Action"),
+    )!;
+    const dirtyCheckbox = undoDialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(dirtyCheckbox).not.toBeNull();
+    await act(async () => dirtyCheckbox.click());
+    await act(async () => findButton("Undo to bbbbbbb")?.click());
+    expect(h.runOperation).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        input: expect.objectContaining({ _tag: "reset", sha: prevSha }),
+      }),
+      expect.any(Function),
+    );
+
+    // Working tree becomes clean right after Undo -> active tab MUST stay on Commit ("changes"), not jump to Graph!
+    h.status = {
+      ...h.status!,
+      hasWorkingTreeChanges: false,
+      workingTree: { files: [], insertions: 0, deletions: 0 },
+    };
+    h.refsSnapshot = {
+      ...h.refsSnapshot,
+      isDirty: false,
+      generation: 2,
+    };
+    await act(async () =>
+      root.render(
+        <GitManagerPanel
+          projectRef={{ environmentId: "environment-1", projectId: "project-1" } as never}
+        />,
+      ),
+    );
+
+    expect(findTab("Commit")?.getAttribute("aria-selected")).toBe("true");
+    expect(findTab("Graph")?.getAttribute("aria-selected")).toBe("false");
+  });
 });

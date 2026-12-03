@@ -146,24 +146,6 @@ function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
-function commandSyncGuardedOperation(kind: SyncState["kind"]): string | null {
-  switch (kind) {
-    case "fetch-unborn":
-    case "fetch":
-      return "fetch";
-    case "publish-branch":
-    case "force-push":
-    case "pull":
-    case "push":
-      return kind;
-    case "running":
-    case "no-remote":
-    case "detached":
-    case "unavailable":
-      return null;
-  }
-}
-
 const EMPTY_WORKTREES: ReadonlyArray<VcsWorktreeDescriptor> = Object.freeze([]);
 const EMPTY_ADOPTED_STATUSES: ReadonlyArray<VcsAdoptedWorktreeStatus> = Object.freeze([]);
 const EMPTY_REFS_WORKTREES: ReadonlyArray<GitManagerWorktreeEntry> = Object.freeze([]);
@@ -474,6 +456,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     readonly scopeKey: string;
     readonly cwd: string;
     readonly branch: string | null;
+    readonly headSha: string | null;
   } | null>(null);
   const [undoAttemptSessionToken, setUndoAttemptSessionToken] = useState<number | null>(null);
   const [undoResetError, setUndoResetError] = useState<{
@@ -741,6 +724,14 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const inProgressOperation = snapshot?.inProgressOperation ?? null;
   const mergePending = snapshot === null ? null : inProgressOperation?.kind === "merge";
   const workingTree = resolveGitManagerWorkingTree(statusQuery.data);
+  const statusDataRef = useRef(statusQuery.data);
+  const suppressCleanTabTransitionRef = useRef<{
+    readonly checkout: string;
+    readonly baselineStatus: typeof statusQuery.data;
+  } | null>(null);
+  useLayoutEffect(() => {
+    statusDataRef.current = statusQuery.data;
+  }, [statusQuery.data]);
   // The tab moves only on a transition of these inputs (see resolveGitManagerTabTransition):
   // a checkout that becomes clean moves to History, and a merge that appears moves to
   // Changes. Another project or checkout starts a new baseline, like opening the panel. The
@@ -756,8 +747,30 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     tabTransitionBaselineRef.current = { checkout, inputs: next };
     const currentTab = useGitManagerStore.getState().selectViewState(projectRef).activeTab;
     const tab = resolveGitManagerTabTransition(previous, next, currentTab);
+
+    const pendingSuppress = suppressCleanTabTransitionRef.current;
+    if (pendingSuppress !== null) {
+      if (pendingSuppress.checkout !== checkout) {
+        suppressCleanTabTransitionRef.current = null;
+      } else if (statusQuery.data !== pendingSuppress.baselineStatus && statusQuery.data !== null) {
+        suppressCleanTabTransitionRef.current = null;
+        if (tab === "history") return;
+      } else if (tab === "history") {
+        return;
+      }
+    }
+
     if (tab !== null && tab !== currentTab) onTabChange(tab);
-  }, [cwd, mergePending, onTabChange, projectRef, storeKey, tabTransitionBaselineRef, workingTree]);
+  }, [
+    cwd,
+    mergePending,
+    onTabChange,
+    projectRef,
+    statusQuery.data,
+    storeKey,
+    tabTransitionBaselineRef,
+    workingTree,
+  ]);
   const resumableOperation = asResumableOperation(inProgressOperation);
   const resumableOperationDisabledReason =
     resumableOperation?.kind === "merge" ? stashMergeDisabledReason : rewriteDisabledReason;
@@ -1422,6 +1435,10 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     stashesQuery,
   ]);
   const liveBranch = snapshot?.headRef ?? currentBranchName;
+  const liveUndoContextRef = useRef({ cwd, branch: liveBranch, headSha: liveHeadSha });
+  useLayoutEffect(() => {
+    liveUndoContextRef.current = { cwd, branch: liveBranch, headSha: liveHeadSha };
+  }, [cwd, liveBranch, liveHeadSha]);
   const liveCheckoutLabel =
     cwd === mainCheckoutCwd
       ? "Main Checkout"
@@ -1450,25 +1467,46 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       options?: { readonly restoreDraft?: boolean },
     ): Promise<
       | { readonly ok: true; readonly value: GitManagerUndoCommitResult }
-      | { readonly ok: false; readonly error: string }
+      | { readonly ok: false; readonly error: string; readonly code?: string | null | undefined }
     > => {
+      const live = liveUndoContextRef.current;
       if (expected !== undefined) {
-        if (expected.cwd !== cwd) {
-          return { ok: false, error: "The selected worktree changed before Undo ran." };
+        if (expected.cwd !== live.cwd) {
+          return {
+            ok: false,
+            code: "head-moved",
+            error:
+              "The selected worktree changed before Undo ran. Refresh reflog to review updated entries.",
+          };
         }
-        if (expected.branch !== liveBranch) {
-          return { ok: false, error: "The checked-out branch changed before Undo ran." };
+        if (expected.branch !== live.branch) {
+          return {
+            ok: false,
+            code: "head-moved",
+            error:
+              "The checked-out branch changed before Undo ran. Refresh reflog to review updated entries.",
+          };
         }
-        if (expected.headSha !== liveHeadSha) {
-          return { ok: false, error: "The repository HEAD changed before Undo ran." };
+        if (expected.headSha !== live.headSha) {
+          return {
+            ok: false,
+            code: "head-moved",
+            error:
+              "The repository HEAD changed before Undo ran. Refresh reflog to review updated entries.",
+          };
         }
       }
       if (rewriteDisabledReason !== null) {
         return { ok: false, error: rewriteDisabledReason };
       }
-      const targetCwd = expected?.cwd ?? cwd;
+      const targetCwd = expected?.cwd ?? live.cwd;
+      suppressCleanTabTransitionRef.current = {
+        checkout: `${storeKey}\u0000${targetCwd}`,
+        baselineStatus: statusDataRef.current,
+      };
       const result = await undoCommit({ environmentId, input: { cwd: targetCwd } });
       if (result._tag === "Failure") {
+        suppressCleanTabTransitionRef.current = null;
         const failure = squashAtomCommandFailure(result);
         const message = isGitManagerOperationError(failure)
           ? (failure.blocked?.message ?? failure.message)
@@ -1491,13 +1529,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       return { ok: true, value: result.value };
     },
     [
-      cwd,
       environmentId,
-      liveBranch,
-      liveHeadSha,
       revalidateRepositoryReads,
       revalidateStatus,
       rewriteDisabledReason,
+      storeKey,
       undoCommit,
     ],
   );
@@ -1538,11 +1574,37 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         return false;
       }
       if (activeUndoSession === null) return false;
+      const live = liveUndoContextRef.current;
+      const staleReason =
+        activeUndoSession.cwd !== live.cwd
+          ? "The selected worktree changed before Undo ran. Refresh reflog to review updated entries."
+          : activeUndoSession.branch !== live.branch
+            ? "The checked-out branch changed before Undo ran. Refresh reflog to review updated entries."
+            : (options.expectedHeadSha !== undefined &&
+                  live.headSha !== null &&
+                  options.expectedHeadSha !== live.headSha) ||
+                (options.expectedHeadSha === undefined &&
+                  activeUndoSession.headSha !== live.headSha)
+              ? "The repository HEAD changed before Undo ran. Refresh reflog to review updated entries."
+              : null;
+      if (staleReason !== null) {
+        setUndoAttemptSessionToken(activeUndoSession.sessionToken);
+        setUndoResetError({
+          sessionToken: activeUndoSession.sessionToken,
+          code: "head-moved",
+          message: staleReason,
+        });
+        return false;
+      }
       setUndoAttemptSessionToken(activeUndoSession.sessionToken);
       setUndoResetError(null);
+      suppressCleanTabTransitionRef.current = {
+        checkout: `${storeKey}\u0000${live.cwd}`,
+        baselineStatus: statusDataRef.current,
+      };
       const succeeded = await executeOperation({
         _tag: "reset",
-        cwd,
+        cwd: live.cwd,
         projectId,
         sha: targetSha,
         mode,
@@ -1560,11 +1622,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         if (reflogTabActive) revalidateReflog();
         return true;
       }
+      suppressCleanTabTransitionRef.current = null;
       return false;
     },
     [
       activeUndoSession,
-      cwd,
       executeOperation,
       projectId,
       reflogTabActive,
@@ -1572,6 +1634,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       revalidateRefs,
       revalidateStatus,
       rewriteDisabledReason,
+      storeKey,
     ],
   );
   const handleUndoCommit = useCallback(async (): Promise<GitManagerUndoCommitResult | null> => {
@@ -1871,10 +1934,12 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       scopeKey: resetScopeKey,
       cwd,
       branch: liveBranch,
+      headSha: liveHeadSha,
     });
   }, [
     cwd,
     liveBranch,
+    liveHeadSha,
     reflogCapabilityAvailable,
     repositoryUnavailable,
     resetScopeKey,
@@ -2381,22 +2446,28 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       snapshot,
     ],
   );
-  const commandSyncGuardOp = commandSyncGuardedOperation(commandSyncState.kind);
-  const commandSyncBlocked =
-    commandSyncGuardOp === null
-      ? null
-      : (currentBranch?.blocked.find((reason) => reason.operation === commandSyncGuardOp) ?? null);
-  const commandSharedSyncDisabled =
+  const commandSyncSharedUnavailable =
     branchSyncDisabledReason ??
-    commandSyncBlocked?.message ??
     (commandSyncState.kind === "unavailable" ||
     commandSyncState.kind === "running" ||
     commandSyncState.kind === "no-remote"
       ? commandSyncState.disabledReason
       : null);
-  const commandFetchDisabled = commandSharedSyncDisabled;
+  const resolveCommandSyncGuardReason = (operation: string): string | null =>
+    currentBranch?.blocked.find((reason) => reason.operation === operation)?.message ??
+    repositoryBlockedReasons.find(
+      (reason) =>
+        reason.operation === operation &&
+        (reason.code === "merge-in-progress" ||
+          reason.code === "operation-in-flight" ||
+          reason.code === "no-remote"),
+    )?.message ??
+    inProgressBlockedReason;
+  const commandFetchDisabled =
+    commandSyncSharedUnavailable ?? resolveCommandSyncGuardReason("fetch");
   const commandPullDisabled =
-    commandSharedSyncDisabled ??
+    commandSyncSharedUnavailable ??
+    resolveCommandSyncGuardReason("pull") ??
     (commandSyncState.kind === "detached"
       ? commandSyncState.disabledReason
       : commandSyncState.kind === "fetch-unborn"
@@ -2417,7 +2488,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         ? "Force push"
         : "Push";
   const commandPushDisabled =
-    commandSharedSyncDisabled ??
+    commandSyncSharedUnavailable ??
+    resolveCommandSyncGuardReason(commandPushKind) ??
     (commandSyncState.kind === "detached"
       ? commandSyncState.disabledReason
       : commandSyncState.kind === "fetch-unborn"
@@ -2510,6 +2582,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         keywords: ["fetch", "remote", "sync"],
         disabledReason: commandFetchDisabled,
         onSelect: () => {
+          if (commandFetchDisabled !== null) return;
           void executeOperation({
             _tag: "fetch",
             cwd,
@@ -2525,6 +2598,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         keywords: ["pull", "remote", "sync"],
         disabledReason: commandPullDisabled,
         onSelect: () => {
+          if (commandPullDisabled !== null) return;
           void executeOperation({
             _tag: "pull",
             cwd,
@@ -3182,6 +3256,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           hasUpstream={currentHasUpstream}
           isDetached={isDetachedHead}
           isDirty={snapshot?.isDirty}
+          liveHeadSha={liveHeadSha}
           open={activeUndoSession !== null}
           reflogDisabledReason={reflogDisabledReason}
           resetErrorCode={activeUndoResetErrorCode}
