@@ -127,11 +127,13 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
 
   const pullDisabledReason =
     sharedDisabledReason ??
-    (state.kind === "detached" || state.kind === "fetch-unborn"
+    (state.kind === "detached"
       ? state.disabledReason
-      : state.kind === "publish-branch"
-        ? `Publish this branch before pulling from ${remote}.`
-        : null);
+      : state.kind === "fetch-unborn"
+        ? `Create an initial commit before pulling from ${remote}.`
+        : state.kind === "publish-branch"
+          ? `Publish this branch before pulling from ${remote}.`
+          : null);
 
   const pushKind: PushOperationKind =
     state.kind === "publish-branch"
@@ -141,7 +143,11 @@ export const GitManagerSyncButton = memo(function GitManagerSyncButton({
         : "push";
   const pushDisabledReason =
     sharedDisabledReason ??
-    (state.kind === "detached" || state.kind === "fetch-unborn" ? state.disabledReason : null);
+    (state.kind === "detached"
+      ? state.disabledReason
+      : state.kind === "fetch-unborn"
+        ? `Create an initial commit before pushing to ${remote}.`
+        : null);
 
   const triggerFetch = useCallback(() => {
     if (fetchDisabledReason !== null) return;

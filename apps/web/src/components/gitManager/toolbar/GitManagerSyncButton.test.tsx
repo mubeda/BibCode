@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { BASE_TOKEN_VALUES } from "../../../themes/baseTokenValues";
 import { contrastRatio, mixColor } from "../../../themes/themeColor";
 import { GitManagerSyncButton } from "./GitManagerSyncButton";
+import { resolveSyncState } from "./syncButton.logic";
 
 let container: HTMLDivElement;
 let root: Root | null;
@@ -74,5 +75,52 @@ describe("GitManagerSyncButton", () => {
         `${name} force push badge contrast`,
       ).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it("keeps Fetch enabled while explicitly disabling Pull and Push on unborn branches", async () => {
+    const onOperation = vi.fn();
+    await act(async () =>
+      root?.render(
+        <GitManagerSyncButton
+          blockedReason={null}
+          currentBranchName={null}
+          disabledReason={null}
+          remote="origin"
+          state={resolveSyncState({
+            isOperationRunning: false,
+            hasRemote: true,
+            isUnborn: true,
+            isDetached: false,
+            aheadBehind: null,
+            forcePushRecommended: false,
+            remote: "origin",
+          })}
+          onOperation={onOperation}
+        />,
+      ),
+    );
+
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>("button")];
+    const fetchBtn = buttons.find((btn) => btn.textContent?.includes("Fetch"));
+    const pullBtn = buttons.find((btn) => btn.textContent?.includes("Pull"));
+    const pushBtn = buttons.find((btn) => btn.textContent?.includes("Push"));
+
+    expect(fetchBtn?.disabled).toBe(false);
+    expect(pullBtn?.disabled).toBe(true);
+    expect(pullBtn?.title).toBe("Create an initial commit before pulling from origin.");
+    expect(pushBtn?.disabled).toBe(true);
+    expect(pushBtn?.title).toBe("Create an initial commit before pushing to origin.");
+
+    await act(async () => {
+      pullBtn?.click();
+      pushBtn?.click();
+    });
+    expect(onOperation).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("Also push tags");
+
+    await act(async () => {
+      fetchBtn?.click();
+    });
+    expect(onOperation).toHaveBeenCalledWith("fetch-unborn", { pushTags: false });
   });
 });

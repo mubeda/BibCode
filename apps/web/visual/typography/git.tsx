@@ -709,7 +709,7 @@ export const gitFixtures: readonly Fixture[] = [
     "Sync ahead and behind counts",
     "gitManager/toolbar/GitManagerSyncButton",
     ["GitManagerSyncButton"],
-    ["Pull origin", "3", "2"],
+    ["Fetch", "Pull", "Push", "3", "2"],
     () => (
       <GitManagerSyncButton
         state={resolveSyncState({
