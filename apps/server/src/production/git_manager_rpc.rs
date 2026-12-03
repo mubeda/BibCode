@@ -121,6 +121,8 @@ impl GitManagerRpcServices {
             pull_requests: PullRequestService::default(),
             sign_in: None,
             place: ExecutionPlace::default(),
+            #[cfg(test)]
+            signal_after_admission_gate: None,
         }
     }
 }
@@ -138,6 +140,8 @@ pub struct ConfiguredGitManagerRpcServices {
     sign_in: Option<InteractiveSignIn>,
     /// Where this server's Git runs, for a failed push's guidance (#343).
     place: ExecutionPlace,
+    #[cfg(test)]
+    signal_after_admission_gate: Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>,
 }
 
 /// `git.signIn`'s server state: where its neutral repositories go, the single slot, the cap.
@@ -185,6 +189,8 @@ impl Default for ConfiguredGitManagerRpcServices {
             pull_requests: PullRequestService::default(),
             sign_in: None,
             place: ExecutionPlace::default(),
+            #[cfg(test)]
+            signal_after_admission_gate: None,
         }
     }
 }
@@ -572,6 +578,8 @@ impl ConfiguredGitManagerRpcServices {
         let (sender, receiver) = mpsc::channel(OPERATION_STREAM_CAPACITY);
         let broadcaster = self.broadcaster.clone();
         let availability = self.availability.clone();
+        #[cfg(test)]
+        let signal_after_admission_gate = self.signal_after_admission_gate.clone();
         tokio::spawn(async move {
             let input = match decode::<GitManagerCwdInput>(request.payload, &request.tag) {
                 Ok(input) => input,
@@ -580,39 +588,78 @@ impl ConfiguredGitManagerRpcServices {
                     return;
                 }
             };
+            // Resolve the target checkout path ONCE before admission so path admission and the
+            // broadcaster subscription always cover the exact same checkout even if a symlink
+            // alias is retargeted concurrently.
+            let resolved_cwd = tokio::fs::canonicalize(&input.cwd)
+                .await
+                .unwrap_or_else(|_| input.cwd.clone());
             let admission = match availability {
                 Some(availability) => match availability
-                    .acquire_path_admission([input.cwd.as_path()])
+                    .acquire_path_admission([resolved_cwd.as_path()])
                     .await
                 {
                     Ok(admission) => Some(admission),
-                    Err(error) => {
+                    Err(_) => {
                         let _ = sender
-                            .send(Err(serde_json::to_value(error).unwrap_or_else(|_| {
-                                json!({
-                                    "_tag": "WorkspaceUnavailableError",
-                                    "reason": "workspace-unavailable",
-                                    "message": "The selected checkout is unavailable.",
-                                })
-                            })))
+                            .send(Err(operation_error(
+                                "subscribeGitManagerSignal",
+                                "workspace-unavailable",
+                                "The selected checkout is unavailable.",
+                            )))
                             .await;
                         return;
                     }
                 },
                 None => None,
             };
+            #[cfg(test)]
+            if let Some((entered, release)) = signal_after_admission_gate {
+                entered.add_permits(1);
+                if let Ok(permit) = release.acquire().await {
+                    permit.forget();
+                }
+            }
             let loss = admission
                 .as_ref()
                 .map(WorkspaceAdmissionLease::loss_cancellation);
             let signal_cancellation = cancellation.child_token();
             let cwd = input.cwd.to_string_lossy().replace('\\', "/");
             let subscribe_future =
-                broadcaster.subscribe_git_manager_signal(input.cwd, signal_cancellation.clone());
+                broadcaster.subscribe_git_manager_signal(resolved_cwd, signal_cancellation.clone());
             tokio::pin!(subscribe_future);
             let mut subscription = match &loss {
                 Some(loss) => tokio::select! {
                     biased;
                     () = loss.cancelled() => {
+                        signal_cancellation.cancel();
+                        if let Ok(subscription) = subscribe_future.await {
+                            subscription.close().await;
+                        }
+                        drop(admission);
+                        return;
+                    }
+                    () = cancellation.cancelled() => {
+                        signal_cancellation.cancel();
+                        if let Ok(subscription) = subscribe_future.await {
+                            subscription.close().await;
+                        }
+                        drop(admission);
+                        return;
+                    }
+                    result = &mut subscribe_future => match result {
+                        Ok(subscription) => subscription,
+                        Err(error) => {
+                            let _ = sender
+                                .try_send(Err(git_error("subscribeGitManagerSignal", error)));
+                            drop(admission);
+                            return;
+                        }
+                    },
+                },
+                None => tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
                         signal_cancellation.cancel();
                         if let Ok(subscription) = subscribe_future.await {
                             subscription.close().await;
@@ -623,20 +670,10 @@ impl ConfiguredGitManagerRpcServices {
                         Ok(subscription) => subscription,
                         Err(error) => {
                             let _ = sender
-                                .send(Err(git_error("subscribeGitManagerSignal", error)))
-                                .await;
+                                .try_send(Err(git_error("subscribeGitManagerSignal", error)));
                             return;
                         }
                     },
-                },
-                None => match subscribe_future.await {
-                    Ok(subscription) => subscription,
-                    Err(error) => {
-                        let _ = sender
-                            .send(Err(git_error("subscribeGitManagerSignal", error)))
-                            .await;
-                        return;
-                    }
                 },
             };
             loop {
@@ -647,22 +684,43 @@ impl ConfiguredGitManagerRpcServices {
                             signal_cancellation.cancel();
                             None
                         }
+                        () = cancellation.cancelled() => {
+                            signal_cancellation.cancel();
+                            None
+                        }
                         signal = subscription.recv() => signal,
                     },
-                    None => subscription.recv().await,
+                    None => tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => {
+                            signal_cancellation.cancel();
+                            None
+                        }
+                        signal = subscription.recv() => signal,
+                    },
                 };
                 let Some(signal) = next_signal else {
                     break;
                 };
-                if sender
-                    .send(Ok(vec![json!({
-                        "cwd": cwd,
-                        "generation": signal.generation,
-                        "watcherDegraded": signal.watcher_degraded,
-                    })]))
-                    .await
-                    .is_err()
-                {
+                let chunk = Ok(vec![json!({
+                    "cwd": cwd,
+                    "generation": signal.generation,
+                    "watcherDegraded": signal.watcher_degraded,
+                })]);
+                let send_ok = match &loss {
+                    Some(loss) => tokio::select! {
+                        biased;
+                        () = loss.cancelled() => false,
+                        () = cancellation.cancelled() => false,
+                        result = sender.send(chunk) => result.is_ok(),
+                    },
+                    None => tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => false,
+                        result = sender.send(chunk) => result.is_ok(),
+                    },
+                };
+                if !send_ok {
                     break;
                 }
             }
@@ -4552,7 +4610,8 @@ mod tests {
             "fenced signal stream must terminate"
         );
 
-        // A new signal subscription while the removal fence is held must be rejected immediately.
+        // A new signal subscription while the removal fence is held must be rejected immediately
+        // with a wire-valid `GitManagerOperationError`.
         let mut rejected_stream = services.git_manager_signal_stream(
             request("subscribeGitManagerSignal", json!({ "cwd": unadopted_wt })),
             CancellationToken::new(),
@@ -4562,8 +4621,375 @@ mod tests {
             .expect("rejection timeout")
             .expect("rejection chunk")
             .expect_err("fenced path must reject new signal subscriptions");
-        assert_eq!(rejection["_tag"], "WorkspaceUnavailableError");
+        assert_eq!(rejection["_tag"], "GitManagerOperationError", "{rejection}");
+        assert_eq!(rejection["operation"], "subscribeGitManagerSignal");
+        assert_eq!(rejection["code"], "workspace-unavailable");
+        assert!(
+            rejection["message"]
+                .as_str()
+                .is_some_and(|message| !message.trim().is_empty()),
+            "{rejection}"
+        );
+        assert_eq!(rejection["blocked"], Value::Null);
 
+        guard.release();
+        broadcaster.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn signal_stream_uses_single_resolved_path_across_admission_and_subscription() {
+        let root = TempDir::new().expect("tempdir");
+        let main_repo = root.path().join("repo");
+        let wt_a = root.path().join("wt-a");
+        let wt_b = root.path().join("wt-b");
+        let alias = root.path().join("alias");
+        fs::create_dir(&main_repo).expect("main repo");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test User"]);
+        git(&main_repo, &["config", "user.email", "user@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/a",
+                wt_a.to_str().expect("a"),
+            ],
+        );
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/b",
+                wt_b.to_str().expect("b"),
+            ],
+        );
+        std::os::unix::fs::symlink(&wt_a, &alias).expect("symlink alias -> wt_a");
+        let wt_a_canon = tokio::fs::canonicalize(&wt_a).await.expect("wt_a canon");
+        let wt_b_canon = tokio::fs::canonicalize(&wt_b).await.expect("wt_b canon");
+
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let repository = Arc::new(GitRepository::default());
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+        let availability = WorkspaceAvailabilityRegistry::new();
+        let catalog = WorktreeCatalogService::new_with_availability_registry(
+            Arc::new(repositories.clone()),
+            repository.clone(),
+            availability.clone(),
+        );
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let mut services = GitManagerRpcServices::with_dependencies(
+            repository,
+            broadcaster.clone(),
+            catalog,
+            repositories,
+            availability.clone(),
+            Arc::new(NativeFileTrash::default()),
+        );
+        services.signal_after_admission_gate = Some((entered.clone(), release.clone()));
+
+        let mut stream = services.git_manager_signal_stream(
+            request("subscribeGitManagerSignal", json!({ "cwd": alias })),
+            CancellationToken::new(),
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(5), entered.acquire())
+            .await
+            .expect("admission gate timeout")
+            .expect("admission gate semaphore");
+
+        // Retarget the symlink alias AFTER admission succeeded and BEFORE broadcaster setup.
+        fs::remove_file(&alias).expect("remove old alias");
+        std::os::unix::fs::symlink(&wt_b, &alias).expect("retarget alias -> wt_b");
+        release.add_permits(1);
+
+        let initial = tokio::time::timeout(Duration::from_secs(15), stream.recv())
+            .await
+            .expect("initial signal timeout")
+            .expect("initial signal chunk")
+            .expect("initial signal ok");
+        assert_eq!(initial.len(), 1);
+        assert!(
+            broadcaster.has_active_repository_for_test(&wt_a_canon),
+            "broadcaster must subscribe to the exact resolved path covered by admission (wt_a)"
+        );
+        assert!(
+            !broadcaster.has_active_repository_for_test(&wt_b_canon),
+            "broadcaster must NOT re-resolve the retargeted symlink to wt_b"
+        );
+
+        let guard = availability
+            .mark_removing_path(&wt_a)
+            .await
+            .expect("fence wt_a");
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            availability.wait_for_path_removal_admissions(&guard),
+        )
+        .await
+        .expect("wt_a drain completes cleanly");
+        assert_eq!(broadcaster.active_poller_count(), 0);
+        guard.release();
+        broadcaster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn signal_stream_fences_promptly_when_outbound_channel_is_backpressured() {
+        let root = TempDir::new().expect("tempdir");
+        let main_repo = root.path().join("repo");
+        let wt = root.path().join("unadopted-backpressure");
+        fs::create_dir(&main_repo).expect("main repo");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test User"]);
+        git(&main_repo, &["config", "user.email", "user@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/backpressure",
+                wt.to_str().expect("wt"),
+            ],
+        );
+        let wt_canon = tokio::fs::canonicalize(&wt).await.expect("wt canon");
+
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let repository = Arc::new(GitRepository::default());
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+        let availability = WorkspaceAvailabilityRegistry::new();
+        let catalog = WorktreeCatalogService::new_with_availability_registry(
+            Arc::new(repositories.clone()),
+            repository.clone(),
+            availability.clone(),
+        );
+        let services = GitManagerRpcServices::with_dependencies(
+            repository,
+            broadcaster.clone(),
+            catalog,
+            repositories,
+            availability.clone(),
+            Arc::new(NativeFileTrash::default()),
+        );
+
+        // Open the stream and deliberately NEVER read from `stream` so the outbound channel fills.
+        let stream = services.git_manager_signal_stream(
+            request("subscribeGitManagerSignal", json!({ "cwd": wt })),
+            CancellationToken::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !broadcaster.has_active_repository_for_test(&wt_canon)
+                || stream.capacity() == OPERATION_STREAM_CAPACITY
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("initial signal queued");
+
+        // Fill every remaining slot of the bounded outbound channel.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stream.capacity() > 0 {
+                broadcaster.bump_git_manager_signal_for_test(&wt_canon);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("outbound channel reaches full capacity");
+
+        // Emit one more generation so the stream task blocks inside `sender.send(...)`.
+        broadcaster.bump_git_manager_signal_for_test(&wt_canon);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let guard = availability
+            .mark_removing_path(&wt)
+            .await
+            .expect("install removal fence");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            availability.wait_for_path_removal_admissions(&guard),
+        )
+        .await
+        .expect("backpressured signal stream must abort send and drain promptly");
+        assert_eq!(broadcaster.active_poller_count(), 0);
+        drop(stream);
+        guard.release();
+        broadcaster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn status_stream_awaits_shared_watcher_retirement_before_releasing_admission_when_dropping_last()
+     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = TempDir::new().expect("tempdir");
+        let main_repo = root.path().join("repo");
+        let wt = root.path().join("shared-watcher-wt");
+        fs::create_dir(&main_repo).expect("main repo");
+        git(&main_repo, &["init", "-q", "-b", "main"]);
+        git(&main_repo, &["config", "user.name", "Test User"]);
+        git(&main_repo, &["config", "user.email", "user@example.test"]);
+        fs::write(main_repo.join("README.md"), "base\n").expect("readme");
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/shared-watcher",
+                wt.to_str().expect("wt"),
+            ],
+        );
+        let wt_canon = tokio::fs::canonicalize(&wt).await.expect("wt canon");
+
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let repositories = Repositories::new(database);
+        let availability = WorkspaceAvailabilityRegistry::new();
+        let vcs_services = crate::production::git_vcs::GitVcsRpcServices::default()
+            .with_availability_registry(availability.clone());
+        let broadcaster = vcs_services.status_broadcaster_for_test();
+        let repository = Arc::new(GitRepository::default());
+        let catalog = WorktreeCatalogService::new_with_availability_registry(
+            Arc::new(repositories.clone()),
+            repository.clone(),
+            availability.clone(),
+        );
+        let gm_services = GitManagerRpcServices::with_dependencies(
+            repository,
+            broadcaster.clone(),
+            catalog,
+            repositories,
+            availability.clone(),
+            Arc::new(NativeFileTrash::default()),
+        );
+
+        let signal_cancel = CancellationToken::new();
+        let mut signal_stream = gm_services.git_manager_signal_stream(
+            request("subscribeGitManagerSignal", json!({ "cwd": wt })),
+            signal_cancel.clone(),
+        );
+        let initial_signal = tokio::time::timeout(Duration::from_secs(15), signal_stream.recv())
+            .await
+            .expect("initial signal timeout")
+            .expect("initial signal chunk")
+            .expect("initial signal ok");
+        assert_eq!(initial_signal.len(), 1);
+
+        let mut status_stream = vcs_services.status_stream(
+            request("subscribeVcsStatus", json!({ "cwd": wt })),
+            CancellationToken::new(),
+        );
+        let initial_status = tokio::time::timeout(Duration::from_secs(15), status_stream.recv())
+            .await
+            .expect("initial status timeout")
+            .expect("initial status chunk")
+            .expect("initial status ok");
+        assert!(!initial_status.is_empty());
+        assert_eq!(broadcaster.active_poller_count(), 1);
+
+        // Hold a shared watcher lifecycle task so retirement cannot finish until we release it.
+        let watcher_release = Arc::new(Semaphore::new(0));
+        let (watcher_cancel_tx, mut watcher_cancel_rx) = mpsc::unbounded_channel();
+        broadcaster.hold_lifecycle_task_until_released_for_test(
+            &wt_canon,
+            watcher_release.clone(),
+            watcher_cancel_tx,
+        );
+
+        // Drop the Git Manager signal stream FIRST so the VCS status stream is the last holder
+        // of the shared broadcaster watcher.
+        signal_cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), signal_stream.recv())
+                .await
+                .expect("signal close timeout")
+                .is_none()
+        );
+        assert_eq!(
+            broadcaster.active_poller_count(),
+            1,
+            "shared watcher must stay active while VCS status stream remains subscribed"
+        );
+
+        // Fence the checkout; the VCS status stream drops last and must await shared watcher
+        // retirement BEFORE releasing its path admission lease.
+        let guard = availability
+            .mark_removing_path(&wt)
+            .await
+            .expect("install removal fence");
+        let drain_done = Arc::new(AtomicBool::new(false));
+        let drain_done_flag = drain_done.clone();
+        let drain_availability = availability.clone();
+        let drain_task = tokio::spawn(async move {
+            drain_availability
+                .wait_for_path_removal_admissions(&guard)
+                .await;
+            drain_done_flag.store(true, Ordering::SeqCst);
+            guard
+        });
+
+        // Wait until the status stream has released its subscription and initiated watcher retirement.
+        tokio::time::timeout(Duration::from_secs(5), watcher_cancel_rx.recv())
+            .await
+            .expect("shared watcher retirement cancel timeout")
+            .expect("shared watcher cancel signal");
+        assert!(broadcaster.retiring_tracker_is_nonempty_for_test(&wt_canon));
+
+        // While the shared watcher task is still retiring, the removal drain MUST NOT finish!
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !drain_done.load(Ordering::SeqCst),
+            "path removal drain must wait until shared watcher retirement finishes when status stream drops last"
+        );
+
+        // Release the retiring watcher task -> drain finishes cleanly with zero retiring tasks left.
+        watcher_release.add_permits(1);
+        let guard = tokio::time::timeout(Duration::from_secs(5), drain_task)
+            .await
+            .expect("drain finishes after watcher retirement")
+            .expect("drain join");
+        assert!(
+            !broadcaster.retiring_tracker_is_nonempty_for_test(&wt_canon),
+            "shared watcher must be fully retired before removal drain completes"
+        );
+        assert_eq!(broadcaster.active_poller_count(), 0);
+        drop(status_stream);
         guard.release();
         broadcaster.shutdown().await;
     }

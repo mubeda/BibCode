@@ -1743,7 +1743,7 @@ impl StatusBroadcaster {
     }
 
     #[cfg(test)]
-    fn hold_lifecycle_task_until_released_for_test(
+    pub(crate) fn hold_lifecycle_task_until_released_for_test(
         &self,
         cwd: &Path,
         release: Arc<tokio::sync::Semaphore>,
@@ -1768,11 +1768,26 @@ impl StatusBroadcaster {
     }
 
     #[cfg(test)]
-    fn retiring_tracker_is_nonempty_for_test(&self, cwd: &Path) -> bool {
+    pub(crate) fn retiring_tracker_is_nonempty_for_test(&self, cwd: &Path) -> bool {
         self.lock_state()
             .retiring
             .get(cwd)
             .is_some_and(|trackers| trackers.iter().any(|tracker| !tracker.is_empty()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_repository_for_test(&self, cwd: &Path) -> bool {
+        self.lock_state().repositories.contains_key(cwd)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bump_git_manager_signal_for_test(&self, cwd: &Path) {
+        let state = self.lock_state();
+        if let Some(entry) = state.repositories.get(cwd) {
+            entry.git_manager_signal.send_modify(|signal| {
+                signal.generation = signal.generation.saturating_add(1);
+            });
+        }
     }
 
     #[cfg(test)]
@@ -2425,6 +2440,16 @@ impl StatusSubscription {
                 None => None,
             },
         }
+    }
+}
+
+impl StatusSubscription {
+    /// Releases this subscription and awaits teardown of any retired watcher lifecycle for its path.
+    pub(crate) async fn close(self) {
+        let broadcaster = self.broadcaster.clone();
+        let cwd = self.cwd.clone();
+        drop(self);
+        broadcaster.await_retired_lifecycle(&cwd).await;
     }
 }
 

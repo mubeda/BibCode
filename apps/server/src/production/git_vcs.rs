@@ -558,6 +558,11 @@ impl GitVcsRpcServices {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn status_broadcaster_for_test(&self) -> StatusBroadcaster {
+        self.broadcaster.clone()
+    }
+
     pub(crate) fn worktree_removal_tasks(&self) -> WorktreeRemovalTaskTracker {
         self.worktree_removal_tasks.clone()
     }
@@ -1490,7 +1495,7 @@ impl GitVcsRpcServices {
         Ok(Value::Null)
     }
 
-    fn status_stream(
+    pub(crate) fn status_stream(
         &self,
         request: RpcRequest,
         cancellation: CancellationToken,
@@ -1509,14 +1514,17 @@ impl GitVcsRpcServices {
                     return;
                 }
             };
-            let workspace_admission = match guard_git_path(availability.as_ref(), &input.cwd).await
-            {
-                Ok(admission) => admission,
-                Err(error) => {
-                    let _ = sender.send(Err(error)).await;
-                    return;
-                }
-            };
+            let resolved_cwd = tokio::fs::canonicalize(&input.cwd)
+                .await
+                .unwrap_or_else(|_| input.cwd.clone());
+            let workspace_admission =
+                match guard_git_path(availability.as_ref(), &resolved_cwd).await {
+                    Ok(admission) => admission,
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                };
             let operation_cancellation = cancellation.child_token();
             let loss = workspace_admission
                 .as_ref()
@@ -1525,27 +1533,40 @@ impl GitVcsRpcServices {
                 .as_ref()
                 .map(|loss| loss.cancellation_token())
                 .unwrap_or_default();
-            let mut subscription = match await_git_rpc_operation(
-                workspace_admission.as_ref(),
-                operation_cancellation.clone(),
-                async {
-                    broadcaster
-                        .subscribe(input.cwd.clone(), operation_cancellation.clone())
-                        .await
-                        .map_err(serialize_error)
+            let subscribe_future =
+                broadcaster.subscribe(resolved_cwd.clone(), operation_cancellation.clone());
+            tokio::pin!(subscribe_future);
+            let mut subscription = match &loss {
+                Some(loss) => tokio::select! {
+                    biased;
+                    () = loss.cancelled() => {
+                        operation_cancellation.cancel();
+                        if let Ok(subscription) = subscribe_future.await {
+                            subscription.close().await;
+                        }
+                        if let Some(error) = loss.unavailable() {
+                            let _ = sender.try_send(Err(serialize_error(error)));
+                        }
+                        drop(workspace_admission);
+                        return;
+                    }
+                    result = &mut subscribe_future => match result {
+                        Ok(subscription) => subscription,
+                        Err(error) => {
+                            let _ = sender.send(Err(serialize_error(error))).await;
+                            return;
+                        }
+                    },
                 },
-            )
-            .await
-            {
-                Ok(subscription) => subscription,
-                Err(error) => {
-                    let _ = sender.send(Err(error)).await;
-                    return;
-                }
+                None => match subscribe_future.await {
+                    Ok(subscription) => subscription,
+                    Err(error) => {
+                        let _ = sender.send(Err(serialize_error(error))).await;
+                        return;
+                    }
+                },
             };
-            let cwd = tokio::fs::canonicalize(&input.cwd)
-                .await
-                .unwrap_or_else(|_| input.cwd.clone());
+            let cwd = resolved_cwd;
             let start_lookup = |local: VcsStatusLocalResult| {
                 let cancellation = operation_cancellation.child_token();
                 let task_token = cancellation.clone();
@@ -1580,7 +1601,7 @@ impl GitVcsRpcServices {
                     () = loss_token.cancelled() => {
                         operation_cancellation.cancel();
                         if let Some(error) = loss.as_ref().and_then(|loss| loss.unavailable()) {
-                            let _ = sender.send(Err(serialize_error(error))).await;
+                            let _ = sender.try_send(Err(serialize_error(error)));
                         }
                         break;
                     }
@@ -1666,6 +1687,11 @@ impl GitVcsRpcServices {
             }
             operation_cancellation.cancel();
             stop_status_stream_enrichment(&mut enrichment).await;
+            // Tear down the broadcaster subscription and wait for any retired shared watcher
+            // lifecycle BEFORE releasing the path admission lease so removal drains never finish
+            // while a shared watcher is still exiting.
+            subscription.close().await;
+            drop(workspace_admission);
         });
         receiver
     }
