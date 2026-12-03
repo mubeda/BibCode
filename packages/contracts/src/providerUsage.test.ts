@@ -1,5 +1,5 @@
-import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -7,8 +7,9 @@ import {
   ConsumeCodexRateLimitResetInput,
   ConsumeCodexRateLimitResetResult,
   ServerProviderUsageReadInput,
-  ServerProviderUsageResetCredits,
   ServerProviderUsageRefreshInput,
+  ServerProviderUsageResetCredits,
+  ServerProviderUsageResetError,
   ServerProviderUsageResult,
   ServerProviderUsageSnapshot,
   ServerProviderUsageWindow,
@@ -17,6 +18,13 @@ import {
 const decodeProviderUsageSnapshot = Schema.decodeUnknownSync(ServerProviderUsageSnapshot);
 const decodeProviderUsageRefreshInput = Schema.decodeUnknownSync(ServerProviderUsageRefreshInput);
 const encodeProviderUsageSnapshot = Schema.encodeSync(ServerProviderUsageSnapshot);
+const decodeJsonSnapshot = Schema.decodeUnknownSync(
+  Schema.toCodecJson(ServerProviderUsageSnapshot),
+);
+const decodeJsonResult = Schema.decodeUnknownSync(Schema.toCodecJson(ServerProviderUsageResult));
+const decodeResetError = Schema.decodeUnknownSync(
+  Schema.toCodecJson(ServerProviderUsageResetError),
+);
 
 function decodes<S extends Schema.Top>(schema: S, input: unknown): boolean {
   try {
@@ -26,8 +34,6 @@ function decodes<S extends Schema.Top>(schema: S, input: unknown): boolean {
     return false;
   }
 }
-
-const decodeSnapshot = Schema.decodeUnknownSync(ServerProviderUsageSnapshot);
 
 describe("provider usage contracts", () => {
   it("preserves an explicit forced provider usage refresh request", () => {
@@ -225,8 +231,8 @@ describe("provider usage contracts", () => {
       error: null,
       metadata: {},
     };
-    expect(decodeSnapshot(base).windowGroups).toEqual([]);
-    const grouped = decodeSnapshot({
+    expect(decodeProviderUsageSnapshot(base).windowGroups).toEqual([]);
+    const grouped = decodeProviderUsageSnapshot({
       ...base,
       windowGroups: [{ id: "gemini", label: "Gemini models", session: window, weekly: null }],
     });
@@ -240,5 +246,63 @@ describe("provider usage contracts", () => {
     expect(
       decodes(ServerProviderUsageRefreshInput, { providers: ["antigravity"], force: true }),
     ).toBe(true);
+  });
+
+  it("decodes optional per-provider usageAccess alongside status unavailable", () => {
+    const result = decodeJsonResult({
+      readAt: "2026-12-01T00:00:00.000Z",
+      isFetching: false,
+      providers: [
+        {
+          provider: "claude",
+          status: "unavailable",
+          session: null,
+          weekly: null,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          error: "Usage access has not been allowed.",
+          metadata: {},
+          usageAccess: "ask",
+        },
+        {
+          provider: "codex",
+          status: "unavailable",
+          session: null,
+          weekly: null,
+          updatedAt: "2026-12-01T00:00:00.000Z",
+          error: "Usage access is denied.",
+          metadata: {},
+          usageAccess: "deny",
+        },
+      ],
+    });
+    expect(result.providers[0]?.usageAccess).toBe("ask");
+    expect(result.providers[1]?.usageAccess).toBe("deny");
+
+    const legacy = decodeJsonSnapshot({
+      provider: "claude",
+      status: "unavailable",
+      session: null,
+      weekly: null,
+      updatedAt: "2026-12-01T00:00:00.000Z",
+      error: null,
+      metadata: {},
+    });
+    expect(legacy.usageAccess).toBeUndefined();
+  });
+
+  it("decodes typed usage_access_denied code on ServerProviderUsageResetError while keeping code optional", () => {
+    const denied = decodeResetError({
+      _tag: "ServerProviderUsageResetError",
+      code: "usage_access_denied",
+      message: "Codex usage access is not allowed.",
+    });
+    expect(denied.code).toBe("usage_access_denied");
+    expect(denied.message).toBe("Codex usage access is not allowed.");
+
+    const legacy = decodeResetError({
+      _tag: "ServerProviderUsageResetError",
+      message: "Codex reset request failed.",
+    });
+    expect(legacy.code).toBeUndefined();
   });
 });

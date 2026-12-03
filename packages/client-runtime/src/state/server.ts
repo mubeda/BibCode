@@ -201,6 +201,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:report-profiler-client-batch",
       tag: WS_METHODS.serverReportProfilerClientBatch,
     }),
+    reportStorageTimeout: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:report-storage-timeout",
+      tag: WS_METHODS.diagnosticsReportStorageTimeout,
+    }),
     processResourceHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-resource-history",
       tag: WS_METHODS.serverGetProcessResourceHistory,

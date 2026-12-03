@@ -15,6 +15,7 @@ import {
   type WorktreeRetargetInput,
   type WorktreeRemovalPlan,
   type WorktreeRemovalResult,
+  WorktreeRemovalError,
   WS_METHODS,
 } from "@bibcode/contracts";
 import * as Cause from "effect/Cause";
@@ -195,6 +196,7 @@ const negotiatedWorktreeCatalogPolicy = Effect.fn("Worktrees.negotiatedCapabilit
     return {
       environmentId: supervisor.target.environmentId,
       session,
+      capabilities: serverConfig.environment.capabilities,
       policy: selectWorktreeCatalogCapabilityPolicy(serverConfig.environment),
     } as const;
   },
@@ -568,6 +570,34 @@ export function createWorktreeEnvironmentAtoms<R, E>(
                   )
                 : Effect.fail(error),
             ),
+          ),
+        ),
+    }),
+    removeUnadopted: createRuntimeCommand(runtime, {
+      label: "environment-data:worktrees:remove-unadopted",
+      execute: (target: {
+        readonly environmentId: EnvironmentId;
+        readonly input: EnvironmentRpcInput<typeof WS_METHODS.worktreeRemoveUnadopted>;
+      }) =>
+        withProjectMutationLane(
+          projectKey(target),
+          runInEnvironment(
+            target.environmentId,
+            Effect.gen(function* () {
+              const negotiated = yield* requireWorktreeCatalog();
+              if (!negotiated.capabilities.gitManagerWorktreeLifecycle) {
+                return yield* new WorktreeRemovalError({
+                  reason: "environment-unsupported",
+                  message: "Unadopted worktree removal requires a newer BiBCode server.",
+                });
+              }
+              return yield* requestInSession(
+                negotiated.session,
+                negotiated.environmentId,
+                WS_METHODS.worktreeRemoveUnadopted,
+                target.input,
+              );
+            }),
           ),
         ),
     }),

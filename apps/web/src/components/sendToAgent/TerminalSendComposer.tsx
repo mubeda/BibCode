@@ -7,6 +7,7 @@
  */
 import type {
   DefaultAgentSelection,
+  ProviderUsageAccessSettings,
   ScopedThreadRef,
   SendRequestsGetTerminalOutputInput,
   ThreadId,
@@ -26,6 +27,13 @@ import {
 
 import { useSendToAgentStore } from "~/sendToAgentStore";
 import { useProjects, useThreadShell } from "~/state/entities";
+import { useEnvironment } from "~/state/environments";
+import {
+  filterRevokedProviderUsage,
+  resolveEffectiveUsageAccess,
+  useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
+} from "~/state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "~/state/query";
 import { useGetTerminalOutput, useSendRequest, useSendRequests } from "~/state/sendRequests";
 import { serverEnvironment } from "~/state/server";
@@ -152,15 +160,46 @@ function LiveTerminalInputsReader(props: {
   readonly loadOutput: LoadOutput;
   readonly render: (live: LiveSendInputs) => ReactNode;
 }) {
-  const { base, readSelection, loadOutput } = props;
+  const { base, environmentId, readSelection, loadOutput } = props;
   const rows = useAgentRows();
-  const usage =
-    useEnvironmentQuery(
-      serverEnvironment.providerUsage({ environmentId: props.environmentId, input: {} }),
-    ).data ?? null;
+  const environment = useEnvironment(environmentId);
+  const fallbackConsent = useFallbackUsageAccess(environmentId);
+  const capabilities = environment?.serverConfig?.environment.capabilities;
+  const serverSettings = environment?.serverConfig?.settings;
+  const effectiveUsageAccess = useMemo<ProviderUsageAccessSettings>(
+    () => ({
+      claude: resolveEffectiveUsageAccess(
+        environmentId,
+        "claude",
+        capabilities,
+        serverSettings,
+        fallbackConsent,
+      ),
+      codex: resolveEffectiveUsageAccess(
+        environmentId,
+        "codex",
+        capabilities,
+        serverSettings,
+        fallbackConsent,
+      ),
+    }),
+    [capabilities, environmentId, fallbackConsent, serverSettings],
+  );
+  const usageQuery = useEnvironmentQuery(
+    serverEnvironment.providerUsage({ environmentId, input: {} }),
+  );
+  const rawUsage = usageQuery.data ?? null;
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    usageQuery.revalidate,
+    rawUsage,
+  );
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
   const hintFor = useCallback(
-    (row: AgentRow) => resolveOutOfTokensHint({ row, usage, now: new Date() }),
-    [usage],
+    (row: AgentRow) =>
+      resolveOutOfTokensHint({ row, usage, effectiveUsageAccess, now: new Date() }),
+    [effectiveUsageAccess, usage],
   );
   const [selection] = useState(readSelection);
   const hasSelection = terminalHasText(selection, null);

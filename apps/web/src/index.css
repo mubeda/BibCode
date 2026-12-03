@@ -323,6 +323,15 @@
   --scrollbar-thumb-subtle: rgba(0, 0, 0, 0.1);
   --scrollbar-thumb-subtle-hover: rgba(0, 0, 0, 0.2);
   --sidebar-card-muted-foreground: var(--muted-foreground);
+  /* Derived Git Manager graph lane colors: inherit theme tokens so custom themes stay consistent. */
+  --git-lane-1: var(--primary);
+  --git-lane-2: var(--info-foreground);
+  --git-lane-3: var(--success-foreground);
+  --git-lane-4: var(--warning-foreground);
+  --git-lane-5: color-mix(in srgb, var(--info-foreground) 55%, var(--destructive-foreground));
+  --git-lane-6: color-mix(in srgb, var(--success-foreground) 55%, var(--info-foreground));
+  --git-lane-7: var(--destructive-foreground);
+  --git-lane-8: color-mix(in srgb, var(--link) 55%, var(--primary));
 
   @variant dark {
     color-scheme: dark;
@@ -378,6 +387,14 @@
     --scrollbar-thumb-subtle-hover: rgba(255, 255, 255, 0.15);
     /* Brighter than the global muted grey, which falls just under 4.5:1 on the lifted card. */
     --sidebar-card-muted-foreground: var(--color-neutral-400);
+    --git-lane-1: color-mix(in srgb, var(--primary) 88%, var(--foreground));
+    --git-lane-2: var(--info-foreground);
+    --git-lane-3: var(--success-foreground);
+    --git-lane-4: var(--warning-foreground);
+    --git-lane-5: color-mix(in srgb, var(--info-foreground) 55%, var(--destructive-foreground));
+    --git-lane-6: color-mix(in srgb, var(--success-foreground) 55%, var(--info-foreground));
+    --git-lane-7: var(--destructive-foreground);
+    --git-lane-8: color-mix(in srgb, var(--link) 55%, var(--primary));
   }
 }
 

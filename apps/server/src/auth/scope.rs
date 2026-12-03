@@ -26,7 +26,11 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "device.subscribeFrames"
         | "filesystem.browse"
         | "gitManager.getCommits"
+        | "gitManager.searchCommits"
+        | "gitManager.compareBranch"
         | "gitManager.getDiff"
+        | "gitManager.getProjectOverview"
+        | "gitManager.getReflog"
         | "gitManager.getRefs"
         | "gitManager.getRemoteTags"
         | "gitManager.getStashes"
@@ -183,6 +187,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "worktree.createPanel"
         | "worktree.remove"
         | "worktree.removeFromBibCode"
+        | "worktree.removeUnadopted"
         | "worktree.retarget"
         | "worktree.updateDiscoveryPolicy" => Some(SCOPE_ORCHESTRATION_OPERATE),
         "terminal.attach"
@@ -218,9 +223,10 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "sendRequests.getTerminalOutput" => {
             Some(SCOPE_ORCHESTRATION_OPERATE)
         }
-        "sendRequests.getAnswer" | "sendRequests.getHandoffText" | "sendRequests.subscribe" => {
-            Some(SCOPE_ORCHESTRATION_READ)
-        }
+        "diagnostics.reportStorageTimeout"
+        | "sendRequests.getAnswer"
+        | "sendRequests.getHandoffText"
+        | "sendRequests.subscribe" => Some(SCOPE_ORCHESTRATION_READ),
         // Connect an agent (#139): a person's own tool configuration, which an outside
         // agent's credential can neither read nor change.
         "mcpClients.getRegistrations" => Some(SCOPE_ACCESS_READ),
@@ -236,7 +242,9 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         // any other caller needs access:write. Locked from both directions by
         // confirm_pairing_policy_is_pending_capability_or_access_write and
         // the e2ee scope-bypass suite.
-        "auth.confirmPairing" => Some(SCOPE_ACCESS_WRITE),
+        "auth.confirmPairing" | "auth.confirmSessionRenewal" | "auth.renewSession" => {
+            Some(SCOPE_ACCESS_WRITE)
+        }
         // The desktop app relaying `bibcode diagnostics download` (#201). The scope is only
         // the floor: each handler also requires the desktop app's own session.
         "server.subscribeDiagnosticLogsRelay"
@@ -334,6 +342,14 @@ mod tests {
             required_scope("auth.confirmPairing"),
             Some(SCOPE_ACCESS_WRITE)
         );
+        assert_eq!(
+            required_scope("auth.renewSession"),
+            Some(SCOPE_ACCESS_WRITE)
+        );
+        assert_eq!(
+            required_scope("auth.confirmSessionRenewal"),
+            Some(SCOPE_ACCESS_WRITE)
+        );
         // Webhooks are access settings: an outside agent's credential reaches none of them.
         for method in ["webhooks.list", "webhooks.listDeliveries"] {
             assert_eq!(required_scope(method), Some(SCOPE_ACCESS_READ), "{method}");
@@ -414,7 +430,11 @@ mod tests {
             "pipelines.readSnapshot",
             "pipelines.subscribe",
             "gitManager.getCommits",
+            "gitManager.searchCommits",
+            "gitManager.compareBranch",
             "gitManager.getDiff",
+            "gitManager.getProjectOverview",
+            "gitManager.getReflog",
             "gitManager.getRefs",
             "gitManager.getRemoteTags",
             "gitManager.getStashes",
@@ -471,7 +491,11 @@ mod tests {
                 "wrong Git Manager mutation scope for {method}"
             );
         }
-        for method in ["worktree.remove", "worktree.removeFromBibCode"] {
+        for method in [
+            "worktree.remove",
+            "worktree.removeFromBibCode",
+            "worktree.removeUnadopted",
+        ] {
             assert_eq!(required_scope(method), Some(SCOPE_ORCHESTRATION_OPERATE));
         }
         for method in [
@@ -504,6 +528,11 @@ mod tests {
             required_scope("vcs.cancelClone"),
             Some(SCOPE_ORCHESTRATION_OPERATE),
             "cancelling a clone needs the same scope as starting one"
+        );
+        assert_eq!(
+            required_scope("diagnostics.reportStorageTimeout"),
+            Some(SCOPE_ORCHESTRATION_READ),
+            "content-free storage timeout reports are allowed for read-only paired clients"
         );
         assert_eq!(required_scope("unknown.method"), None);
     }

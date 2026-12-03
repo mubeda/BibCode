@@ -50,6 +50,7 @@ import {
   getCreateWorktreeDisabled,
   githubWorkItemBranchName,
   parseGitHubWorkItem,
+  refIdentityKey,
   resolveDefaultAgentChoice,
   resolveWorktreeCreateInput,
   type AgentServerConnection,
@@ -95,11 +96,13 @@ export interface CreateWorktreeDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly defaultProjectRef?: ScopedProjectRef | null;
+  readonly initialBranch?: string | null;
+  readonly initialBranchRef?: RefLike | null;
 }
 
 interface WorktreeProjectSelection {
   readonly projectRef: ScopedProjectRef | null;
-  readonly branchRefName: string | null;
+  readonly branchRefKey: string | null;
 }
 
 function sameProjectRef(left: ScopedProjectRef | null, right: ScopedProjectRef | null): boolean {
@@ -136,6 +139,8 @@ export function CreateWorktreeDialog({
   open,
   onOpenChange,
   defaultProjectRef = null,
+  initialBranch = null,
+  initialBranchRef = null,
 }: CreateWorktreeDialogProps) {
   const navigate = useNavigate();
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -149,9 +154,10 @@ export function CreateWorktreeDialog({
 
   const [projectSelection, setProjectSelection] = useState<WorktreeProjectSelection>(() => ({
     projectRef: defaultProjectRef,
-    branchRefName: null,
+    branchRefKey: null,
   }));
-  const { projectRef, branchRefName } = projectSelection;
+  const { projectRef, branchRefKey } = projectSelection;
+  const [seededBranchRef, setSeededBranchRef] = useState<RefLike | null>(null);
   const [mode, setMode] = useState<WorktreeSourceMode>("smart");
   const [name, setName] = useState<WorktreeNameState>(EMPTY_WORKTREE_NAME);
   const nameText = name.text;
@@ -170,11 +176,14 @@ export function CreateWorktreeDialog({
     setProjectSelection((current) =>
       sameProjectRef(current.projectRef, nextProjectRef)
         ? current
-        : { projectRef: nextProjectRef, branchRefName: null },
+        : { projectRef: nextProjectRef, branchRefKey: null },
     );
   }, []);
   const selectBranchRef = useCallback((branchRef: RefLike | null) => {
-    setProjectSelection((current) => ({ ...current, branchRefName: branchRef?.name ?? null }));
+    setProjectSelection((current) => ({
+      ...current,
+      branchRefKey: branchRef ? refIdentityKey(branchRef) : null,
+    }));
   }, []);
 
   const clearBranchSelection = useCallback(() => {
@@ -215,27 +224,6 @@ export function CreateWorktreeDialog({
     [applySuggestedName, clearBranchSelection, mode],
   );
 
-  const handleBranchSelect = useCallback(
-    (ref: RefLike) => {
-      selectBranchRef(ref);
-      const automaticNameApplied = applySuggestedName(suggestWorktreeNameFromRef(ref));
-      setReuseSelectedBranch(canReuseBranch(ref) && automaticNameApplied);
-    },
-    [applySuggestedName, selectBranchRef],
-  );
-
-  // A picked row fills the field with its name, so the exact-match path hides the list and the
-  // field shows the choice, as a combo box does; editing the field clears it again.
-  const handleBranchRowPick = useCallback(
-    (ref: RefLike) => {
-      setSourceText(ref.name);
-      handleBranchSelect(ref);
-      // The picked row goes away with the list, so focus stays on the field.
-      sourceInputRef.current?.focus();
-    },
-    [handleBranchSelect],
-  );
-
   const handleProjectChange = useCallback(
     (nextProjectRef: ScopedProjectRef) => {
       if (sameProjectRef(projectRef, nextProjectRef)) return;
@@ -253,10 +241,20 @@ export function CreateWorktreeDialog({
     if (!open) return;
     // Every opening starts a new creation (#346): the dialog stays mounted while closed, so the
     // last opening's input, including what Create more kept for its batch, is cleared here.
+    const nextSeededRef =
+      initialBranchRef ??
+      (initialBranch?.trim() ? ({ name: initialBranch.trim() } satisfies RefLike) : null);
     if (!wasOpen) {
-      setMode("smart");
-      setName(EMPTY_WORKTREE_NAME);
-      setSourceText("");
+      const seededBranch = nextSeededRef?.name.trim() || null;
+      const seededSuggestion = nextSeededRef ? suggestWorktreeNameFromRef(nextSeededRef) : null;
+      setSeededBranchRef(nextSeededRef);
+      setMode(seededBranch ? "branch" : "smart");
+      setName(
+        seededSuggestion
+          ? { text: seededSuggestion, automatic: seededSuggestion }
+          : EMPTY_WORKTREE_NAME,
+      );
+      setSourceText(seededBranch ?? "");
       setReuseSelectedBranch(false);
       setBaseBranchOverride("");
       setShowAdvanced(false);
@@ -270,19 +268,22 @@ export function CreateWorktreeDialog({
       : null;
     setProjectSelection((current) => {
       if (!wasOpen) {
-        return { projectRef: defaultProjectRef ?? firstProjectRef, branchRefName: null };
+        return {
+          projectRef: defaultProjectRef ?? firstProjectRef,
+          branchRefKey: nextSeededRef ? refIdentityKey(nextSeededRef) : null,
+        };
       }
       const nextProjectRef = defaultProjectRef ?? current.projectRef ?? firstProjectRef;
       if (current.projectRef !== null) return current;
       return sameProjectRef(current.projectRef, nextProjectRef)
         ? current
-        : { projectRef: nextProjectRef, branchRefName: null };
+        : { projectRef: nextProjectRef, branchRefKey: null };
     });
     const frame = window.requestAnimationFrame(() => {
       nameInputRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [open, defaultProjectRef, projects]);
+  }, [open, defaultProjectRef, initialBranch, initialBranchRef, projects]);
 
   const project = useMemo(
     () =>
@@ -319,20 +320,80 @@ export function CreateWorktreeDialog({
     if (refsEnabled && !wasEnabled) revalidateRefs();
   }, [refsEnabled, revalidateRefs]);
   // TODO(orca-port): confirm VcsListRefsResult field name is `refs`.
-  const refs: ReadonlyArray<RefLike> = refsQuery.data?.refs ?? [];
-  const exactBranchRef = useMemo(() => findExactRefMatch(refs, sourceText), [refs, sourceText]);
-  const selectedBranchRef = useMemo(
-    () => refs.find((ref) => ref.name === branchRefName) ?? null,
-    [branchRefName, refs],
+  const serverRefs: ReadonlyArray<RefLike> = refsQuery.data?.refs ?? [];
+  const refs = useMemo<ReadonlyArray<RefLike>>(() => {
+    if (seededBranchRef === null) return serverRefs;
+    const seededKey = refIdentityKey(seededBranchRef);
+    let matched = false;
+    const merged = serverRefs.map((candidate) => {
+      if (refIdentityKey(candidate) !== seededKey) return candidate;
+      matched = true;
+      return seededBranchRef.fullName !== undefined && candidate.fullName === undefined
+        ? {
+            ...candidate,
+            fullName: seededBranchRef.fullName,
+            ...(candidate.remoteName === undefined && seededBranchRef.remoteName !== undefined
+              ? { remoteName: seededBranchRef.remoteName }
+              : {}),
+          }
+        : candidate;
+    });
+    return matched ? merged : [seededBranchRef, ...serverRefs];
+  }, [seededBranchRef, serverRefs]);
+  const handleBranchSelect = useCallback(
+    (ref: RefLike) => {
+      selectBranchRef(ref);
+      const automaticNameApplied = applySuggestedName(suggestWorktreeNameFromRef(ref, refs));
+      setReuseSelectedBranch(canReuseBranch(ref) && automaticNameApplied);
+    },
+    [applySuggestedName, refs, selectBranchRef],
   );
+
+  // A picked row fills the field with its name, so the exact-match path hides the list and the
+  // field shows the choice, as a combo box does; editing the field clears it again.
+  const handleBranchRowPick = useCallback(
+    (ref: RefLike) => {
+      setSourceText(ref.name);
+      handleBranchSelect(ref);
+      // The picked row goes away with the list, so focus stays on the field.
+      sourceInputRef.current?.focus();
+    },
+    [handleBranchSelect],
+  );
+  const selectedBranchRef = useMemo(
+    () => refs.find((ref) => refIdentityKey(ref) === branchRefKey) ?? null,
+    [branchRefKey, refs],
+  );
+  const exactBranchRef = useMemo(() => {
+    const trimmed = sourceText.trim();
+    if (trimmed.length === 0) return null;
+    if (selectedBranchRef !== null && selectedBranchRef.name === trimmed) {
+      return selectedBranchRef;
+    }
+    if (seededBranchRef !== null && seededBranchRef.name === trimmed) {
+      return seededBranchRef;
+    }
+    return findExactRefMatch(refs, trimmed);
+  }, [refs, seededBranchRef, selectedBranchRef, sourceText]);
   const selectedBranchRefName = selectedBranchRef?.name ?? null;
   const canReuseSelectedBranch = canReuseBranch(selectedBranchRef);
   if (
     (mode === "branch" || mode === "smart") &&
     exactBranchRef !== null &&
-    branchRefName !== exactBranchRef.name
+    branchRefKey !== refIdentityKey(exactBranchRef)
   ) {
     handleBranchSelect(exactBranchRef);
+  }
+  if (
+    open &&
+    selectedBranchRef !== null &&
+    selectedBranchRef.isRemote === true &&
+    name.text === name.automatic
+  ) {
+    const collisionSafeSuggestion = suggestWorktreeNameFromRef(selectedBranchRef, refs);
+    if (collisionSafeSuggestion !== name.automatic) {
+      setName({ text: collisionSafeSuggestion, automatic: collisionSafeSuggestion });
+    }
   }
   const handleReuseSelectedBranchChange = useCallback(
     (nextReuse: boolean) => {
@@ -439,7 +500,7 @@ export function CreateWorktreeDialog({
         mode,
         nameText,
         sourceText,
-        selectedBranchRefName: branchRefName,
+        selectedBranchRefName,
         selectedBranchRef,
         reuseSelectedBranch,
         githubItem,
@@ -450,7 +511,7 @@ export function CreateWorktreeDialog({
       mode,
       nameText,
       sourceText,
-      branchRefName,
+      selectedBranchRefName,
       selectedBranchRef,
       reuseSelectedBranch,
       githubItem,
@@ -672,10 +733,12 @@ export function CreateWorktreeDialog({
 
             {mode === "smart" && smartRows.length > 0 ? (
               <div className="border-border/70 rounded-lg border">
-                {smartRows.map((row) => (
+                {smartRows.map((row, index) => (
                   <button
                     key={
-                      row.kind === "github" ? `github-${row.item.number}` : `branch-${row.refName}`
+                      row.kind === "github"
+                        ? `github-${row.item.number}`
+                        : `branch-${index}-${row.refName}`
                     }
                     type="button"
                     className={cn(
@@ -714,11 +777,12 @@ export function CreateWorktreeDialog({
               <div className="border-border/70 max-h-48 overflow-y-auto rounded-lg border">
                 {branchRows.map((ref) => (
                   <button
-                    key={ref.name}
+                    key={refIdentityKey(ref)}
                     type="button"
                     className={cn(
                       "hover:bg-accent flex w-full items-center px-3 py-1.5 text-left text-sm",
-                      ref.name === selectedBranchRefName && "bg-selected text-selected-foreground",
+                      refIdentityKey(ref) === branchRefKey &&
+                        "bg-selected text-selected-foreground",
                     )}
                     onClick={() => handleBranchRowPick(ref)}
                   >

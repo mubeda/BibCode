@@ -8,6 +8,7 @@ pub mod in_progress;
 pub mod merge;
 pub mod operations;
 pub mod patch;
+pub mod reflog;
 pub mod refs;
 pub mod rewrite;
 pub mod stash;
@@ -246,6 +247,80 @@ mod telemetry {
             .git_manager_head_tags(cwd, &cancellation)
             .await
             .expect("HEAD tag read");
+        repository
+            .git_manager_search_rev_list_lines(
+                "GitManager.searchCommits",
+                cwd,
+                &[SHA.to_owned()],
+                false,
+                &["--fixed-strings".to_owned(), "--grep=needle".to_owned()],
+                &[],
+                false,
+                &cancellation,
+                &mut |_| crate::git::process::LineControl::Continue,
+            )
+            .await
+            .expect("search rev-list read");
+        repository
+            .git_manager_search_log_lines(
+                "GitManager.searchCommits.author",
+                cwd,
+                &[SHA.to_owned()],
+                false,
+                &["--fixed-strings".to_owned(), "--author=needle".to_owned()],
+                &[],
+                false,
+                &cancellation,
+                &mut |_| crate::git::process::LineControl::Continue,
+            )
+            .await
+            .expect("search log read");
+        repository
+            .git_manager_search_no_walk(
+                cwd,
+                &[SHA.to_owned()],
+                true,
+                crate::git::GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                &cancellation,
+            )
+            .await
+            .expect("search no-walk read");
+        repository
+            .git_manager_disambiguate_prefix(cwd, "aaaa", &cancellation)
+            .await
+            .expect("search disambiguate read");
+        repository
+            .git_manager_check_commit_objects(cwd, &[SHA.to_owned()], &cancellation)
+            .await
+            .expect("search check objects read");
+        repository
+            .git_manager_any_ref_contains(cwd, SHA, &cancellation)
+            .await
+            .expect("search ref contains read");
+        repository
+            .git_manager_refs_with_peeled_types(cwd, &[SHA.to_owned()], &cancellation)
+            .await
+            .expect("search refs read");
+        repository
+            .git_manager_range_diff(cwd, PARENT_SHA, SHA, "tracked.txt", None, &cancellation)
+            .await
+            .expect("range diff read");
+        repository
+            .git_manager_has_any_commits(cwd, &cancellation)
+            .await
+            .expect("compare has commits read");
+        repository
+            .git_manager_compare_merge_base(cwd, PARENT_SHA, SHA, &cancellation)
+            .await
+            .expect("compare merge base read");
+        repository
+            .git_manager_compare_log(cwd, &format!("{PARENT_SHA}..{SHA}"), 200, &cancellation)
+            .await
+            .expect("compare log read");
+        repository
+            .git_manager_compare_files(cwd, PARENT_SHA, SHA, &cancellation)
+            .await
+            .expect("compare files read");
 
         let read_requests = runner.requests();
         assert!(!read_requests.is_empty());
@@ -332,6 +407,10 @@ mod telemetry {
             .await
             .expect("branch rename operation");
         repository
+            .git_manager_set_upstream(cwd, "renamed", "refs/remotes/origin/main", &cancellation)
+            .await
+            .expect("set upstream operation");
+        repository
             .git_manager_delete_branch(cwd, "renamed", false, &cancellation)
             .await
             .expect("branch delete operation");
@@ -371,6 +450,7 @@ mod telemetry {
                 cwd,
                 "saved work",
                 &["tracked.txt".to_owned()],
+                false,
                 false,
                 &cancellation,
             )

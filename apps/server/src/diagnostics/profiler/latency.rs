@@ -141,6 +141,7 @@ pub fn is_long_running(method: &str) -> bool {
             | "gitManager.commit"
             | "gitManager.getRemoteTags"
             | "gitManager.listPullRequests"
+            | "gitManager.searchCommits"
             | "pullRequests.checkout"
             | "pullRequests.runAction"
             | "pullRequests.list"
@@ -179,6 +180,7 @@ pub fn is_long_running(method: &str) -> bool {
             // `git worktree remove --force` deletes the whole tree, `node_modules` and `target`
             // included.
             | "worktree.remove"
+            | "worktree.removeUnadopted"
             | "agentSessions.import"
             // Reads a whole transcript and waits on the project's mutation lock.
             // `agentSessions.listForThread` stays out: its budget bounds it, so a slow one is a
@@ -1254,6 +1256,7 @@ mod tests {
             "pullRequests.list",
             "gitManager.commit",
             "worktree.remove",
+            "worktree.removeUnadopted",
             "device.open",
             "device.refreshCatalog",
             "device.close",
@@ -1280,6 +1283,10 @@ mod tests {
         // git command timeout. A slow one is a slowness worth reporting.
         assert!(!is_long_running("worktree.adopt"));
         assert!(!is_long_running("gitManager.previewMerge"));
+        assert!(!is_long_running("gitManager.getProjectOverview"));
+        assert!(!is_long_running("gitManager.getReflog"));
+        assert!(is_long_running("gitManager.searchCommits"));
+        assert!(is_long_running("worktree.removeUnadopted"));
         // A local, bounded read: a slow one is worth reporting.
         assert!(!is_long_running("review.readFileVersion"));
         // Every host-bound Pipelines read and the action wait on `glab` or

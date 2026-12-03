@@ -1,11 +1,11 @@
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -88,6 +88,8 @@ pub(crate) struct RpcOutboundFrame {
     _budget: Option<RpcOutboundBytePermit>,
     /// When the frame entered the queue; the writer records how long it waited.
     queued_at: Instant,
+    /// Gracefully closes the socket right after flushing this frame.
+    close_after_write: bool,
 }
 
 enum RpcOutboundPayload {
@@ -110,11 +112,16 @@ impl RpcOutboundFrame {
             payload,
             _budget: self._budget,
             queued_at: self.queued_at,
+            close_after_write: self.close_after_write,
         })
     }
 
     pub(super) fn queued_at(&self) -> Instant {
         self.queued_at
+    }
+
+    pub(super) fn closes_after_write(&self) -> bool {
+        self.close_after_write
     }
 
     pub(crate) fn into_parts(self) -> (Message, Option<RpcOutboundBytePermit>) {
@@ -136,16 +143,19 @@ impl RpcOutboundFrame {
             payload: RpcOutboundPayload::Plain(message),
             _budget: None,
             queued_at: Instant::now(),
+            close_after_write: false,
         }
     }
 
     #[cfg(test)]
     pub(super) fn into_control(self) -> Result<Self, serde_json::Error> {
+        let close_after_write = self.close_after_write;
         let (message, budget) = self.into_wire()?.into_parts();
         Ok(Self {
             payload: RpcOutboundPayload::Control(message),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write,
         })
     }
 }
@@ -187,6 +197,7 @@ impl RpcResponseEnqueuePermit {
             payload: prepared.payload,
             _budget: self.budget,
             queued_at: Instant::now(),
+            close_after_write: false,
         });
     }
 }
@@ -249,6 +260,7 @@ impl RpcOutboundQueue {
                 payload,
                 _budget: budget,
                 queued_at: Instant::now(),
+                close_after_write: false,
             })
             .map_err(|_| ())
     }
@@ -257,6 +269,7 @@ impl RpcOutboundQueue {
 pub(crate) struct RpcUnaryResult {
     result: RpcResult,
     enqueue_guard: Option<Box<dyn RpcResponseEnqueueGuard>>,
+    close_after_write: bool,
 }
 
 impl RpcUnaryResult {
@@ -264,6 +277,15 @@ impl RpcUnaryResult {
         Self {
             result,
             enqueue_guard: None,
+            close_after_write: false,
+        }
+    }
+
+    pub(crate) fn closing_after_reply(result: RpcResult) -> Self {
+        Self {
+            result,
+            enqueue_guard: None,
+            close_after_write: true,
         }
     }
 
@@ -274,6 +296,7 @@ impl RpcUnaryResult {
         Self {
             result,
             enqueue_guard: Some(Box::new(enqueue_guard)),
+            close_after_write: false,
         }
     }
 }
@@ -284,6 +307,7 @@ pub(crate) struct RpcSessionContext {
     auth: Option<AuthService>,
     admission: Option<RpcPermit>,
     pairing_confirmation: Option<PairingConfirmationLatch>,
+    auth_connection_id: Option<u64>,
     connection: Arc<RpcConnectionLifetime>,
     /// How this connection reached the server; `None` without a socket (tests).
     reach: Option<ClientReach>,
@@ -291,9 +315,59 @@ pub(crate) struct RpcSessionContext {
     channel: MediaChannel,
 }
 
+const STORAGE_TIMEOUT_RATE_LIMIT_MAX: usize = 20;
+const STORAGE_TIMEOUT_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct StorageTimeoutRateLimiter {
+    accepted_at: VecDeque<std::time::Instant>,
+    dropped: u64,
+}
+
+impl StorageTimeoutRateLimiter {
+    fn check_at(&mut self, now: std::time::Instant) -> bool {
+        let cutoff = now.checked_sub(STORAGE_TIMEOUT_RATE_LIMIT_WINDOW);
+        while let Some(&oldest) = self.accepted_at.front() {
+            if cutoff.is_some_and(|cutoff| oldest <= cutoff) {
+                self.accepted_at.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.accepted_at.len() >= STORAGE_TIMEOUT_RATE_LIMIT_MAX {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.accepted_at.push_back(now);
+        true
+    }
+}
+
 struct RpcConnectionLifetime {
     id: uuid::Uuid,
     closed: CancellationToken,
+    storage_timeout_limiter: Mutex<StorageTimeoutRateLimiter>,
+}
+
+impl RpcConnectionLifetime {
+    fn check_storage_timeout_rate_limit(&self) -> bool {
+        self.check_storage_timeout_rate_limit_at(std::time::Instant::now())
+    }
+
+    fn check_storage_timeout_rate_limit_at(&self, now: std::time::Instant) -> bool {
+        self.storage_timeout_limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_at(now)
+    }
+
+    #[cfg(test)]
+    fn storage_timeout_dropped_count(&self) -> u64 {
+        self.storage_timeout_limiter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped
+    }
 }
 
 impl Default for RpcConnectionLifetime {
@@ -301,7 +375,14 @@ impl Default for RpcConnectionLifetime {
         Self {
             id: uuid::Uuid::new_v4(),
             closed: CancellationToken::new(),
+            storage_timeout_limiter: Mutex::new(StorageTimeoutRateLimiter::default()),
         }
+    }
+}
+
+impl RpcSessionContext {
+    pub(crate) fn check_storage_timeout_rate_limit(&self) -> bool {
+        self.connection.check_storage_timeout_rate_limit()
     }
 }
 
@@ -335,6 +416,7 @@ impl RpcSessionContext {
             auth: Some(auth),
             admission: None,
             pairing_confirmation: None,
+            auth_connection_id: None,
             connection: Arc::default(),
             reach: None,
             channel: MediaChannel::Plain,
@@ -352,10 +434,22 @@ impl RpcSessionContext {
             auth: Some(auth),
             admission: None,
             pairing_confirmation: Some(pairing_confirmation),
+            auth_connection_id: None,
             connection: Arc::default(),
             reach: None,
             channel: MediaChannel::Plain,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_auth_connection_id(mut self, connection_id: Option<u64>) -> Self {
+        self.auth_connection_id = connection_id;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn auth_connection_id(&self) -> Option<u64> {
+        self.auth_connection_id
     }
 
     #[must_use]
@@ -458,12 +552,25 @@ impl RpcSessionContext {
         self.connection = Arc::new(RpcConnectionLifetime {
             id: uuid::Uuid::new_v4(),
             closed,
+            storage_timeout_limiter: Mutex::new(StorageTimeoutRateLimiter::default()),
         });
         self
     }
 
     fn has_pending_pairing_capability_for(&self, method: &str) -> bool {
         self.pairing_confirmation.is_some() && method == "auth.confirmPairing"
+    }
+
+    fn has_self_renewal_capability_for(&self, method: &str) -> bool {
+        matches!(method, "auth.renewSession" | "auth.confirmSessionRenewal")
+            && self.channel == MediaChannel::E2ee
+            && self.pairing_confirmation.is_none()
+            && self.principal.as_ref().is_some_and(|principal| {
+                principal.subject != crate::auth::DESKTOP_BOOTSTRAP_SUBJECT
+                    && principal.subject != crate::auth::MCP_CLIENT_SUBJECT
+                    && principal.proof_key_thumbprint.is_none()
+                    && principal.method == "bearer-access-token"
+            })
     }
 
     pub(crate) async fn confirm_current_pairing(&self) -> bool {
@@ -700,6 +807,20 @@ impl RpcRegistry {
         self.register_unary_handler(name.into(), handler);
     }
 
+    pub(crate) fn register_closing_unary_with_context<F, Fut>(
+        &mut self,
+        name: impl Into<String>,
+        handler: F,
+    ) where
+        F: Fn(RpcRequest, RpcSessionContext, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = RpcUnaryResult> + Send + 'static,
+    {
+        let handler = Arc::new(move |request, context, cancellation| {
+            Box::pin(handler(request, context, cancellation)) as UnaryFuture
+        });
+        self.register_unary_handler(name.into(), handler);
+    }
+
     pub(crate) fn register_guarded_unary<F, Fut>(&mut self, name: impl Into<String>, handler: F)
     where
         F: Fn(RpcRequest, CancellationToken) -> Fut + Send + Sync + 'static,
@@ -926,6 +1047,10 @@ impl RpcRegistry {
             sampled: None,
         };
         Ok((request, context.with_admission(admission)))
+    }
+
+    pub fn has_method(&self, name: &str) -> bool {
+        self.methods.contains_key(name)
     }
 
     pub fn validate_complete(&self) -> Result<(), String> {
@@ -1481,7 +1606,13 @@ async fn admit_request(
                 );
                 return None;
             }
-            authorized = auth.authorize_session(&principal.session_id, scope) => authorized,
+            authorized = async {
+                if context.has_self_renewal_capability_for(&request.tag) {
+                    auth.authorize_active_session(&principal.session_id).await
+                } else {
+                    auth.authorize_session(&principal.session_id, scope).await
+                }
+            } => authorized,
         };
         let refusal = match authorized {
             Ok(()) => None,
@@ -1571,6 +1702,7 @@ async fn run_unary(
     let RpcUnaryResult {
         result,
         enqueue_guard,
+        close_after_write,
     } = result;
     let response = match result {
         Ok(value) => ServerMessage::success(request_id.clone(), Some(value)),
@@ -1598,8 +1730,14 @@ async fn run_unary(
                 .await;
             }
         }
-    } else if let Err(failure) =
-        send_method_message(&outbound, &session_shutdown, response, Some(&method)).await
+    } else if let Err(failure) = send_unary_message(
+        &outbound,
+        &session_shutdown,
+        response,
+        Some(&method),
+        close_after_write,
+    )
+    .await
     {
         let _ = send_unbudgeted_server_message(
             &outbound,
@@ -1607,6 +1745,9 @@ async fn run_unary(
             ServerMessage::failure(request_id, failure.into_error(&method)),
         )
         .await;
+        if close_after_write {
+            session_shutdown.cancel();
+        }
     }
 }
 
@@ -1931,6 +2072,16 @@ async fn send_method_message(
     message: ServerMessage,
     method: Option<&str>,
 ) -> Result<(), SendFailure> {
+    send_unary_message(outbound, session_shutdown, message, method, false).await
+}
+
+async fn send_unary_message(
+    outbound: &RpcOutboundQueue,
+    session_shutdown: &CancellationToken,
+    message: ServerMessage,
+    method: Option<&str>,
+    close_after_write: bool,
+) -> Result<(), SendFailure> {
     let deadline = Instant::now() + OUTBOUND_SEND_TIMEOUT;
     let mut counted = None;
     let limit = outbound.message_limit();
@@ -1949,12 +2100,14 @@ async fn send_method_message(
             payload: RpcOutboundPayload::Encoded(Message::Text(encoded.into())),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write,
         }
     } else {
         RpcOutboundFrame {
             payload: RpcOutboundPayload::Plain(message),
             _budget: None,
             queued_at: Instant::now(),
+            close_after_write,
         }
     };
     admit_before(session_shutdown, deadline, outbound.sender.send(frame)).await?;
@@ -2031,6 +2184,7 @@ fn try_send_control_message(
             payload: RpcOutboundPayload::Control(Message::Text(encoded.into())),
             _budget: permit,
             queued_at: Instant::now(),
+            close_after_write: false,
         })
         .map_err(SendFailure::rejected)
 }
@@ -2056,6 +2210,7 @@ async fn send_unbudgeted_server_message(
             payload: RpcOutboundPayload::Control(Message::Text(encoded.into())),
             _budget: budget,
             queued_at: Instant::now(),
+            close_after_write: false,
         };
         return admit_before(session_shutdown, deadline, outbound.sender.send(frame)).await;
     }
@@ -3963,6 +4118,42 @@ mod tests {
                 .expect("windows")
                 .keys()
                 .any(|(method, _)| method == "test.profiler.off")
+        );
+    }
+
+    #[test]
+    fn storage_timeout_rate_limiter_enforces_20_per_minute_per_connection_and_refills() {
+        let conn1 = RpcSessionContext::default();
+        let conn1_clone = conn1.clone();
+        let conn2 = RpcSessionContext::default();
+        let start = std::time::Instant::now();
+
+        for i in 0..20 {
+            let ctx = if i % 2 == 0 { &conn1 } else { &conn1_clone };
+            assert!(
+                ctx.connection
+                    .check_storage_timeout_rate_limit_at(start + Duration::from_secs(i)),
+                "report {i} within 20/min budget must pass"
+            );
+        }
+        assert!(
+            !conn1
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(30)),
+            "21st report inside 60 s window must be rate-limited"
+        );
+        assert_eq!(conn1.connection.storage_timeout_dropped_count(), 1);
+        assert!(
+            conn2
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(30)),
+            "independent connection keeps its own 20/min budget"
+        );
+        assert!(
+            conn1
+                .connection
+                .check_storage_timeout_rate_limit_at(start + Duration::from_secs(60)),
+            "sliding window refills once oldest entry ages past 60 s"
         );
     }
 }

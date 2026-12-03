@@ -109,11 +109,18 @@ function session(
   client: WsRpcProtocolClient,
   worktreeCatalog = true,
   worktreeCatalogRefreshReason = true,
+  gitManagerWorktreeLifecycle = true,
 ): RpcSession {
   return {
     client,
     initialConfig: Effect.succeed({
-      environment: { capabilities: { worktreeCatalog, worktreeCatalogRefreshReason } },
+      environment: {
+        capabilities: {
+          worktreeCatalog,
+          worktreeCatalogRefreshReason,
+          gitManagerWorktreeLifecycle,
+        },
+      },
     } as never),
     ready: Effect.void,
     probe: Effect.void,
@@ -1639,5 +1646,74 @@ describe("worktree removal commands", () => {
       });
       harness.atomRegistry.dispose();
     }),
+  );
+
+  it.effect(
+    "gates worktree.removeUnadopted on gitManagerWorktreeLifecycle and routes when supported",
+    () =>
+      Effect.gen(function* () {
+        let calls = 0;
+        const client = {
+          [WS_METHODS.worktreeRemoveUnadopted]: () =>
+            Effect.sync(() => {
+              calls += 1;
+              return {
+                threadRemoved: false,
+                gitOutcome: "removed" as const,
+                orphanCleanupPending: false,
+              };
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const harness = yield* makeCommandHarness(new Map([[ENVIRONMENT_ONE, client]]));
+        const supervisor = harness.supervisors.get(ENVIRONMENT_ONE)!;
+
+        // Server omitting `gitManagerWorktreeLifecycle` must refuse cleanly without calling RPC.
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some(session(client, true, true, false)),
+        );
+        const unsupported = yield* Effect.promise(() =>
+          harness.worktrees.removeUnadopted.run(harness.atomRegistry, {
+            environmentId: ENVIRONMENT_ONE,
+            input: {
+              projectId: PROJECT_ID,
+              path: "/repo/.worktrees/unadopted",
+            },
+          }),
+        );
+        expect(unsupported._tag).toBe("Failure");
+        if (unsupported._tag === "Failure") {
+          expect(Cause.squash(unsupported.cause)).toMatchObject({
+            _tag: "WorktreeRemovalError",
+            reason: "environment-unsupported",
+          });
+        }
+        expect(calls).toBe(0);
+
+        // Server advertising `gitManagerWorktreeLifecycle: true` sends `worktree.removeUnadopted`.
+        yield* SubscriptionRef.set(
+          supervisor.session,
+          Option.some(session(client, true, true, true)),
+        );
+        const removed = yield* Effect.promise(() =>
+          harness.worktrees.removeUnadopted.run(harness.atomRegistry, {
+            environmentId: ENVIRONMENT_ONE,
+            input: {
+              projectId: PROJECT_ID,
+              path: "/repo/.worktrees/unadopted",
+            },
+          }),
+        );
+        expect(removed).toMatchObject({
+          _tag: "Success",
+          value: {
+            threadRemoved: false,
+            gitOutcome: "removed",
+            orphanCleanupPending: false,
+          },
+        });
+        expect(calls).toBe(1);
+        harness.atomRegistry.dispose();
+      }),
   );
 });

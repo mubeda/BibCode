@@ -1,9 +1,14 @@
 // @vitest-environment happy-dom
-import { describe, expect, it } from "vite-plus/test";
-import type { AdvertisedEndpoint } from "@bibcode/contracts";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { AuthOrchestrationReadScope, type AdvertisedEndpoint } from "@bibcode/contracts";
 
-import { ShareTab } from "./ShareTab";
-import { endpointDefaultPreferenceKey, selectPairingEndpoint } from "./shared";
+import { ConnectedClientListRow, ShareTab } from "./ShareTab";
+import {
+  endpointDefaultPreferenceKey,
+  formatAccessTimestamp,
+  selectPairingEndpoint,
+} from "./shared";
 
 function endpoint(input: {
   readonly id: string;
@@ -64,5 +69,30 @@ describe("ShareTab", () => {
     });
 
     expect(selectPairingEndpoint([publicEndpoint])).toBeNull();
+  });
+
+  it("renders each paired client's formatted expiresAt date", () => {
+    const expiresAt = "2026-12-28T16:30:00.000Z";
+    const markup = renderToStaticMarkup(
+      <ConnectedClientListRow
+        clientSession={{
+          sessionId: "sess-1" as never,
+          subject: "paired-laptop",
+          scopes: [AuthOrchestrationReadScope],
+          method: "bearer-access-token",
+          client: { deviceType: "desktop", label: "Work Laptop", os: "macOS" },
+          issuedAt: "2026-11-28T16:30:00.000Z",
+          expiresAt,
+          lastConnectedAt: "2026-12-01T12:00:00.000Z",
+          connected: true,
+          current: false,
+        }}
+        revokingClientSessionId={null}
+        onRevokeSession={vi.fn()}
+      />,
+    );
+
+    expect(markup).toContain("Work Laptop");
+    expect(markup).toContain(`Expires ${formatAccessTimestamp(expiresAt)}`);
   });
 });

@@ -414,6 +414,9 @@ import { environmentShell } from "../state/shell";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { ComposerHistoryMenu, type ImportedSessionThread } from "./chat/ComposerHistoryMenu";
 import { historyUnavailableReason } from "./chat/ComposerHistoryMenu.logic";
+import { useOpenInPreferredEditor } from "../editorPreferences";
+import { joinWorkspacePath } from "./files/FileTreeContextMenu.logic";
+import type { GitManagerReviewLauncher } from "./gitManager/branches/GitManagerBranchContextMenu";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { PullRequestThreadDialog } from "./PullRequestThreadDialog";
 import { MessagesTimeline, type TimelineOlderHistory } from "./chat/MessagesTimeline";
@@ -470,6 +473,7 @@ import {
   resolveSendEnvMode,
   revokeBlobPreviewUrl,
   revokeUserMessagePreviewUrls,
+  formatSessionLastError,
   threadErrorAttribution,
   threadErrorCompactAction,
   COMPACT_CONVERSATION_COMMAND,
@@ -2654,8 +2658,13 @@ function ChatViewContent(props: ChatViewProps) {
     () => findBlockingDelivery(activeThread?.messages ?? []),
     [activeThread?.messages],
   );
-  const sessionLastError = serverThread?.session?.lastError ?? null;
   const sessionLastErrorClass = serverThread?.session?.lastErrorClass ?? null;
+  const sessionLastErrorReason = serverThread?.session?.lastErrorReason ?? null;
+  const sessionLastError = formatSessionLastError({
+    lastError: serverThread?.session?.lastError,
+    lastErrorClass: sessionLastErrorClass,
+    lastErrorReason: sessionLastErrorReason,
+  });
   const sessionLastErrorShownInline = useMemo(
     () =>
       isServerThread &&
@@ -2691,6 +2700,7 @@ function ChatViewContent(props: ChatViewProps) {
       : threadErrorAttribution({
           isBiBCodeAction: localServerError !== null,
           errorClass: sessionLastErrorClass,
+          errorReason: sessionLastErrorReason,
           providerName: serverThread?.session?.providerName ?? null,
         });
   const blockingId = blocker?.id ?? null;
@@ -3678,6 +3688,28 @@ function ChatViewContent(props: ChatViewProps) {
       useRightPanelStore.getState().openFile(activeThreadRef, relativePath);
     },
     [activeProject, activeThreadRef],
+  );
+  const openInPreferredEditor = useOpenInPreferredEditor(
+    activeThreadRef?.environmentId ?? null,
+    availableEditors,
+  );
+  const openGitManagerCheckoutFile = useCallback(
+    (checkoutCwd: string, relativePath: string) => {
+      if (checkoutCwd === gitCwd) {
+        openFileSurface(relativePath);
+        return;
+      }
+      if (availableEditors.length === 0) return;
+      void openInPreferredEditor(joinWorkspacePath(checkoutCwd, relativePath));
+    },
+    [availableEditors.length, gitCwd, openFileSurface, openInPreferredEditor],
+  );
+  const gitManagerOpenCheckoutFileDisabledReason = useCallback(
+    (checkoutCwd: string): string | null =>
+      checkoutCwd === gitCwd || availableEditors.length > 0
+        ? null
+        : "Configure an editor in Settings to open files from another checkout.",
+    [availableEditors.length, gitCwd],
   );
   const togglePreviewPanel = useCallback(() => {
     if (!activeThreadRef || !isPreviewSupportedInRuntime()) return;
@@ -5651,6 +5683,32 @@ function ChatViewContent(props: ChatViewProps) {
       codeReviewUnavailableReason,
       handleStartCodeReview,
       settings.codeReviewPrompt,
+    ],
+  );
+  const gitManagerReviewLauncher = useMemo<GitManagerReviewLauncher | undefined>(
+    () =>
+      activeThreadRef && gitCwd
+        ? {
+            threadId: activeThreadRef.threadId,
+            threadCwd: gitCwd,
+            disabledReason: codeReviewUnavailableReason,
+            onStartReview: () => {
+              if (codeReviewUnavailableReason !== null) return;
+              const status = gitStatusQuery.data ?? null;
+              const scope = resolveCodeReviewScope(status) ?? {
+                kind: "uncommitted",
+                base: status?.defaultRefName ? `origin/${status.defaultRefName}` : null,
+              };
+              handleStartCodeReview(scope);
+            },
+          }
+        : undefined,
+    [
+      activeThreadRef,
+      codeReviewUnavailableReason,
+      gitCwd,
+      gitStatusQuery.data,
+      handleStartCodeReview,
     ],
   );
   // Send to agent (R101 to R106, R119): a person's request to another agent. The older servers
@@ -8603,7 +8661,34 @@ function ChatViewContent(props: ChatViewProps) {
       <Suspense fallback={null}>
         <GitManagerPanel
           projectRef={activeProjectRef}
+          reviewLauncher={gitManagerReviewLauncher}
+          openCheckoutFileDisabledReason={gitManagerOpenCheckoutFileDisabledReason}
+          onOpenCheckoutFile={openGitManagerCheckoutFile}
+          onOpenProject={(targetProjectRef) => {
+            void navigate({
+              to: "/project/$environmentId/$projectId/git",
+              params: {
+                environmentId: targetProjectRef.environmentId,
+                projectId: targetProjectRef.projectId,
+              },
+            });
+          }}
           onOpenPullRequest={openEmbeddedGitManagerPullRequest}
+          onOpenPullRequestsSurface={(targetProjectRef) => {
+            void navigate({
+              to: "/project/$environmentId/$projectId/pull-requests",
+              params: {
+                environmentId: targetProjectRef.environmentId,
+                projectId: targetProjectRef.projectId,
+              },
+            });
+          }}
+          onOpenThread={(targetThreadRef) => {
+            void navigate({
+              to: "/$environmentId/$threadId",
+              params: buildThreadRouteParams(targetThreadRef),
+            });
+          }}
         />
       </Suspense>
     ) : activeRightPanelSurface?.kind === "pipelines" && activeProjectRef ? (

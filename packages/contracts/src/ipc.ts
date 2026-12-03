@@ -112,6 +112,10 @@ import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import type { ClientSettings, ServerSettings, ServerSettingsPatch } from "./settings.ts";
 import type { ProfilerClientBatch, ProfilerClientBatchResult, ProfilerStatus } from "./profiler.ts";
 import type {
+  DiagnosticsReportStorageTimeoutInput,
+  DiagnosticsReportStorageTimeoutResult,
+} from "./rpc.ts";
+import type {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
   SourceControlDiscoveryResult,
@@ -1607,6 +1611,9 @@ export interface LocalApi {
     ) => Promise<ServerProcessResourceHistoryResult>;
     getProfilerStatus: () => Promise<ProfilerStatus>;
     reportProfilerClientBatch: (input: ProfilerClientBatch) => Promise<ProfilerClientBatchResult>;
+    reportStorageTimeout: (
+      input: DiagnosticsReportStorageTimeoutInput,
+    ) => Promise<DiagnosticsReportStorageTimeoutResult>;
     signalProcess: (input: ServerSignalProcessInput) => Promise<ServerSignalProcessResult>;
   };
 }

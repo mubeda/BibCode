@@ -9,12 +9,14 @@ import { buildProviderAgentActions } from "./chat/providerAgentActions";
 import {
   buildSmartRows,
   canReuseBranch,
+  canonicalRefFullName,
   detectSmartMode,
   filterRefsByQuery,
   findExactRefMatch,
   getCreateWorktreeDisabled,
   githubWorkItemBranchName,
   parseGitHubWorkItem,
+  refIdentityKey,
   resolveDefaultAgentChoice,
   resolveWorktreeCreateInput,
   reuseBranchHint,
@@ -736,5 +738,55 @@ describe("resolveDefaultAgentChoice", () => {
     expect(resolveDefaultAgentChoice({ ...remote, actions, environmentLabel: null }).notice).toBe(
       "Your default agent is not available on this server, so Codex is selected.",
     );
+  });
+});
+
+describe("canonicalRefFullName, refIdentityKey, and remote collision suggestions", () => {
+  it("normalizes canonical fullName and identity keys identically whether fullName is omitted or set", () => {
+    const localRpcRow: RefLike = { name: "topic", isRemote: false, current: false };
+    const localSeed: RefLike = {
+      name: "topic",
+      fullName: "refs/heads/topic",
+      isRemote: false,
+      current: false,
+    };
+    const remoteRpcRow: RefLike = {
+      name: "origin/topic",
+      isRemote: true,
+      remoteName: "origin",
+      current: false,
+    };
+    const remoteSeed: RefLike = {
+      name: "origin/topic",
+      fullName: "refs/remotes/origin/topic",
+      isRemote: true,
+      remoteName: "origin",
+      current: false,
+    };
+    expect(canonicalRefFullName(localRpcRow)).toBe("refs/heads/topic");
+    expect(refIdentityKey(localRpcRow)).toBe(refIdentityKey(localSeed));
+    expect(canonicalRefFullName(remoteRpcRow)).toBe("refs/remotes/origin/topic");
+    expect(refIdentityKey(remoteRpcRow)).toBe(refIdentityKey(remoteSeed));
+    expect(refIdentityKey(localRpcRow)).not.toBe(refIdentityKey(remoteRpcRow));
+  });
+
+  it("avoids suggesting a colliding local branch name when starting from a remote ref", () => {
+    const refs: RefLike[] = [
+      { name: "main", isRemote: false, current: true },
+      { name: "topic", isRemote: false, current: false },
+      { name: "origin/topic", isRemote: true, remoteName: "origin", current: false },
+    ];
+    expect(
+      suggestWorktreeNameFromRef(
+        { name: "origin/topic", isRemote: true, remoteName: "origin", current: false },
+        refs,
+      ),
+    ).toBe("topic-2");
+    expect(
+      suggestWorktreeNameFromRef(
+        { name: "origin/fresh", isRemote: true, remoteName: "origin", current: false },
+        refs,
+      ),
+    ).toBe("fresh");
   });
 });

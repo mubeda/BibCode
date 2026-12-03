@@ -100,8 +100,71 @@ struct CodexBackendAuth {
     account_id: Option<String>,
 }
 
+tokio::task_local! {
+    static CODEX_ACCESS_GATE: CodexAccessGate;
+}
+
+#[derive(Clone)]
+pub(super) struct CodexAccessGate {
+    epoch: Arc<AtomicU64>,
+    expected_epoch: u64,
+}
+
+impl CodexAccessGate {
+    pub(super) fn new(epoch: Arc<AtomicU64>, expected_epoch: u64) -> Self {
+        Self {
+            epoch,
+            expected_epoch,
+        }
+    }
+
+    pub(super) fn is_allowed(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected_epoch
+    }
+}
+
+pub(super) fn scope_codex_access_gate<F>(
+    gate: CodexAccessGate,
+    future: F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    CODEX_ACCESS_GATE.scope(gate, future)
+}
+
+pub(super) fn current_codex_access_gate() -> Option<CodexAccessGate> {
+    CODEX_ACCESS_GATE.try_with(Clone::clone).ok()
+}
+
+#[derive(Clone)]
+struct AuthReadPermit {
+    registry: Arc<AuthReadRegistry>,
+    path: PathBuf,
+    id: u64,
+}
+
+impl AuthReadPermit {
+    fn enter_blocking_read(&self) -> bool {
+        let mut reads = self
+            .registry
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match reads.get(&self.path) {
+            Some(current) if current.id == self.id && current.has_allowed_waiter() => true,
+            Some(current) if current.id == self.id => {
+                reads.remove(&self.path);
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
 type AuthReadFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, ()>> + Send>>;
-type AuthReader = Arc<dyn Fn(PathBuf) -> AuthReadFuture + Send + Sync>;
+type AuthReader = Arc<dyn Fn(PathBuf, AuthReadPermit) -> AuthReadFuture + Send + Sync>;
+type BlockingFileRead = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
 #[derive(Clone)]
 enum AuthReadOutcome {
@@ -109,16 +172,54 @@ enum AuthReadOutcome {
     Failed,
 }
 
-#[derive(Clone)]
+struct ActiveAuthRead {
+    id: u64,
+    sender: tokio::sync::watch::Sender<Option<AuthReadOutcome>>,
+    waiters: Vec<(u64, Option<CodexAccessGate>)>,
+    next_waiter_id: u64,
+    started: bool,
+}
+
+impl ActiveAuthRead {
+    fn has_allowed_waiter(&self) -> bool {
+        self.waiters
+            .iter()
+            .any(|(_, gate)| gate.as_ref().is_none_or(CodexAccessGate::is_allowed))
+    }
+}
+
 struct SharedAuthRead {
     id: u64,
+    waiter_id: u64,
+    path: PathBuf,
+    registry: Arc<AuthReadRegistry>,
     receiver: tokio::sync::watch::Receiver<Option<AuthReadOutcome>>,
+}
+
+impl Drop for SharedAuthRead {
+    fn drop(&mut self) {
+        let mut reads = self
+            .registry
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = reads.get_mut(&self.path)
+            && active.id == self.id
+        {
+            active
+                .waiters
+                .retain(|(waiter_id, _)| *waiter_id != self.waiter_id);
+            if active.waiters.is_empty() && !active.started {
+                reads.remove(&self.path);
+            }
+        }
+    }
 }
 
 static PRODUCTION_AUTH_READER: OnceLock<AuthReader> = OnceLock::new();
 
 struct AuthReadRegistry {
-    reads: Mutex<HashMap<PathBuf, SharedAuthRead>>,
+    reads: Mutex<HashMap<PathBuf, ActiveAuthRead>>,
     next_id: AtomicU64,
 }
 
@@ -139,6 +240,25 @@ struct AuthReadOwner {
 }
 
 impl AuthReadOwner {
+    fn claim_start(&self) -> bool {
+        let mut reads = self
+            .registry
+            .reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match reads.get_mut(&self.path) {
+            Some(current) if current.id == self.id && current.has_allowed_waiter() => {
+                current.started = true;
+                true
+            }
+            Some(current) if current.id == self.id => {
+                reads.remove(&self.path);
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn publish(mut self, outcome: AuthReadOutcome) {
         self.remove_registration();
         if let Some(sender) = self.sender.take() {
@@ -212,15 +332,78 @@ struct BackendConsumeRateLimitResetCreditResponse {
     code: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) async fn consume_codex_rate_limit_reset_credit(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     request_id: &str,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+pub(super) async fn consume_codex_rate_limit_reset_credit_with_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    gate: Option<CodexAccessGate>,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        production_auth_reader(),
+        gate,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn consume_codex_rate_limit_reset_credit_with_auth_reader(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    auth_reader: AuthReader,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
+    consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        request_id,
+        auth_reader,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn consume_codex_rate_limit_reset_credit_with_auth_reader_and_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    request_id: &str,
+    auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
+) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
     match tokio::time::timeout(
         timeout,
-        consume_codex_rate_limit_reset_credit_operation(codex_home, endpoints, timeout, request_id),
+        consume_codex_rate_limit_reset_credit_operation(
+            codex_home,
+            endpoints,
+            timeout,
+            request_id,
+            auth_reader,
+            gate,
+        ),
     )
     .await
     {
@@ -236,10 +419,28 @@ async fn consume_codex_rate_limit_reset_credit_operation(
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     request_id: &str,
+    auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> Result<CodexRateLimitResetOutcome, ProviderUsageCommandError> {
-    let auth = read_auth(codex_home).await.ok_or_else(|| {
-        ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
-    })?;
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageCommandError::usage_access_denied(
+            "Codex usage access is not allowed.",
+        ));
+    }
+    let auth = read_auth_with_reader_with_gate(codex_home, auth_reader, gate.clone())
+        .await
+        .ok_or_else(|| {
+            if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+                ProviderUsageCommandError::usage_access_denied("Codex usage access is not allowed.")
+            } else {
+                ProviderUsageCommandError::new("Codex backend credentials are unavailable.")
+            }
+        })?;
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return Err(ProviderUsageCommandError::usage_access_denied(
+            "Codex usage access is not allowed.",
+        ));
+    }
     let client = Client::builder()
         .timeout(timeout)
         .build()
@@ -272,29 +473,59 @@ async fn consume_codex_rate_limit_reset_credit_operation(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn fetch_codex_backend_usage(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
 ) -> CodexBackendFetch {
-    fetch_codex_backend_usage_with_auth_reader(
+    fetch_codex_backend_usage_with_gate(codex_home, endpoints, timeout, current_codex_access_gate())
+        .await
+}
+
+pub(super) async fn fetch_codex_backend_usage_with_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    gate: Option<CodexAccessGate>,
+) -> CodexBackendFetch {
+    fetch_codex_backend_usage_with_auth_reader_and_gate(
         codex_home,
         endpoints,
         timeout,
         production_auth_reader(),
+        gate,
     )
     .await
 }
 
+#[cfg(test)]
 async fn fetch_codex_backend_usage_with_auth_reader(
     codex_home: &Path,
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     auth_reader: AuthReader,
 ) -> CodexBackendFetch {
+    fetch_codex_backend_usage_with_auth_reader_and_gate(
+        codex_home,
+        endpoints,
+        timeout,
+        auth_reader,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn fetch_codex_backend_usage_with_auth_reader_and_gate(
+    codex_home: &Path,
+    endpoints: &CodexBackendEndpoints,
+    timeout: Duration,
+    auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
+) -> CodexBackendFetch {
     match tokio::time::timeout(
         timeout,
-        fetch_codex_backend_usage_operation(codex_home, endpoints, timeout, auth_reader),
+        fetch_codex_backend_usage_operation(codex_home, endpoints, timeout, auth_reader, gate),
     )
     .await
     {
@@ -311,16 +542,35 @@ async fn fetch_codex_backend_usage_operation(
     endpoints: &CodexBackendEndpoints,
     timeout: Duration,
     auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> CodexBackendFetch {
-    let auth = match read_auth_with_reader(codex_home, auth_reader).await {
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return fallback(
+            CodexBackendFallbackKind::Authorization,
+            "Codex usage access is not allowed.",
+        );
+    }
+    let auth = match read_auth_with_reader_with_gate(codex_home, auth_reader, gate.clone()).await {
         Some(auth) => auth,
         None => {
+            if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+                return fallback(
+                    CodexBackendFallbackKind::Authorization,
+                    "Codex usage access is not allowed.",
+                );
+            }
             return fallback(
                 CodexBackendFallbackKind::Credentials,
                 "Codex backend credentials are unavailable.",
             );
         }
     };
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return fallback(
+            CodexBackendFallbackKind::Authorization,
+            "Codex usage access is not allowed.",
+        );
+    }
     let client = match Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(_) => {
@@ -405,47 +655,88 @@ fn fallback(kind: CodexBackendFallbackKind, message: &'static str) -> CodexBacke
     CodexBackendFetch::Fallback(CodexBackendFallback::new(kind, message))
 }
 
+#[cfg(test)]
 async fn read_auth(codex_home: &Path) -> Option<CodexBackendAuth> {
-    read_auth_with_reader(codex_home, production_auth_reader()).await
+    read_auth_with_reader_with_gate(codex_home, production_auth_reader(), None).await
+}
+
+fn read_auth_bytes_blocking(
+    path: &Path,
+    permit: &AuthReadPermit,
+    read_file: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Vec<u8>, ()> {
+    if !permit.enter_blocking_read() {
+        return Err(());
+    }
+    #[cfg(feature = "hermetic-test-guard")]
+    if !crate::hermetic_guard::credential_path_allowed("codex auth.json", path) {
+        return Err(());
+    }
+    read_file(path).map_err(|_| ())
+}
+
+fn blocking_auth_reader(read_file: BlockingFileRead) -> AuthReader {
+    Arc::new(move |path, permit| {
+        let read_file = Arc::clone(&read_file);
+        let handle = tokio::task::spawn_blocking(move || {
+            read_auth_bytes_blocking(&path, &permit, |path| read_file(path))
+        });
+        Box::pin(async move { handle.await.unwrap_or(Err(())) })
+    })
 }
 
 fn production_auth_reader() -> AuthReader {
     PRODUCTION_AUTH_READER
-        .get_or_init(|| {
-            Arc::new(|path| {
-                Box::pin(async move {
-                    #[cfg(feature = "hermetic-test-guard")]
-                    if !crate::hermetic_guard::credential_path_allowed("codex auth.json", &path) {
-                        return Err(());
-                    }
-                    tokio::fs::read(path).await.map_err(|_| ())
-                })
-            })
-        })
+        .get_or_init(|| blocking_auth_reader(Arc::new(|path| std::fs::read(path))))
         .clone()
 }
 
-async fn read_auth_with_reader(
+async fn read_auth_with_reader_with_gate(
     codex_home: &Path,
     auth_reader: AuthReader,
+    gate: Option<CodexAccessGate>,
 ) -> Option<CodexBackendAuth> {
-    read_auth_with_reader_in_registry(
+    read_auth_with_reader_in_registry_and_gate(
         codex_home,
         auth_reader,
         AUTH_READ_REGISTRY
             .get_or_init(|| Arc::new(AuthReadRegistry::default()))
             .clone(),
+        gate,
     )
     .await
 }
 
+#[cfg(test)]
 async fn read_auth_with_reader_in_registry(
     codex_home: &Path,
     auth_reader: AuthReader,
     registry: Arc<AuthReadRegistry>,
 ) -> Option<CodexBackendAuth> {
-    let mut read =
-        shared_auth_read_with_registry(codex_home.join("auth.json"), auth_reader, registry);
+    read_auth_with_reader_in_registry_and_gate(
+        codex_home,
+        auth_reader,
+        registry,
+        current_codex_access_gate(),
+    )
+    .await
+}
+
+async fn read_auth_with_reader_in_registry_and_gate(
+    codex_home: &Path,
+    auth_reader: AuthReader,
+    registry: Arc<AuthReadRegistry>,
+    gate: Option<CodexAccessGate>,
+) -> Option<CodexBackendAuth> {
+    if gate.as_ref().is_some_and(|gate| !gate.is_allowed()) {
+        return None;
+    }
+    let mut read = shared_auth_read_with_registry_and_gate(
+        codex_home.join("auth.json"),
+        auth_reader,
+        registry,
+        gate,
+    );
     let bytes = loop {
         match read.receiver.borrow().clone() {
             Some(AuthReadOutcome::Bytes(bytes)) => break bytes,
@@ -466,34 +757,82 @@ async fn read_auth_with_reader_in_registry(
     })
 }
 
+#[cfg(test)]
 fn shared_auth_read_with_registry(
     path: PathBuf,
     auth_reader: AuthReader,
     registry: Arc<AuthReadRegistry>,
 ) -> SharedAuthRead {
+    shared_auth_read_with_registry_and_gate(
+        path,
+        auth_reader,
+        registry,
+        current_codex_access_gate(),
+    )
+}
+
+fn shared_auth_read_with_registry_and_gate(
+    path: PathBuf,
+    auth_reader: AuthReader,
+    registry: Arc<AuthReadRegistry>,
+    gate: Option<CodexAccessGate>,
+) -> SharedAuthRead {
     let mut reads = registry
         .reads
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = reads.get(&path) {
-        return existing.clone();
+    if let Some(existing) = reads.get_mut(&path) {
+        let waiter_id = existing.next_waiter_id;
+        existing.next_waiter_id = existing.next_waiter_id.saturating_add(1);
+        existing.waiters.push((waiter_id, gate));
+        return SharedAuthRead {
+            id: existing.id,
+            waiter_id,
+            path,
+            registry: Arc::clone(&registry),
+            receiver: existing.sender.subscribe(),
+        };
     }
 
     let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+    let waiter_id = 1;
     let (sender, receiver) = tokio::sync::watch::channel(None);
-    let shared = SharedAuthRead { id, receiver };
-    reads.insert(path.clone(), shared.clone());
+    reads.insert(
+        path.clone(),
+        ActiveAuthRead {
+            id,
+            sender: sender.clone(),
+            waiters: vec![(waiter_id, gate)],
+            next_waiter_id: waiter_id + 1,
+            started: false,
+        },
+    );
     drop(reads);
 
     let owner = AuthReadOwner {
-        registry,
+        registry: Arc::clone(&registry),
         path: path.clone(),
         id,
         sender: Some(sender),
     };
+    let permit = AuthReadPermit {
+        registry: Arc::clone(&registry),
+        path: path.clone(),
+        id,
+    };
+    let shared = SharedAuthRead {
+        id,
+        waiter_id,
+        path: path.clone(),
+        registry,
+        receiver,
+    };
 
     tokio::spawn(async move {
-        let outcome = match auth_reader(path.clone()).await {
+        if !owner.claim_start() {
+            return;
+        }
+        let outcome = match auth_reader(path, permit).await {
             Ok(bytes) => AuthReadOutcome::Bytes(Arc::new(bytes)),
             Err(()) => AuthReadOutcome::Failed,
         };
@@ -1225,7 +1564,7 @@ mod tests {
         let reader: AuthReader = Arc::new({
             let calls = calls.clone();
             let release = release.clone();
-            move |_| {
+            move |_, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 started_tx.send(()).expect("signal credential read");
                 let release = release.clone();
@@ -1289,7 +1628,7 @@ mod tests {
         let started = Arc::new(tokio::sync::Semaphore::new(0));
         let stalled_reader: AuthReader = Arc::new({
             let started = started.clone();
-            move |_| {
+            move |_, _| {
                 let started = started.clone();
                 Box::pin(async move {
                     started.add_permits(1);
@@ -1326,7 +1665,7 @@ mod tests {
         let replacement_calls = Arc::new(AtomicUsize::new(0));
         let replacement_reader: AuthReader = Arc::new({
             let replacement_calls = replacement_calls.clone();
-            move |_| {
+            move |_, _| {
                 replacement_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async {
                     Ok(br#"{"tokens":{"access_token":"replacement-token"}}"#.to_vec())
@@ -1346,7 +1685,7 @@ mod tests {
     async fn auth_read_generation_slot_is_reusable_after_reader_panic() {
         let temporary = tempfile::tempdir().expect("temporary Codex home");
         let registry = Arc::new(AuthReadRegistry::default());
-        let panicked_reader: AuthReader = Arc::new(|_| {
+        let panicked_reader: AuthReader = Arc::new(|_, _| {
             Box::pin(async {
                 panic!("injected Codex auth reader panic");
             })
@@ -1360,7 +1699,7 @@ mod tests {
         let replacement_calls = Arc::new(AtomicUsize::new(0));
         let replacement_reader: AuthReader = Arc::new({
             let replacement_calls = replacement_calls.clone();
-            move |_| {
+            move |_, _| {
                 replacement_calls.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async {
                     Ok(br#"{"tokens":{"access_token":"replacement-token"}}"#.to_vec())
@@ -1384,7 +1723,7 @@ mod tests {
         let reader: AuthReader = Arc::new({
             let calls = calls.clone();
             let release = release.clone();
-            move |_| {
+            move |_, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 let release = release.clone();
                 Box::pin(async move {
@@ -1421,5 +1760,785 @@ mod tests {
             .expect_err("stalled credential reset");
         assert_eq!(error.message, "Codex reset request timed out.");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_consent_gate_prevents_reading_codex_auth_json_when_ask_or_deny() {
+        let temporary = tempfile::tempdir().expect("temporary Codex home");
+        std::fs::write(
+            temporary.path().join("auth.json"),
+            br#"{"tokens":{"access_token":"secret-token"}}"#,
+        )
+        .expect("write auth.json");
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_reader: AuthReader = Arc::new({
+            let auth_calls = auth_calls.clone();
+            move |_, _| {
+                auth_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(br#"{"tokens":{"access_token":"secret-token"}}"#.to_vec()) })
+            }
+        });
+        let endpoints = CodexBackendEndpoints::for_base("http://127.0.0.1:9");
+
+        for consent in [
+            crate::server_settings::ProviderUsageAccess::Ask,
+            crate::server_settings::ProviderUsageAccess::Deny,
+        ] {
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                Vec::new(),
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Ask,
+                    codex: consent,
+                },
+            )
+            .with_codex_rate_limit_reset_consumer({
+                let codex_home = temporary.path().to_path_buf();
+                let endpoints = endpoints.clone();
+                let auth_reader = auth_reader.clone();
+                move |request_id| {
+                    let codex_home = codex_home.clone();
+                    let endpoints = endpoints.clone();
+                    let auth_reader = auth_reader.clone();
+                    async move {
+                        consume_codex_rate_limit_reset_credit_with_auth_reader(
+                            &codex_home,
+                            &endpoints,
+                            Duration::from_millis(50),
+                            &request_id,
+                            auth_reader,
+                        )
+                        .await
+                    }
+                }
+            });
+
+            let err = service
+                .consume_codex_rate_limit_reset("req-unconsented")
+                .await
+                .expect_err("unconsented reset must be rejected");
+            assert_eq!(
+                err.code,
+                Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+            );
+            assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    struct ActiveAuthReadGuard(Arc<AtomicUsize>);
+
+    impl ActiveAuthReadGuard {
+        fn enter(active: Arc<AtomicUsize>) -> Self {
+            active.fetch_add(1, Ordering::SeqCst);
+            Self(active)
+        }
+    }
+
+    impl Drop for ActiveAuthReadGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_queued_shared_auth_read_prevents_invoking_auth_reader() {
+        let temporary = tempfile::tempdir().expect("temporary Codex home");
+        let auth_path = temporary.path().join("auth.json");
+        let registry = Arc::new(AuthReadRegistry::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth_reader: AuthReader = Arc::new({
+            let calls = calls.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(br#"{"tokens":{"access_token":"secret"}}"#.to_vec()) })
+            }
+        });
+
+        let read = shared_auth_read_with_registry(auth_path, auth_reader, registry.clone());
+        drop(read);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "queued shared auth read must not invoke auth_reader after waiters drop"
+        );
+
+        let replacement_calls = Arc::new(AtomicUsize::new(0));
+        let replacement_reader: AuthReader = Arc::new({
+            let replacement_calls = replacement_calls.clone();
+            move |_, _| {
+                replacement_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(br#"{"tokens":{"access_token":"allowed-token"}}"#.to_vec()) })
+            }
+        });
+        let replacement =
+            read_auth_with_reader_in_registry(temporary.path(), replacement_reader, registry)
+                .await
+                .expect("later allowed auth read succeeds");
+        assert_eq!(replacement.access_token, "allowed-token");
+        assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_shared_auth_read_keeps_registry_slot_until_reader_completes_then_frees_slot() {
+        let temporary = tempfile::tempdir().expect("temporary Codex home");
+        let registry = Arc::new(AuthReadRegistry::default());
+        let active = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let auth_reader: AuthReader = Arc::new({
+            let active = active.clone();
+            let calls = calls.clone();
+            let entered_tx = entered_tx.clone();
+            let release = release.clone();
+            move |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let active = active.clone();
+                let entered_tx = entered_tx.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let _guard = ActiveAuthReadGuard::enter(active);
+                    if let Some(tx) = entered_tx.lock().expect("entered tx").take() {
+                        let _ = tx.send(());
+                    }
+                    release.notified().await;
+                    Ok(br#"{"tokens":{"access_token":"shared-stalled-token"}}"#.to_vec())
+                })
+            }
+        });
+
+        let task = tokio::spawn({
+            let home = temporary.path().to_path_buf();
+            let registry = registry.clone();
+            async move { read_auth_with_reader_in_registry(&home, auth_reader, registry).await }
+        });
+        entered_rx.await.expect("auth reader entered");
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+
+        task.abort();
+        let _ = task.await;
+
+        let replacement_calls = Arc::new(AtomicUsize::new(0));
+        let replacement_reader: AuthReader = Arc::new({
+            let replacement_calls = replacement_calls.clone();
+            move |_, _| {
+                replacement_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(br#"{"tokens":{"access_token":"allowed-after-completion"}}"#.to_vec())
+                })
+            }
+        });
+        let joined = tokio::spawn({
+            let home = temporary.path().to_path_buf();
+            let registry = registry.clone();
+            let replacement_reader = replacement_reader.clone();
+            async move { read_auth_with_reader_in_registry(&home, replacement_reader, registry).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            replacement_calls.load(Ordering::SeqCst),
+            0,
+            "sequential waiter while stalled read is in-flight must share existing slot"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        release.notify_waiters();
+        let joined_auth = joined
+            .await
+            .expect("joined waiter completes")
+            .expect("joined waiter receives shared stalled auth");
+        assert_eq!(joined_auth.access_token, "shared-stalled-token");
+
+        let replacement =
+            read_auth_with_reader_in_registry(temporary.path(), replacement_reader, registry)
+                .await
+                .expect("subsequent auth read after stalled read finishes succeeds");
+        assert_eq!(replacement.access_token, "allowed-after-completion");
+        assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn revoking_codex_while_reset_awaits_auth_reader_cancels_read_and_never_posts() {
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/backend-api/wham/rate-limit-reset-credits/consume",
+            post({
+                let post_calls = post_calls.clone();
+                move || {
+                    post_calls.fetch_add(1, Ordering::SeqCst);
+                    async { Json(json!({"code": "reset"})) }
+                }
+            }),
+        );
+        let (base, server) = spawn_server(app).await;
+        let temporary = tempfile::tempdir().expect("temporary Codex home");
+        let active_reads = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let auth_reader: AuthReader = Arc::new({
+            let active_reads = active_reads.clone();
+            let entered_tx = entered_tx.clone();
+            let release = release.clone();
+            move |_, _| {
+                let active_reads = active_reads.clone();
+                let entered_tx = entered_tx.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    let _guard = ActiveAuthReadGuard::enter(active_reads);
+                    if let Some(tx) = entered_tx.lock().expect("entered tx").take() {
+                        let _ = tx.send(());
+                    }
+                    release.notified().await;
+                    Ok(br#"{"tokens":{"access_token":"secret-token"}}"#.to_vec())
+                })
+            }
+        });
+        let endpoints = CodexBackendEndpoints::for_base(&base);
+        let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+            Vec::new(),
+            Arc::new(time::OffsetDateTime::now_utc),
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        )
+        .with_codex_rate_limit_reset_consumer({
+            let codex_home = temporary.path().to_path_buf();
+            let endpoints = endpoints.clone();
+            move |request_id| {
+                let codex_home = codex_home.clone();
+                let endpoints = endpoints.clone();
+                let auth_reader = auth_reader.clone();
+                async move {
+                    consume_codex_rate_limit_reset_credit_with_auth_reader(
+                        &codex_home,
+                        &endpoints,
+                        Duration::from_secs(5),
+                        &request_id,
+                        auth_reader,
+                    )
+                    .await
+                }
+            }
+        });
+
+        let reset = tokio::spawn({
+            let service = service.clone();
+            async move { service.consume_codex_rate_limit_reset("req-abort").await }
+        });
+        entered_rx.await.expect("reset auth reader entered");
+        assert_eq!(active_reads.load(Ordering::SeqCst), 1);
+
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Allow,
+                codex: crate::server_settings::ProviderUsageAccess::Deny,
+            })
+            .await;
+
+        let err = tokio::time::timeout(Duration::from_secs(1), reset)
+            .await
+            .expect("reset aborts immediately on Codex revocation")
+            .expect("reset task must not panic")
+            .expect_err("revoked reset must return error");
+        assert_eq!(
+            err.code,
+            Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+        );
+
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if active_reads.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("in-flight stalled reader finishes after release");
+        server.abort();
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn revoking_codex_while_blocking_auth_read_is_queued_never_opens_auth_json() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("single blocking thread runtime");
+
+        runtime.block_on(async {
+            let (pool_busy_tx, pool_busy_rx) = tokio::sync::oneshot::channel();
+            let (pool_release_tx, pool_release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = pool_busy_tx.send(());
+                let _ = pool_release_rx.recv();
+            });
+            pool_busy_rx.await.expect("blocking pool saturated");
+
+            let post_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/backend-api/wham/rate-limit-reset-credits/consume",
+                post({
+                    let post_calls = post_calls.clone();
+                    move || {
+                        post_calls.fetch_add(1, Ordering::SeqCst);
+                        async { Json(json!({"code": "reset"})) }
+                    }
+                }),
+            );
+            let (base, server) = spawn_server(app).await;
+            let temporary = tempfile::tempdir().expect("temporary Codex home");
+            write_auth(temporary.path(), Some("private-account-id"));
+
+            let open_calls = Arc::new(AtomicUsize::new(0));
+            let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (blocking_done_tx, blocking_done_rx) = tokio::sync::oneshot::channel();
+            let blocking_done_tx = Arc::new(Mutex::new(Some(blocking_done_tx)));
+            let inner_reader = blocking_auth_reader(Arc::new({
+                let open_calls = open_calls.clone();
+                move |path| {
+                    open_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read(path)
+                }
+            }));
+            let auth_reader: AuthReader = Arc::new({
+                let inner_reader = inner_reader.clone();
+                let queued_tx = queued_tx.clone();
+                let blocking_done_tx = blocking_done_tx.clone();
+                move |path, permit| {
+                    let fut = inner_reader(path, permit);
+                    if let Some(tx) = queued_tx.lock().expect("queued tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let blocking_done_tx = blocking_done_tx.clone();
+                    Box::pin(async move {
+                        let result = fut.await;
+                        if let Some(tx) = blocking_done_tx.lock().expect("done tx").take() {
+                            let _ = tx.send(());
+                        }
+                        result
+                    })
+                }
+            });
+
+            let endpoints = CodexBackendEndpoints::for_base(&base);
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                Vec::new(),
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings::all_allowed(),
+            )
+            .with_codex_rate_limit_reset_consumer({
+                let codex_home = temporary.path().to_path_buf();
+                let endpoints = endpoints.clone();
+                move |request_id| {
+                    let codex_home = codex_home.clone();
+                    let endpoints = endpoints.clone();
+                    let auth_reader = auth_reader.clone();
+                    async move {
+                        consume_codex_rate_limit_reset_credit_with_auth_reader(
+                            &codex_home,
+                            &endpoints,
+                            Duration::from_secs(5),
+                            &request_id,
+                            auth_reader,
+                        )
+                        .await
+                    }
+                }
+            });
+
+            let reset = tokio::spawn({
+                let service = service.clone();
+                async move { service.consume_codex_rate_limit_reset("req-queued").await }
+            });
+            queued_rx.await.expect("blocking auth read queued");
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Allow,
+                    codex: crate::server_settings::ProviderUsageAccess::Deny,
+                })
+                .await;
+
+            let err = tokio::time::timeout(Duration::from_secs(1), reset)
+                .await
+                .expect("revoked reset returns immediately while blocking pool is busy")
+                .expect("reset task does not panic")
+                .expect_err("revoked reset returns error");
+            assert_eq!(
+                err.code,
+                Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+            );
+
+            let _ = pool_release_tx.send(());
+            blocker.await.expect("pool blocker finishes");
+            blocking_done_rx
+                .await
+                .expect("queued blocking closure finishes after pool release");
+            server.abort();
+
+            assert_eq!(
+                open_calls.load(Ordering::SeqCst),
+                0,
+                "queued blocking auth read must not open auth.json after revocation"
+            );
+            assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+            let auth = read_auth(temporary.path())
+                .await
+                .expect("subsequent allowed read succeeds once registry slot is freed");
+            assert_eq!(auth.access_token, "private-access-token");
+        });
+    }
+
+    #[test]
+    fn revoking_codex_while_blocking_auth_read_is_queued_on_current_thread_never_opens_auth_json() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("current-thread single blocking thread runtime");
+
+        runtime.block_on(async {
+            let (pool_busy_tx, pool_busy_rx) = tokio::sync::oneshot::channel();
+            let (pool_release_tx, pool_release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = pool_busy_tx.send(());
+                let _ = pool_release_rx.recv();
+            });
+            pool_busy_rx.await.expect("blocking pool saturated");
+
+            let post_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/backend-api/wham/rate-limit-reset-credits/consume",
+                post({
+                    let post_calls = post_calls.clone();
+                    move || {
+                        post_calls.fetch_add(1, Ordering::SeqCst);
+                        async { Json(json!({"code": "reset"})) }
+                    }
+                }),
+            );
+            let (base, server) = spawn_server(app).await;
+            let temporary = tempfile::tempdir().expect("temporary Codex home");
+            write_auth(temporary.path(), Some("private-account-id"));
+
+            let open_calls = Arc::new(AtomicUsize::new(0));
+            let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (blocking_done_tx, blocking_done_rx) = tokio::sync::oneshot::channel();
+            let blocking_done_tx = Arc::new(Mutex::new(Some(blocking_done_tx)));
+            let inner_reader = blocking_auth_reader(Arc::new({
+                let open_calls = open_calls.clone();
+                move |path| {
+                    open_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read(path)
+                }
+            }));
+            let auth_reader: AuthReader = Arc::new({
+                let inner_reader = inner_reader.clone();
+                let queued_tx = queued_tx.clone();
+                let blocking_done_tx = blocking_done_tx.clone();
+                move |path, permit| {
+                    let fut = inner_reader(path, permit);
+                    if let Some(tx) = queued_tx.lock().expect("queued tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let blocking_done_tx = blocking_done_tx.clone();
+                    Box::pin(async move {
+                        let result = fut.await;
+                        if let Some(tx) = blocking_done_tx.lock().expect("done tx").take() {
+                            let _ = tx.send(());
+                        }
+                        result
+                    })
+                }
+            });
+
+            let endpoints = CodexBackendEndpoints::for_base(&base);
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                Vec::new(),
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings::all_allowed(),
+            )
+            .with_codex_rate_limit_reset_consumer({
+                let codex_home = temporary.path().to_path_buf();
+                let endpoints = endpoints.clone();
+                let auth_reader = auth_reader.clone();
+                move |request_id| {
+                    let codex_home = codex_home.clone();
+                    let endpoints = endpoints.clone();
+                    let auth_reader = auth_reader.clone();
+                    async move {
+                        consume_codex_rate_limit_reset_credit_with_auth_reader(
+                            &codex_home,
+                            &endpoints,
+                            Duration::from_secs(5),
+                            &request_id,
+                            auth_reader,
+                        )
+                        .await
+                    }
+                }
+            });
+
+            let reset = tokio::spawn({
+                let service = service.clone();
+                async move { service.consume_codex_rate_limit_reset("req-queued").await }
+            });
+            queued_rx.await.expect("blocking auth read queued");
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Allow,
+                    codex: crate::server_settings::ProviderUsageAccess::Deny,
+                })
+                .await;
+
+            // Release the single blocking thread BEFORE yielding back to the async runtime.
+            let _ = pool_release_tx.send(());
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(
+                open_calls.load(Ordering::SeqCst),
+                0,
+                "queued blocking auth read must not open auth.json when released before runtime yields"
+            );
+
+            blocker.await.expect("pool blocker finishes");
+            blocking_done_rx
+                .await
+                .expect("queued blocking closure finishes after pool release");
+            let err = tokio::time::timeout(Duration::from_secs(1), reset)
+                .await
+                .expect("revoked reset returns")
+                .expect("reset task does not panic")
+                .expect_err("revoked reset returns error");
+            assert_eq!(
+                err.code,
+                Some(crate::provider_usage::ProviderUsageResetErrorCode::UsageAccessDenied)
+            );
+            assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings::all_allowed())
+                .await;
+            let reallowed = service
+                .consume_codex_rate_limit_reset("req-reallowed")
+                .await
+                .expect("re-allowed reset succeeds cleanly");
+            assert_eq!(
+                reallowed.outcome,
+                crate::provider_usage::CodexRateLimitResetOutcome::Reset
+            );
+            assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn revoking_codex_while_blocking_refresh_auth_read_is_queued_on_current_thread_never_opens_auth_json()
+     {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("current-thread single blocking thread runtime");
+
+        runtime.block_on(async {
+            let (pool_busy_tx, pool_busy_rx) = tokio::sync::oneshot::channel();
+            let (pool_release_tx, pool_release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = pool_busy_tx.send(());
+                let _ = pool_release_rx.recv();
+            });
+            pool_busy_rx.await.expect("blocking pool saturated");
+
+            let usage_calls = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/backend-api/wham/usage",
+                get({
+                    let usage_calls = usage_calls.clone();
+                    move || {
+                        usage_calls.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Json(json!({
+                                "plan_type": "Plus",
+                                "rate_limit": {
+                                    "primary_window": {"used_percent": 15}
+                                }
+                            }))
+                        }
+                    }
+                }),
+            );
+            let (base, server) = spawn_server(app).await;
+            let temporary = tempfile::tempdir().expect("temporary Codex home");
+            write_auth(temporary.path(), Some("private-account-id"));
+
+            let open_calls = Arc::new(AtomicUsize::new(0));
+            let (queued_tx, queued_rx) = tokio::sync::oneshot::channel();
+            let queued_tx = Arc::new(Mutex::new(Some(queued_tx)));
+            let (blocking_done_tx, blocking_done_rx) = tokio::sync::oneshot::channel();
+            let blocking_done_tx = Arc::new(Mutex::new(Some(blocking_done_tx)));
+            let inner_reader = blocking_auth_reader(Arc::new({
+                let open_calls = open_calls.clone();
+                move |path| {
+                    open_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read(path)
+                }
+            }));
+            let auth_reader: AuthReader = Arc::new({
+                let inner_reader = inner_reader.clone();
+                let queued_tx = queued_tx.clone();
+                let blocking_done_tx = blocking_done_tx.clone();
+                move |path, permit| {
+                    let fut = inner_reader(path, permit);
+                    if let Some(tx) = queued_tx.lock().expect("queued tx").take() {
+                        let _ = tx.send(());
+                    }
+                    let blocking_done_tx = blocking_done_tx.clone();
+                    Box::pin(async move {
+                        let result = fut.await;
+                        if let Some(tx) = blocking_done_tx.lock().expect("done tx").take() {
+                            let _ = tx.send(());
+                        }
+                        result
+                    })
+                }
+            });
+
+            let endpoints = CodexBackendEndpoints::for_base(&base);
+            let codex_home = temporary.path().to_path_buf();
+            let service = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+                vec![crate::provider_usage::ProviderUsageFetcher {
+                    provider: crate::provider_usage::ProviderUsageProvider::Codex,
+                    fetch: Arc::new({
+                        let codex_home = codex_home.clone();
+                        let endpoints = endpoints.clone();
+                        let auth_reader = auth_reader.clone();
+                        move || {
+                            let codex_home = codex_home.clone();
+                            let endpoints = endpoints.clone();
+                            let auth_reader = auth_reader.clone();
+                            Box::pin(async move {
+                                match fetch_codex_backend_usage_with_auth_reader(
+                                    &codex_home,
+                                    &endpoints,
+                                    Duration::from_secs(5),
+                                    auth_reader,
+                                )
+                                .await
+                                {
+                                    CodexBackendFetch::Success(usage) => {
+                                        Ok(crate::provider_usage::ProviderUsageSnapshot {
+                                            provider:
+                                                crate::provider_usage::ProviderUsageProvider::Codex,
+                                            status: crate::provider_usage::ProviderUsageStatus::Ok,
+                                            session: usage.session,
+                                            weekly: usage.weekly,
+                                            fable_weekly: None,
+                                            window_groups: Vec::new(),
+                                            plan_type: Some(usage.plan_type),
+                                            rate_limit_reset_credits: usage
+                                                .rate_limit_reset_credits,
+                                            updated_at: time::OffsetDateTime::now_utc(),
+                                            error: None,
+                                            metadata: Default::default(),
+                                            usage_access: None,
+                                        })
+                                    }
+                                    CodexBackendFetch::Fallback(reason) => {
+                                        Err(crate::provider_usage::ProviderUsageFetchError::new(
+                                            reason.to_string(),
+                                        ))
+                                    }
+                                }
+                            })
+                        }
+                    }),
+                }],
+                Arc::new(time::OffsetDateTime::now_utc),
+                crate::server_settings::UsageAccessSettings::all_allowed(),
+            );
+
+            let refresh = tokio::spawn({
+                let service = service.clone();
+                async move {
+                    service
+                        .refresh(Some(vec![
+                            crate::provider_usage::ProviderUsageProvider::Codex,
+                        ]))
+                        .await
+                }
+            });
+            queued_rx.await.expect("blocking auth read queued");
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                    claude: crate::server_settings::ProviderUsageAccess::Allow,
+                    codex: crate::server_settings::ProviderUsageAccess::Deny,
+                })
+                .await;
+
+            // Release the single blocking thread BEFORE yielding back to the async runtime.
+            let _ = pool_release_tx.send(());
+            std::thread::sleep(Duration::from_millis(50));
+
+            assert_eq!(
+                open_calls.load(Ordering::SeqCst),
+                0,
+                "queued blocking refresh auth read must not open auth.json when released before runtime yields"
+            );
+
+            blocker.await.expect("pool blocker finishes");
+            blocking_done_rx
+                .await
+                .expect("queued blocking closure finishes after pool release");
+            let result = tokio::time::timeout(Duration::from_secs(1), refresh)
+                .await
+                .expect("revoked refresh completes")
+                .expect("refresh task does not panic");
+            let codex = result
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.provider == crate::provider_usage::ProviderUsageProvider::Codex
+                })
+                .expect("codex snapshot");
+            assert_eq!(
+                codex.status,
+                crate::provider_usage::ProviderUsageStatus::Unavailable
+            );
+            assert_eq!(usage_calls.load(Ordering::SeqCst), 0);
+
+            service
+                .on_usage_access_changed(crate::server_settings::UsageAccessSettings::all_allowed())
+                .await;
+            let refreshed = service
+                .refresh_forced(Some(vec![
+                    crate::provider_usage::ProviderUsageProvider::Codex,
+                ]))
+                .await;
+            let codex = refreshed
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.provider == crate::provider_usage::ProviderUsageProvider::Codex
+                })
+                .expect("codex snapshot");
+            assert_eq!(codex.status, crate::provider_usage::ProviderUsageStatus::Ok);
+            assert_eq!(open_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(usage_calls.load(Ordering::SeqCst), 1);
+            server.abort();
+        });
     }
 }

@@ -1022,6 +1022,7 @@ async fn provider_usage_refresh_rpc_forces_a_fetch_only_when_requested() {
                             updated_at: now,
                             error: None,
                             metadata: BTreeMap::new(),
+                            usage_access: None,
                         })
                     })
                 }
@@ -2772,7 +2773,14 @@ fn shell_echo_command(token: &str) -> String {
     if cfg!(windows) {
         format!("echo {token}\r\n")
     } else {
-        format!("echo {token}\n")
+        // Split the token in the command text so PTY input echo never matches the expected
+        // stdout token before the shell finishes executing the command.
+        let split = token
+            .char_indices()
+            .nth(token.chars().count() / 2)
+            .map_or(0, |(idx, _)| idx);
+        let (head, tail) = token.split_at(split);
+        format!("printf '%s%s\\n' '{head}' '{tail}'\n")
     }
 }
 
@@ -3025,6 +3033,792 @@ async fn host_metrics_stream_ends_when_the_client_leaves() {
     handle.shutdown();
     handle.join().await.expect("server joins");
     collector.shutdown().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn storage_timeout_diagnostics_enforces_scope_validation_rate_limit_and_survives_restart_into_bundle()
+ {
+    use std::io::Read as _;
+    const DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap-storage-timeout-test";
+    const TOKEN_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+    const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+    const BOOTSTRAP_TOKEN_TYPE: &str = "urn:bibcode:params:oauth:token-type:environment-bootstrap";
+
+    async fn exchange(client: &reqwest::Client, base: &str, credential: &str) -> String {
+        let resp = client
+            .post(format!("{base}/oauth/token"))
+            .form(&[
+                ("grant_type", TOKEN_GRANT_TYPE),
+                ("subject_token", credential),
+                ("subject_token_type", BOOTSTRAP_TOKEN_TYPE),
+                ("requested_token_type", ACCESS_TOKEN_TYPE),
+            ])
+            .send()
+            .await
+            .expect("oauth token exchange");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: Value = resp.json().await.expect("oauth json");
+        body["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned()
+    }
+
+    let temp = TempDir::new().expect("temporary directory");
+    hermetic_providers::write_hermetic_settings(&temp.path().join("userdata"), json!({}));
+
+    let config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_desktop(DESKTOP_BOOTSTRAP)
+        .expect("desktop config");
+    let handle = ServerRuntime::start(config)
+        .await
+        .expect("production server starts");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", handle.local_addr());
+    let admin_access = exchange(&client, &base, DESKTOP_BOOTSTRAP).await;
+
+    let issue_scoped_socket = |scopes: Value, label: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        let admin_access = admin_access.clone();
+        let addr = handle.local_addr();
+        async move {
+            let pairing: Value = client
+                .post(format!("{base}/api/auth/pairing-token"))
+                .bearer_auth(&admin_access)
+                .json(&json!({ "label": label, "scopes": scopes }))
+                .send()
+                .await
+                .expect("pairing")
+                .json()
+                .await
+                .expect("pairing json");
+            let scoped_access = exchange(
+                &client,
+                &base,
+                pairing["credential"].as_str().expect("credential"),
+            )
+            .await;
+            let ticket: Value = client
+                .post(format!("{base}/api/auth/websocket-ticket"))
+                .bearer_auth(&scoped_access)
+                .send()
+                .await
+                .expect("ws ticket")
+                .json()
+                .await
+                .expect("ws ticket json");
+            let (socket, _) = connect_async(format!(
+                "ws://{addr}/ws?wsTicket={}",
+                ticket["ticket"].as_str().expect("ticket")
+            ))
+            .await
+            .expect("scoped websocket");
+            socket
+        }
+    };
+
+    // 1. Under-scoped token (`terminal:operate`) is refused with EnvironmentAuthorizationError.
+    let mut underscoped = Some(
+        issue_scoped_socket(json!(["terminal:operate"]), "Under-scoped storage timeout").await,
+    );
+    let denied = request(
+        underscoped.as_mut().unwrap(),
+        "1",
+        "diagnostics.reportStorageTimeout",
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 4096,
+            "elapsedMs": 10020,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+    )
+    .await;
+    assert_error_tag(denied, "EnvironmentAuthorizationError");
+    close_socket(&mut underscoped).await;
+
+    // 2. Read-only `orchestration:read` token is accepted; invalid inputs are rejected.
+    let mut conn1 =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Read-only client 1").await);
+    let mut conn2 =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Read-only client 2").await);
+
+    let mut invalid_conn =
+        Some(issue_scoped_socket(json!(["orchestration:read"]), "Invalid payload probe").await);
+    let invalid_cases = [
+        json!({
+            "reportId": "NOT-HEX-16-CHARS",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "drop_table",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 300_000_000,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": "CANARY_RAW_STRING_IN_NUMERIC",
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+        }),
+        json!({
+            "reportId": "0123456789abcdef",
+            "operation": "write",
+            "store": "thread",
+            "valueBytes": 100,
+            "elapsedMs": 10000,
+            "visibilityState": "visible",
+            "lateAnswer": "none",
+            "extraSecret": "DO_NOT_LOG_SECRET",
+        }),
+    ];
+    for (idx, payload) in invalid_cases.into_iter().enumerate() {
+        let error_reply = request(
+            invalid_conn.as_mut().unwrap(),
+            &format!("{}", 100 + idx),
+            "diagnostics.reportStorageTimeout",
+            payload,
+        )
+        .await;
+        assert_error_tag(error_reply.clone(), "RpcRequestInvalid");
+        let serialized_error = format!("{error_reply:?}");
+        assert!(
+            !serialized_error.contains("CANARY_RAW_STRING_IN_NUMERIC")
+                && !serialized_error.contains("extraSecret")
+                && !serialized_error.contains("DO_NOT_LOG_SECRET"),
+            "validation error must never echo raw input: {serialized_error}"
+        );
+    }
+    close_socket(&mut invalid_conn).await;
+
+    // 3. Per-connection 20/min limiter on conn1; 21st returns rateLimited=true and does not log;
+    // conn2 keeps its own independent 20/min budget.
+    let accepted_marker = "aabbccdd00112233";
+    let dropped_marker = "ffeeddcc99887766";
+    let conn2_marker = "1122334455667788";
+    for idx in 0..20 {
+        let report_id = if idx == 0 {
+            accepted_marker.to_owned()
+        } else {
+            format!("00000000000000{idx:02x}")
+        };
+        let reply = success_value(
+            request(
+                conn1.as_mut().unwrap(),
+                &format!("{}", 200 + idx),
+                "diagnostics.reportStorageTimeout",
+                json!({
+                    "reportId": report_id,
+                    "operation": "write",
+                    "store": "thread",
+                    "valueBytes": 49152,
+                    "elapsedMs": 10050,
+                    "visibilityState": "visible",
+                    "lateAnswer": "abort",
+                    "lateElapsedMs": 12050,
+                }),
+            )
+            .await,
+        );
+        assert_eq!(reply, json!({ "accepted": true, "rateLimited": false }));
+    }
+    let limited = success_value(
+        request(
+            conn1.as_mut().unwrap(),
+            "300",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": dropped_marker,
+                "operation": "write",
+                "store": "thread",
+                "valueBytes": 1024,
+                "elapsedMs": 10010,
+                "visibilityState": "visible",
+                "lateAnswer": "none",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(limited, json!({ "accepted": false, "rateLimited": true }));
+
+    let conn2_reply = success_value(
+        request(
+            conn2.as_mut().unwrap(),
+            "400",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": conn2_marker,
+                "operation": "open",
+                "store": "open",
+                "valueBytes": null,
+                "elapsedMs": 10015,
+                "visibilityState": "hidden",
+                "lateAnswer": "success",
+                "lateElapsedMs": 13015,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        conn2_reply,
+        json!({ "accepted": true, "rateLimited": false })
+    );
+    // Idempotent duplicate delivery on conn2 returns accepted=true without writing a second log line.
+    let conn2_dup_reply = success_value(
+        request(
+            conn2.as_mut().unwrap(),
+            "401",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": conn2_marker,
+                "operation": "open",
+                "store": "open",
+                "valueBytes": null,
+                "elapsedMs": 10015,
+                "visibilityState": "hidden",
+                "lateAnswer": "success",
+                "lateElapsedMs": 13015,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(
+        conn2_dup_reply,
+        json!({ "accepted": true, "rateLimited": false })
+    );
+
+    close_socket(&mut conn1).await;
+    close_socket(&mut conn2).await;
+    handle.shutdown();
+    handle.join().await.expect("first server joins");
+
+    // 4. Restart the server on the same data root with Profiler OFF, export the diagnostics bundle
+    // ZIP, and verify the persisted server warning logs survived restart without sensitive extras.
+    let restart_config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_desktop(DESKTOP_BOOTSTRAP)
+        .expect("restart config");
+    let restarted = ServerRuntime::start(restart_config)
+        .await
+        .expect("restarted server starts");
+    let restarted_base = format!("http://{}", restarted.local_addr());
+    let restarted_admin_access = exchange(&client, &restarted_base, DESKTOP_BOOTSTRAP).await;
+    let bundle_response = client
+        .post(format!("{restarted_base}/api/diagnostics/logs.zip"))
+        .bearer_auth(&restarted_admin_access)
+        .json(&json!({ "frontendLog": "" }))
+        .send()
+        .await
+        .expect("download bundle zip");
+    assert_eq!(bundle_response.status(), reqwest::StatusCode::OK);
+    let zip_bytes = bundle_response.bytes().await.expect("zip bytes");
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).expect("valid bundle zip");
+    let mut combined_logs = String::new();
+    let mut combined_all = String::new();
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).expect("zip entry");
+        let name = entry.name().expect("zip entry name").into_owned();
+        let mut text = String::new();
+        if entry.read_to_string(&mut text).is_ok() {
+            combined_all.push_str(&text);
+            if name.ends_with(".log") {
+                combined_logs.push_str(&text);
+            }
+        }
+    }
+    assert!(
+        combined_logs.contains(accepted_marker),
+        "expected accepted reportId {accepted_marker} in exported bundle logs: {combined_logs}"
+    );
+    assert_eq!(
+        combined_logs.matches(conn2_marker).count(),
+        1,
+        "expected idempotent duplicate delivery for {conn2_marker} to log exactly once: {combined_logs}"
+    );
+    assert!(
+        combined_logs.contains("operation=\"write\"")
+            && combined_logs.contains("store=\"thread\"")
+            && combined_logs.contains("late_answer=\"abort\""),
+        "expected structured storage timeout fields in bundle logs: {combined_logs}"
+    );
+    assert!(
+        !combined_all.contains(dropped_marker),
+        "rate-limited reportId {dropped_marker} must not appear in bundle"
+    );
+    assert!(
+        !combined_all.contains("DO_NOT_LOG_SECRET")
+            && !combined_all.contains("extraSecret")
+            && !combined_all.contains("CANARY_RAW_STRING_IN_NUMERIC"),
+        "rejected payload fields and values must never appear in any bundle entry (including server.trace.ndjson)"
+    );
+
+    restarted.shutdown();
+    restarted.join().await.expect("restarted server joins");
+}
+
+/// In a process of its own: the profiler is process-wide, so turning it on here would race
+/// with sibling servers starting and stopping in the same integration test binary.
+#[tokio::test]
+async fn storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profiler_enabled() {
+    let Some(isolated) = reexec::in_own_process(
+        "storage_timeout_diagnostics_emits_allowlisted_profiler_event_when_profiler_enabled",
+    ) else {
+        return;
+    };
+    let temp = TempDir::new().expect("temp dir");
+    hermetic_providers::write_hermetic_settings(&temp.path().join("userdata"), json!({}));
+    let config = ServerConfig::new(temp.path())
+        .with_bind("127.0.0.1", 0)
+        .with_unsafe_no_auth();
+    let state_dir = config.state_dir();
+    let handle = ServerRuntime::start(config)
+        .await
+        .expect("production server starts");
+    let (socket, _) = connect_async(format!("ws://{}/ws", handle.local_addr()))
+        .await
+        .expect("WebSocket connects");
+    let mut socket = Some(socket);
+
+    // Enable the profiler and wait until it reports enabled=true.
+    let updated = success_value(
+        request(
+            socket.as_mut().unwrap(),
+            "1",
+            "server.updateSettings",
+            json!({ "patch": { "enableProfiler": true } }),
+        )
+        .await,
+    );
+    assert_eq!(updated["enableProfiler"], true);
+    for _ in 0..100 {
+        let status = success_value(
+            request(
+                socket.as_mut().unwrap(),
+                "2",
+                "server.getProfilerStatus",
+                json!({}),
+            )
+            .await,
+        );
+        if status["enabled"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let profiler_report_id = "deafbeef12345678";
+    let reply = success_value(
+        request(
+            socket.as_mut().unwrap(),
+            "3",
+            "diagnostics.reportStorageTimeout",
+            json!({
+                "reportId": profiler_report_id,
+                "operation": "write",
+                "store": "shell",
+                "valueBytes": 2048,
+                "elapsedMs": 10025,
+                "visibilityState": "visible",
+                "lateAnswer": "abort",
+                "lateElapsedMs": 11025,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(reply, json!({ "accepted": true, "rateLimited": false }));
+
+    close_socket(&mut socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
+
+    // Read persisted profiler events-*.ndjson and confirm the emitted client.storage_timeout event.
+    let profiler_dir = bibcode_server::diagnostics::profiler::profiler_dir(&state_dir);
+    let mut matched: Option<Value> = None;
+    for entry in std::fs::read_dir(&profiler_dir).expect("profiler dir exists") {
+        let path = entry.expect("dir entry").path();
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("events-") && name.ends_with(".ndjson"))
+        {
+            continue;
+        }
+        let contents = std::fs::read_to_string(&path).expect("read events ndjson");
+        for line in contents.lines() {
+            if let Ok(event) = serde_json::from_str::<Value>(line)
+                && event["kind"] == "client.storage_timeout"
+                && event["reportId"] == profiler_report_id
+            {
+                matched = Some(event);
+            }
+        }
+    }
+    let event = matched.expect("expected persisted client.storage_timeout profiler event");
+    let obj = event.as_object().expect("event json object");
+    assert_eq!(obj["reportId"], profiler_report_id);
+    assert_eq!(obj["operation"], "write");
+    assert_eq!(obj["store"], "shell");
+    assert_eq!(obj["valueBytes"], 2048);
+    assert_eq!(obj["elapsedMs"], 10025);
+    assert_eq!(obj["visibilityState"], "visible");
+    assert_eq!(obj["lateAnswer"], "abort");
+    assert_eq!(obj["lateElapsedMs"], 11025);
+    for key in obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "v" | "bibcode"
+                    | "seq"
+                    | "sid"
+                    | "eventId"
+                    | "ts"
+                    | "kind"
+                    | "source"
+                    | "reportId"
+                    | "operation"
+                    | "store"
+                    | "valueBytes"
+                    | "elapsedMs"
+                    | "visibilityState"
+                    | "lateAnswer"
+                    | "lateElapsedMs"
+            ),
+            "unexpected field {key} in client.storage_timeout profiler event: {obj:?}"
+        );
+    }
+    isolated.complete();
+}
+
+#[tokio::test]
+async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    let usage = provider_usage::ProviderUsageService::with_usage_access_consent(
+        Vec::new(),
+        Arc::new(move || now),
+        bibcode_server::server_settings::UsageAccessSettings {
+            claude: bibcode_server::server_settings::ProviderUsageAccess::Ask,
+            codex: bibcode_server::server_settings::ProviderUsageAccess::Deny,
+        },
+    );
+    let temp = TempDir::new().expect("temporary directory");
+    let mut registry = RpcRegistry::empty();
+    register_server_terminal_rpc(&mut registry, fixture_services_with_usage(usage));
+    let handle = ServerRuntime::start_with_registry(test_config(&temp), registry)
+        .await
+        .expect("Rust server starts");
+    let mut socket = Some(open_socket(handle.local_addr()).await);
+
+    let result = AssertUnwindSafe(async {
+        let socket = socket.as_mut().expect("socket");
+        let usage =
+            success_value(request(socket, "1", "server.refreshProviderUsage", json!({})).await);
+        assert_eq!(usage["providers"][0]["provider"], "claude");
+        assert_eq!(usage["providers"][0]["status"], "unavailable");
+        assert_eq!(usage["providers"][0]["usageAccess"], "ask");
+        assert_eq!(usage["providers"][1]["provider"], "codex");
+        assert_eq!(usage["providers"][1]["status"], "unavailable");
+        assert_eq!(usage["providers"][1]["usageAccess"], "deny");
+    })
+    .catch_unwind()
+    .await;
+
+    close_socket(&mut socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn server_update_settings_revokes_in_flight_provider_usage_and_guards_reset_over_rpc() {
+    let temp = TempDir::new().expect("temporary directory");
+    let config = test_config(&temp);
+    hermetic_providers::write_hermetic_settings(
+        &config.state_dir(),
+        json!({
+            "usageAccess": {
+                "claude": "allow",
+                "codex": "allow"
+            }
+        }),
+    );
+    let control = bibcode_server::production::control::NativeServerControl::new(
+        config.clone(),
+        json!({ "policy": "test" }),
+    )
+    .await;
+
+    let now = time::OffsetDateTime::now_utc();
+    let claude_calls = Arc::new(AtomicUsize::new(0));
+    let (claude_entered_tx, claude_entered_rx) = tokio::sync::oneshot::channel();
+    let (claude_release_tx, claude_release_rx) = tokio::sync::oneshot::channel();
+    let claude_entered_tx = Arc::new(std::sync::Mutex::new(Some(claude_entered_tx)));
+    let claude_release_rx = Arc::new(std::sync::Mutex::new(Some(claude_release_rx)));
+
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let (codex_entered_tx, codex_entered_rx) = tokio::sync::oneshot::channel();
+    let (codex_release_tx, codex_release_rx) = tokio::sync::oneshot::channel();
+    let codex_entered_tx = Arc::new(std::sync::Mutex::new(Some(codex_entered_tx)));
+    let codex_release_rx = Arc::new(std::sync::Mutex::new(Some(codex_release_rx)));
+
+    let usage = provider_usage::ProviderUsageService::with_usage_access_consent(
+        vec![
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Claude,
+                fetch: Arc::new({
+                    let claude_calls = claude_calls.clone();
+                    let claude_entered_tx = claude_entered_tx.clone();
+                    let claude_release_rx = claude_release_rx.clone();
+                    move || {
+                        let call = claude_calls.fetch_add(1, Ordering::SeqCst);
+                        let claude_entered_tx = claude_entered_tx.clone();
+                        let claude_release_rx = claude_release_rx.clone();
+                        Box::pin(async move {
+                            if call > 0 {
+                                let tx = claude_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = claude_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                            Ok(provider_usage::ProviderUsageSnapshot {
+                                provider: provider_usage::ProviderUsageProvider::Claude,
+                                status: provider_usage::ProviderUsageStatus::Ok,
+                                session: Some(provider_usage::ProviderUsageWindow {
+                                    used_percent: if call == 0 { 20 } else { 88 },
+                                    window_minutes: 300,
+                                    resets_at: None,
+                                    reset_description: None,
+                                }),
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: None,
+                            })
+                        })
+                    }
+                }),
+            },
+            provider_usage::ProviderUsageFetcher {
+                provider: provider_usage::ProviderUsageProvider::Codex,
+                fetch: Arc::new({
+                    let codex_calls = codex_calls.clone();
+                    let codex_entered_tx = codex_entered_tx.clone();
+                    let codex_release_rx = codex_release_rx.clone();
+                    move || {
+                        let call = codex_calls.fetch_add(1, Ordering::SeqCst);
+                        let codex_entered_tx = codex_entered_tx.clone();
+                        let codex_release_rx = codex_release_rx.clone();
+                        Box::pin(async move {
+                            if call > 0 {
+                                let tx = codex_entered_tx.lock().expect("tx").take();
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(());
+                                }
+                                let rx = codex_release_rx.lock().expect("rx").take();
+                                if let Some(rx) = rx {
+                                    let _ = rx.await;
+                                }
+                            }
+                            Ok(provider_usage::ProviderUsageSnapshot {
+                                provider: provider_usage::ProviderUsageProvider::Codex,
+                                status: provider_usage::ProviderUsageStatus::Ok,
+                                session: Some(provider_usage::ProviderUsageWindow {
+                                    used_percent: if call == 0 { 10 } else { 55 },
+                                    window_minutes: 300,
+                                    resets_at: None,
+                                    reset_description: None,
+                                }),
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: None,
+                            })
+                        })
+                    }
+                }),
+            },
+        ],
+        Arc::new(move || now),
+        control.usage_access_settings().await,
+    );
+    control.attach_provider_usage(usage.clone()).await;
+
+    let terminal = terminal::TerminalManager::new(
+        Arc::new(terminal::PortablePtyBackend),
+        terminal::TerminalManagerOptions {
+            subprocess_poll_interval: Duration::from_millis(100),
+            ..terminal::TerminalManagerOptions::default()
+        },
+    );
+    let sampler = Arc::new(diagnostics::NativeProcessSampler::default());
+    let resource_sampler = Arc::new(diagnostics::NativeResourceSampler::new(
+        sampler.clone(),
+        diagnostics::ProcessAttributionRegistry::new(),
+        Arc::new(diagnostics::NotApplicableUiProcessObserver),
+    ));
+    let monitor = Arc::new(diagnostics::DiagnosticsMonitor::new(
+        resource_sampler.clone(),
+        Duration::from_secs(60),
+    ));
+    let relay = cloud::RelayClientService::new(
+        || async {
+            cloud::RelayClientStatus::Missing {
+                version: "1.0.0".into(),
+            }
+        },
+        |_report| async move {
+            Ok(cloud::RelayClientStatus::Missing {
+                version: "1.0.0".into(),
+            })
+        },
+    );
+    let services = ServerTerminalServices::new(
+        terminal,
+        sampler,
+        resource_sampler,
+        monitor,
+        usage.clone(),
+        relay,
+        Arc::new(control),
+    );
+    let mut registry = RpcRegistry::empty();
+    register_server_terminal_rpc(&mut registry, services);
+    let handle = ServerRuntime::start_with_registry(config, registry)
+        .await
+        .expect("Rust server starts");
+    let mut socket = Some(open_socket(handle.local_addr()).await);
+    let mut second_socket = Some(open_socket(handle.local_addr()).await);
+
+    let result = AssertUnwindSafe(async {
+        let socket = socket.as_mut().expect("socket");
+        let second_socket = second_socket.as_mut().expect("second socket");
+
+        let initial =
+            success_value(request(socket, "1", "server.refreshProviderUsage", json!({})).await);
+        assert_eq!(initial["providers"][0]["status"], "ok");
+        assert_eq!(initial["providers"][1]["status"], "ok");
+
+        send_request(
+            socket,
+            "2",
+            "server.refreshProviderUsage",
+            json!({ "providers": ["claude", "codex"], "force": true }),
+        )
+        .await;
+        claude_entered_rx.await.expect("claude entered");
+        codex_entered_rx.await.expect("codex entered");
+
+        let updated = success_value(
+            request(
+                second_socket,
+                "3",
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "claude": "deny" } } }),
+            )
+            .await,
+        );
+        assert_eq!(
+            updated["usageAccess"],
+            json!({ "claude": "deny", "codex": "allow" })
+        );
+
+        let immediate =
+            success_value(request(second_socket, "4", "server.getProviderUsage", json!({})).await);
+        assert_eq!(immediate["providers"][0]["status"], "unavailable");
+        assert_eq!(immediate["providers"][0]["usageAccess"], "deny");
+        assert_eq!(immediate["providers"][0]["session"], Value::Null);
+        assert_eq!(immediate["providers"][1]["usageAccess"], "allow");
+
+        let _ = claude_release_tx.send(());
+        let _ = codex_release_tx.send(());
+        let in_flight_done = success_value(next_message(socket).await);
+        assert_eq!(in_flight_done["providers"][0]["status"], "unavailable");
+        assert_eq!(in_flight_done["providers"][0]["usageAccess"], "deny");
+        assert_eq!(in_flight_done["providers"][1]["status"], "ok");
+        assert_eq!(in_flight_done["providers"][1]["session"]["usedPercent"], 55);
+
+        success_value(
+            request(
+                second_socket,
+                "5",
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "codex": "deny" } } }),
+            )
+            .await,
+        );
+        let reset = request(
+            second_socket,
+            "6",
+            "server.consumeCodexRateLimitReset",
+            json!({ "requestId": "req-1" }),
+        )
+        .await;
+        match reset {
+            ServerMessage::Exit {
+                exit: RpcExit::Failure { cause: ref items },
+                ..
+            } => {
+                let [CauseItem::Fail { error }] = items.as_slice() else {
+                    panic!("expected single failure cause, got {items:?}");
+                };
+                assert_eq!(error["_tag"], "ServerProviderUsageResetError");
+                assert_eq!(error["code"], "usage_access_denied");
+            }
+            other => panic!("expected typed usage_access_denied error, got {other:?}"),
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    close_socket(&mut socket).await;
+    close_socket(&mut second_socket).await;
+    handle.shutdown();
+    handle.join().await.expect("server joins");
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }

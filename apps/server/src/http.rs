@@ -762,6 +762,38 @@ struct EnvironmentCapabilities {
     /// `thread.checkpoint.revert` takes `mode: "conversationOnly"` and a sibling-changes
     /// token, and `orchestration.previewCheckpointRevert` exists (#279).
     conversation_only_rewind: bool,
+    session_renewal: bool,
+    usage_access: bool,
+    git_manager_commit_search: bool,
+    git_manager_set_upstream: bool,
+    git_manager_branch_compare: bool,
+    git_manager_worktree_lifecycle: bool,
+    git_manager_stash_keep_index: bool,
+    git_manager_reflog: bool,
+    git_manager_repo_overview: bool,
+}
+
+impl Default for EnvironmentCapabilities {
+    fn default() -> Self {
+        Self {
+            repository_identity: true,
+            remote_update_control: true,
+            remote_update_progress: true,
+            terminal_ordered_input: true,
+            terminal_size_ownership: true,
+            preview_tunnels: true,
+            conversation_only_rewind: true,
+            session_renewal: true,
+            usage_access: true,
+            git_manager_commit_search: true,
+            git_manager_set_upstream: true,
+            git_manager_branch_compare: true,
+            git_manager_worktree_lifecycle: true,
+            git_manager_stash_keep_index: true,
+            git_manager_reflog: true,
+            git_manager_repo_overview: true,
+        }
+    }
 }
 
 async fn environment_descriptor(State(state): State<AppState>) -> Json<EnvironmentDescriptor> {
@@ -782,15 +814,7 @@ async fn environment_descriptor(State(state): State<AppState>) -> Json<Environme
         remote_update_support: config.remote_update_support,
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
         min_compatible_remote_protocol: MIN_COMPATIBLE_REMOTE_PROTOCOL,
-        capabilities: EnvironmentCapabilities {
-            repository_identity: true,
-            remote_update_control: true,
-            remote_update_progress: true,
-            terminal_ordered_input: true,
-            terminal_size_ownership: true,
-            preview_tunnels: true,
-            conversation_only_rewind: true,
-        },
+        capabilities: EnvironmentCapabilities::default(),
     })
 }
 
@@ -1786,5 +1810,69 @@ mod tests {
             internal_server_error().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn environment_descriptor_advertises_session_renewal_and_usage_access() {
+        let mut config = ServerConfig::new("unused-descriptor-root");
+        config.storage_instance_id = Some(crate::persistence::StorageInstanceId::from_uuid(
+            uuid::Uuid::nil(),
+        ));
+        let json = serde_json::to_value(EnvironmentDescriptor {
+            environment_id: config.environment_id.clone(),
+            label: config.environment_label.clone(),
+            platform: PlatformDescriptor {
+                os: platform_os(),
+                arch: platform_arch(),
+            },
+            server_version: config.server_version.clone(),
+            storage_instance_id: config.storage_instance_id.unwrap().to_string(),
+            boot_id: config.boot_id.map(|id| id.to_string()),
+            remote_update_support: config.remote_update_support,
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            min_compatible_remote_protocol: MIN_COMPATIBLE_REMOTE_PROTOCOL,
+            capabilities: EnvironmentCapabilities::default(),
+        })
+        .expect("serialize descriptor");
+        assert_eq!(json["capabilities"]["sessionRenewal"], true);
+        assert_eq!(json["capabilities"]["usageAccess"], true);
+    }
+
+    #[test]
+    fn environment_descriptor_advertises_plan4_git_manager_capabilities() {
+        let mut config = ServerConfig::new("unused-descriptor-root");
+        config.storage_instance_id = Some(crate::persistence::StorageInstanceId::from_uuid(
+            uuid::Uuid::nil(),
+        ));
+        let json = serde_json::to_value(EnvironmentDescriptor {
+            environment_id: config.environment_id.clone(),
+            label: config.environment_label.clone(),
+            platform: PlatformDescriptor {
+                os: platform_os(),
+                arch: platform_arch(),
+            },
+            server_version: config.server_version.clone(),
+            storage_instance_id: config.storage_instance_id.unwrap().to_string(),
+            boot_id: config.boot_id.map(|id| id.to_string()),
+            remote_update_support: config.remote_update_support,
+            remote_protocol_version: REMOTE_PROTOCOL_VERSION,
+            min_compatible_remote_protocol: MIN_COMPATIBLE_REMOTE_PROTOCOL,
+            capabilities: EnvironmentCapabilities::default(),
+        })
+        .expect("serialize descriptor");
+        for capability in [
+            "gitManagerCommitSearch",
+            "gitManagerSetUpstream",
+            "gitManagerBranchCompare",
+            "gitManagerWorktreeLifecycle",
+            "gitManagerStashKeepIndex",
+            "gitManagerReflog",
+            "gitManagerRepoOverview",
+        ] {
+            assert_eq!(
+                json["capabilities"][capability], true,
+                "HTTP environment descriptor did not advertise {capability}"
+            );
+        }
     }
 }

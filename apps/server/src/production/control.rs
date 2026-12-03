@@ -309,6 +309,19 @@ impl fmt::Debug for AgentActivityHandlerSlot {
     }
 }
 
+#[derive(Clone, Default)]
+struct UsageAccessHandlerSlot {
+    handler: Arc<RwLock<Option<crate::provider_usage::ProviderUsageService>>>,
+}
+
+impl fmt::Debug for UsageAccessHandlerSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("UsageAccessHandlerSlot")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ProviderRefreshState {
     last_completed: Option<Instant>,
@@ -428,6 +441,7 @@ pub struct NativeServerControl {
     /// Bumped under the keybinding rules' write lock at each keybindings write.
     keybindings_version: Arc<AtomicU64>,
     agent_activity_handler: AgentActivityHandlerSlot,
+    usage_access_handler: UsageAccessHandlerSlot,
     next_provider_probe_sequence: Arc<AtomicU64>,
     latest_committed_provider_probe_sequence: Arc<AtomicU64>,
     #[cfg(test)]
@@ -439,6 +453,8 @@ pub struct NativeServerControl {
     settings_update_barrier: Arc<RwLock<Option<Arc<Barrier>>>>,
     #[cfg(test)]
     next_settings_persisted_pause: Arc<Mutex<Option<ProviderProbePause>>>,
+    #[cfg(test)]
+    next_usage_access_notify_pause: Arc<Mutex<Option<ProviderProbePause>>>,
     #[cfg(test)]
     next_provider_capabilities_pause: Arc<Mutex<Option<ProviderProbePause>>>,
     #[cfg(test)]
@@ -467,6 +483,7 @@ pub struct NativeServerControl {
     full_provider_refresh_running: Arc<AtomicBool>,
     provider_refresh_state: Arc<std::sync::Mutex<ProviderRefreshState>>,
     activity_protocol_registered: Arc<AtomicBool>,
+    storage_timeout_diagnostics_registered: Arc<AtomicBool>,
     /// Cleared by the startup Git version read when Git is older than 2.38.
     merge_into_git_supported: Arc<AtomicBool>,
     config_events: broadcast::Sender<Value>,
@@ -519,13 +536,16 @@ impl NativeServerControl {
         let settings_path = state_directory.join("settings.json");
         let keybindings_path = state_directory.join("keybindings.json");
         let (mut settings, settings_load_error) = match read_json::<Value>(&settings_path).await {
-            Ok(Some(settings)) => match validate_settings_document(&settings) {
-                Ok(()) => (settings, None),
-                Err(cause) => (
-                    json!({}),
-                    Some(settings_error(&settings_path, "normalize", &cause)),
-                ),
-            },
+            Ok(Some(mut settings)) => {
+                sanitize_persisted_usage_access(&mut settings);
+                match validate_settings_document(&settings) {
+                    Ok(()) => (settings, None),
+                    Err(cause) => (
+                        json!({}),
+                        Some(settings_error(&settings_path, "normalize", &cause)),
+                    ),
+                }
+            }
             Ok(None) => (json!({}), None),
             Err(error) => (
                 json!({}),
@@ -579,6 +599,7 @@ impl NativeServerControl {
             providers_version: Arc::new(AtomicU64::new(0)),
             keybindings_version: Arc::new(AtomicU64::new(0)),
             agent_activity_handler: AgentActivityHandlerSlot::default(),
+            usage_access_handler: UsageAccessHandlerSlot::default(),
             next_provider_probe_sequence: Arc::new(AtomicU64::new(0)),
             latest_committed_provider_probe_sequence: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -590,6 +611,8 @@ impl NativeServerControl {
             settings_update_barrier: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             next_settings_persisted_pause: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            next_usage_access_notify_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             next_provider_capabilities_pause: Arc::new(Mutex::new(None)),
             #[cfg(test)]
@@ -619,6 +642,7 @@ impl NativeServerControl {
                 std::sync::Mutex::new(ProviderRefreshState::default()),
             ),
             activity_protocol_registered: Arc::new(AtomicBool::new(false)),
+            storage_timeout_diagnostics_registered: Arc::new(AtomicBool::new(false)),
             merge_into_git_supported: Arc::new(AtomicBool::new(true)),
             config_events,
             trace_diagnostics,
@@ -658,11 +682,20 @@ impl NativeServerControl {
             .store(true, Ordering::Release);
     }
 
+    /// Advertises `storageTimeoutDiagnostics` only when `diagnostics.reportStorageTimeout` is
+    /// registered on the RPC router (#448).
+    pub(super) fn set_storage_timeout_diagnostics_registered(&self, registered: bool) {
+        self.storage_timeout_diagnostics_registered
+            .store(registered, Ordering::Release);
+    }
+
     fn environment(&self) -> Value {
         environment_descriptor(
             &self.config,
             self.activity_protocol_registered.load(Ordering::Acquire),
             self.merge_into_git_supported.load(Ordering::Acquire),
+            self.storage_timeout_diagnostics_registered
+                .load(Ordering::Acquire),
         )
     }
 
@@ -768,6 +801,18 @@ impl NativeServerControl {
         handler: Arc<dyn AgentActivitySettingsHandler>,
     ) {
         *self.agent_activity_handler.handler.write().await = Some(handler);
+    }
+
+    pub async fn usage_access_settings(&self) -> crate::server_settings::UsageAccessSettings {
+        usage_access_settings_from_document(&*self.settings.read().await)
+    }
+
+    pub async fn attach_provider_usage(&self, usage: crate::provider_usage::ProviderUsageService) {
+        let settings = self.settings.read().await;
+        *self.usage_access_handler.handler.write().await = Some(usage.clone());
+        usage
+            .on_usage_access_changed(usage_access_settings_from_document(&settings))
+            .await;
     }
 
     pub async fn agent_activity_enabled(&self, source: AgentActivitySource) -> bool {
@@ -920,7 +965,30 @@ impl NativeServerControl {
                     .as_ref()
                         == Some(target)
                 });
-            *commit_control.settings.write().await = next.clone();
+            let mut settings_guard = commit_control.settings.write().await;
+            *settings_guard = next.clone();
+            #[cfg(test)]
+            if let Some(pause) = commit_control
+                .next_usage_access_notify_pause
+                .lock()
+                .await
+                .take()
+            {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            let usage = commit_control
+                .usage_access_handler
+                .handler
+                .read()
+                .await
+                .clone();
+            if let Some(usage) = usage {
+                usage
+                    .on_usage_access_changed(usage_access_settings_from_document(&next))
+                    .await;
+            }
+            drop(settings_guard);
             let next_fetch_interval = automatic_git_fetch_interval(&next);
             commit_control
                 .automatic_git_fetch_interval
@@ -1047,6 +1115,13 @@ impl NativeServerControl {
     async fn install_next_settings_persisted_pause(&self) -> ProviderProbePause {
         let pause = ProviderProbePause::new();
         *self.next_settings_persisted_pause.lock().await = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn install_next_usage_access_notify_pause(&self) -> ProviderProbePause {
+        let pause = ProviderProbePause::new();
+        *self.next_usage_access_notify_pause.lock().await = Some(pause.clone());
         pause
     }
 
@@ -2678,10 +2753,14 @@ impl ProductionServerControl for NativeServerControl {
                         control.activity_protocol_registered.load(Ordering::Acquire);
                     let merge_into_git_supported =
                         control.merge_into_git_supported.load(Ordering::Acquire);
+                    let storage_timeout_diagnostics_registered = control
+                        .storage_timeout_diagnostics_registered
+                        .load(Ordering::Acquire);
                     let environment = environment_descriptor(
                         &control.config,
                         activity_protocol_registered,
                         merge_into_git_supported,
+                        storage_timeout_diagnostics_registered,
                     );
                     if send_event(
                         &sender,
@@ -2713,6 +2792,7 @@ impl ProductionServerControl for NativeServerControl {
                                     &control.config,
                                     activity_protocol_registered,
                                     merge_into_git_supported,
+                                    storage_timeout_diagnostics_registered,
                                 ),
                             },
                         }),
@@ -2922,6 +3002,23 @@ fn validate_settings_document(settings: &Value) -> Result<(), String> {
             .as_object()
             .ok_or_else(|| "agentMessaging must be an object".to_owned())?;
         validate_optional_bool(agent_messaging, "enabled")?;
+    }
+    if let Some(usage_access) = object.get("usageAccess") {
+        let usage_access = usage_access
+            .as_object()
+            .ok_or_else(|| "usageAccess must be an object".to_owned())?;
+        for provider in ["claude", "codex"] {
+            if let Some(value) = usage_access.get(provider) {
+                match value.as_str() {
+                    Some("ask" | "allow" | "deny") => {}
+                    _ => {
+                        return Err(format!(
+                            "usageAccess.{provider} must be \"ask\", \"allow\", or \"deny\""
+                        ));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3302,6 +3399,44 @@ fn validate_provider_options(options: &Value, field: &str) -> Result<(), String>
     Ok(())
 }
 
+fn usage_access_settings_from_document(
+    settings: &Value,
+) -> crate::server_settings::UsageAccessSettings {
+    let Some(usage_access) = settings.get("usageAccess").and_then(Value::as_object) else {
+        return crate::server_settings::UsageAccessSettings::default();
+    };
+    crate::server_settings::UsageAccessSettings {
+        claude: usage_access
+            .get("claude")
+            .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+        codex: usage_access
+            .get("codex")
+            .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+    }
+}
+
+fn sanitize_persisted_usage_access(settings: &mut Value) {
+    let Some(object) = settings.as_object_mut() else {
+        return;
+    };
+    let Some(usage_access) = object.get_mut("usageAccess") else {
+        return;
+    };
+    let Some(usage_access_obj) = usage_access.as_object_mut() else {
+        *usage_access = json!({});
+        return;
+    };
+    for provider in ["claude", "codex"] {
+        if let Some(value) = usage_access_obj.get_mut(provider)
+            && !matches!(value.as_str(), Some("ask" | "allow" | "deny"))
+        {
+            *value = json!("ask");
+        }
+    }
+}
+
 fn apply_settings_defaults(settings: &mut Value) {
     if !settings.is_object() {
         *settings = json!({});
@@ -3342,6 +3477,7 @@ fn apply_settings_defaults(settings: &mut Value) {
             "providerSessionDefaults": {},
             "terminal": { "webglEnabled": true },
             "agentMessaging": { "enabled": false },
+            "usageAccess": { "claude": "ask", "codex": "ask" },
         }),
     );
     // A blank path reads as the default, as the settings contract decodes it.
@@ -3551,6 +3687,7 @@ fn environment_descriptor(
     config: &ServerConfig,
     activity_protocol_registered: bool,
     merge_into_git_supported: bool,
+    storage_timeout_diagnostics_registered: bool,
 ) -> Value {
     // Built apart from the descriptor: one literal holding both exceeds `json!`'s recursion limit.
     let mut capabilities = json!({
@@ -3597,17 +3734,27 @@ fn environment_descriptor(
         "threadDeleteOnlyIfUnused": true,
     });
     // Outside the literal above, which is at `json!`'s recursion limit.
+    capabilities["gitManagerCommitSearch"] = json!(true);
+    capabilities["gitManagerSetUpstream"] = json!(true);
+    capabilities["gitManagerBranchCompare"] = json!(true);
+    capabilities["gitManagerWorktreeLifecycle"] = json!(true);
+    capabilities["gitManagerStashKeepIndex"] = json!(true);
+    capabilities["gitManagerReflog"] = json!(true);
+    capabilities["gitManagerRepoOverview"] = json!(true);
     capabilities["terminalUserInputClaim"] = json!(true);
     capabilities["terminalPasteAssembly"] = json!(true);
     capabilities["agentMessaging"] = json!(true);
     capabilities["sendRequests"] = json!(true);
     capabilities["readOnlyCodexReviews"] = json!(true);
     capabilities["terminalSizeHandOver"] = json!(true);
+    capabilities["sessionRenewal"] = json!(true);
+    capabilities["usageAccess"] = json!(true);
     // A flag is advertised only when every method it promises is registered.
     capabilities["pipelinesReads"] =
         json!(crate::production::pipelines_rpc::pipelines_reads_registered());
     capabilities["pipelinesMutations"] =
         json!(crate::production::pipelines_rpc::pipelines_mutations_registered());
+    capabilities["storageTimeoutDiagnostics"] = json!(storage_timeout_diagnostics_registered);
     json!({
         "environmentId": config.environment_id,
         "label": config.environment_label,
@@ -10322,7 +10469,7 @@ done
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
         for supported in [true, false] {
-            let descriptor = environment_descriptor(&config, false, supported);
+            let descriptor = environment_descriptor(&config, false, supported, false);
             assert_eq!(
                 descriptor["capabilities"]["gitManagerMergeIntoOperations"],
                 supported
@@ -10330,11 +10477,43 @@ done
         }
     }
 
+    #[tokio::test]
+    async fn environment_descriptor_gates_storage_timeout_diagnostics_on_rpc_registration() {
+        let temp = tempfile::tempdir().expect("state directory");
+        let config = running_test_config(temp.path());
+        hermetic_providers::write_hermetic_settings(&config.state_dir(), json!({}));
+        let control = NativeServerControl::new(config.clone(), json!({"policy": "test"})).await;
+
+        let empty_registry = crate::rpc::RpcRegistry::empty();
+        control.set_storage_timeout_diagnostics_registered(
+            empty_registry.has_method("diagnostics.reportStorageTimeout"),
+        );
+        assert_eq!(
+            control.config_snapshot().await["environment"]["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
+
+        let mut registered_registry = crate::rpc::RpcRegistry::empty();
+        registered_registry.register_unary(
+            "diagnostics.reportStorageTimeout",
+            |_request, _cancellation| async move {
+                Ok(json!({ "accepted": true, "rateLimited": false }))
+            },
+        );
+        control.set_storage_timeout_diagnostics_registered(
+            registered_registry.has_method("diagnostics.reportStorageTimeout"),
+        );
+        assert_eq!(
+            control.config_snapshot().await["environment"]["capabilities"]["storageTimeoutDiagnostics"],
+            true
+        );
+    }
+
     #[test]
     fn environment_descriptor_advertises_complete_worktree_catalog_surface() {
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, true);
         assert_eq!(descriptor["capabilities"]["repositoryIdentity"], true);
         assert_eq!(descriptor["capabilities"]["worktreeCatalog"], true);
         assert_eq!(
@@ -10344,6 +10523,9 @@ done
         assert_eq!(descriptor["capabilities"]["vcsStatusSummary"], true);
         for capability in [
             "gitManagerReads",
+            "gitManagerCommitSearch",
+            "gitManagerSetUpstream",
+            "gitManagerBranchCompare",
             "gitManagerCommitOperations",
             "gitManagerBranchSyncOperations",
             "gitManagerStashMergeOperations",
@@ -10351,6 +10533,10 @@ done
             "gitManagerPartialStaging",
             "gitManagerRewriteOperations",
             "gitManagerTagOperations",
+            "gitManagerWorktreeLifecycle",
+            "gitManagerStashKeepIndex",
+            "gitManagerReflog",
+            "gitManagerRepoOverview",
             "gitManagerLiveSignal",
             "gitManagerPullRequests",
             "gitPullRequestBranchSelection",
@@ -10380,7 +10566,7 @@ done
         let temp = tempfile::tempdir().expect("state directory");
         let mut config = running_test_config(temp.path());
         config.boot_id = Some(uuid::Uuid::nil());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, false);
         assert_eq!(descriptor["bootId"], "00000000-0000-0000-0000-000000000000");
         assert_eq!(descriptor["capabilities"]["remoteUpdateControl"], true);
         assert_eq!(descriptor["capabilities"]["remoteUpdateProgress"], true);
@@ -10407,7 +10593,13 @@ done
         // `server.getConfig` carries this descriptor; a client downloads a remote
         // environment's logs only when it says so (#194).
         assert_eq!(descriptor["capabilities"]["diagnosticLogs"], true);
+        assert_eq!(
+            descriptor["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
         assert_eq!(descriptor["capabilities"]["attachmentStaging"], true);
+        assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
+        assert_eq!(descriptor["capabilities"]["usageAccess"], true);
         assert_eq!(
             descriptor["remoteUpdateSupport"],
             serde_json::json!({
@@ -10422,7 +10614,7 @@ done
     fn environment_descriptor_advertises_the_protocol_compatibility_window() {
         let temp = tempfile::tempdir().expect("state directory");
         let config = running_test_config(temp.path());
-        let descriptor = environment_descriptor(&config, false, true);
+        let descriptor = environment_descriptor(&config, false, true, false);
         assert_eq!(descriptor["remoteProtocolVersion"], 1);
         assert_eq!(descriptor["minCompatibleRemoteProtocol"], 1);
     }
@@ -10445,9 +10637,13 @@ done
         let expected = prepared.storage_instance_id.to_string();
         config.storage_instance_id = Some(prepared.storage_instance_id);
 
-        let descriptor = environment_descriptor(&config, true, true);
+        let descriptor = environment_descriptor(&config, true, true, false);
 
         assert_eq!(descriptor["storageInstanceId"], expected);
+        assert_eq!(
+            descriptor["capabilities"]["storageTimeoutDiagnostics"],
+            false
+        );
         let encoded = descriptor.to_string();
         assert!(!encoded.contains(&resolved.requested.display().to_string()));
         assert!(!encoded.contains(&resolved.effective.display().to_string()));
@@ -10486,15 +10682,15 @@ done
         assert!(!platform_os().is_empty());
         assert!(!platform_arch().is_empty());
         assert!(
-            environment_descriptor(&config, false, true)["capabilities"]["repositoryIdentity"]
+            environment_descriptor(&config, false, true, false)["capabilities"]["repositoryIdentity"]
                 == true
         );
         assert_eq!(
-            environment_descriptor(&config, false, true)["capabilities"]["worktreeCatalog"],
+            environment_descriptor(&config, false, true, false)["capabilities"]["worktreeCatalog"],
             true
         );
         assert_eq!(
-            environment_descriptor(&config, false, true)["capabilities"]["worktreeCatalogRefreshReason"],
+            environment_descriptor(&config, false, true, false)["capabilities"]["worktreeCatalogRefreshReason"],
             true
         );
         let editors = available_editors();
@@ -10720,5 +10916,227 @@ done
             control.settings.read().await["enableAssistantStreaming"],
             true
         );
+    }
+
+    #[tokio::test]
+    async fn usage_access_defaults_sanitizes_corrupt_disk_rejects_invalid_patches_and_merges_partial_updates()
+     {
+        // Upgraded environment without usageAccess loads as ask/ask without settings_load_error.
+        let upgraded_temp = tempfile::tempdir().expect("tempdir");
+        let upgraded_config = running_test_config(upgraded_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &upgraded_config.state_dir(),
+            json!({ "enableAssistantStreaming": true }),
+        );
+        let upgraded = NativeServerControl::new(upgraded_config, json!({})).await;
+        assert!(upgraded.settings_load_error.is_none());
+        let upgraded_settings = upgraded
+            .call("server.getSettings", json!({}), CancellationToken::new())
+            .await
+            .expect("getSettings");
+        assert_eq!(
+            upgraded_settings["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+        assert_eq!(upgraded.environment()["capabilities"]["usageAccess"], true);
+
+        // Corrupt usageAccess on disk falls back to ask without settings_load_error.
+        let corrupt_temp = tempfile::tempdir().expect("tempdir");
+        let corrupt_config = ServerConfig::new(corrupt_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &corrupt_config.state_dir(),
+            json!({ "usageAccess": { "claude": "always", "codex": 42 } }),
+        );
+        let corrupt = NativeServerControl::new(corrupt_config, json!({})).await;
+        assert!(
+            corrupt.settings_load_error.is_none(),
+            "corrupt disk usageAccess must not set settings_load_error: {:?}",
+            corrupt.settings_load_error
+        );
+        assert_eq!(
+            corrupt.settings.read().await["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+
+        // Non-object usageAccess on disk also falls back cleanly.
+        let non_obj_temp = tempfile::tempdir().expect("tempdir");
+        let non_obj_config = ServerConfig::new(non_obj_temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &non_obj_config.state_dir(),
+            json!({ "usageAccess": "allow" }),
+        );
+        let non_obj = NativeServerControl::new(non_obj_config, json!({})).await;
+        assert!(non_obj.settings_load_error.is_none());
+        assert_eq!(
+            non_obj.settings.read().await["usageAccess"],
+            json!({ "claude": "ask", "codex": "ask" })
+        );
+
+        // Incoming server.updateSettings patch with invalid literal is rejected.
+        assert!(
+            upgraded
+                .call(
+                    "server.updateSettings",
+                    json!({ "patch": { "usageAccess": { "claude": "always" } } }),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            upgraded
+                .call(
+                    "server.updateSettings",
+                    json!({ "patch": { "usageAccess": "allow" } }),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+
+        // Partial update preserves sibling provider and survives restart.
+        upgraded
+            .call(
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "codex": "deny" } } }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("set codex deny");
+        let updated = upgraded
+            .call(
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "claude": "allow" } } }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("set claude allow");
+        assert_eq!(
+            updated["usageAccess"],
+            json!({ "claude": "allow", "codex": "deny" })
+        );
+
+        let restarted =
+            NativeServerControl::new(ServerConfig::new(upgraded_temp.path()), json!({})).await;
+        assert!(restarted.settings_load_error.is_none());
+        let reloaded = restarted
+            .call("server.getSettings", json!({}), CancellationToken::new())
+            .await
+            .expect("getSettings after restart");
+        assert_eq!(
+            reloaded["usageAccess"],
+            json!({ "claude": "allow", "codex": "deny" })
+        );
+    }
+
+    #[tokio::test]
+    async fn get_settings_never_observes_deny_before_provider_usage_finishes_revoking() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = running_test_config(temp.path());
+        hermetic_providers::write_hermetic_settings(
+            &config.state_dir(),
+            json!({ "usageAccess": { "claude": "allow", "codex": "allow" } }),
+        );
+        let control = NativeServerControl::new(config, json!({})).await;
+        let now = time::OffsetDateTime::now_utc();
+        let usage = crate::provider_usage::ProviderUsageService::with_usage_access_consent(
+            vec![crate::provider_usage::ProviderUsageFetcher {
+                provider: crate::provider_usage::ProviderUsageProvider::Claude,
+                fetch: Arc::new(move || {
+                    Box::pin(async move {
+                        Ok(crate::provider_usage::ProviderUsageSnapshot {
+                            provider: crate::provider_usage::ProviderUsageProvider::Claude,
+                            status: crate::provider_usage::ProviderUsageStatus::Ok,
+                            session: Some(crate::provider_usage::ProviderUsageWindow {
+                                used_percent: 42,
+                                window_minutes: 300,
+                                resets_at: None,
+                                reset_description: None,
+                            }),
+                            weekly: None,
+                            fable_weekly: None,
+                            window_groups: Vec::new(),
+                            plan_type: None,
+                            rate_limit_reset_credits: None,
+                            updated_at: now,
+                            error: None,
+                            metadata: std::collections::BTreeMap::new(),
+                            usage_access: None,
+                        })
+                    })
+                }),
+            }],
+            Arc::new(move || now),
+            control.usage_access_settings().await,
+        );
+        control.attach_provider_usage(usage.clone()).await;
+
+        let initial = usage
+            .refresh(Some(vec![
+                crate::provider_usage::ProviderUsageProvider::Claude,
+            ]))
+            .await;
+        assert_eq!(
+            initial.providers[0].status,
+            crate::provider_usage::ProviderUsageStatus::Ok
+        );
+
+        let pause = control.install_next_usage_access_notify_pause().await;
+        let update = tokio::spawn({
+            let control = control.clone();
+            async move {
+                control
+                    .call(
+                        "server.updateSettings",
+                        json!({ "patch": { "usageAccess": { "claude": "deny" } } }),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .expect("updateSettings")
+            }
+        });
+        pause.entered.notified().await;
+
+        let mut observer = tokio::spawn({
+            let control = control.clone();
+            let usage = usage.clone();
+            async move {
+                let settings = control
+                    .call("server.getSettings", json!({}), CancellationToken::new())
+                    .await
+                    .expect("getSettings");
+                let snapshot = usage.read().await;
+                (settings, snapshot)
+            }
+        });
+
+        tokio::select! {
+            res = &mut observer => {
+                pause.release.notify_one();
+                let (settings, snapshot) = res.expect("observer");
+                assert_eq!(settings["usageAccess"]["claude"], "deny");
+                assert_eq!(
+                    snapshot.providers[0].status,
+                    crate::provider_usage::ProviderUsageStatus::Unavailable,
+                    "server.getSettings observed deny while ProviderUsageService still returned cached snapshot: {:?}",
+                    snapshot.providers[0]
+                );
+            }
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                pause.release.notify_one();
+                let (settings, snapshot) = observer.await.expect("observer after release");
+                assert_eq!(settings["usageAccess"]["claude"], "deny");
+                assert_eq!(
+                    snapshot.providers[0].status,
+                    crate::provider_usage::ProviderUsageStatus::Unavailable
+                );
+                assert_eq!(
+                    snapshot.providers[0].usage_access,
+                    Some(crate::server_settings::ProviderUsageAccess::Deny)
+                );
+                assert!(snapshot.providers[0].session.is_none());
+            }
+        }
+        update.await.expect("updateSettings join");
     }
 }

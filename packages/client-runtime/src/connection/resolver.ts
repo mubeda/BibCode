@@ -148,6 +148,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
     if (!isBearerCredential(credential)) {
       return yield* credentialMissingError(target.connectionId);
     }
+    const hasStagedBearer = profile.hostKey !== null && credential.stagedBearerToken !== undefined;
     const authorized = yield* remote.authorizeBearer({
       // The host declares its own id; the registry key is the client's. For a
       // paired remote those differ, so the endpoint is checked against what it
@@ -155,7 +156,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       expectedEnvironmentId: bearerServerEnvironmentId(target),
       httpBaseUrl: profile.httpBaseUrl,
       wsBaseUrl: profile.wsBaseUrl,
-      bearerToken: credential.token,
+      bearerToken: hasStagedBearer ? credential.stagedBearerToken! : credential.token,
       hostKey: profile.hostKey,
     });
     return {
@@ -165,7 +166,13 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       httpBaseUrl: authorized.httpBaseUrl,
       socketUrl: authorized.socketUrl,
       httpAuthorization: authorized.e2ee === null ? authorized.httpAuthorization : null,
-      e2ee: authorized.e2ee,
+      e2ee:
+        authorized.e2ee !== null && hasStagedBearer
+          ? {
+              ...authorized.e2ee,
+              fallbackBearerCredential: credential.token,
+            }
+          : authorized.e2ee,
       target,
     } satisfies PreparedConnection;
   });

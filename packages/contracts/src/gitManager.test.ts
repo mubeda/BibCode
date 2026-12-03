@@ -3,12 +3,15 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   GitManagerBlockedReason,
+  GitManagerChangedFile,
   GitManagerCommitEntry,
   GitManagerCommitPage,
+  GitManagerCompareBranchResult,
   GitManagerConflictState,
   GitManagerDiff,
   GitManagerDiscardResult,
   GitManagerDiffSource,
+  GitManagerGetDiffInput,
   GitManagerMergePreview,
   GitManagerOperationError,
   GitManagerOperationEvent,
@@ -22,6 +25,9 @@ import {
 } from "./gitManager.ts";
 
 const decodeGitManagerBlockedReason = Schema.decodeUnknownSync(GitManagerBlockedReason);
+const decodeGitManagerChangedFile = Schema.decodeUnknownSync(GitManagerChangedFile);
+const decodeGitManagerCompareBranchResult = Schema.decodeUnknownSync(GitManagerCompareBranchResult);
+const decodeGitManagerGetDiffInput = Schema.decodeUnknownSync(GitManagerGetDiffInput);
 const decodeGitManagerPreviewMergeInput = Schema.decodeUnknownSync(GitManagerPreviewMergeInput);
 const decodeGitManagerWorktreeEntry = Schema.decodeUnknownSync(GitManagerWorktreeEntry);
 const decodeGitManagerRefEntry = Schema.decodeUnknownSync(GitManagerRefEntry);
@@ -89,6 +95,51 @@ describe("Git Manager wire schemas", () => {
     expect(decoded.blocked[0]?.message).toBe(
       "Delete is blocked while the branch is checked out elsewhere.",
     );
+  });
+
+  it("decodes optional lastCommitAt when present, null, or absent from older servers", () => {
+    const base = {
+      name: "topic",
+      tipSha: "abc123",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    };
+    expect(decodeGitManagerRefEntry(base).lastCommitAt).toBeUndefined();
+    expect(decodeGitManagerRefEntry({ ...base, lastCommitAt: null }).lastCommitAt).toBeNull();
+    expect(
+      decodeGitManagerRefEntry({ ...base, lastCommitAt: 1_700_000_000_000 }).lastCommitAt,
+    ).toBe(1_700_000_000_000);
+  });
+
+  it("decodes optional upstreamRemote when present, null, or absent from older servers", () => {
+    const base = {
+      name: "topic",
+      tipSha: "abc123",
+      upstream: "origin/fork/topic",
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    };
+    expect(decodeGitManagerRefEntry(base).upstreamRemote).toBeUndefined();
+    expect(decodeGitManagerRefEntry({ ...base, upstreamRemote: null }).upstreamRemote).toBeNull();
+    expect(decodeGitManagerRefEntry({ ...base, upstreamRemote: "origin" }).upstreamRemote).toBe(
+      "origin",
+    );
+    expect(decodeGitManagerRefEntry(base).upstreamRemoteBranch).toBeUndefined();
+    expect(
+      decodeGitManagerRefEntry({ ...base, upstreamRemoteBranch: null }).upstreamRemoteBranch,
+    ).toBeNull();
+    expect(
+      decodeGitManagerRefEntry({ ...base, upstreamRemoteBranch: "published" }).upstreamRemoteBranch,
+    ).toBe("published");
   });
 
   it("decodes the complete repository refs snapshot", () => {
@@ -221,6 +272,14 @@ describe("Git Manager wire schemas", () => {
       { ...base, _tag: "merge", source: "topic", noVerify: false },
       { ...base, _tag: "merge-into", source: "refs/heads/topic", target: "main" },
       { ...base, _tag: "rebase", base: "main", target: "topic" },
+      {
+        ...base,
+        _tag: "rebase",
+        base: "main",
+        target: "topic",
+        expectedBranch: "topic",
+        expectedHeadSha: "a".repeat(40),
+      },
       { ...base, _tag: "resolve-conflict", path: "src/file.ts", side: "ours" },
       { ...base, _tag: "tag-create", name: "v1.0.0", sha: "abcdef123456" },
     ];
@@ -232,9 +291,23 @@ describe("Git Manager wire schemas", () => {
       "merge",
       "merge-into",
       "rebase",
+      "rebase",
       "resolve-conflict",
       "tag-create",
     ]);
+    const rebaseWithExpected = decode({
+      ...base,
+      _tag: "rebase",
+      base: "main",
+      target: "topic",
+      expectedBranch: "topic",
+      expectedHeadSha: "a".repeat(40),
+    });
+    expect(rebaseWithExpected._tag).toBe("rebase");
+    if (rebaseWithExpected._tag === "rebase") {
+      expect(rebaseWithExpected.expectedBranch).toBe("topic");
+      expect(rebaseWithExpected.expectedHeadSha).toBe("a".repeat(40));
+    }
   });
 
   it("decodes a stash push that also saves untracked files, and one from an older client", () => {
@@ -361,5 +434,62 @@ describe("Git Credential Manager sign-in (#325)", () => {
       });
       expect("expectedDestination" in decoded && decoded.expectedDestination).toBe(destination);
     }
+  });
+
+  it("decodes ref fullName, rename oldPath, compare tip SHAs, and allowLargeText opt-in", () => {
+    const ref = decodeGitManagerRefEntry({
+      name: "origin/topic",
+      fullName: "refs/remotes/origin/topic",
+      tipSha: "a".repeat(40),
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      current: false,
+      isDefault: false,
+      worktreePath: null,
+      blocked: [],
+    });
+    expect(ref.fullName).toBe("refs/remotes/origin/topic");
+
+    const renamed = decodeGitManagerChangedFile({
+      path: "src/new.ts",
+      oldPath: "src/old.ts",
+      status: "renamed",
+      insertions: 0,
+      deletions: 0,
+    });
+    expect(renamed.oldPath).toBe("src/old.ts");
+
+    const rangeDiffInput = decodeGitManagerGetDiffInput({
+      cwd: "/repo",
+      source: {
+        _tag: "range",
+        baseRef: "refs/heads/main",
+        headRef: "refs/remotes/origin/topic",
+        path: "src/new.ts",
+        oldPath: "src/old.ts",
+      },
+      allowLargeText: true,
+    });
+    expect(rangeDiffInput.allowLargeText).toBe(true);
+    expect(rangeDiffInput.source._tag === "range" && rangeDiffInput.source.oldPath).toBe(
+      "src/old.ts",
+    );
+
+    const compare = decodeGitManagerCompareBranchResult({
+      status: "ok",
+      mergeBaseSha: "a".repeat(40),
+      baseTipSha: "b".repeat(40),
+      headTipSha: "c".repeat(40),
+      aheadCount: 1,
+      behindCount: 0,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [],
+      behindCommits: [],
+      files: [renamed],
+    });
+    expect(compare.baseTipSha).toBe("b".repeat(40));
+    expect(compare.headTipSha).toBe("c".repeat(40));
   });
 });

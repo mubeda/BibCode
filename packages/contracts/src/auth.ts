@@ -480,3 +480,31 @@ export const AuthSessionState = Schema.Struct({
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
 });
 export type AuthSessionState = typeof AuthSessionState.Type;
+
+export const AuthSessionRenewalErrorReason = Schema.Literals([
+  "ineligible",
+  "not-ready",
+  "invalid-replacement",
+  "store-error",
+]);
+export type AuthSessionRenewalErrorReason = typeof AuthSessionRenewalErrorReason.Type;
+
+export class AuthSessionRenewalError extends Schema.TaggedError<AuthSessionRenewalError>()(
+  "AuthSessionRenewalError",
+  {
+    reason: AuthSessionRenewalErrorReason,
+    message: Schema.String,
+  },
+) {}
+
+export const AuthRenewSessionResult = Schema.Struct({
+  replacementSessionId: AuthSessionId,
+  credential: TrimmedNonEmptyString,
+  expiresAt: Schema.DateTimeUtc,
+});
+export type AuthRenewSessionResult = typeof AuthRenewSessionResult.Type;
+
+export const AuthConfirmSessionRenewalInput = Schema.Struct({
+  replacementSessionId: AuthSessionId,
+});
+export type AuthConfirmSessionRenewalInput = typeof AuthConfirmSessionRenewalInput.Type;

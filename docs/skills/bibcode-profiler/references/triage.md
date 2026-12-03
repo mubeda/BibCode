@@ -243,8 +243,9 @@ Covers `rpc.slow`, `rpc.hang`, `rpc.saturation`, `client.stall` and
 1. **The reason and the documented behaviour.** Read the reason against
    [the worktree catalog](../../../architecture/worktree-catalog.md):
    - `worktree.removal-failed`: the `reason` against the **Removal** section
-     (capacity, plan tokens, cancellation). Handlers are `remove_worktree` and
-     `remove_from_bibcode` in `apps/server/src/production/worktree_catalog_rpc.rs`.
+     (capacity, plan tokens, cancellation). Handlers are `remove_worktree`,
+     `remove_unadopted_worktree_rpc`, and `remove_from_bibcode` in
+     `apps/server/src/production/worktree_catalog_rpc.rs`.
    - `worktree.missing`: the **Availability, panels, and recovery** section.
      State lives in `apps/server/src/worktree_catalog/`.
    - `worktree.stuck-removal`: **Removal** (the operation keeps its `Removing`

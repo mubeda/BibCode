@@ -4,6 +4,7 @@ import type {
   GitManagerCheckEntry,
   GitManagerPullRequestEntry,
   GitManagerPullRequestsResult,
+  GitManagerRefsSnapshot,
   SourceControlProviderInfo,
   SourceControlProviderKind,
 } from "@bibcode/contracts";
@@ -157,6 +158,7 @@ export interface GitManagerPullRequestPanelProps {
   readonly statusLoaded: boolean;
   readonly scope: { readonly environmentId: EnvironmentId; readonly cwd: string };
   readonly disabledReason?: string | null;
+  readonly sharedRefsSnapshot?: GitManagerRefsSnapshot | null | undefined;
   readonly onRefresh: () => void;
   readonly onOpenPullRequest?:
     | ((target: {
@@ -173,6 +175,7 @@ export const GitManagerPullRequestPanel = memo(function GitManagerPullRequestPan
   provider = null,
   statusLoaded,
   disabledReason = null,
+  sharedRefsSnapshot,
   onRefresh,
   onOpenPullRequest,
 }: GitManagerPullRequestPanelProps) {
@@ -291,6 +294,7 @@ export const GitManagerPullRequestPanel = memo(function GitManagerPullRequestPan
         <GitManagerCreatePullRequestDialog
           open
           scope={scope}
+          sharedRefsSnapshot={sharedRefsSnapshot}
           onOpenChange={setCreateDialogOpen}
           onSettled={refresh}
         />

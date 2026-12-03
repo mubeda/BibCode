@@ -10,6 +10,7 @@ import {
   ChevronDownIcon,
   GitBranchIcon,
   GitMergeIcon,
+  MoreHorizontalIcon,
   PlusIcon,
   SearchIcon,
 } from "lucide-react";
@@ -23,11 +24,17 @@ import {
   useState,
 } from "react";
 
-import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
-import { GUARD_CHECKOUT, GUARD_MERGE } from "../gitManagerGuardOperations";
+import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { cn } from "~/lib/utils";
+import {
+  type BranchMenuActionId,
+  GitManagerBranchContextMenu,
+  type GitManagerBranchMenuContext,
+} from "../branches/GitManagerBranchContextMenu";
+import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
+import { GUARD_CHECKOUT, GUARD_MERGE } from "../gitManagerGuardOperations";
 
 import {
   DEFAULT_GIT_MANAGER_TOOLBAR_VIEW_STATE,
@@ -104,6 +111,8 @@ function branchRowPropsEqual(
     previous.onDeleteBranch === next.onDeleteBranch &&
     previous.remoteDeleteDisabledReason === next.remoteDeleteDisabledReason &&
     previous.onDeleteRemoteBranch === next.onDeleteRemoteBranch &&
+    previous.branchMenuContext === next.branchMenuContext &&
+    previous.onBranchMenuAction === next.onBranchMenuAction &&
     left.name === right.name &&
     left.tipSha === right.tipSha &&
     left.upstream === right.upstream &&
@@ -123,6 +132,7 @@ interface GitManagerBranchRowProps {
   readonly mergeMode: boolean;
   readonly branchDisabledReason: string | null;
   readonly mergeDisabledReason: string | null;
+  readonly branchMenuContext: GitManagerBranchMenuContext | undefined;
   readonly onSelectBranch: (ref: GitManagerRefEntry, isRemote: boolean) => void;
   readonly onSwitchWorktree: (worktreePath: string) => void;
   readonly onMergeInto: (ref: GitManagerRefEntry) => void;
@@ -131,6 +141,9 @@ interface GitManagerBranchRowProps {
   /** Why a remote row's Delete is off; null when it is available or the row is local. */
   readonly remoteDeleteDisabledReason: string | null;
   readonly onDeleteRemoteBranch: ((ref: GitManagerRefEntry) => void) | undefined;
+  readonly onBranchMenuAction:
+    | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
+    | undefined;
 }
 
 const GitManagerBranchRow = memo(function GitManagerBranchRow({
@@ -140,6 +153,7 @@ const GitManagerBranchRow = memo(function GitManagerBranchRow({
   mergeMode,
   branchDisabledReason,
   mergeDisabledReason,
+  branchMenuContext,
   onSelectBranch,
   onSwitchWorktree,
   onMergeInto,
@@ -147,7 +161,9 @@ const GitManagerBranchRow = memo(function GitManagerBranchRow({
   onDeleteBranch,
   remoteDeleteDisabledReason,
   onDeleteRemoteBranch,
+  onBranchMenuAction,
 }: GitManagerBranchRowProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const redirectPath =
     refEntry.worktreePath !== null && refEntry.worktreePath !== selectedWorktreeCwd
       ? refEntry.worktreePath
@@ -212,7 +228,14 @@ const GitManagerBranchRow = memo(function GitManagerBranchRow({
 
   return (
     <>
-      <div className="group flex h-[30px] min-w-0 items-center">
+      <div
+        className="group flex h-[30px] min-w-0 items-center"
+        onContextMenu={(event) => {
+          if (!branchMenuContext || !onBranchMenuAction) return;
+          event.preventDefault();
+          setMenuOpen(true);
+        }}
+      >
         <button
           aria-label={isRemote ? `Check out remote branch ${refEntry.name}` : undefined}
           aria-describedby={descriptionId}
@@ -238,6 +261,30 @@ const GitManagerBranchRow = memo(function GitManagerBranchRow({
             </span>
           )}
         </button>
+        {branchMenuContext && onBranchMenuAction ? (
+          <GitManagerBranchContextMenu
+            branch={refEntry}
+            context={branchMenuContext}
+            isRemote={isRemote}
+            open={menuOpen}
+            selectedWorktreeCwd={selectedWorktreeCwd}
+            onAction={(action, targetBranch) => {
+              setMenuOpen(false);
+              onBranchMenuAction(action, targetBranch, isRemote);
+            }}
+            onOpenChange={setMenuOpen}
+          >
+            <Button
+              aria-label={`Branch actions for ${refEntry.name}`}
+              className="pointer-events-none shrink-0 opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 focus:pointer-events-auto focus:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100"
+              size="icon-xs"
+              type="button"
+              variant="ghost"
+            >
+              <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
+            </Button>
+          </GitManagerBranchContextMenu>
+        ) : null}
         {isRemote ? (
           onDeleteRemoteBranch === undefined ? null : (
             <button
@@ -306,10 +353,11 @@ export interface GitManagerBranchDropdownProps {
   readonly currentBranchName: string | null;
   /** Shown instead of a branch name when none is checked out. */
   readonly noBranchLabel: string;
-  readonly triggerDisabledReason: string | null;
+  readonly triggerDisabledReason?: string | null;
   readonly selectedWorktreeCwd: string;
   readonly branchDisabledReason: string | null;
   readonly mergeDisabledReason: string | null;
+  readonly branchMenuContext?: GitManagerBranchMenuContext | undefined;
   readonly onSelectBranch: (ref: GitManagerRefEntry, isRemote: boolean) => void;
   readonly onSwitchWorktree: (worktreePath: string) => void;
   readonly onCreateBranch: () => void;
@@ -319,6 +367,9 @@ export interface GitManagerBranchDropdownProps {
   /** Configured remote names, to split a remote row into its remote and branch. */
   readonly remotes?: ReadonlyArray<string>;
   readonly onDeleteRemoteBranch?: (ref: GitManagerRefEntry) => void;
+  readonly onBranchMenuAction?:
+    | ((action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => void)
+    | undefined;
 }
 
 export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
@@ -328,10 +379,11 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
   recentNames,
   currentBranchName,
   noBranchLabel,
-  triggerDisabledReason,
+  triggerDisabledReason = null,
   selectedWorktreeCwd,
   branchDisabledReason,
   mergeDisabledReason,
+  branchMenuContext,
   onSelectBranch,
   onSwitchWorktree,
   onCreateBranch,
@@ -340,6 +392,7 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
   onDeleteBranch,
   remotes = EMPTY_REMOTES,
   onDeleteRemoteBranch,
+  onBranchMenuAction,
 }: GitManagerBranchDropdownProps) {
   const storeKey = projectKey(projectRef);
   const selectFilterText = useCallback(
@@ -457,6 +510,13 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
     },
     [onDeleteBranch, onSelectBranch, setOpenDropdown, stableProjectRef],
   );
+  const handleBranchMenuAction = useCallback(
+    (action: BranchMenuActionId, branch: GitManagerRefEntry, isRemote: boolean) => {
+      setOpenDropdown(stableProjectRef, null);
+      onBranchMenuAction?.(action, branch, isRemote);
+    },
+    [onBranchMenuAction, setOpenDropdown, stableProjectRef],
+  );
   const renderItem = useCallback(
     ({ item }: { item: BranchListItem; index: number }) =>
       item.kind === "header" ? (
@@ -466,11 +526,13 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
       ) : (
         <GitManagerBranchRow
           branchDisabledReason={branchDisabledReason}
+          branchMenuContext={branchMenuContext}
           mergeMode={mergeMode}
           mergeDisabledReason={mergeDisabledReason}
           refEntry={item.ref}
           isRemote={item.isRemote}
           selectedWorktreeCwd={selectedWorktreeCwd}
+          onBranchMenuAction={onBranchMenuAction === undefined ? undefined : handleBranchMenuAction}
           onDeleteBranch={handleDeleteBranch}
           remoteDeleteDisabledReason={
             item.isRemote
@@ -488,8 +550,9 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
         />
       ),
     [
-      mergeMode,
       branchDisabledReason,
+      branchMenuContext,
+      handleBranchMenuAction,
       handleDeleteBranch,
       handleDeleteRemoteBranch,
       handleMergeInto,
@@ -497,6 +560,8 @@ export const GitManagerBranchDropdown = memo(function GitManagerBranchDropdown({
       handleSelectBranch,
       handleSwitchWorktree,
       mergeDisabledReason,
+      mergeMode,
+      onBranchMenuAction,
       onDeleteRemoteBranch,
       remotes,
       selectedWorktreeCwd,

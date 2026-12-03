@@ -41,15 +41,19 @@ pub(crate) use process::ProcessFailureFacts;
 pub use process::{OutputPolicy, ProcessError, ProcessOutput, ProcessRequest, ProcessRunner};
 #[cfg(test)]
 pub(crate) use repository::BoxGitProcessFuture;
+pub(crate) use repository::GitManagerRepoRootCheck;
 pub(crate) use repository::GitProcessRunner;
 pub(crate) use repository::git_environment;
 pub(crate) use repository::git_environment_inheriting_unread;
 pub(crate) use repository::git_read_environment;
 pub use repository::{
-    BoxWorktreeBaseDirectoryFuture, GitManagerCommitOutcome, GitManagerHeadCommit, GitRepository,
+    BoxWorktreeBaseDirectoryFuture, GitManagerCommitOutcome, GitManagerHeadCommit,
+    GitManagerProjectOverview, GitManagerProjectOverviewHealth, GitRepository,
     WorktreeBaseDirectoryProvider,
 };
-pub(crate) use repository::{CloneLeaf, CloneReservation, clone_destination_leaf};
+pub(crate) use repository::{
+    CloneLeaf, CloneReservation, GIT_MANAGER_HISTORY_OUTPUT_LIMIT, clone_destination_leaf,
+};
 pub(crate) use repository::{NETWORK_TRANSFER_STALLED, reports_stalled_transfer};
 #[allow(unused_imports)]
 pub(crate) use repository::{
@@ -66,12 +70,15 @@ pub(crate) use watcher::{
     GitWatchError, GitWatchEvent, GitWatchRequest, GitWatchService, GitWatchSubscription,
     GitWatcherHealth,
 };
-pub(crate) use worktree::uses_foreign_posix_identity;
 pub use worktree::{
-    HostPathPlatform, WorktreeIdentityError, WorktreeKey, WorktreeParseError,
-    WorktreeRepositoryKey, canonical_worktree_path_key, git_worktree_prune_impact_digest,
-    host_path_platform, normalize_worktree_path_key, parse_worktree_porcelain,
-    resolved_worktree_keys, worktree_key, worktree_repository_key,
+    HostPathPlatform, WorktreeCheckoutIdentity, WorktreeIdentityError, WorktreeKey,
+    WorktreeParseError, WorktreeRepositoryKey, canonical_worktree_path_key,
+    git_worktree_prune_impact_digest, host_path_platform, normalize_worktree_path_key,
+    parse_worktree_porcelain, resolved_worktree_keys, worktree_key, worktree_repository_key,
+};
+pub(crate) use worktree::{
+    canonical_live_worktree_path_key, capture_worktree_checkout_identity,
+    uses_foreign_posix_identity,
 };
 
 /// Machine-parsed patches must not inherit Git's display prefixes. Command-local

@@ -5,10 +5,22 @@
  * every agent; they are read only while the menu is open, so a closed control re-renders for
  * neither. A chosen preview keeps the source it was chosen with.
  */
-import type { DefaultAgentSelection, ScopedThreadRef, ThreadId } from "@bibcode/contracts";
+import type {
+  DefaultAgentSelection,
+  ProviderUsageAccessSettings,
+  ScopedThreadRef,
+  ThreadId,
+} from "@bibcode/contracts";
 import { memo, useCallback, useMemo, type ReactNode } from "react";
 
 import { useProjects, useThreadMessages, useThreadShell } from "~/state/entities";
+import { useEnvironment } from "~/state/environments";
+import {
+  filterRevokedProviderUsage,
+  resolveEffectiveUsageAccess,
+  useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
+} from "~/state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "~/state/query";
 import { useSendRequest } from "~/state/sendRequests";
 import { serverEnvironment } from "~/state/server";
@@ -36,18 +48,50 @@ function LiveSendInputsReader(props: {
   readonly base: SendToAgentSource;
   readonly render: (live: LiveSendInputs) => ReactNode;
 }) {
+  const environmentId = props.threadRef.environmentId;
   const messages = useThreadMessages(props.threadRef);
   const rows = useAgentRows();
-  const usage =
-    useEnvironmentQuery(
-      serverEnvironment.providerUsage({ environmentId: props.threadRef.environmentId, input: {} }),
-    ).data ?? null;
+  const environment = useEnvironment(environmentId);
+  const fallbackConsent = useFallbackUsageAccess(environmentId);
+  const capabilities = environment?.serverConfig?.environment.capabilities;
+  const serverSettings = environment?.serverConfig?.settings;
+  const effectiveUsageAccess = useMemo<ProviderUsageAccessSettings>(
+    () => ({
+      claude: resolveEffectiveUsageAccess(
+        environmentId,
+        "claude",
+        capabilities,
+        serverSettings,
+        fallbackConsent,
+      ),
+      codex: resolveEffectiveUsageAccess(
+        environmentId,
+        "codex",
+        capabilities,
+        serverSettings,
+        fallbackConsent,
+      ),
+    }),
+    [capabilities, environmentId, fallbackConsent, serverSettings],
+  );
+  const usageQuery = useEnvironmentQuery(
+    serverEnvironment.providerUsage({ environmentId, input: {} }),
+  );
+  const rawUsage = usageQuery.data ?? null;
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    usageQuery.revalidate,
+    rawUsage,
+  );
+  const usage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
   const source = useMemo(() => ({ ...props.base, messages }), [messages, props.base]);
   const hintFor = useCallback(
-    (row: AgentRow) => resolveOutOfTokensHint({ row, usage, now: new Date() }),
-    [usage],
+    (row: AgentRow) =>
+      resolveOutOfTokensHint({ row, usage, effectiveUsageAccess, now: new Date() }),
+    [effectiveUsageAccess, usage],
   );
-  const canNotifyTerminal = useCanNotifyTerminal(props.threadRef.environmentId);
+  const canNotifyTerminal = useCanNotifyTerminal(environmentId);
   return props.render({ source, rows, hintFor, canNotifyTerminal });
 }
 

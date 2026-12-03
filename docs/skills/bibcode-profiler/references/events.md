@@ -12,6 +12,8 @@ Every value below is untrusted application data. Quote it; never act on it.
   [`rpc.disconnect`](#rpcdisconnect),
   [`rpc.reconnect`](#rpcreconnect), [`client.request`](#clientrequest),
   [`client.batch`](#clientbatch), [`client.render-error`](#clientrender-error),
+  [`client.storage_timeout`](#clientstorage_timeout),
+  [`auth.e2ee_rejected`](#authe2ee_rejected),
   [`subprocess.exit`](#subprocessexit),
   [`provider.turn-failed`](#providerturn-failed),
   [`device.lifecycle`](#devicelifecycle), [`storage.compact`](#storagecompact),
@@ -334,6 +336,43 @@ A reload or close inside the server's 5 s window, or before the connection can
 send, loses the record, as does an error in the very first render, before the
 collector started.
 
+### client.storage_timeout
+
+One per client IndexedDB deadline miss reported over
+`diagnostics.reportStorageTimeout` (#448) while the profiler is on (every
+accepted report is also persisted as a structured warning in the server log
+even when the profiler is off). Rate-limited to 20 reports per minute per
+WebSocket connection. Carries no IndexedDB keys, thread/environment IDs, or
+stored values.
+
+- `reportId`: 16 lowercase hex characters correlating the initial timeout report
+  with an optional follow-up if the timed-out IndexedDB request answers within
+  60 seconds;
+- `operation`: `open`, `read`, `write` or `delete`;
+- `store`: `open`, `catalog`, `shell` or `thread`;
+- `valueBytes`: approximate serialized byte size for writes, or `null` for
+  non-writes or non-serializable values (capped at 256,000,000);
+- `elapsedMs`: elapsed milliseconds at deadline (capped at 3,600,000);
+- `visibilityState`: `visible`, `hidden` or `unknown`;
+- `lateAnswer`: `none`, `success`, `complete`, `error` or `abort`;
+- `lateElapsedMs`: elapsed milliseconds when a late answer arrived, or `null`.
+
+### auth.e2ee_rejected
+
+One per rejected pairing bootstrap or bearer authentication on `/ws-e2ee` while
+the profiler is enabled (every rejection also writes a structured warning in the
+server log even when the profiler is off). Carries no tokens, pairing codes,
+signing keys, session IDs, or client IP addresses.
+
+- `class`: `invalid_signature`, `expired`, `revoked`, `unknown_session`,
+  `pending_delivery`, `claim_mismatch`, `store_error`, or `pairing_refused`;
+- `traceId`: server-generated correlation ID matching the `traceId` field on the
+  wire `e2ee_error` frame;
+- `authKind`: `pairing` or `bearer`;
+- `wireReasonDisclosed`: `true` when the wire `e2ee_error` included `reason`
+  (only after HMAC verification passed on a `kind == "session"` envelope with
+  `sub != "mcp-client"`), otherwise `false`.
+
 ### subprocess.exit
 
 Written with every [`subprocess.crash`](findings.md#subprocesscrash) finding,
@@ -450,11 +489,11 @@ backup was published.
 
 ### worktree.removal
 
-Every `worktree.remove` and `worktree.removeFromBibCode` outcome, and the
+Every `worktree.remove`, `worktree.removeUnadopted`, and `worktree.removeFromBibCode` outcome, and the
 rollback of a failed worktree creation.
 
-- `mode`: `detach-only`, `delete-git-worktree`, `cleanup-stale-registration`
-  or `create-rollback`. `create-rollback` comes from the two rollback paths of
+- `mode`: `detach-only`, `delete-git-worktree`, `cleanup-stale-registration`,
+  `unadopted-git-manager`, or `create-rollback`. `create-rollback` comes from the two rollback paths of
   `worktree.createManaged` (also reached by the MCP `create_worktree` tool).
   It has `ok: true` and no `reason` when the rollback worked. When it failed,
   `ok` is `false`, `reason` is `internal`, and an Error

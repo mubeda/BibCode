@@ -974,6 +974,25 @@ const queueEvents = {
       },
     },
   },
+  "session-line-too-long": {
+    type: "thread.session-set",
+    payload: {
+      threadId: "thread-1",
+      session: {
+        threadId: "thread-1",
+        status: "error",
+        providerName: "antigravity",
+        providerInstanceId: "antigravity",
+        runtimeMode: "full-access",
+        activeTurnId: null,
+        lastError:
+          "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.",
+        lastErrorClass: "transport_error",
+        lastErrorReason: "line_too_long",
+        updatedAt: queueCommandFields.createdAt,
+      },
+    },
+  },
   "steer-requested": {
     type: "thread.turn-steer-requested",
     payload: {
@@ -1119,8 +1138,8 @@ for (const rpc of [...WsRpcGroup.requests.values()].toSorted((left, right) =>
   }
 }
 
-if (methods.length !== 205) {
-  throw new Error(`Expected 205 active RPC methods, found ${methods.length}.`);
+if (methods.length !== 213) {
+  throw new Error(`Expected 213 active RPC methods, found ${methods.length}.`);
 }
 const streamMethodCount = methods.filter(({ mode }) => mode === "stream").length;
 if (streamMethodCount !== 31) {
@@ -1136,8 +1155,8 @@ if (streamShapeFixtures.length !== topLevelStreamShapeCount) {
     `Exported ${streamShapeFixtures.length} stream shape fixtures, expected ${topLevelStreamShapeCount}.`,
   );
 }
-if (typedFailureFixtures.length !== 427) {
-  throw new Error(`Expected 427 typed failure fixtures, found ${typedFailureFixtures.length}.`);
+if (typedFailureFixtures.length !== 441) {
+  throw new Error(`Expected 441 typed failure fixtures, found ${typedFailureFixtures.length}.`);
 }
 if (orchestrationEventShapeCount !== 27) {
   throw new Error(`Expected 27 orchestration event shapes, found ${orchestrationEventShapeCount}.`);

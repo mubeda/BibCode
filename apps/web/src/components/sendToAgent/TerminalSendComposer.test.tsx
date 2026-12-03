@@ -1,13 +1,33 @@
 // @vitest-environment happy-dom
 
 import { EnvironmentId, ProjectId, ThreadId } from "@bibcode/contracts";
+import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  __resetProviderUsageFallbackConsentForTests,
+  setFallbackUsageAccess,
+} from "../../state/providerUsageFallbackConsent";
+
 const h = vi.hoisted(() => ({
   buttonProps: [] as Array<Record<string, unknown>>,
-  live: null as null | { source: Record<string, unknown> },
+  live: null as null | {
+    source: Record<string, unknown>;
+    hintFor: (row: unknown) => unknown;
+  },
+  usageData: null as unknown,
+  usageQueryRefresh: vi.fn(),
+  usageQueryRevalidate: vi.fn(),
+  environment: null as {
+    serverConfig: {
+      environment: { capabilities: { usageAccess: boolean } };
+      settings: {
+        usageAccess: { claude: "ask" | "allow" | "deny"; codex: "ask" | "allow" | "deny" };
+      };
+    } | null;
+  } | null,
   menuOpen: false,
   getTerminalOutput: vi.fn(),
   terminalWrites: 0,
@@ -20,7 +40,16 @@ vi.mock("~/state/entities", () => ({
   useThreadShell: () => ({ projectId: "project-a", title: "Chat", worktreePath: null }),
   useProjects: () => [{ id: "project-a", workspaceRoot: "/repo/a" }],
 }));
-vi.mock("~/state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
+vi.mock("~/state/environments", () => ({
+  useEnvironment: () => h.environment,
+}));
+vi.mock("~/state/query", () => ({
+  useEnvironmentQuery: () => ({
+    data: h.usageData,
+    refresh: h.usageQueryRefresh,
+    revalidate: h.usageQueryRevalidate,
+  }),
+}));
 vi.mock("~/state/server", () => ({ serverEnvironment: { providerUsage: () => null } }));
 vi.mock("~/state/sendRequests", () => ({
   useSendRequest: () => h.send,
@@ -44,7 +73,12 @@ vi.mock("./SendToAgentButton", () => ({
     h.buttonProps.push(props);
     const renderLive = props["renderLive"] as
       | undefined
-      | ((render: (live: { source: Record<string, unknown> }) => ReactNode) => ReactNode);
+      | ((
+          render: (live: {
+            source: Record<string, unknown>;
+            hintFor: (row: unknown) => unknown;
+          }) => ReactNode,
+        ) => ReactNode);
     return (
       <span data-send-to-agent>
         <button type="button" aria-label="Send to agent" />
@@ -127,8 +161,16 @@ const previewContentFor = () =>
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  if (typeof localStorage !== "undefined" && typeof localStorage.clear === "function") {
+    localStorage.clear();
+  }
+  __resetProviderUsageFallbackConsentForTests();
   h.buttonProps.length = 0;
   h.live = null;
+  h.usageData = null;
+  h.usageQueryRefresh.mockReset();
+  h.usageQueryRevalidate.mockReset();
+  h.environment = null;
   h.menuOpen = false;
   h.terminalWrites = 0;
   h.requests = [];
@@ -631,5 +673,175 @@ describe("TerminalSendComposer", () => {
       ),
     );
     expect(container.querySelector("[data-send-to-agent]")).toBeNull();
+  });
+
+  it("drops cached 100% Claude usage hint immediately while menu is open when consent leaves allow", async () => {
+    const now = DateTime.makeUnsafe(new Date());
+    h.usageData = {
+      readAt: now,
+      isFetching: false,
+      providers: [
+        {
+          provider: "claude",
+          status: "ok",
+          session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+          weekly: null,
+          fableWeekly: null,
+          windowGroups: [],
+          planType: null,
+          rateLimitResetCredits: null,
+          updatedAt: now,
+          error: null,
+          metadata: {},
+        },
+      ],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    const claudeRow = {
+      key: "claude-1",
+      terminalId: null,
+      providerDriverKind: "claudeAgent",
+      shell: { session: { status: "ready", lastErrorClass: null } },
+    };
+
+    h.menuOpen = true;
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
+
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "ask", codex: "ask" } },
+      },
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+    expect(h.usageQueryRevalidate).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
+
+    // Older server fallback consent: once a fresh read settles, allow -> deny drops hint and revalidates cache immediately.
+    h.usageQueryRevalidate.mockClear();
+    const refreshedAt = DateTime.makeUnsafe(Date.now() + 1_000);
+    h.usageData = {
+      ...(h.usageData as Record<string, unknown>),
+      readAt: refreshedAt,
+      providers: [
+        {
+          ...(h.usageData as { providers: Array<Record<string, unknown>> }).providers[0]!,
+          updatedAt: refreshedAt,
+        },
+      ],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: false } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
+      },
+    };
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "allow");
+    });
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
+
+    act(() => {
+      setFallbackUsageAccess(threadRef.environmentId, "claude", "deny");
+    });
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+    expect(h.usageQueryRevalidate).toHaveBeenCalledTimes(1);
+    expect(h.usageQueryRefresh).not.toHaveBeenCalled();
+  });
+
+  it("suppresses stale 100% Claude hint across rapid allow -> deny -> allow while revalidation still returns pre-revocation readAt", async () => {
+    const nowMs = Date.now();
+    const t1 = DateTime.makeUnsafe(nowMs - 60_000);
+    const t2 = DateTime.makeUnsafe(nowMs);
+    const claudeSnapshot = {
+      provider: "claude",
+      status: "ok",
+      session: { usedPercent: 100, windowMinutes: 300, resetsAt: null, resetDescription: null },
+      weekly: null,
+      fableWeekly: null,
+      windowGroups: [],
+      planType: null,
+      rateLimitResetCredits: null,
+      updatedAt: t1,
+      error: null,
+      metadata: {},
+    };
+    h.usageData = {
+      readAt: t1,
+      isFetching: false,
+      providers: [claudeSnapshot],
+    };
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    const claudeRow = {
+      key: "claude-1",
+      terminalId: null,
+      providerDriverKind: "claudeAgent",
+      shell: { session: { status: "ready", lastErrorClass: null } },
+    };
+
+    h.menuOpen = true;
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
+
+    // Rapid revoke -> re-allow while the shared query still returns pre-revocation T1.
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "ask" } },
+      },
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+
+    h.environment = {
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "ask" } },
+      },
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toBeNull();
+
+    // Fresh snapshot at T2 clears suppression.
+    h.usageData = {
+      readAt: t2,
+      isFetching: false,
+      providers: [{ ...claudeSnapshot, updatedAt: t2 }],
+    };
+    render();
+    await act(async () => {});
+    expect(h.live?.hintFor(claudeRow)).toMatchObject({
+      kind: "usage-limit",
+      text: "Out of usage",
+    });
   });
 });

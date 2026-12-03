@@ -25,8 +25,8 @@ use crate::provider::{
 
 use super::{
     acp::{
-        AcpJsonRpcConnection, AcpProtocolError, AcpRequestWriteFailure, IncomingEvent,
-        JsonRpcErrorShape, acp_error_class, acp_turn_state,
+        AcpCloseCause, AcpJsonRpcConnection, AcpProtocolError, AcpRequestWriteFailure,
+        IncomingEvent, JsonRpcErrorShape, acp_error_class, acp_error_reason, acp_turn_state,
     },
     model::{
         CLEARED_OPTIONS_KEPT_NOTE, acp_config_option_current_value, acp_model_descriptor,
@@ -38,6 +38,8 @@ use super::{
 };
 
 const PROVIDER: &str = "cursor";
+const OVERSIZED_UPDATE_SKIPPED_WARNING: &str = "Skipped an oversized update; the turn continued.";
+const LINE_TOO_LONG_FAILURE_MESSAGE: &str = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
 
 /// How long a Cursor turn may go without any update before BiBCode shows a notice on it. The turn
 /// keeps running: the user decides whether to stop it. The clock pauses while the turn waits on
@@ -141,6 +143,7 @@ impl CursorPromptReceipt {
         self.completion.await.unwrap_or_else(|_| {
             Err(CursorRuntimeError::Protocol(AcpProtocolError::Closed {
                 reason: "Cursor prompt receipt task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }))
         })
     }
@@ -256,6 +259,9 @@ struct RuntimeInner {
     /// Tool calls of the active turn Cursor reports `in_progress`: a long command is silent, not
     /// stalled.
     open_tool_calls: std::sync::Mutex<HashSet<String>>,
+    /// Separate per-`(session_id, turn_id)` settlement state for pending and in-progress tool
+    /// items affected by skipped oversized updates; leaves `open_tool_calls` silence timing untouched.
+    tool_settlements: std::sync::Mutex<HashMap<(String, String), TurnToolSettlement>>,
     /// Set once the process is retired (a stop's cancel went unanswered, or a prompt write
     /// blocked): the CLI may still run the old prompt, so this runtime takes nothing more and the
     /// driver stops the process.
@@ -267,6 +273,30 @@ struct RuntimeInner {
     /// Pauses the next claim of a turn until released, for tests: (entered, release).
     #[cfg(test)]
     before_claim: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+}
+
+struct OpenToolItem {
+    item_type: &'static str,
+    detail: String,
+}
+
+#[derive(Default)]
+struct TurnToolSettlement {
+    open_items: HashMap<String, OpenToolItem>,
+    skipped_tool_ids: HashSet<String>,
+    skipped_unknown_tool: bool,
+}
+
+impl TurnToolSettlement {
+    fn into_items_to_settle(self) -> Vec<(String, OpenToolItem)> {
+        let mut items: Vec<(String, OpenToolItem)> = self
+            .open_items
+            .into_iter()
+            .filter(|(id, _)| self.skipped_unknown_tool || self.skipped_tool_ids.contains(id))
+            .collect();
+        items.sort_by(|(a, _), (b, _)| a.cmp(b));
+        items
+    }
 }
 
 struct SilenceClock {
@@ -297,7 +327,7 @@ impl CursorSessionRuntime {
     pub fn new(
         options: CursorSessionOptions,
         connection: AcpJsonRpcConnection,
-        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        incoming: mpsc::Receiver<IncomingEvent>,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let runtime_mode = options.runtime_mode.clone();
@@ -333,6 +363,7 @@ impl CursorSessionRuntime {
             prompt_write_timeout: std::sync::Mutex::new(PROMPT_WRITE_TIMEOUT),
             retired_write_settle: std::sync::Mutex::new(RETIRED_WRITE_SETTLE),
             open_tool_calls: std::sync::Mutex::new(HashSet::new()),
+            tool_settlements: std::sync::Mutex::new(HashMap::new()),
             abandoned: AtomicBool::new(false),
             abandon: Notify::new(),
             kept_options_note: std::sync::Mutex::new(false),
@@ -891,6 +922,7 @@ impl CursorSessionRuntime {
                         turn_id,
                         Err(AcpProtocolError::Closed {
                             reason: NOT_TAKEN.to_owned(),
+                            cause: AcpCloseCause::ConnectionClosed,
                         }
                         .into()),
                         false,
@@ -942,17 +974,50 @@ impl CursorSessionRuntime {
         Ok(settled_receipt(turn_id, Ok(()), true))
     }
 
+    async fn take_turn_settlement(&self, turn_id: &str) -> Option<TurnToolSettlement> {
+        let session_id = self.inner.provider_session_id.lock().await.clone()?;
+        lock(&self.inner.tool_settlements).remove(&(session_id, turn_id.to_owned()))
+    }
+
+    async fn settle_skipped_tools(&self, turn_id: &str, settlement: Option<TurnToolSettlement>) {
+        let Some(settlement) = settlement else {
+            return;
+        };
+        for (item_id, item) in settlement.into_items_to_settle() {
+            self.emit(
+                "item.completed",
+                Some(turn_id.to_owned()),
+                None,
+                json!({
+                    "itemType": item.item_type,
+                    "itemId": item_id,
+                    "status": "completed",
+                    "detail": item.detail,
+                }),
+            )
+            .await;
+        }
+    }
+
     /// The `turn.completed` of a turn its prompt's answer did not end: cancelled when the user
     /// stopped it, failed with `error` otherwise.
     async fn emit_turn_end(&self, turn_id: String, stopped: bool, error: &AcpProtocolError) {
+        let _ = self.take_turn_settlement(&turn_id).await;
         let payload = if stopped {
             json!({ "state": "cancelled", "stopReason": "cancelled" })
         } else {
+            let error_reason = acp_error_reason(error);
+            let error_message = if error.is_line_too_long() {
+                LINE_TOO_LONG_FAILURE_MESSAGE.to_owned()
+            } else {
+                error.to_string()
+            };
             json!({
                 "state": "failed",
                 "stopReason": "error",
-                "errorMessage": error.to_string(),
+                "errorMessage": error_message,
                 "errorClass": acp_error_class(error),
+                "errorReason": error_reason,
             })
         };
         self.emit("turn.completed", Some(turn_id), None, payload)
@@ -1030,6 +1095,7 @@ impl CursorSessionRuntime {
         if self.inner.abandoned.load(Ordering::SeqCst) {
             return Err(AcpProtocolError::Closed {
                 reason: "Cursor stopped responding and its process was stopped".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into());
         }
@@ -1074,10 +1140,16 @@ impl CursorSessionRuntime {
             };
             match result {
                 Ok(response) => {
+                    let settlement = runtime.take_turn_settlement(&background_turn_id).await;
                     let stop_reason = response
                         .get("stopReason")
                         .and_then(Value::as_str)
                         .unwrap_or("end_turn");
+                    if !stopped && stop_reason != "cancelled" {
+                        runtime
+                            .settle_skipped_tools(&background_turn_id, settlement)
+                            .await;
+                    }
                     let (state, failure_message) = acp_turn_state(stop_reason);
                     let mut payload = json!({
                         "state": state,
@@ -1126,6 +1198,7 @@ impl CursorSessionRuntime {
         self.inner.abandoned.store(true, Ordering::SeqCst);
         let unanswered = AcpProtocolError::Closed {
             reason: "Cursor did not answer the stop".to_owned(),
+            cause: AcpCloseCause::ConnectionClosed,
         };
         self.emit_turn_end(turn_id, stopped, &unanswered).await;
         self.inner.abandon.notify_one();
@@ -1451,7 +1524,7 @@ impl CursorSessionRuntime {
     fn attach_incoming(
         &self,
         connection: AcpJsonRpcConnection,
-        mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        mut incoming: mpsc::Receiver<IncomingEvent>,
     ) {
         let runtime = self.clone();
         let request_scope = RequestScope::new();
@@ -1540,9 +1613,73 @@ impl CursorSessionRuntime {
                 self.emit("runtime.warning", None, None, json!({ "message": message }))
                     .await;
             }
-            IncomingEvent::Closed { reason } => {
-                self.emit("session.exited", None, None, json!({ "reason": reason }))
+            IncomingEvent::SkippedOversizedNotification { .. } if late => {
+                tracing::debug!(
+                    provider = PROVIDER,
+                    "dropped a stopped turn's late oversized notification"
+                );
+            }
+            IncomingEvent::SkippedOversizedNotification {
+                session_id,
+                session_update,
+                tool_call_id,
+                bytes_seen: _,
+            } => {
+                let Some(current_session_id) = self.inner.provider_session_id.lock().await.clone()
+                else {
+                    return;
+                };
+                if let Some(ref event_session_id) = session_id
+                    && event_session_id != &current_session_id
+                {
+                    return;
+                }
+                let Some(active_turn_id) = self.inner.active_turn_id.lock().await.clone() else {
+                    return;
+                };
+                self.note_activity().await;
+                {
+                    let mut settlements = lock(&self.inner.tool_settlements);
+                    let entry = settlements
+                        .entry((current_session_id, active_turn_id.clone()))
+                        .or_default();
+                    if let Some(ref tc_id) = tool_call_id {
+                        entry.skipped_tool_ids.insert(tc_id.clone());
+                    } else if matches!(
+                        session_update.as_deref(),
+                        None | Some("tool_call" | "tool_call_update")
+                    ) {
+                        entry.skipped_unknown_tool = true;
+                    }
+                }
+                let mut payload = json!({ "message": OVERSIZED_UPDATE_SKIPPED_WARNING });
+                if let Some(tc_id) = tool_call_id {
+                    payload["toolCallId"] = json!(tc_id);
+                }
+                self.emit("runtime.warning", Some(active_turn_id), None, payload)
                     .await;
+            }
+            IncomingEvent::Closed { reason, cause } => {
+                let error = AcpProtocolError::Closed {
+                    reason: reason.clone(),
+                    cause,
+                };
+                let error_reason = acp_error_reason(&error);
+                let exit_reason = if error.is_line_too_long() {
+                    LINE_TOO_LONG_FAILURE_MESSAGE.to_owned()
+                } else {
+                    reason
+                };
+                self.emit(
+                    "session.exited",
+                    None,
+                    None,
+                    json!({
+                        "reason": exit_reason,
+                        "errorReason": error_reason,
+                    }),
+                )
+                .await;
             }
             IncomingEvent::Barrier(reached) => {
                 let _ = reached.send(());
@@ -1645,11 +1782,41 @@ impl CursorSessionRuntime {
                         None => {}
                     }
                 }
-                let event_type = if status == "completed" {
-                    "item.completed"
-                } else {
-                    "item.updated"
+                let (event_type, projected_status) = match status {
+                    "completed" => ("item.completed", "completed"),
+                    "failed" => ("item.completed", "failed"),
+                    _ => ("item.updated", "inProgress"),
                 };
+                if let Some(ref active_turn) = turn_id
+                    && let Some(sid) = self.inner.provider_session_id.lock().await.clone()
+                {
+                    let mut settlements = lock(&self.inner.tool_settlements);
+                    let key = (sid, active_turn.clone());
+                    if event_type == "item.completed" {
+                        if let Some(settlement) = settlements.get_mut(&key) {
+                            settlement.open_items.remove(tool_call_id);
+                            settlement.skipped_tool_ids.remove(tool_call_id);
+                        }
+                    } else {
+                        let settlement = settlements.entry(key).or_default();
+                        let resolved_detail = if detail.is_empty() {
+                            settlement
+                                .open_items
+                                .get(tool_call_id)
+                                .map(|existing| existing.detail.clone())
+                                .unwrap_or_default()
+                        } else {
+                            detail.clone()
+                        };
+                        settlement.open_items.insert(
+                            tool_call_id.to_owned(),
+                            OpenToolItem {
+                                item_type: "command_execution",
+                                detail: resolved_detail,
+                            },
+                        );
+                    }
+                }
                 self.emit(
                     event_type,
                     turn_id.clone(),
@@ -1657,7 +1824,7 @@ impl CursorSessionRuntime {
                     json!({
                         "itemType": "command_execution",
                         "itemId": tool_call_id,
-                        "status": if status == "completed" { "completed" } else { "inProgress" },
+                        "status": projected_status,
                         "detail": detail,
                     }),
                 )
@@ -3976,5 +4143,450 @@ mod tests {
                 .event_type,
             "request.opened"
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_large_tool_update_under_8mib_completes_normally() {
+        let (runtime, mut requests, mut responses) = delivery_runtime(Some("cursor-big-session"));
+        let receipt = runtime
+            .send_turn_with_receipt(Some("write big file"), Vec::new())
+            .await
+            .expect("prompt written");
+        let request: Value = serde_json::from_str(
+            &requests
+                .next_line()
+                .await
+                .expect("request read")
+                .expect("prompt request"),
+        )
+        .expect("json");
+
+        let big_args = "B".repeat(2 * 1024 * 1024 + 64 * 1024);
+        let big_line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-big-session\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"cursor-big-1\",\"title\":\"Write large file\",\"status\":\"completed\",\"args\":{{\"content\":\"{big_args}\"}}}}}}}}\n"
+        );
+        let tail_line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-big-session\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Cursor done\"}}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+            request["id"]
+        );
+        let writer = tokio::spawn(async move {
+            responses
+                .write_all(big_line.as_bytes())
+                .await
+                .expect("big line write");
+            responses
+                .write_all(tail_line.as_bytes())
+                .await
+                .expect("tail write");
+            responses
+        });
+
+        let mut events = Vec::new();
+        loop {
+            let event = timeout(Duration::from_secs(5), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("event in time")
+            .expect("event");
+            let done = event.event_type == "turn.completed";
+            events.push(event);
+            if done {
+                break;
+            }
+        }
+        let _responses = writer.await.expect("writer task");
+        receipt.completion().await.expect("turn ok");
+        assert!(events.iter().any(|e| {
+            e.event_type == "item.completed"
+                && e.payload["itemId"] == "cursor-big-1"
+                && e.payload["status"] == "completed"
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == "content.delta" && e.payload["delta"] == "Cursor done")
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_oversized_session_update_warns_preserves_silence_clock_and_settles_open_tools()
+    {
+        let (stdout, mut responses) = duplex(1 << 16);
+        let (stdin_peer, stdin) = duplex(1 << 16);
+        let (stderr, _stderr_peer) = duplex(4096);
+        let (connection, incoming) = AcpJsonRpcConnection::spawn(
+            stdout,
+            stdin,
+            stderr,
+            AcpConnectionConfig {
+                max_stdout_line_bytes: 2048,
+                max_stderr_line_bytes: 4096,
+                ..AcpConnectionConfig::default()
+            },
+        );
+        let runtime = CursorSessionRuntime::new(
+            CursorSessionOptions {
+                thread_id: "cursor-oversized-thread".to_owned(),
+                cwd: "/workspace".to_owned(),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+                model: "default".to_owned(),
+                resume_session_id: None,
+                mcp_servers: Vec::new(),
+                code_review: false,
+            },
+            connection,
+            incoming,
+        );
+        runtime
+            .inner
+            .provider_session_id
+            .try_lock()
+            .expect("session lock")
+            .replace("cursor-sess-1".to_owned());
+        let mut requests = BufReader::new(stdin_peer).lines();
+
+        // Turn 1: pending tool-p (not in open_tool_calls silence clock!), in_progress tool-i,
+        // and in_progress tool-fin (which receives a real terminal update later).
+        {
+            let receipt = runtime
+                .send_turn_with_receipt(Some("run tools"), Vec::new())
+                .await
+                .expect("prompt 1");
+            let req: Value = serde_json::from_str(
+                &requests
+                    .next_line()
+                    .await
+                    .expect("req")
+                    .expect("prompt line"),
+            )
+            .expect("json");
+
+            let open_tools = concat!(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-p\",\"title\":\"Pending tool\",\"status\":\"pending\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-i\",\"title\":\"Running tool\",\"status\":\"in_progress\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"in_progress\"}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"cursor-sess-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-fail\",\"title\":\"Failing tool\",\"status\":\"in_progress\"}}}\n"
+            );
+            responses
+                .write_all(open_tools.as_bytes())
+                .await
+                .expect("open tools");
+            // Drain turn.started + 4 item.updated events.
+            for _ in 0..5 {
+                let _ = timeout(Duration::from_secs(2), async {
+                    runtime.inner.events_rx.lock().await.recv().await
+                })
+                .await
+                .expect("event")
+                .expect("some");
+            }
+            // Silence clock open_tool_calls must contain ONLY in_progress tools, NOT pending tool-p.
+            {
+                let silence_open = lock(&runtime.inner.open_tool_calls);
+                assert!(!silence_open.contains("tool-p"));
+                assert!(silence_open.contains("tool-i"));
+                assert!(silence_open.contains("tool-fin"));
+                assert!(silence_open.contains("tool-fail"));
+            }
+
+            // Foreign session skip ignored; matching skips for tool-p, tool-fin, and tool-fail warn without closing mid-turn.
+            let foreign_skip = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"other-cursor-sess\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-i\",\"args\":\"{}\"}}}}}}\n",
+                "x".repeat(3000)
+            );
+            let skip_p = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-p\",\"args\":\"{}\"}}}}}}\n",
+                "y".repeat(3000)
+            );
+            let skip_fin = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fin\",\"args\":\"{}\"}}}}}}\n",
+                "z".repeat(3000)
+            );
+            let skip_fail = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fail\",\"args\":\"{}\"}}}}}}\n",
+                "w".repeat(3000)
+            );
+            responses
+                .write_all(format!("{foreign_skip}{skip_p}{skip_fin}{skip_fail}").as_bytes())
+                .await
+                .expect("skips");
+
+            let warn1 = timeout(Duration::from_secs(2), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("warn1")
+            .expect("some");
+            assert_eq!(warn1.event_type, "runtime.warning");
+            assert_eq!(
+                warn1.payload["message"],
+                "Skipped an oversized update; the turn continued."
+            );
+            assert_eq!(warn1.payload["toolCallId"], "tool-p");
+            let warn2 = timeout(Duration::from_secs(2), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("warn2")
+            .expect("some");
+            assert_eq!(warn2.event_type, "runtime.warning");
+            assert_eq!(warn2.payload["toolCallId"], "tool-fin");
+            let warn3 = timeout(Duration::from_secs(2), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("warn3")
+            .expect("some");
+            assert_eq!(warn3.event_type, "runtime.warning");
+            assert_eq!(warn3.payload["toolCallId"], "tool-fail");
+
+            // Real terminal completion for tool-fin, real terminal failure for tool-fail, + prompt completion.
+            let finish = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fin\",\"title\":\"Finishing tool\",\"status\":\"completed\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-fail\",\"title\":\"Failing tool\",\"status\":\"failed\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+                req["id"]
+            );
+            responses
+                .write_all(finish.as_bytes())
+                .await
+                .expect("finish");
+
+            let mut tail = Vec::new();
+            loop {
+                let ev = timeout(Duration::from_secs(2), async {
+                    runtime.inner.events_rx.lock().await.recv().await
+                })
+                .await
+                .expect("tail")
+                .expect("some");
+                let done = ev.event_type == "turn.completed";
+                tail.push(ev);
+                if done {
+                    break;
+                }
+            }
+            receipt.completion().await.expect("turn 1 ok");
+            let completed: Vec<(&str, &str)> = tail
+                .iter()
+                .filter(|e| e.event_type == "item.completed")
+                .filter_map(|e| {
+                    Some((e.payload["itemId"].as_str()?, e.payload["status"].as_str()?))
+                })
+                .collect();
+            assert_eq!(
+                completed,
+                vec![
+                    ("tool-fin", "completed"),
+                    ("tool-fail", "failed"),
+                    ("tool-p", "completed"),
+                ]
+            );
+        }
+
+        // Turn 2: unknown toolCallId past 4 KiB settles ALL open pending/in_progress tools.
+        {
+            let receipt = runtime
+                .send_turn_with_receipt(Some("unknown skip"), Vec::new())
+                .await
+                .expect("prompt 2");
+            let req: Value = serde_json::from_str(
+                &requests
+                    .next_line()
+                    .await
+                    .expect("req2")
+                    .expect("prompt2 line"),
+            )
+            .expect("json");
+            let turn2 = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"u-pending\",\"title\":\"Wait\",\"status\":\"pending\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"cursor-sess-1\",\"update\":{{\"args\":\"{}\",\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"u-pending\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+                "q".repeat(5000),
+                req["id"]
+            );
+            responses.write_all(turn2.as_bytes()).await.expect("turn2");
+            let mut events = Vec::new();
+            loop {
+                let ev = timeout(Duration::from_secs(2), async {
+                    runtime.inner.events_rx.lock().await.recv().await
+                })
+                .await
+                .expect("ev")
+                .expect("some");
+                let done = ev.event_type == "turn.completed";
+                events.push(ev);
+                if done {
+                    break;
+                }
+            }
+            receipt.completion().await.expect("turn 2 ok");
+            assert!(events.iter().any(|e| {
+                e.event_type == "runtime.warning"
+                    && e.payload["message"] == "Skipped an oversized update; the turn continued."
+                    && e.payload.get("toolCallId").is_none()
+            }));
+            assert!(events.iter().any(|e| {
+                e.event_type == "item.completed"
+                    && e.payload["itemId"] == "u-pending"
+                    && e.payload["detail"] == "Wait"
+                    && e.payload["status"] == "completed"
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_fatal_line_too_long_emits_typed_reason_and_retains_session_load() {
+        let (stdout, mut responses) = duplex(1 << 16);
+        let (stdin_peer, stdin) = duplex(1 << 16);
+        let (stderr, _stderr_peer) = duplex(4096);
+        let (connection, incoming) = AcpJsonRpcConnection::spawn(
+            stdout,
+            stdin,
+            stderr,
+            AcpConnectionConfig {
+                max_stdout_line_bytes: 2048,
+                max_stderr_line_bytes: 4096,
+                ..AcpConnectionConfig::default()
+            },
+        );
+        let runtime = CursorSessionRuntime::new(
+            CursorSessionOptions {
+                thread_id: "cursor-fatal-thread".to_owned(),
+                cwd: "/workspace".to_owned(),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+                model: "default".to_owned(),
+                resume_session_id: None,
+                mcp_servers: Vec::new(),
+                code_review: false,
+            },
+            connection,
+            incoming,
+        );
+        runtime
+            .inner
+            .provider_session_id
+            .try_lock()
+            .expect("session lock")
+            .replace("cursor-fatal-sess".to_owned());
+        let mut requests = BufReader::new(stdin_peer).lines();
+        let receipt = runtime
+            .send_turn_with_receipt(Some("fatal"), Vec::new())
+            .await
+            .expect("prompt");
+        let req: Value =
+            serde_json::from_str(&requests.next_line().await.expect("req").expect("line"))
+                .expect("json");
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"blob\":\"{}\"}}}}\n",
+            req["id"],
+            "x".repeat(4096)
+        );
+        responses
+            .write_all(oversized.as_bytes())
+            .await
+            .expect("write");
+        let _ = receipt.completion().await.expect_err("fatal line_too_long");
+
+        let mut completed = None;
+        let mut exited = None;
+        while completed.is_none() || exited.is_none() {
+            let ev = timeout(Duration::from_secs(2), async {
+                runtime.inner.events_rx.lock().await.recv().await
+            })
+            .await
+            .expect("ev")
+            .expect("some");
+            match ev.event_type.as_str() {
+                "turn.completed" => completed = Some(ev.payload),
+                "session.exited" => exited = Some(ev.payload),
+                _ => {}
+            }
+        }
+        let expected_body = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+        let completed = completed.unwrap();
+        let exited = exited.unwrap();
+        assert_eq!(completed["errorReason"], "line_too_long");
+        assert_eq!(completed["errorClass"], "transport_error");
+        assert_eq!(completed["errorMessage"], expected_body);
+        assert!(
+            !completed["errorMessage"]
+                .as_str()
+                .unwrap()
+                .contains("lost its connection")
+        );
+        assert_eq!(exited["errorReason"], "line_too_long");
+        assert_eq!(exited["reason"], expected_body);
+        assert!(
+            !exited["reason"]
+                .as_str()
+                .unwrap()
+                .contains("lost its connection")
+        );
+
+        // Characterization: Cursor retains `session/load` when resuming a saved session.
+        let (stdout2, mut responses2) = duplex(1 << 16);
+        let (stdin_peer2, stdin2) = duplex(1 << 16);
+        let (stderr2, _stderr_peer2) = duplex(4096);
+        let (conn2, inc2) =
+            AcpJsonRpcConnection::spawn(stdout2, stdin2, stderr2, AcpConnectionConfig::default());
+        let resumed = CursorSessionRuntime::new(
+            CursorSessionOptions {
+                thread_id: "cursor-fatal-thread".to_owned(),
+                cwd: "/workspace".to_owned(),
+                runtime_mode: "full-access".to_owned(),
+                interaction_mode: "default".to_owned(),
+                model: "default".to_owned(),
+                resume_session_id: Some("cursor-fatal-sess".to_owned()),
+                mcp_servers: Vec::new(),
+                code_review: false,
+            },
+            conn2,
+            inc2,
+        );
+        let mut reqs2 = BufReader::new(stdin_peer2).lines();
+        let start = tokio::spawn(async move { resumed.start().await });
+        let init: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["method"], "initialize");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"loadSession\":true}}}}}}\n",
+                    init["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let auth: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(auth["method"], "authenticate");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{}}}}\n",
+                    auth["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let load: Value = serde_json::from_str(&reqs2.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(load["method"], "session/load");
+        assert_eq!(load["params"]["sessionId"], "cursor-fatal-sess");
+        responses2
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"sessionId\":\"cursor-fatal-sess\"}}}}\n",
+                    load["id"]
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let resumed_id = timeout(Duration::from_secs(2), start)
+            .await
+            .expect("start completes")
+            .unwrap()
+            .expect("cursor session/load start");
+        assert_eq!(resumed_id, "cursor-fatal-sess");
     }
 }

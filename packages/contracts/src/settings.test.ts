@@ -981,3 +981,32 @@ describe("ClientSettings browser link target", () => {
     expect(() => decodeClientSettingsPatch({ browserLinkTarget: "tab" })).toThrow();
   });
 });
+
+describe("ServerSettings usageAccess", () => {
+  it("defaults claude and codex usageAccess to ask and falls back safely on malformed values", () => {
+    expect(DEFAULT_SERVER_SETTINGS.usageAccess).toEqual({ claude: "ask", codex: "ask" });
+    expect(decodeServerSettings({}).usageAccess).toEqual({ claude: "ask", codex: "ask" });
+    expect(decodeServerSettings({ usageAccess: { claude: "allow" } }).usageAccess).toEqual({
+      claude: "allow",
+      codex: "ask",
+    });
+    expect(
+      decodeServerSettings({ usageAccess: { claude: "always", codex: "deny" } }).usageAccess,
+    ).toEqual({
+      claude: "ask",
+      codex: "deny",
+    });
+    expect(decodeServerSettings({ usageAccess: "invalid" }).usageAccess).toEqual({
+      claude: "ask",
+      codex: "ask",
+    });
+  });
+
+  it("accepts partial usageAccess patches and rejects invalid literals", () => {
+    expect(decodeServerSettingsPatch({ usageAccess: { claude: "allow" } })).toEqual({
+      usageAccess: { claude: "allow" },
+    });
+    expect(() => decodeServerSettingsPatch({ usageAccess: { claude: "always" } })).toThrow();
+    expect(() => decodeServerSettingsPatch({ usageAccess: "allow" })).toThrow();
+  });
+});

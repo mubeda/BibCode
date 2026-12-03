@@ -323,11 +323,12 @@ at the same spelling is not recovery.
 
 Removal is a server-resolved plan/execute flow:
 
-| RPC                          | Scope                   | Purpose                                                                                                                    |
-| ---------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `worktree.getRemovalPlan`    | `orchestration:read`    | Resolve the current target and return an opaque versioned token plus dirty, lock, prune-impact, and availability facts.    |
-| `worktree.removeFromBibCode` | `orchestration:operate` | Atomically detach BiBCode ownership without asking Git to remove anything.                                                 |
-| `worktree.remove`            | `orchestration:operate` | Execute an explicitly chosen Git deletion or stale-registration cleanup, then detach only under the mode's verified rules. |
+| RPC                          | Scope                   | Purpose                                                                                                                                        |
+| ---------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `worktree.getRemovalPlan`    | `orchestration:read`    | Resolve the current target and return an opaque versioned token plus dirty, lock, prune-impact, and availability facts.                        |
+| `worktree.removeFromBibCode` | `orchestration:operate` | Atomically detach BiBCode ownership without asking Git to remove anything.                                                                     |
+| `worktree.remove`            | `orchestration:operate` | Execute an explicitly chosen Git deletion or stale-registration cleanup, then detach only under the mode's verified rules.                     |
+| `worktree.removeUnadopted`   | `orchestration:operate` | Delete a clean, unlocked, non-prunable, unadopted secondary worktree without `--force`, fencing active path admissions via `PathRemovalGuard`. |
 
 Before reservation, `Removing`, cleanup, Git mutation, or detach, a new removal
 must acquire one of the same 64 cleanup-lifetime slots. Saturation returns the
@@ -405,8 +406,8 @@ removal outcomes and scans the catalog. It never prunes or refreshes anything,
 and never changes the filesystem or Git. Its only write deletes the creation
 record of a worktree whose folder is gone.
 
-**Removal outcomes.** `worktree.remove` and `worktree.removeFromBibCode` write
-one `worktree.removal` event per outcome, with the mode, success, the error's
+**Removal outcomes.** `worktree.remove`, `worktree.removeUnadopted`, and `worktree.removeFromBibCode` write
+one `worktree.removal` event per outcome, with the mode (`unadopted-git-manager` for unadopted removal), success, the error's
 kebab-case `reason`, the duration, and whether the admission drain timed out, a
 capacity limit was hit, or the client cancelled. A reason that is not plain
 kebab-case reads as `unknown`, so no path reaches a fingerprint, and a replay of
@@ -414,12 +415,12 @@ an accepted removal records nothing. A failure becomes a
 `worktree.removal-failed` finding, fingerprinted by its reason, only when it is
 not the protocol working as designed:
 
-| Outcome                                                                                                                                                                                                                                                                           | Finding                            |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| `stale-plan`, `stale-generation`, `session-running`, `thread-not-found`, `operation-shutting-down`, or `orchestration-failed` after the client cancelled                                                                                                                          | None; the event only               |
-| An admission-drain timeout, which answers `session-running`                                                                                                                                                                                                                       | Warn, as `admission-drain-timeout` |
-| `cleanup-capacity`, `operation-capacity`, `dirty-confirmation-required`, `prune-confirmation-required`, `locked`, `protected-target`, `environment-unsupported`, `command-conflict`, `ownership-conflict`, `replacement-conflict`, `repository-mismatch`, `workspace-unavailable` | Warn                               |
-| `git-failed`, `internal`, `orchestration-failed` without a cancel, `workspace-identity-unavailable`, and any other reason, `unknown` included                                                                                                                                     | Error                              |
+| Outcome                                                                                                                                                                                                                                                                                                                                                | Finding                            |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
+| `stale-plan`, `stale-generation`, `session-running`, `thread-not-found`, `operation-shutting-down`, or `orchestration-failed` after the client cancelled                                                                                                                                                                                               | None; the event only               |
+| An admission-drain timeout, which answers `session-running`                                                                                                                                                                                                                                                                                            | Warn, as `admission-drain-timeout` |
+| `cleanup-capacity`, `operation-capacity`, `dirty-confirmation-required`, `prune-confirmation-required`, `locked`, `protected-target`, `environment-unsupported`, `command-conflict`, `ownership-conflict`, `replacement-conflict`, `repository-mismatch`, `workspace-unavailable`, `adopted-worktree`, `prunable`, `not-registered`, `invalid-request` | Warn                               |
+| `git-failed`, `internal`, `orchestration-failed` without a cancel, `workspace-identity-unavailable`, and any other reason, `unknown` included                                                                                                                                                                                                          | Error                              |
 
 **Scan.** The first scan runs when the profiler turns on and then every 10
 minutes, at most one at a time; a tick that finds the previous scan's

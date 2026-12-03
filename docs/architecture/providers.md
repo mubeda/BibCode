@@ -423,9 +423,29 @@ contract-canonical `errorMessage`, and `errorClass` — a `RuntimeErrorClass` of
 `provider_error`, `transport_error`, `session_stopped`, `permission_error`,
 `validation_error`, `context_limit` or `unknown` — records **who reported** the
 failure or that BiBCode deliberately stopped the session. Both are projected
-onto the thread session as `lastError` and `lastErrorClass`. `context_limit` is
-provider-reported too: the conversation no longer fits the provider's context
-window, and the thread offers to compact it.
+onto the thread session as `lastError` and `lastErrorClass`, alongside optional
+`lastErrorReason` (populated from `errorReason` when present, omitted on the
+wire when absent, and cleared atomically with `lastErrorClass` on turn start,
+restart reconciliation, notice replacement, or a subsequent error without a
+reason). `context_limit` is provider-reported too: the conversation no longer
+fits the provider's context window, and the thread offers to compact it.
+
+Shared ACP runtimes (Antigravity, Cursor, and Grok) read stdout via buffered
+chunk reads up to an 8 MiB line ceiling (stripping ignored `args` during parse
+before queueing into a bounded channel) and keep stderr bounded at 64 KiB. When
+a `session/update` notification exceeds 8 MiB, the transport drains the rest of
+the line in constant memory up to a 64 MiB runaway cap, writes an allowlisted
+privacy-safe warning log (no payload text, paths, or tokens), emits a non-fatal
+`runtime.warning` work-log activity (`"Skipped an oversized update; the turn
+continued."` with optional `toolCallId`), and settles any still-open skipped
+tool items cleanly once after the turn-end barrier before `turn.completed`.
+Oversized responses, server requests, non-`session/update` notifications,
+malformed/escaped top-level `id` frames, or runaway lines fail closed with typed
+`AcpCloseCause::LineTooLong`, projecting `lastErrorClass: "transport_error"` and
+`lastErrorReason: "line_too_long"` so the chat banner explains the oversized
+update and tells the user that sending their next message continues the thread
+(via `session/resume` on Antigravity when advertised, or existing `session/load`
+fallback).
 
 A failed `turn.completed` can also carry `providerReason`, the provider's own
 name for the failure (Claude's `terminal_reason`, Codex's `codexErrorInfo`

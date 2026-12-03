@@ -13,6 +13,8 @@ import {
 import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSupport";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -26,6 +28,18 @@ import * as Socket from "effect/socket/Socket";
 import { splitIntoRecords } from "../e2ee/frame.ts";
 import { createNkResponder, derivePublicKey } from "../e2ee/noise.ts";
 import {
+  BearerConnectionCredential,
+  BearerConnectionProfile,
+  type ConnectionCredential,
+  type ConnectionProfile,
+} from "../connection/catalog.ts";
+import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
+import * as ConnectionDriver from "../connection/driver.ts";
+import * as ConnectionProfileStore from "../connection/profileStore.ts";
+import * as ConnectionResolver from "../connection/resolver.ts";
+import * as Persistence from "../platform/persistence.ts";
+import {
+  BearerConnectionTarget,
   ConnectionBlockedError,
   ConnectionTransientError,
   PrimaryConnectionTarget,
@@ -204,9 +218,10 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* () {
 
 const awaitSocket = Effect.fn("TestRpcSessionFactory.awaitSocket")(function* (
   sockets: ReadonlyArray<TestWebSocket>,
+  index = 0,
 ) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const socket = sockets[0];
+    const socket = sockets[index];
     if (socket) {
       return socket;
     }
@@ -1474,5 +1489,1650 @@ describe("RpcSessionFactory", () => {
         });
       }),
     ),
+  );
+
+  it.effect("maps e2ee_error store_error to a retryable transient failure with traceId", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { factory, sockets } = yield* makeFactory();
+        const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+        const responder = createNkResponder({ staticPrivateKey: staticPrivate });
+        const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+        const session = yield* factory.connect({
+          ...PREPARED,
+          socketUrl: "wss://environment.example.test/ws-e2ee",
+          e2ee: { hostKey, auth: { kind: "bearer", credential: "stored-secret" } },
+        });
+        const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+        const socket = yield* awaitSocket(sockets);
+        socket.open();
+        const messageA = socket.sent[0] as Uint8Array;
+        responder.readMessageA(messageA);
+        socket.serverMessage(responder.writeMessageB(new Uint8Array(0)));
+        const transport = responder.split();
+        for (const record of splitIntoRecords(
+          new TextEncoder().encode(
+            encodeJson({
+              type: "e2ee_error",
+              code: "unauthorized",
+              reason: "store_error",
+              traceId: "tr-store-456",
+            }),
+          ),
+        )) {
+          socket.serverMessage(transport.send.encryptWithAd(new Uint8Array(0), record));
+        }
+        socket.close(1000, "");
+        const error = yield* Fiber.join(connected);
+        expect(error).toBeInstanceOf(ConnectionTransientError);
+        expect(error).toMatchObject({
+          reason: "store-error",
+          traceId: "tr-store-456",
+        });
+      }),
+    ),
+  );
+
+  it.effect(
+    "maps e2ee_error expired, unknown future reason, and legacy generic unauthorized cleanly",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const cases = [
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "expired",
+                expiredAt: "2026-11-29T12:00:00.000Z",
+                traceId: "tr-123",
+              },
+              expectedRejectionReason: "expired",
+              expectedExpiredAt: "2026-11-29T12:00:00.000Z",
+              expectedTraceId: "tr-123",
+            },
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "future_server_reason",
+                traceId: "tr-future",
+              },
+              expectedRejectionReason: "future_server_reason",
+              expectedExpiredAt: undefined,
+              expectedTraceId: "tr-future",
+            },
+            {
+              payload: {
+                type: "e2ee_error",
+                code: "unauthorized",
+              },
+              expectedRejectionReason: undefined,
+              expectedExpiredAt: undefined,
+              expectedTraceId: undefined,
+            },
+          ] as const;
+
+          for (const testCase of cases) {
+            const { factory, sockets } = yield* makeFactory();
+            const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+            const responder = createNkResponder({ staticPrivateKey: staticPrivate });
+            const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+            const session = yield* factory.connect({
+              ...PREPARED,
+              socketUrl: "wss://environment.example.test/ws-e2ee",
+              e2ee: { hostKey, auth: { kind: "bearer", credential: "stored-secret" } },
+            });
+            const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+            const socket = yield* awaitSocket(sockets);
+            socket.open();
+            const messageA = socket.sent[0] as Uint8Array;
+            responder.readMessageA(messageA);
+            socket.serverMessage(responder.writeMessageB(new Uint8Array(0)));
+            const transport = responder.split();
+            for (const record of splitIntoRecords(
+              new TextEncoder().encode(encodeJson(testCase.payload)),
+            )) {
+              socket.serverMessage(transport.send.encryptWithAd(new Uint8Array(0), record));
+            }
+            socket.close(1000, "");
+            const error = yield* Fiber.join(connected);
+            expect(error).toBeInstanceOf(ConnectionBlockedError);
+            if (error._tag !== "ConnectionBlockedError") {
+              throw new Error(`Expected ConnectionBlockedError, got ${error._tag}`);
+            }
+            expect(error.reason).toBe("authentication");
+            expect(error.rejectionReason).toBe(testCase.expectedRejectionReason);
+            expect(error.expiredAt).toBe(testCase.expectedExpiredAt);
+            expect(error.traceId).toBe(testCase.expectedTraceId);
+          }
+        }),
+      ),
+  );
+
+  const makeInMemoryCredentialStore = (
+    initial: ReadonlyMap<string, ConnectionCredential>,
+  ): {
+    readonly store: ConnectionCredentialStore.ConnectionCredentialStore["Service"];
+    readonly map: Map<string, ConnectionCredential>;
+  } => {
+    const map = new Map(initial);
+    const store = ConnectionCredentialStore.ConnectionCredentialStore.of({
+      get: (connectionId) => Effect.succeed(Option.fromNullishOr(map.get(connectionId))),
+      put: (connectionId, credential) => Effect.sync(() => void map.set(connectionId, credential)),
+      remove: (connectionId) => Effect.sync(() => void map.delete(connectionId)),
+      putIfSaved: (connectionId, credential) =>
+        Effect.sync(() => {
+          map.set(connectionId, credential);
+          return true;
+        }),
+      compareAndSwapCredential: (connectionId, predicate, next) =>
+        Effect.sync(() => {
+          const current = map.get(connectionId);
+          if (current === undefined || !predicate(current)) return false;
+          map.set(connectionId, typeof next === "function" ? next(current) : next);
+          return true;
+        }),
+    });
+    return { store, map };
+  };
+
+  const makeBearerPreparedWithStaged = (hostKey: string): PreparedConnection => {
+    const target = new BearerConnectionTarget({
+      environmentId: TARGET.environmentId,
+      label: "Remote",
+      connectionId: "bearer:env-1",
+      serverEnvironmentId: EnvironmentId.make("local"),
+    });
+    return {
+      ...PREPARED,
+      socketUrl: "wss://environment.example.test/ws-e2ee",
+      target,
+      e2ee: {
+        hostKey,
+        auth: { kind: "bearer", credential: "staged-token" },
+        fallbackBearerCredential: "active-token",
+      },
+    };
+  };
+
+  it.effect(
+    "keeps staged token on pending_delivery and falls back to active token without blocking",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const ready = yield* Effect.forkChild(session.ready);
+
+          // Socket 1 tries staged-token and receives pending_delivery.
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending-1",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          // Socket 2 falls back to active-token and authenticates cleanly.
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          const authFrame2 = transport2.receive.decryptWithAd(
+            new Uint8Array(0),
+            yield* awaitBinaryFrame(socket2, 1),
+          );
+          expect(decodeJson(new TextDecoder().decode(authFrame2.subarray(1)))).toMatchObject({
+            type: "e2ee_auth",
+            bearer: "active-token",
+          });
+          const sendRecords2 = (body: unknown) => {
+            for (const record of splitIntoRecords(new TextEncoder().encode(encodeJson(body)))) {
+              socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+            }
+          };
+          sendRecords2({ type: "e2ee_authenticated", expiresAt: "2026-12-10T00:00:00.000Z" });
+          yield* completeEncryptedInitialConfig(socket2, transport2, sendRecords2, 2);
+          yield* Fiber.join(ready);
+
+          const saved = map.get("bearer:env-1");
+          expect(saved?._tag).toBe("BearerConnectionCredential");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.token).toBe("active-token");
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  for (const discardReason of ["revoked", "unknown_session", "expired"] as const) {
+    it.effect(
+      `discards staged token on signature-verified ${discardReason} and falls back to active token`,
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { store, map } = makeInMemoryCredentialStore(
+              new Map([
+                [
+                  "bearer:env-1",
+                  new BearerConnectionCredential({
+                    token: "active-token",
+                    expiresAt: "2026-12-10T00:00:00.000Z",
+                    stagedBearerToken: "staged-token",
+                    stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                  }),
+                ],
+              ]),
+            );
+            const sockets: TestWebSocket[] = [];
+            const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+              const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+              sockets.push(socket);
+              return socket;
+            });
+            const factory = yield* RpcSession.RpcSessionFactory.pipe(
+              Effect.provide(
+                RpcSession.layer.pipe(
+                  Layer.provide(constructorLayer),
+                  Layer.provide(
+                    Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                  ),
+                ),
+              ),
+            );
+
+            const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+            const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+            const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+            const ready = yield* Effect.forkChild(session.ready);
+
+            const socket1 = yield* awaitSocket(sockets, 0);
+            socket1.open();
+            const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+            responder1.readMessageA(socket1.sent[0] as Uint8Array);
+            socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+            const transport1 = responder1.split();
+            for (const record of splitIntoRecords(
+              new TextEncoder().encode(
+                encodeJson({
+                  type: "e2ee_error",
+                  code: "unauthorized",
+                  reason: discardReason,
+                  traceId: `tr-${discardReason}`,
+                }),
+              ),
+            )) {
+              socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+            }
+            socket1.close(1000, "");
+
+            const socket2 = yield* awaitSocket(sockets, 1);
+            socket2.open();
+            const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+            responder2.readMessageA(socket2.sent[0] as Uint8Array);
+            socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+            const transport2 = responder2.split();
+            const authFrame2 = transport2.receive.decryptWithAd(
+              new Uint8Array(0),
+              yield* awaitBinaryFrame(socket2, 1),
+            );
+            expect(decodeJson(new TextDecoder().decode(authFrame2.subarray(1)))).toMatchObject({
+              type: "e2ee_auth",
+              bearer: "active-token",
+            });
+            const sendRecords2 = (body: unknown) => {
+              for (const record of splitIntoRecords(new TextEncoder().encode(encodeJson(body)))) {
+                socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+              }
+            };
+            sendRecords2({ type: "e2ee_authenticated", expiresAt: "2026-12-10T00:00:00.000Z" });
+            yield* completeEncryptedInitialConfig(socket2, transport2, sendRecords2, 2);
+            yield* Fiber.join(ready);
+
+            const saved = map.get("bearer:env-1");
+            expect(saved?._tag).toBe("BearerConnectionCredential");
+            if (saved?._tag === "BearerConnectionCredential") {
+              expect(saved.token).toBe("active-token");
+              expect(saved.stagedBearerToken).toBeUndefined();
+              expect(saved.stagedExpiresAt).toBeUndefined();
+            }
+          }),
+        ),
+    );
+  }
+
+  it.effect(
+    "keeps staged token and avoids auth-blocking on transient staged failure followed by superseded-active rejection",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          // Socket 1 (staged) hits transient abnormal closure before auth.
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          socket1.close(1006, "");
+
+          // Socket 2 falls back to active-token, which was superseded and returns revoked.
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "tr-superseded-active",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          // Must remain transient (non-blocking) and keep stagedBearerToken for next retry!
+          expect(error).toBeInstanceOf(ConnectionTransientError);
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "ConnectionDriver + RpcSession retains both active and staged tokens when fallback active token authenticates after pending_delivery",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const nowMs = yield* Clock.currentTimeMillis;
+          const expiringSoon = DateTime.formatIso(
+            DateTime.makeUnsafe(nowMs + 10 * 24 * 60 * 60 * 1_000),
+          );
+          const stagedExpiry = DateTime.formatIso(
+            DateTime.makeUnsafe(nowMs + 30 * 24 * 60 * 60 * 1_000),
+          );
+          const initialCred = new BearerConnectionCredential({
+            token: "active-token",
+            expiresAt: expiringSoon,
+            stagedBearerToken: "staged-token",
+            stagedExpiresAt: stagedExpiry,
+          });
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([["bearer:env-1", initialCred]]),
+          );
+          const profilesMap = new Map<string, ConnectionProfile>([
+            [
+              "bearer:env-1",
+              new BearerConnectionProfile({
+                connectionId: "bearer:env-1",
+                environmentId: TARGET.environmentId,
+                label: "Remote",
+                httpBaseUrl: "https://environment.example.test",
+                wsBaseUrl: "wss://environment.example.test",
+                hostKey: "pk-placeholder",
+                expiresAt: "2026-12-10T00:00:00.000Z",
+              }),
+            ],
+          ]);
+          const profileStore = ConnectionProfileStore.ConnectionProfileStore.of({
+            get: (connectionId) =>
+              Effect.succeed(Option.fromNullishOr(profilesMap.get(connectionId))),
+            put: (profile) =>
+              Effect.sync(() => void profilesMap.set(profile.connectionId, profile)),
+            remove: (connectionId) => Effect.sync(() => void profilesMap.delete(connectionId)),
+            compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+              Effect.sync(() => {
+                const cred = map.get(connectionId);
+                if (
+                  cred === undefined ||
+                  cred._tag !== "BearerConnectionCredential" ||
+                  cred.token !== expectedToken
+                ) {
+                  return false;
+                }
+                const current = profilesMap.get(connectionId);
+                if (
+                  current === undefined ||
+                  current._tag !== "BearerConnectionProfile" ||
+                  current.expiresAt === expiresAt
+                ) {
+                  return false;
+                }
+                profilesMap.set(
+                  connectionId,
+                  new BearerConnectionProfile({
+                    ...current,
+                    expiresAt,
+                  }),
+                );
+                return true;
+              }),
+          });
+          const accepted = new Map<string, string>([["bearer:bearer:env-1", "store-test"]]);
+          const identities = Persistence.AcceptedStorageIdentityStore.of({
+            get: (key) => Effect.succeed(Option.fromNullishOr(accepted.get(key))),
+            accept: (identity) =>
+              Effect.sync(() => void accepted.set(identity.targetKey, identity.storageInstanceId)),
+            rollbackAcceptance: () => Effect.succeed(false),
+            transition: (key, decide) =>
+              Effect.sync(() => {
+                const res = decide(accepted.get(key) ?? null);
+                if (res.mutation._tag === "Set") {
+                  accepted.set(key, res.mutation.storageInstanceId);
+                }
+                return res.result;
+              }),
+          });
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const preparedWithStaged = makeBearerPreparedWithStaged(hostKey);
+          const resolver = ConnectionResolver.ConnectionResolver.of({
+            prepare: () => Effect.succeed(preparedWithStaged),
+          });
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const sessionLayer = RpcSession.layer.pipe(
+            Layer.provide(constructorLayer),
+            Layer.provide(
+              Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+            ),
+          );
+          const driver = yield* ConnectionDriver.make.pipe(
+            Effect.provide(sessionLayer),
+            Effect.provideService(ConnectionResolver.ConnectionResolver, resolver),
+            Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
+            Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, store),
+            Effect.provideService(ConnectionProfileStore.ConnectionProfileStore, profileStore),
+          );
+
+          const connecting = yield* Effect.forkChild(
+            driver.connect(
+              { target: preparedWithStaged.target, profile: Option.none() },
+              () => Effect.void,
+            ),
+          );
+
+          // Socket 1 tries staged-token and receives pending_delivery.
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending-driver-1",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          // Socket 2 falls back to active-token and authenticates cleanly.
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          const authFrame2 = transport2.receive.decryptWithAd(
+            new Uint8Array(0),
+            yield* awaitBinaryFrame(socket2, 1),
+          );
+          expect(decodeJson(new TextDecoder().decode(authFrame2.subarray(1)))).toMatchObject({
+            type: "e2ee_auth",
+            bearer: "active-token",
+          });
+          const sendRecords2 = (body: unknown) => {
+            for (const record of splitIntoRecords(new TextEncoder().encode(encodeJson(body)))) {
+              socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+            }
+          };
+          sendRecords2({ type: "e2ee_authenticated", expiresAt: expiringSoon });
+          const configReqRecord = transport2.receive.decryptWithAd(
+            new Uint8Array(0),
+            yield* awaitBinaryFrame(socket2, 2),
+          );
+          const configReq = decodeRpcRequest(
+            decodeJson(new TextDecoder().decode(configReqRecord.subarray(1))),
+          );
+          expect(configReq.tag).toBe(WS_METHODS.subscribeServerConfig);
+          const renewableConfig: ServerConfigType = {
+            ...SERVER_CONFIG,
+            environment: {
+              ...SERVER_CONFIG.environment,
+              storageInstanceId: "store-test",
+              capabilities: makeTestExecutionEnvironmentCapabilities({
+                repositoryIdentity: true,
+                sessionRenewal: true,
+              }),
+            },
+          };
+          sendRecords2({
+            _tag: "Chunk",
+            requestId: configReq.id,
+            values: [{ version: 1, type: "snapshot", config: encodeServerConfig(renewableConfig) }],
+          });
+
+          // If the buggy driver wrongly promoted staged-token and attempted auth.renewSession,
+          // fail that RPC so the test fails deterministically on the overwritten store instead of hanging.
+          const failOptionalRenew = yield* Effect.forkChild(
+            Effect.gen(function* () {
+              let nextFrame = 3;
+              for (;;) {
+                const frame = socket2.sent[nextFrame];
+                if (frame === undefined) {
+                  yield* Effect.yieldNow;
+                  continue;
+                }
+                nextFrame += 1;
+                if (!(frame instanceof Uint8Array)) continue;
+                const record = transport2.receive.decryptWithAd(new Uint8Array(0), frame);
+                const msg = decodeJson(new TextDecoder().decode(record.subarray(1))) as {
+                  readonly _tag?: string;
+                };
+                if (msg._tag === "Request") {
+                  const req = decodeRpcRequest(msg);
+                  if (req.tag === WS_METHODS.authRenewSession) {
+                    sendRecords2({
+                      _tag: "Exit",
+                      requestId: req.id,
+                      exit: {
+                        _tag: "Failure",
+                        cause: [
+                          {
+                            _tag: "Fail",
+                            error: {
+                              _tag: "AuthSessionRenewalError",
+                              reason: "store-error",
+                              message: "renewal failed",
+                            },
+                          },
+                        ],
+                      },
+                    });
+                    return;
+                  }
+                }
+              }
+            }).pipe(Effect.ignore),
+          );
+
+          const lease = yield* Fiber.join(connecting);
+          yield* Fiber.interrupt(failOptionalRenew);
+          expect(lease.prepared.environmentId).toBe(TARGET.environmentId);
+          expect(map.get("bearer:env-1")).toEqual(initialCred);
+        }),
+      ),
+  );
+
+  it.effect(
+    "returns retryable immediateReconnect instead of ConnectionBlockedError when another tab updated the shared credential store",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          for (const updatedCredential of [
+            new BearerConnectionCredential({
+              token: "fresh-token",
+              expiresAt: "2027-01-10T00:00:00.000Z",
+            }),
+            new BearerConnectionCredential({
+              token: "active-token",
+              expiresAt: "2026-12-10T00:00:00.000Z",
+              stagedBearerToken: "staged-token",
+              stagedExpiresAt: "2027-01-10T00:00:00.000Z",
+            }),
+          ]) {
+            const { store, map } = makeInMemoryCredentialStore(
+              new Map([
+                [
+                  "bearer:env-1",
+                  new BearerConnectionCredential({
+                    token: "active-token",
+                    expiresAt: "2026-12-10T00:00:00.000Z",
+                  }),
+                ],
+              ]),
+            );
+            const sockets: TestWebSocket[] = [];
+            const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+              const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+              sockets.push(socket);
+              return socket;
+            });
+            const factory = yield* RpcSession.RpcSessionFactory.pipe(
+              Effect.provide(
+                RpcSession.layer.pipe(
+                  Layer.provide(constructorLayer),
+                  Layer.provide(
+                    Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                  ),
+                ),
+              ),
+            );
+            const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+            const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+            const singleSlotPrepared: PreparedConnection = {
+              ...PREPARED,
+              socketUrl: "wss://environment.example.test/ws-e2ee",
+              target: new BearerConnectionTarget({
+                environmentId: TARGET.environmentId,
+                label: "Remote",
+                connectionId: "bearer:env-1",
+                serverEnvironmentId: EnvironmentId.make("local"),
+              }),
+              e2ee: {
+                hostKey,
+                auth: { kind: "bearer", credential: "active-token" },
+              },
+            };
+            const socketOffset = sockets.length;
+            const session = yield* factory.connect(singleSlotPrepared);
+            const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+            // Tab A renews/promotes or stages a fresh token while Tab B is authenticating.
+            map.set("bearer:env-1", updatedCredential);
+
+            const socket = yield* awaitSocket(sockets, socketOffset);
+            socket.open();
+            const responder = createNkResponder({ staticPrivateKey: staticPrivate });
+            responder.readMessageA(socket.sent[0] as Uint8Array);
+            socket.serverMessage(responder.writeMessageB(new Uint8Array(0)));
+            const transport = responder.split();
+            for (const record of splitIntoRecords(
+              new TextEncoder().encode(
+                encodeJson({
+                  type: "e2ee_error",
+                  code: "unauthorized",
+                  reason: "revoked",
+                  traceId: "tr-stale-tab",
+                }),
+              ),
+            )) {
+              socket.serverMessage(transport.send.encryptWithAd(new Uint8Array(0), record));
+            }
+            socket.close(1000, "");
+
+            const error = yield* Fiber.join(connected);
+            expect(error).toBeInstanceOf(ConnectionTransientError);
+            if (error._tag !== "ConnectionTransientError") {
+              throw new Error(`Expected ConnectionTransientError, got ${error._tag}`);
+            }
+            expect(error.immediateReconnect).toBe(true);
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "surfaces ConnectionBlockedError with active traceId on double authoritative rejection (generic unauthorized)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                traceId: "t1",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                traceId: "t2",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionBlockedError);
+          if (error._tag !== "ConnectionBlockedError") {
+            throw new Error(`Expected ConnectionBlockedError, got ${error._tag}`);
+          }
+          expect(error.reason).toBe("authentication");
+          expect(error.traceId).toBe("t2");
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves store-error reason and traceId when staged attempt hits store_error and active fallback is revoked",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "store_error",
+                traceId: "t-store",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "t-revoked",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionTransientError);
+          if (error._tag !== "ConnectionTransientError") {
+            throw new Error(`Expected ConnectionTransientError, got ${error._tag}`);
+          }
+          expect(error.reason).toBe("store-error");
+          expect(error.traceId).toBe("t-store");
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "surfaces ConnectionBlockedError on claim_mismatch staged rejection followed by active rejection, and on genuine single-slot revocation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const dualSession = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const dualConnected = yield* Effect.forkChild(Effect.flip(dualSession.connected));
+
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "claim_mismatch",
+                traceId: "tr-claim",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "tr-active-revoked",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const dualErr = yield* Fiber.join(dualConnected);
+          expect(dualErr).toBeInstanceOf(ConnectionBlockedError);
+          if (dualErr._tag === "ConnectionBlockedError") {
+            expect(dualErr.traceId).toBe("tr-active-revoked");
+          }
+          expect(
+            map.get("bearer:env-1")?._tag === "BearerConnectionCredential"
+              ? map.get("bearer:env-1")?.stagedBearerToken
+              : undefined,
+          ).toBe("staged-token");
+
+          // Single-slot genuine revocation (store unchanged) still blocks.
+          map.set(
+            "bearer:env-1",
+            new BearerConnectionCredential({
+              token: "active-token",
+              expiresAt: "2026-12-10T00:00:00.000Z",
+            }),
+          );
+          const singleSession = yield* factory.connect({
+            ...PREPARED,
+            socketUrl: "wss://environment.example.test/ws-e2ee",
+            target: new BearerConnectionTarget({
+              environmentId: TARGET.environmentId,
+              label: "Remote",
+              connectionId: "bearer:env-1",
+              serverEnvironmentId: EnvironmentId.make("local"),
+            }),
+            e2ee: {
+              hostKey,
+              auth: { kind: "bearer", credential: "active-token" },
+            },
+          });
+          const singleConnected = yield* Effect.forkChild(Effect.flip(singleSession.connected));
+          const socket3 = yield* awaitSocket(sockets, 2);
+          socket3.open();
+          const responder3 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder3.readMessageA(socket3.sent[0] as Uint8Array);
+          socket3.serverMessage(responder3.writeMessageB(new Uint8Array(0)));
+          const transport3 = responder3.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "tr-single-revoked",
+              }),
+            ),
+          )) {
+            socket3.serverMessage(transport3.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket3.close(1000, "");
+          const singleErr = yield* Fiber.join(singleConnected);
+          expect(singleErr).toBeInstanceOf(ConnectionBlockedError);
+          if (singleErr._tag === "ConnectionBlockedError") {
+            expect(singleErr.traceId).toBe("tr-single-revoked");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "surfaces ConnectionBlockedError instead of transient loop when staged gets pending_delivery and fallback active is expired",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-01T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          // Socket 1 tries staged-token and the server explicitly proves it is still pending_delivery.
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          // Socket 2 falls back to active-token, which has expired.
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "expired",
+                expiredAt: "2026-12-01T00:00:00.000Z",
+                traceId: "tr-active-expired",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionBlockedError);
+          if (error._tag !== "ConnectionBlockedError") {
+            throw new Error(`Expected ConnectionBlockedError, got ${error._tag}`);
+          }
+          expect(error.reason).toBe("authentication");
+          expect(error.rejectionReason).toBe("expired");
+          expect(error.expiredAt).toBe("2026-12-01T00:00:00.000Z");
+          expect(error.traceId).toBe("tr-active-expired");
+        }),
+      ),
+  );
+
+  it.effect(
+    "rechecks staged token once and connects cleanly on primary when pending_delivery is followed by active revoked",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(session.connected);
+
+          // Socket 1 tries staged-token and gets pending_delivery.
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending-1",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          // Socket 2 falls back to active-token, which was just revoked by another tab's confirm.
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "tr-active-revoked-2",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          // Socket 3 re-probes staged-token and succeeds with e2ee_authenticated.
+          const socket3 = yield* awaitSocket(sockets, 2);
+          socket3.open();
+          const responder3 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder3.readMessageA(socket3.sent[0] as Uint8Array);
+          socket3.serverMessage(responder3.writeMessageB(new Uint8Array(0)));
+          const transport3 = responder3.split();
+          const authFrame3 = transport3.receive.decryptWithAd(
+            new Uint8Array(0),
+            yield* awaitBinaryFrame(socket3, 1),
+          );
+          expect(decodeJson(new TextDecoder().decode(authFrame3.subarray(1)))).toMatchObject({
+            type: "e2ee_auth",
+            bearer: "staged-token",
+          });
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_authenticated",
+                expiresAt: "2026-12-30T00:00:00.000Z",
+              }),
+            ),
+          )) {
+            socket3.serverMessage(transport3.send.encryptWithAd(new Uint8Array(0), record));
+          }
+
+          yield* Fiber.join(connected);
+          expect(yield* session.authenticatedSlot).toBe("primary");
+          expect(yield* session.e2eeAuthenticated).toEqual({
+            type: "e2ee_authenticated",
+            expiresAt: "2026-12-30T00:00:00.000Z",
+          });
+          expect(sockets).toHaveLength(3);
+        }),
+      ),
+  );
+
+  it.effect(
+    "fails cleanly with ConnectionBlockedError (revoked) and zero loop when staged recheck after pending_delivery and revoked also gets pending_delivery",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending-1",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "tr-active-revoked-2",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          const socket3 = yield* awaitSocket(sockets, 2);
+          socket3.open();
+          const responder3 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder3.readMessageA(socket3.sent[0] as Uint8Array);
+          socket3.serverMessage(responder3.writeMessageB(new Uint8Array(0)));
+          const transport3 = responder3.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "tr-pending-3",
+              }),
+            ),
+          )) {
+            socket3.serverMessage(transport3.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket3.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionBlockedError);
+          if (error._tag !== "ConnectionBlockedError") {
+            throw new Error(`Expected ConnectionBlockedError, got ${error._tag}`);
+          }
+          expect(error.reason).toBe("authentication");
+          expect(error.rejectionReason).toBe("revoked");
+          expect(error.traceId).toBe("tr-active-revoked-2");
+          expect(sockets).toHaveLength(3);
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves retryable store_error with attempt3 traceId and staged slot when staged recheck after pending_delivery + revoked receives store_error",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          // Socket 1 (staged): pending_delivery
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "t-pending",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          // Socket 2 (active): revoked
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "t-rev",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          // Socket 3 (staged recheck): store_error
+          const socket3 = yield* awaitSocket(sockets, 2);
+          socket3.open();
+          const responder3 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder3.readMessageA(socket3.sent[0] as Uint8Array);
+          socket3.serverMessage(responder3.writeMessageB(new Uint8Array(0)));
+          const transport3 = responder3.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "store_error",
+                traceId: "t-store",
+              }),
+            ),
+          )) {
+            socket3.serverMessage(transport3.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket3.close(1000, "");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionTransientError);
+          if (error._tag !== "ConnectionTransientError") {
+            throw new Error(`Expected ConnectionTransientError, got ${error._tag}`);
+          }
+          expect(error.reason).toBe("store-error");
+          expect(error.traceId).toBe("t-store");
+          expect(sockets).toHaveLength(3);
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "preserves retryable transient transport failure and staged slot when staged recheck after pending_delivery + revoked drops before e2ee_error",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { store, map } = makeInMemoryCredentialStore(
+            new Map([
+              [
+                "bearer:env-1",
+                new BearerConnectionCredential({
+                  token: "active-token",
+                  expiresAt: "2026-12-10T00:00:00.000Z",
+                  stagedBearerToken: "staged-token",
+                  stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+                }),
+              ],
+            ]),
+          );
+          const sockets: TestWebSocket[] = [];
+          const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
+            const socket = new TestWebSocket(url, options as string | Array<string> | undefined);
+            sockets.push(socket);
+            return socket;
+          });
+          const factory = yield* RpcSession.RpcSessionFactory.pipe(
+            Effect.provide(
+              RpcSession.layer.pipe(
+                Layer.provide(constructorLayer),
+                Layer.provide(
+                  Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, store),
+                ),
+              ),
+            ),
+          );
+
+          const staticPrivate = crypto.getRandomValues(new Uint8Array(32));
+          const hostKey = Buffer.from(derivePublicKey(staticPrivate)).toString("base64url");
+          const session = yield* factory.connect(makeBearerPreparedWithStaged(hostKey));
+          const connected = yield* Effect.forkChild(Effect.flip(session.connected));
+
+          const socket1 = yield* awaitSocket(sockets, 0);
+          socket1.open();
+          const responder1 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder1.readMessageA(socket1.sent[0] as Uint8Array);
+          socket1.serverMessage(responder1.writeMessageB(new Uint8Array(0)));
+          const transport1 = responder1.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "pending_delivery",
+                traceId: "t-pending",
+              }),
+            ),
+          )) {
+            socket1.serverMessage(transport1.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket1.close(1000, "");
+
+          const socket2 = yield* awaitSocket(sockets, 1);
+          socket2.open();
+          const responder2 = createNkResponder({ staticPrivateKey: staticPrivate });
+          responder2.readMessageA(socket2.sent[0] as Uint8Array);
+          socket2.serverMessage(responder2.writeMessageB(new Uint8Array(0)));
+          const transport2 = responder2.split();
+          for (const record of splitIntoRecords(
+            new TextEncoder().encode(
+              encodeJson({
+                type: "e2ee_error",
+                code: "unauthorized",
+                reason: "revoked",
+                traceId: "t-rev",
+              }),
+            ),
+          )) {
+            socket2.serverMessage(transport2.send.encryptWithAd(new Uint8Array(0), record));
+          }
+          socket2.close(1000, "");
+
+          // Socket 3 (staged recheck): drops abruptly without e2ee_error.
+          const socket3 = yield* awaitSocket(sockets, 2);
+          socket3.open();
+          socket3.close(1006, "network drop");
+
+          const error = yield* Fiber.join(connected);
+          expect(error).toBeInstanceOf(ConnectionTransientError);
+          expect(sockets).toHaveLength(3);
+          const saved = map.get("bearer:env-1");
+          if (saved?._tag === "BearerConnectionCredential") {
+            expect(saved.stagedBearerToken).toBe("staged-token");
+          }
+        }),
+      ),
   );
 });

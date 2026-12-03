@@ -12,9 +12,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 use crate::diagnostics::profiler::redact::redact_path;
+pub(crate) use crate::process::supervised::LineControl;
 use crate::process::supervised::{
     StopPolicy, SupervisedOverflow, SupervisedRunError, SupervisedRunOutput, SupervisedRunRequest,
     SupervisedStreamOutput, TerminationReport, TerminationReports, run_supervised_reporting,
+    run_supervised_streaming_lines,
 };
 use crate::process::{ChildCommand, EnvironmentInheritance, SpawnPlan};
 
@@ -145,6 +147,10 @@ enum ProcessFailureKind {
 impl ProcessFailureFacts {
     pub(crate) const fn timed_out(self) -> bool {
         matches!(self.kind, ProcessFailureKind::TimedOut(_))
+    }
+
+    pub(crate) const fn is_output_limit(self) -> bool {
+        matches!(self.kind, ProcessFailureKind::OutputLimit)
     }
 
     pub(crate) fn exited(code: i32) -> Self {
@@ -376,6 +382,72 @@ impl ProcessRunner {
             stdout,
             stderr,
             stdout_truncated,
+            stderr_truncated,
+        })
+    }
+
+    pub(crate) async fn run_streaming_lines(
+        &self,
+        request: ProcessRequest,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<ProcessOutput, ProcessError> {
+        #[cfg(feature = "hermetic-test-guard")]
+        let request = checked_guarded_request(request, EnvironmentInheritance::Inherit)?;
+        let command_label = request.command.to_string_lossy().into_owned();
+        let on_line = std::sync::Mutex::new(on_line);
+        let output = SpawnPlan::new(&request.command, |program| {
+            process_command(&request, EnvironmentInheritance::Inherit, program)
+        })
+        .start(
+            |command| {
+                Box::pin(run_supervised_streaming_lines(
+                    supervised_request(&request, command),
+                    cancellation,
+                    &on_line,
+                ))
+            },
+            |error| match error {
+                SupervisedRunError::Spawn(error) => Some(error),
+                _ => None,
+            },
+        )
+        .await
+        .map_err(|error| map_supervised_error(error, &request, command_label))?;
+
+        if output.stopped_early {
+            return Ok(ProcessOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        }
+        let exit_code = output
+            .status
+            .and_then(|status| status.code())
+            .ok_or_else(|| ProcessError::MissingExitCode {
+                operation: request.operation.clone(),
+            })?;
+        let stderr_length = output.stderr.observed_bytes;
+        let stderr_truncated = output.stderr.truncated();
+        let stderr = render(output.stderr, request.append_truncation_marker);
+        if exit_code != 0 && !request.allow_non_zero_exit {
+            return Err(ProcessError::NonZeroExit {
+                operation: request.operation,
+                exit_code,
+                stdout_length: 0,
+                stderr_length,
+                stdout: String::new().into(),
+                stderr: stderr.into(),
+            });
+        }
+        Ok(ProcessOutput {
+            exit_code,
+            stdout: String::new(),
+            stderr,
+            stdout_truncated: false,
             stderr_truncated,
         })
     }

@@ -7,8 +7,16 @@ const harness = vi.hoisted(() => ({
   primaryLocalEnvironment: null as null | { environmentId: string },
   environmentPresentations: new Map<
     string,
-    { label: string; connection: { phase: string; error: string | null; traceId: null } }
+    {
+      label: string;
+      connection: { phase: string; error: string | null; traceId: null };
+      serverConfig?: {
+        environment: { capabilities: { usageAccess: boolean } };
+        settings: { usageAccess: { claude: string; codex: string } };
+      };
+    }
   >(),
+  defaultUsageAccessAllowed: true,
   primaryLocalSelectionInput: null as unknown,
   refSeeds: {} as Record<number, unknown>,
   refs: [] as Array<{ current: unknown }>,
@@ -74,7 +82,20 @@ vi.mock("../../state/entities", () => ({
 }));
 vi.mock("../../state/environments", () => ({
   useEnvironment: (environmentId: string | null) =>
-    environmentId === null ? null : (harness.environmentPresentations.get(environmentId) ?? null),
+    environmentId === null
+      ? null
+      : (harness.environmentPresentations.get(environmentId) ?? {
+          label: environmentId,
+          connection: { phase: "connected", error: null, traceId: null },
+          serverConfig: {
+            environment: { capabilities: { usageAccess: true } },
+            settings: {
+              usageAccess: harness.defaultUsageAccessAllowed
+                ? { claude: "allow", codex: "allow" }
+                : { claude: "ask", codex: "ask" },
+            },
+          },
+        }),
   usePrimaryLocalEnvironmentForSelected: (selectedEnvironmentId: unknown) => {
     harness.primaryLocalSelectionInput = selectedEnvironmentId;
     return harness.primaryLocalEnvironment;
@@ -97,6 +118,7 @@ vi.mock("../../state/server", () => ({
     processResourceHistory: (input: unknown) => harness.history(input),
     refreshProviderUsage: { label: "refresh" },
     consumeCodexRateLimitReset: { label: "reset" },
+    updateSettings: { label: "updateSettings" },
   },
 }));
 vi.mock("../../state/terminalSessions", () => ({
@@ -106,12 +128,16 @@ vi.mock("../../state/terminalSessions", () => ({
   },
 }));
 vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: (command: { label: string }) =>
-    command.label === "reset" ? harness.consumeCodexRateLimitReset : harness.refreshProviderUsage,
+  useAtomCommand: (command: { label: string }) => {
+    if (command.label === "reset") return harness.consumeCodexRateLimitReset;
+    if (command.label === "updateSettings") return vi.fn(async () => ({ _tag: "Success" }));
+    return harness.refreshProviderUsage;
+  },
 }));
 vi.mock("../../hooks/useSettings", () => ({
   useClientSettings: (selector: (settings: typeof harness.clientSettings) => unknown) =>
     selector(harness.clientSettings),
+  useClientSettingsHydrated: () => true,
 }));
 vi.mock("@tanstack/react-router", () => ({
   useNavigate: () => harness.navigate,
@@ -280,6 +306,10 @@ describe("AppStatusBar", () => {
         phase,
         error: phase === "connected" ? null : "Host unreachable",
         traceId: null,
+      },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "allow", codex: "allow" } },
       },
     });
   }

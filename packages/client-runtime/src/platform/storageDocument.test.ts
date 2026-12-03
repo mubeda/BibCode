@@ -18,12 +18,15 @@ import {
   SshConnectionTarget,
 } from "../connection/model.ts";
 import {
+  compareAndSwapCredentialInCatalog,
+  compareAndSwapProfileExpiresAtInCatalog,
   ConnectionCatalogDocument,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   registerConnectionInCatalog,
   relabelConnectionInCatalog,
   removeConnectionFromCatalog,
   removeConnectionRegistrationFromCatalog,
+  replaceConnectionInCatalog,
   replaceSavedConnectionCredential,
 } from "./storageDocument.ts";
 
@@ -60,6 +63,7 @@ const REMOTE_TOKEN = new TokenStore.RemoteDpopAccessToken({
 });
 const decodeConnectionCatalogDocument = Schema.decodeUnknownSync(ConnectionCatalogDocument);
 const decodeBearerConnectionProfile = Schema.decodeUnknownSync(BearerConnectionProfile);
+const decodeBearerConnectionCredential = Schema.decodeUnknownSync(BearerConnectionCredential);
 
 describe("ConnectionCatalogDocument", () => {
   it("normalizes absent and blank legacy bearer host keys to null", () => {
@@ -359,5 +363,323 @@ describe("ConnectionCatalogDocument", () => {
     expect(
       relabelConnectionInCatalog(EMPTY_CONNECTION_CATALOG_DOCUMENT, ENVIRONMENT_ID, "GPU box"),
     ).toBeNull();
+  });
+
+  it("decodes nullable expiresAt and optional staged dual-slot credential fields", () => {
+    const legacy = decodeBearerConnectionCredential({
+      _tag: "BearerConnectionCredential",
+      token: "legacy-token",
+    });
+    expect(legacy.expiresAt).toBeNull();
+    expect(legacy.stagedBearerToken).toBeUndefined();
+    expect(legacy.stagedExpiresAt).toBeUndefined();
+
+    const staged = decodeBearerConnectionCredential({
+      _tag: "BearerConnectionCredential",
+      token: "active-token",
+      expiresAt: "2026-12-10T00:00:00.000Z",
+      stagedBearerToken: "staged-token",
+      stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+    });
+    expect(staged.expiresAt).toBe("2026-12-10T00:00:00.000Z");
+    expect(staged.stagedBearerToken).toBe("staged-token");
+    expect(staged.stagedExpiresAt).toBe("2026-12-30T00:00:00.000Z");
+  });
+
+  it("compareAndSwapCredentialInCatalog enforces predicate and saved ownership", () => {
+    const registered = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: BEARER_PROFILE,
+        credential: new BearerConnectionCredential({
+          token: "active-1",
+          expiresAt: "2026-12-10T00:00:00.000Z",
+        }),
+      }),
+    );
+
+    const staged = compareAndSwapCredentialInCatalog(
+      registered,
+      BEARER_TARGET.connectionId,
+      (current) => current._tag === "BearerConnectionCredential" && current.token === "active-1",
+      (current) =>
+        new BearerConnectionCredential({
+          token: current.token,
+          expiresAt: current.expiresAt,
+          stagedBearerToken: "staged-2",
+          stagedExpiresAt: "2026-12-30T00:00:00.000Z",
+        }),
+    );
+    expect(staged).not.toBeNull();
+
+    // A stale tab checking token === "stale-0" is rejected.
+    expect(
+      compareAndSwapCredentialInCatalog(
+        staged!,
+        BEARER_TARGET.connectionId,
+        (current) => current.token === "stale-0",
+        new BearerConnectionCredential({ token: "stale-overwrite" }),
+      ),
+    ).toBeNull();
+  });
+
+  it("replaceConnectionInCatalog updates credential/expiry/URLs in place while preserving alias", () => {
+    const initial = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: new BearerConnectionTarget({
+          ...BEARER_TARGET,
+          label: "Custom Alias",
+          serverEnvironmentId: EnvironmentId.make("local"),
+        }),
+        profile: BEARER_PROFILE,
+        credential: new BearerConnectionCredential({
+          token: "dead-token",
+          expiresAt: "2026-11-01T00:00:00.000Z",
+          stagedBearerToken: "old-staged",
+          stagedExpiresAt: "2026-11-15T00:00:00.000Z",
+        }),
+      }),
+    );
+
+    const replaced = replaceConnectionInCatalog(initial, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      serverEnvironmentId: EnvironmentId.make("local"),
+      httpBaseUrl: "https://new-host.example.test",
+      wsBaseUrl: "wss://new-host.example.test",
+      hostKey: "pk-new",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({
+        token: "fresh-token",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      }),
+    });
+    expect(replaced.replaced).toBe(true);
+    expect(replaced.document.targets[0]?.label).toBe("Custom Alias");
+    expect(replaced.document.profiles[0]).toMatchObject({
+      httpBaseUrl: "https://new-host.example.test",
+      wsBaseUrl: "wss://new-host.example.test",
+      hostKey: "pk-new",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+    });
+    expect(replaced.document.credentials[0]?.credential).toEqual(
+      new BearerConnectionCredential({
+        token: "fresh-token",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      }),
+    );
+
+    const deleted = removeConnectionFromCatalog(replaced.document, BEARER_TARGET);
+    const refused = replaceConnectionInCatalog(deleted, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      httpBaseUrl: "https://new-host.example.test",
+      wsBaseUrl: "wss://new-host.example.test",
+      hostKey: "pk-new",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({ token: "orphan" }),
+    });
+    expect(refused.replaced).toBe(false);
+    expect(refused.document.targets).toEqual([]);
+  });
+
+  it("replaceConnectionInCatalog refuses mismatched expectedHostKey and compareAndSwapProfileExpiresAtInCatalog patches only expiresAt when token matches", () => {
+    const initial = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: new BearerConnectionProfile({
+          ...BEARER_PROFILE,
+          label: "Live Label",
+          httpBaseUrl: "https://live.example.test",
+          wsBaseUrl: "wss://live.example.test",
+          hostKey: "pk-live",
+          expiresAt: null,
+        }),
+        credential: new BearerConnectionCredential({
+          token: "active-1",
+          expiresAt: null,
+        }),
+      }),
+    );
+
+    const hostKeyMismatch = replaceConnectionInCatalog(initial, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: null,
+      httpBaseUrl: "https://stale.example.test",
+      wsBaseUrl: "wss://stale.example.test",
+      hostKey: "pk-stale",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({ token: "stale-cred" }),
+    });
+    expect(hostKeyMismatch.replaced).toBe(false);
+    expect(hostKeyMismatch.document).toBe(initial);
+
+    const wrongToken = compareAndSwapProfileExpiresAtInCatalog(
+      initial,
+      BEARER_TARGET.connectionId,
+      "old-token",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(wrongToken.swapped).toBe(false);
+    expect(wrongToken.document).toBe(initial);
+
+    const matched = compareAndSwapProfileExpiresAtInCatalog(
+      initial,
+      BEARER_TARGET.connectionId,
+      "active-1",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(matched.swapped).toBe(true);
+    expect(matched.document.profiles[0]).toEqual(
+      new BearerConnectionProfile({
+        connectionId: BEARER_TARGET.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: "Live Label",
+        httpBaseUrl: "https://live.example.test",
+        wsBaseUrl: "wss://live.example.test",
+        hostKey: "pk-live",
+        expiresAt: "2027-02-01T00:00:00.000Z",
+      }),
+    );
+
+    const idempotent = compareAndSwapProfileExpiresAtInCatalog(
+      matched.document,
+      BEARER_TARGET.connectionId,
+      "active-1",
+      "2027-02-01T00:00:00.000Z",
+    );
+    expect(idempotent.swapped).toBe(false);
+
+    const acceptedMismatch = replaceConnectionInCatalog(
+      {
+        ...initial,
+        acceptedStorageIdentities: [
+          { targetKey: `bearer:${BEARER_TARGET.connectionId}`, storageInstanceId: "store-winner" },
+        ],
+      },
+      {
+        environmentId: ENVIRONMENT_ID,
+        expectedConnectionId: BEARER_TARGET.connectionId,
+        expectedHostKey: "pk-live",
+        expectedAcceptedIdentity: {
+          targetKey: `bearer:${BEARER_TARGET.connectionId}`,
+          storageInstanceId: null,
+        },
+        httpBaseUrl: "https://loser.example.test",
+        wsBaseUrl: "wss://loser.example.test",
+        hostKey: "pk-loser",
+        expiresAt: null,
+        credential: new BearerConnectionCredential({ token: "loser-cred" }),
+      },
+    );
+    expect(acceptedMismatch.replaced).toBe(false);
+  });
+
+  it("replaceConnectionInCatalog atomically commits and rolls back nextAcceptedIdentity while refusing mismatches", () => {
+    const targetKey = `bearer:${BEARER_TARGET.connectionId}`;
+    const initial = registerConnectionInCatalog(
+      EMPTY_CONNECTION_CATALOG_DOCUMENT,
+      new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: new BearerConnectionProfile({
+          ...BEARER_PROFILE,
+          hostKey: null,
+          expiresAt: null,
+        }),
+        credential: new BearerConnectionCredential({ token: "old-token" }),
+      }),
+    );
+
+    // Refuses when nextAcceptedIdentity.expectedStorageInstanceId disagrees with catalog.
+    const mismatched = replaceConnectionInCatalog(
+      {
+        ...initial,
+        acceptedStorageIdentities: [{ targetKey, storageInstanceId: "store-winner" }],
+      },
+      {
+        environmentId: ENVIRONMENT_ID,
+        expectedConnectionId: BEARER_TARGET.connectionId,
+        expectedHostKey: null,
+        nextAcceptedIdentity: {
+          targetKey,
+          expectedStorageInstanceId: null,
+          storageInstanceId: "store-loser",
+        },
+        httpBaseUrl: "https://loser.example.test",
+        wsBaseUrl: "wss://loser.example.test",
+        hostKey: "pk-loser",
+        expiresAt: null,
+        credential: new BearerConnectionCredential({ token: "loser-cred" }),
+      },
+    );
+    expect(mismatched.replaced).toBe(false);
+    expect(mismatched.document.acceptedStorageIdentities).toEqual([
+      { targetKey, storageInstanceId: "store-winner" },
+    ]);
+    expect(
+      mismatched.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? mismatched.document.credentials[0].credential.token
+        : null,
+    ).toBe("old-token");
+
+    // Commits profile, credential, and acceptedStorageIdentities in one atomic document update.
+    const committed = replaceConnectionInCatalog(initial, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: null,
+      nextAcceptedIdentity: {
+        targetKey,
+        expectedStorageInstanceId: null,
+        storageInstanceId: "store-committed",
+      },
+      httpBaseUrl: "https://committed.example.test",
+      wsBaseUrl: "wss://committed.example.test",
+      hostKey: "pk-committed",
+      expiresAt: "2027-01-01T00:00:00.000Z",
+      credential: new BearerConnectionCredential({
+        token: "committed-cred",
+        expiresAt: "2027-01-01T00:00:00.000Z",
+      }),
+    });
+    expect(committed.replaced).toBe(true);
+    expect(committed.acceptedIdentityUpdated).toBe(true);
+    expect(committed.document.acceptedStorageIdentities).toEqual([
+      { targetKey, storageInstanceId: "store-committed" },
+    ]);
+    expect(
+      committed.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? committed.document.credentials[0].credential.token
+        : null,
+    ).toBe("committed-cred");
+
+    // Atomic rollback restores null acceptedStorageIdentity (removes key) alongside previous entry.
+    const rolledBack = replaceConnectionInCatalog(committed.document, {
+      environmentId: ENVIRONMENT_ID,
+      expectedConnectionId: BEARER_TARGET.connectionId,
+      expectedHostKey: "pk-committed",
+      expectedCredentialToken: "committed-cred",
+      nextAcceptedIdentity: {
+        targetKey,
+        expectedStorageInstanceId: "store-committed",
+        storageInstanceId: null,
+      },
+      httpBaseUrl: BEARER_PROFILE.httpBaseUrl,
+      wsBaseUrl: BEARER_PROFILE.wsBaseUrl,
+      hostKey: null,
+      expiresAt: null,
+      credential: new BearerConnectionCredential({ token: "old-token" }),
+    });
+    expect(rolledBack.replaced).toBe(true);
+    expect(rolledBack.acceptedIdentityUpdated).toBe(true);
+    expect(rolledBack.document.acceptedStorageIdentities).toEqual([]);
+    expect(
+      rolledBack.document.credentials[0]?.credential._tag === "BearerConnectionCredential"
+        ? rolledBack.document.credentials[0].credential.token
+        : null,
+    ).toBe("old-token");
   });
 });

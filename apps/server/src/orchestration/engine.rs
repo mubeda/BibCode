@@ -248,6 +248,13 @@ pub struct SessionInput {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_error_class: Option<String>,
+    /// Optional sanitized failure reason within `last_error_class` (e.g. `"line_too_long"`).
+    #[serde(
+        rename = "lastErrorReason",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_error_reason: Option<String>,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
 }
@@ -8943,11 +8950,11 @@ fn apply_sessions_projector_tx(
         .get("session")
         .ok_or_else(|| PersistenceError::Corrupt("missing session payload".to_owned()))?;
     transaction.execute(
-        "INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+        "INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, last_error_class, last_error_reason, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (thread_id) DO UPDATE SET \
            status = excluded.status, provider_name = excluded.provider_name, provider_instance_id = excluded.provider_instance_id, \
-           runtime_mode = excluded.runtime_mode, active_turn_id = excluded.active_turn_id, last_error = excluded.last_error, last_error_class = excluded.last_error_class, updated_at = excluded.updated_at",
+           runtime_mode = excluded.runtime_mode, active_turn_id = excluded.active_turn_id, last_error = excluded.last_error, last_error_class = excluded.last_error_class, last_error_reason = excluded.last_error_reason, updated_at = excluded.updated_at",
         params![
             required_str(payload, "threadId")?,
             required_str(session, "status")?,
@@ -8957,6 +8964,7 @@ fn apply_sessions_projector_tx(
             optional_string(session.get("activeTurnId")),
             optional_string(session.get("lastError")),
             optional_string(session.get("lastErrorClass")),
+            optional_string(session.get("lastErrorReason")),
             required_str(session, "updatedAt")?,
         ],
     )?;

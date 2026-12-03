@@ -416,14 +416,18 @@ fn guard(
         input.refs.push(GuardedRef {
             reference: GitManagerRefEntry {
                 name: branch.into(),
+                full_name: None,
                 tip_sha: String::new(),
                 upstream: None,
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
                 is_default: false,
                 worktree_path: None,
                 blocked: vec![],
+                last_commit_at: None,
             },
             occupancy: Occupancy::Free,
             remote_configured: !snapshot.remotes.is_empty(),

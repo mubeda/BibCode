@@ -1,5 +1,6 @@
 import {
   ConnectionOnboarding,
+  type RePairRemoteServerInput,
   type VerifyPairingCodeInput,
 } from "@bibcode/client-runtime/connection";
 import {
@@ -40,6 +41,25 @@ export const connectRemoteServer = createRuntimeCommand(connectionAtomRuntime, {
   execute: (input: VerifyPairingCodeInput) =>
     ConnectionOnboarding.pipe(
       Effect.flatMap((onboarding) => onboarding.verifyAndAddPairingCode(input)),
+    ),
+});
+
+export const rePairRemoteServer = createRuntimeCommand(connectionAtomRuntime, {
+  label: "web:connection:repair-remote-server",
+  scheduler: onboardingScheduler,
+  concurrency: {
+    mode: "singleFlight",
+    key: (input: RePairRemoteServerInput) =>
+      JSON.stringify([
+        input.environmentId,
+        input.code,
+        input.confirmIdentityChange === true,
+        input.allowLoopbackTunnel === true,
+      ]),
+  },
+  execute: (input: RePairRemoteServerInput) =>
+    ConnectionOnboarding.pipe(
+      Effect.flatMap((onboarding) => onboarding.rePairSavedBearerServer(input)),
     ),
 });
 

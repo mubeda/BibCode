@@ -112,6 +112,7 @@ export const ConnectionTransientReason = Schema.Literals([
   "liveness-timeout",
   "connection-closed",
   "connection-lost",
+  "store-error",
 ]);
 export type ConnectionTransientReason = typeof ConnectionTransientReason.Type;
 
@@ -132,6 +133,7 @@ export class ConnectionTransientError extends Schema.TaggedError<ConnectionTrans
     reason: ConnectionTransientReason,
     detail: Schema.String,
     traceId: Schema.optionalKey(Schema.String),
+    immediateReconnect: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -145,6 +147,8 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
     reason: ConnectionBlockedReason,
     detail: Schema.String,
     traceId: Schema.optionalKey(Schema.String),
+    rejectionReason: Schema.optionalKey(Schema.String),
+    expiredAt: Schema.optionalKey(Schema.String),
   },
 ) {
   override get message(): string {
@@ -185,6 +189,7 @@ export type PreparedHttpAuthorization =
 export interface PreparedE2eeChannel {
   readonly hostKey: string;
   readonly auth: E2eeAuthRequest;
+  readonly fallbackBearerCredential?: string;
 }
 
 export interface PreparedConnection {
@@ -223,6 +228,7 @@ export interface SupervisorConnectionState {
   readonly retryAt: number | null;
   /** Set by the supervisor while configuring is slow; absent otherwise. */
   readonly notice?: string;
+  readonly renewalFailed?: boolean;
 }
 
 export type ConnectionProjectionPhase = "disconnected" | "synchronizing" | "ready";

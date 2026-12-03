@@ -29,13 +29,25 @@ const harness = vi.hoisted(() => ({
   refreshProviderUsage: vi.fn(),
   consumeCodexRateLimitReset: vi.fn(),
   navigate: vi.fn(),
+  environmentOverrides: new Map<string, Record<string, unknown>>(),
 }));
 
 vi.mock("./ProfilerRecordingSegment", () => ({ ProfilerRecordingSegment: () => null }));
 vi.mock("./McpAgentIndicator", () => ({ McpAgentIndicator: () => null }));
 
 vi.mock("../../state/environments", () => ({
-  useEnvironment: () => null,
+  useEnvironment: (environmentId: EnvironmentId | null) =>
+    environmentId === null
+      ? null
+      : (harness.environmentOverrides.get(environmentId) ?? {
+          environmentId,
+          label: environmentId,
+          connection: { phase: "connected", error: null, traceId: null },
+          serverConfig: {
+            environment: { capabilities: { usageAccess: true } },
+            settings: { usageAccess: { claude: "allow", codex: "allow" } },
+          },
+        }),
   usePrimaryEnvironment: () =>
     harness.primaryEnvironmentId === null ? null : { environmentId: harness.primaryEnvironmentId },
   usePrimaryLocalEnvironmentForSelected: () =>
@@ -60,6 +72,7 @@ vi.mock("../../state/server", () => ({
     },
     refreshProviderUsage: { label: "refresh-provider-usage" },
     consumeCodexRateLimitReset: { label: "consume-codex-rate-limit-reset" },
+    updateSettings: { label: "update-settings" },
   },
 }));
 
@@ -68,10 +81,15 @@ vi.mock("../../state/terminalSessions", () => ({
 }));
 
 vi.mock("../../state/use-atom-command", () => ({
-  useAtomCommand: (command: { label: string }) =>
-    command.label === "consume-codex-rate-limit-reset"
-      ? harness.consumeCodexRateLimitReset
-      : harness.refreshProviderUsage,
+  useAtomCommand: (command: { label: string }) => {
+    if (command.label === "consume-codex-rate-limit-reset") {
+      return harness.consumeCodexRateLimitReset;
+    }
+    if (command.label === "update-settings") {
+      return vi.fn(async () => ({ _tag: "Success" }));
+    }
+    return harness.refreshProviderUsage;
+  },
 }));
 
 vi.mock("../../hooks/useSettings", () => ({
@@ -87,6 +105,7 @@ vi.mock("../../hooks/useSettings", () => ({
       statusBarUsageMode: "detailed",
       usagePercentageDisplay: "remaining",
     }),
+  useClientSettingsHydrated: () => true,
   useUpdateClientSettings: () => vi.fn(),
 }));
 
@@ -272,6 +291,7 @@ beforeEach(() => {
   harness.refreshProviderUsage.mockReset().mockResolvedValue({ _tag: "Success" });
   harness.consumeCodexRateLimitReset.mockReset();
   harness.navigate.mockReset();
+  harness.environmentOverrides.clear();
 
   const initialRemoteDiagnostics: AsyncResult.AsyncResult<ServerProcessDiagnosticsResult, Error> =
     AsyncResult.success(diagnostics(700_000_000));
@@ -803,5 +823,28 @@ describe("AppStatusBar real hook rerenders", () => {
     expect([...new Set(harness.processDiagnosticsCalls.slice(callsBeforeSelectingLocal))]).toEqual([
       primaryEnvironmentId,
     ]);
+  });
+
+  it("refreshes the providerUsage atom in the registry when consent leaves allow externally", async () => {
+    const usageAtom = harness.usageAtom as Atom.Writable<
+      AsyncResult.AsyncResult<ServerProviderUsageResult, Error>,
+      AsyncResult.AsyncResult<ServerProviderUsageResult, Error>
+    >;
+    registry.set(usageAtom, AsyncResult.success(codexUsage(100)));
+    await renderStatusBar();
+
+    const refreshSpy = vi.spyOn(registry, "refresh");
+    harness.environmentOverrides.set(remoteEnvironmentId, {
+      environmentId: remoteEnvironmentId,
+      label: remoteEnvironmentId,
+      connection: { phase: "connected", error: null, traceId: null },
+      serverConfig: {
+        environment: { capabilities: { usageAccess: true } },
+        settings: { usageAccess: { claude: "deny", codex: "allow" } },
+      },
+    });
+    await renderStatusBar();
+
+    expect(refreshSpy).toHaveBeenCalledWith(usageAtom);
   });
 });

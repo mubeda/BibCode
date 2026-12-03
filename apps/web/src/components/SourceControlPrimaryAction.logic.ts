@@ -99,7 +99,12 @@ export interface SourceControlPrimaryActionInput {
   mergeAvailable: boolean;
   /** The thread's right panel can show this branch's request (setting on, host and server support it). */
   canOpenInPanel: boolean;
+  /** Co-authors are attached to the draft while the commit message is empty. */
+  coAuthorsWithoutMessage?: boolean;
 }
+
+export const CO_AUTHORS_REQUIRE_MESSAGE_REASON =
+  "Enter a commit message before committing with co-authors.";
 
 function resolveChangeRequestTerminology(
   gitStatus: VcsStatusResult | null,
@@ -159,6 +164,17 @@ function resolvePrimaryActionForStatus(
   // precedes the no-branch guard, so a detached HEAD with staged files can
   // still commit (faithful to the pinned ladder order).
   if (stagedCount > 0) {
+    if (input.coAuthorsWithoutMessage) {
+      return {
+        kind: "commit",
+        label: "Commit",
+        disabled: true,
+        hint: CO_AUTHORS_REQUIRE_MESSAGE_REASON,
+        count: stagedCount,
+        stackedAction: "commit",
+        commitStagedIndexAsIs: true,
+      };
+    }
     return {
       kind: "commit",
       label: "Commit",
@@ -334,7 +350,11 @@ export function buildSourceControlMenuItems(
     : isBehind
       ? "Pull upstream changes before pushing."
       : undefined;
-  const commitReason = hasStaged ? undefined : "No staged changes to commit.";
+  const commitReason = !hasStaged
+    ? "No staged changes to commit."
+    : input.coAuthorsWithoutMessage
+      ? CO_AUTHORS_REQUIRE_MESSAGE_REASON
+      : undefined;
 
   const commitPushReason =
     commitReason ??

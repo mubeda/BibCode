@@ -280,15 +280,20 @@ async function deliver(
 }
 
 function tab(name: "Changes" | "History" | "Tags"): HTMLElement {
-  const match = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-    (element) => element.textContent?.trim() === name,
+  const uiLabel = name === "Changes" ? "Commit" : name === "History" ? "Graph" : name;
+  const match = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) =>
+    element.textContent?.trim().startsWith(uiLabel),
   );
   expect(match).toBeDefined();
   return match!;
 }
 
 function selectedTab(): string | null {
-  return container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim() ?? null;
+  const text = container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim();
+  if (!text) return null;
+  if (text.startsWith("Commit")) return "Changes";
+  if (text === "Graph") return "History";
+  return text;
 }
 
 function retryButton(): HTMLButtonElement {
@@ -471,7 +476,7 @@ describe("GitManagerPanel selected tab", () => {
 
     expect(tab("Changes").hasAttribute("data-active")).toBe(true);
     expect(tab("History").hasAttribute("data-active")).toBe(false);
-    expect(tab("Changes").className).toMatch(/(^|\s)data-active:border-foreground(\s|$)/);
+    expect(tab("Changes").className).toMatch(/(^|\s)data-active:bg-background(\s|$)/);
     expect(tab("Changes").className).not.toMatch(/data-selected:/);
   });
 

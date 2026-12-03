@@ -129,6 +129,7 @@ const h = vi.hoisted(() => {
       desktopWsl: Symbol("desktopWslStateAtom"),
       connectPairing: Symbol("connectPairing"),
       connectRemoteServer: Symbol("connectRemoteServer"),
+      rePairRemoteServer: Symbol("rePairRemoteServer"),
       connectSsh: Symbol("connectSshEnvironment"),
       catalogRegister: Symbol("environmentCatalog.register"),
       catalogConnect: Symbol("environmentCatalog.connect"),
@@ -145,6 +146,7 @@ const h = vi.hoisted(() => {
     commands: {
       connectPairing: vi.fn(),
       connectRemoteServer: vi.fn(),
+      rePairRemoteServer: vi.fn(),
       connectSsh: vi.fn(),
       register: vi.fn(),
       connect: vi.fn(),
@@ -316,6 +318,7 @@ vi.mock("~/connection/catalog", () => ({
 vi.mock("~/connection/onboarding", () => ({
   connectPairing: h.atoms.connectPairing,
   connectRemoteServer: h.atoms.connectRemoteServer,
+  rePairRemoteServer: h.atoms.rePairRemoteServer,
   connectSshEnvironment: h.atoms.connectSsh,
 }));
 
@@ -407,6 +410,7 @@ vi.mock("../../../state/use-atom-command", () => ({
   useAtomCommand: (atom: unknown) => {
     if (atom === h.atoms.connectPairing) return h.commands.connectPairing;
     if (atom === h.atoms.connectRemoteServer) return h.commands.connectRemoteServer;
+    if (atom === h.atoms.rePairRemoteServer) return h.commands.rePairRemoteServer;
     if (atom === h.atoms.connectSsh) return h.commands.connectSsh;
     if (atom === h.atoms.catalogRegister) return h.commands.register;
     if (atom === h.atoms.catalogConnect) return h.commands.connect;
@@ -667,7 +671,7 @@ vi.mock("../../ui/collapsible", () => ({
 
 import { ConnectTab } from "./ConnectTab";
 import { ShareTab } from "./ShareTab";
-import { remoteServersSettingsInternals } from "./shared";
+import { formatAccessTimestamp, remoteServersSettingsInternals } from "./shared";
 
 const PRIMARY_ID = EnvironmentId.make("environment-primary");
 const FUTURE = DateTime.makeUnsafe("2099-01-01T00:00:00.000Z");
@@ -865,6 +869,7 @@ function clientSession(input: {
   readonly current?: boolean;
   readonly connected?: boolean;
   readonly lastConnectedAt?: DateTime.Utc | null;
+  readonly expiresAt?: DateTime.Utc;
   readonly label?: string;
   readonly deviceType?: "desktop" | "mobile" | "unknown";
   readonly os?: string;
@@ -885,7 +890,7 @@ function clientSession(input: {
       ...(input.ipAddress === undefined ? {} : { ipAddress: input.ipAddress }),
     },
     issuedAt: input.issuedAt ?? RECENT,
-    expiresAt: FUTURE,
+    expiresAt: input.expiresAt ?? FUTURE,
     lastConnectedAt: input.lastConnectedAt === undefined ? PAST : input.lastConnectedAt,
     connected: input.connected ?? false,
     current: input.current ?? false,
@@ -976,12 +981,22 @@ interface TestConnection {
   readonly phase: string;
   readonly error?: unknown;
   readonly traceId?: string | null;
+  readonly reason?: string;
+  readonly expiredAt?: string | null;
+  readonly retryable?: boolean;
+  readonly canPairAgain?: boolean;
+  readonly renewalFailed?: boolean;
 }
 
 function environment(input: {
   readonly id: string;
   readonly label: string;
   readonly targetTag?: string;
+  readonly connectionId?: string;
+  readonly bearerProfile?: {
+    readonly hostKey?: string | null;
+    readonly expiresAt?: string | null;
+  };
   readonly connection?: TestConnection;
   readonly relayManaged?: boolean;
   readonly sshTarget?: {
@@ -1023,10 +1038,20 @@ function environment(input: {
             },
           },
     entry: {
-      target: { _tag: input.targetTag ?? "SavedConnectionTarget", label: input.label },
+      target: {
+        _tag: input.targetTag ?? "SavedConnectionTarget",
+        label: input.label,
+        ...(input.connectionId === undefined ? {} : { connectionId: input.connectionId }),
+      },
       profile: input.sshTarget
         ? Option.some({ _tag: "SshConnectionProfile", target: input.sshTarget })
-        : Option.none(),
+        : input.bearerProfile !== undefined
+          ? Option.some({
+              _tag: "BearerConnectionProfile",
+              hostKey: input.bearerProfile.hostKey ?? null,
+              expiresAt: input.bearerProfile.expiresAt ?? null,
+            })
+          : Option.none(),
     },
   };
 }
@@ -3599,5 +3624,478 @@ describe("Remote Servers tabs", () => {
     const markup = render();
     expect(markup).toContain("Status unavailable");
     expect(markup).toContain("Connection failed. Reason: connect ECONNREFUSED");
+  });
+});
+
+describe("R3/R4/R6 pairing observability, Pair again, and pre-expiry warning", () => {
+  it("renders formatted expiry date, primary Pair again, and Copy trace ID for expired session", async () => {
+    stubBrowserWindow();
+    const expiredAt = "2026-11-29T12:00:00.000Z";
+    h.environments = [
+      environment({
+        id: "bearer-expired",
+        label: "Build Box",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:expired",
+        bearerProfile: { hostKey: "pk-1", expiresAt: expiredAt },
+        connection: {
+          phase: "error",
+          error: "Credential expired",
+          traceId: "tr-exp-123",
+          reason: "expired",
+          expiredAt,
+          canPairAgain: true,
+        },
+      }),
+    ];
+
+    const container = await mountConnections(<ConnectTab />);
+    expect(container.textContent).toContain(formatAccessTimestamp(expiredAt));
+    expect(container.textContent).toContain("Copy trace ID");
+    expect(findControls("button", "Pair again").length).toBeGreaterThan(0);
+
+    const copyBtn = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Copy trace ID"),
+    );
+    expect(copyBtn).toBeDefined();
+    await act(async () => {
+      copyBtn?.click();
+      await flush();
+    });
+    expect(h.copies).toContainEqual({ value: "tr-exp-123", context: { traceId: "tr-exp-123" } });
+  });
+
+  it("treats store_error as retryable transient notice with Retry and Copy trace ID without forcing Pair again primary", () => {
+    stubBrowserWindow();
+    h.environments = [
+      environment({
+        id: "bearer-store-err",
+        label: "Storage Flake",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:store-err",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "reconnecting",
+          error: "Temporary storage error",
+          traceId: "tr-store-456",
+          reason: "store_error",
+          retryable: true,
+          canPairAgain: false,
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain("temporary storage error");
+    expect(markup).toContain("Copy trace ID");
+    expect(findControls("button", "Retry").length).toBeGreaterThan(0);
+    expect(findControls("button", "Pair again")).toHaveLength(0);
+    expect(findControls("menu-item", "Pair again").length).toBeGreaterThan(0);
+
+    clickButton("Retry");
+    expect(h.commands.retryNow).toHaveBeenCalledWith(EnvironmentId.make("bearer-store-err"));
+  });
+
+  it("degrades cleanly on unknown future reason and omitted reason/traceId without empty trace button", () => {
+    stubBrowserWindow();
+    h.environments = [
+      environment({
+        id: "bearer-legacy-unauth",
+        label: "Older Host",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:older",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "error",
+          error: "The host rejected authentication",
+          traceId: null,
+          canPairAgain: true,
+        },
+      }),
+      environment({
+        id: "bearer-future-reason",
+        label: "Future Host",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:future",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "error",
+          error: "Future policy rejection",
+          traceId: "",
+          reason: "new_future_code",
+          canPairAgain: true,
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain("rejected this device");
+    expect(markup).not.toContain("Copy trace ID");
+  });
+
+  it("offers Pair again in overflow menu for healthy bearer cards, and NEVER on SSH, Relay, or WSL", () => {
+    stubDesktopWindow();
+    h.environments = [
+      environment({
+        id: "healthy-bearer",
+        label: "Bearer Box",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:healthy",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: { phase: "connected" },
+      }),
+      environment({
+        id: "ssh-box",
+        label: "SSH Box",
+        targetTag: "SshConnectionTarget",
+        connectionId: "ssh:ssh-box",
+        sshTarget: { alias: "ssh-box", hostname: "ssh.example.test", username: "dev", port: 22 },
+        connection: { phase: "error", error: "SSH auth failed", canPairAgain: true, traceId: null },
+      }),
+      environment({
+        id: "relay-box",
+        label: "Relay Box",
+        targetTag: "RelayConnectionTarget",
+        relayManaged: true,
+        connection: {
+          phase: "error",
+          error: "Relay auth failed",
+          canPairAgain: true,
+          traceId: null,
+        },
+      }),
+      environment({
+        id: "wsl-box",
+        label: "WSL Ubuntu",
+        targetTag: "DesktopLocalConnectionTarget",
+        connectionId: "local:wsl:Ubuntu",
+        connection: { phase: "error", error: "WSL error", canPairAgain: true, traceId: null },
+      }),
+    ];
+
+    render(<ConnectTab />);
+    // Only the single healthy bearer card exposes Pair again… in the overflow menu.
+    expect(findControls("menu-item", "Pair again")).toHaveLength(1);
+    expect(findControls("button", "Pair again")).toHaveLength(0);
+  });
+
+  it("walks through rotated hostKey confirmation without overwriting before confirm, and refuses wrong host", async () => {
+    stubBrowserWindow();
+    const envId = EnvironmentId.make("bearer-rotate");
+    h.environments = [
+      environment({
+        id: "bearer-rotate",
+        label: "Build Box",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:rotate",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "error",
+          error: "Credential revoked",
+          reason: "revoked",
+          traceId: "tr-rev-1",
+          canPairAgain: true,
+        },
+      }),
+    ];
+    h.decodedPairingCode = {
+      v: 1,
+      endpoint: "https://build.example.test:3773",
+      name: "Host Proposed Name",
+      token: "new-code",
+      hostKey: "pk-2",
+      reach: "another-device",
+      storageInstanceId: "storage-abc",
+    };
+
+    const container = await mountConnections(<ConnectTab />);
+    await act(async () => {
+      clickButton("Pair again");
+    });
+    expect(container.textContent).toContain("Pair Build Box again");
+
+    h.commands.rePairRemoteServer.mockResolvedValueOnce(
+      failure({
+        _tag: "PairingAddError",
+        reason: "host-identity-mismatch",
+        detail: "This pairing code belongs to a different host.",
+      }),
+    );
+
+    const textarea = findControls("textarea", "bibcode://pair").at(-1)!;
+    await act(async () => {
+      invoke(textarea, "onChange", { target: { value: "wrong-host-code" } });
+    });
+    await act(async () => {
+      clickButton("Pair again");
+      await flush();
+    });
+    expect(container.textContent).toContain("belongs to a different host");
+
+    h.commands.rePairRemoteServer
+      .mockResolvedValueOnce(
+        failure({
+          _tag: "PairingIdentityChangeConfirmationRequiredError",
+          targetEnvironmentId: envId,
+          label: "Build Box",
+          reason: "host-key-changed",
+          previousHostKey: "pk-1",
+          nextHostKey: "pk-2",
+          previousStorageInstanceId: "storage-abc",
+          nextStorageInstanceId: "storage-abc",
+        }),
+      )
+      .mockResolvedValueOnce(success(envId));
+
+    await act(async () => {
+      invoke(findControls("textarea", "bibcode://pair").at(-1)!, "onChange", {
+        target: { value: "rotated-key-code" },
+      });
+    });
+    await act(async () => {
+      clickButton("Pair again");
+      await flush();
+    });
+    expect(h.commands.rePairRemoteServer).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("different host key");
+
+    await act(async () => {
+      clickButton("Confirm identity & Pair again");
+      await flush();
+    });
+    expect(h.commands.rePairRemoteServer).toHaveBeenLastCalledWith({
+      environmentId: envId,
+      code: "rotated-key-code",
+      confirmIdentityChange: true,
+      allowLoopbackTunnel: false,
+    });
+  });
+
+  it("shows <=7 day pre-expiry warning banner offline or when unable to renew, and hides >7 days or null", () => {
+    stubBrowserWindow();
+    const nowMs = Date.now();
+    const dayMs = 24 * 60 * 60 * 1_000;
+    const fiveDaysOut = new Date(nowMs + 5 * dayMs).toISOString();
+    const threeDaysOut = new Date(nowMs + 3 * dayMs).toISOString();
+    const pastIso = new Date(nowMs - 2 * dayMs).toISOString();
+    const twentyDaysOut = new Date(nowMs + 20 * dayMs).toISOString();
+
+    h.environments = [
+      environment({
+        id: "offline-5d",
+        label: "Offline Soon",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:offline-5d",
+        bearerProfile: { hostKey: "pk-1", expiresAt: fiveDaysOut },
+        connection: { phase: "offline" },
+      }),
+      environment({
+        id: "connected-no-renew",
+        label: "Legacy Connected",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:legacy-conn",
+        bearerProfile: { hostKey: "pk-1", expiresAt: threeDaysOut },
+        connection: { phase: "connected" },
+        serverConfig: {
+          environment: {
+            serverVersion: "0.4.0",
+            capabilities: { remoteUpdateControl: false, sessionRenewal: false },
+          },
+        },
+      }),
+      environment({
+        id: "skew-past",
+        label: "Past Clock Skew",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:past",
+        bearerProfile: { hostKey: "pk-1", expiresAt: pastIso },
+        connection: { phase: "offline" },
+      }),
+      environment({
+        id: "healthy-20d",
+        label: "Plenty Left",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:20d",
+        bearerProfile: { hostKey: "pk-1", expiresAt: twentyDaysOut },
+        connection: { phase: "offline" },
+      }),
+      environment({
+        id: "legacy-null-expiry",
+        label: "No Expiry Recorded",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:null",
+        bearerProfile: { hostKey: "pk-1", expiresAt: null },
+        connection: { phase: "offline" },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain(formatAccessTimestamp(fiveDaysOut));
+    expect(markup).toContain(formatAccessTimestamp(threeDaysOut));
+    expect(markup).toContain("Expired");
+    expect(markup).not.toContain(formatAccessTimestamp(twentyDaysOut));
+  });
+
+  it("renders paired client expiresAt date inside ShareTab Paired clients", () => {
+    stubDesktopWindow();
+    const expiresAt = DateTime.makeUnsafe("2026-12-27T15:00:00.000Z");
+    h.primaryEnvironment = { environmentId: PRIMARY_ID };
+    h.primarySessionState = {
+      data: { authenticated: true, scopes: ADMIN_SCOPES, auth: { policy: "local-only" } },
+    };
+    h.accessChangesQuery.data = accessSnapshot({
+      pairingLinks: [],
+      clientSessions: [
+        clientSession({
+          sessionId: "sess-expiry-1",
+          label: "Field Tablet",
+          expiresAt,
+          connected: true,
+        }),
+      ],
+    });
+
+    const markup = render(<ShareTab />);
+    expect(markup).toContain("Field Tablet");
+    expect(markup).toContain(`Expires ${formatAccessTimestamp("2026-12-27T15:00:00.000Z")}`);
+  });
+
+  it("shows <=7 day warning on connected bearer when sessionRenewal is enabled but renewalFailed is true", () => {
+    stubBrowserWindow();
+    const nowMs = Date.now();
+    const threeDaysOut = new Date(nowMs + 3 * 24 * 60 * 60 * 1_000).toISOString();
+    h.environments = [
+      environment({
+        id: "connected-renewal-failed",
+        label: "Renewal Failed Host",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:renew-failed",
+        bearerProfile: { hostKey: "pk-1", expiresAt: threeDaysOut },
+        connection: { phase: "connected", renewalFailed: true },
+        serverConfig: {
+          environment: {
+            serverVersion: "0.5.0",
+            capabilities: { remoteUpdateControl: false, sessionRenewal: true },
+          },
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain(formatAccessTimestamp(threeDaysOut));
+    expect(markup).toContain("Automatic session renewal failed");
+  });
+
+  it("preserves SSH, Relay, and WSL transport error text instead of showing Pair again copy", () => {
+    stubDesktopWindow();
+    h.environments = [
+      environment({
+        id: "ssh-rejected",
+        label: "SSH Box",
+        targetTag: "SshConnectionTarget",
+        connectionId: "ssh:ssh-box",
+        sshTarget: { alias: "ssh-box", hostname: "ssh.example.test", username: "dev", port: 22 },
+        connection: {
+          phase: "error",
+          error: "ssh-box rejected a new pairing credential. Check SSH access and reconnect.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: "tr-ssh-1",
+        },
+      }),
+      environment({
+        id: "relay-rejected",
+        label: "Relay Box",
+        targetTag: "RelayConnectionTarget",
+        relayManaged: true,
+        connection: {
+          phase: "error",
+          error: "Relay authorization failed. Sign in again.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: "tr-relay-1",
+        },
+      }),
+      environment({
+        id: "wsl-rejected",
+        label: "WSL Ubuntu",
+        targetTag: "DesktopLocalConnectionTarget",
+        connectionId: "local:wsl:Ubuntu",
+        connection: {
+          phase: "error",
+          error: "WSL local token rejected.",
+          reason: "unauthorized",
+          canPairAgain: false,
+          traceId: null,
+        },
+      }),
+    ];
+
+    const markup = render(<ConnectTab />);
+    expect(markup).toContain("ssh-box rejected a new pairing credential");
+    expect(markup).toContain("Relay authorization failed");
+    expect(markup).toContain("WSL local token rejected");
+    expect(markup).not.toContain("Pair again");
+  });
+
+  it("uses text-foreground for Pair again validation error box text instead of low-contrast text-destructive", async () => {
+    stubBrowserWindow();
+    h.environments = [
+      environment({
+        id: "bearer-contrast",
+        label: "Contrast Box",
+        targetTag: "BearerConnectionTarget",
+        connectionId: "bearer:remote:contrast",
+        bearerProfile: { hostKey: "pk-1" },
+        connection: {
+          phase: "error",
+          error: "Credential revoked",
+          reason: "revoked",
+          canPairAgain: true,
+          traceId: null,
+        },
+      }),
+    ];
+
+    const container = await mountConnections(<ConnectTab />);
+    await act(async () => {
+      clickButton("Pair again");
+    });
+    await act(async () => {
+      clickButton("Pair again");
+      await flush();
+    });
+
+    const alertBox = container.querySelector('[role="alert"]');
+    expect(alertBox).not.toBeNull();
+    expect(alertBox?.textContent).toContain("Pairing code required");
+    expect(alertBox?.classList.contains("text-foreground")).toBe(true);
+    expect(alertBox?.classList.contains("text-destructive")).toBe(false);
+
+    // Add Server validation error box also uses high-contrast text-foreground copy.
+    h.hasCloudConfig = false;
+    h.commands.connectRemoteServer.mockResolvedValueOnce(
+      failure({ _tag: "PairingAddError", reason: "pairing-rejected", detail: "expired" }),
+    );
+    const addContainer = await mountConnections(<ConnectTab />);
+    await act(async () => {
+      invoke(control("textarea", "bibcode://pair?code=…"), "onChange", {
+        target: { value: "abc123" },
+      });
+    });
+    await act(async () => {
+      const addSubmit = [...findControls("button", "Add Server")]
+        .toReversed()
+        .find((entry) => typeof entry.props.onClick === "function");
+      if (!addSubmit) throw new Error("No Add Server submit button");
+      invoke(addSubmit, "onClick");
+      await flush();
+    });
+    const addAlerts = Array.from(addContainer.querySelectorAll('[role="alert"]'));
+    expect(addAlerts.length).toBeGreaterThan(0);
+    for (const box of addAlerts) {
+      expect(box.classList.contains("text-foreground")).toBe(true);
+      expect(box.classList.contains("text-destructive")).toBe(false);
+    }
   });
 });

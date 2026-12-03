@@ -1,4 +1,4 @@
-import type { EnvironmentId, GitManagerCommitEntry } from "@bibcode/contracts";
+import type { EnvironmentId, GitManagerCommitEntry, ScopedProjectRef } from "@bibcode/contracts";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
 import { FileDiff } from "@pierre/diffs/react";
 import { CheckIcon, CopyIcon, FileIcon } from "lucide-react";
@@ -23,6 +23,7 @@ import { cn } from "../../../lib/utils";
 import { gitManagerEnvironment } from "../../../state/gitManager";
 import { useEnvironmentQuery } from "../../../state/query";
 import { GitManagerStoredImageDiff } from "../diff/GitManagerImageDiffModeContext";
+import { GitManagerDiffToolbar, useGitManagerDiffPreferences } from "../diff/GitManagerDiffToolbar";
 import { buildImageDataUri } from "../diff/gitManagerImageDiff.logic";
 import { deriveAuthorIdentity } from "./authorIdentity";
 import { classifyDiffPayload } from "./diffLadder";
@@ -48,9 +49,12 @@ const DIFF_PREPARING_FALLBACK = (
 export interface GitManagerCommitDetailProps {
   readonly environmentId: EnvironmentId;
   readonly cwd: string;
+  readonly projectRef?: ScopedProjectRef | undefined;
   readonly commit: GitManagerCommitEntry;
   readonly selectedFilePath: string | null;
   readonly onSelectFile: (path: string) => void;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+  readonly openFileDisabledReason?: string | null | undefined;
 }
 
 interface IdentityBadgeProps {
@@ -225,13 +229,21 @@ const ChangedFileList = memo(function ChangedFileList({
 export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
   environmentId,
   cwd,
+  projectRef,
   commit,
   selectedFilePath,
   onSelectFile,
+  onOpenCheckoutFile,
+  openFileDisabledReason = null,
 }: GitManagerCommitDetailProps) {
   const { resolvedTheme } = useTheme();
+  const { diffStyle, diffWrap, setDiffStyle, setDiffWrap } =
+    useGitManagerDiffPreferences(projectRef);
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
   const [largeDiffOverrideKey, setLargeDiffOverrideKey] = useState<string | null>(null);
+  const requestScopeKey =
+    selectedFilePath === null ? null : `${commit.sha}\u0000${selectedFilePath}`;
+  const largeDiffAllowed = requestScopeKey !== null && largeDiffOverrideKey === requestScopeKey;
   const diffAtom = useMemo(
     () =>
       selectedFilePath === null
@@ -241,30 +253,29 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
             input: {
               cwd,
               source: { _tag: "commit", sha: commit.sha, path: selectedFilePath },
+              ...(largeDiffAllowed ? { allowLargeText: true } : {}),
             },
           }),
-    [commit.sha, cwd, environmentId, selectedFilePath],
+    [commit.sha, cwd, environmentId, largeDiffAllowed, selectedFilePath],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
   const diff = diffQuery.data;
   const diffTag = diff?._tag ?? null;
-  const diffGeneration = diff?.generation ?? null;
   const diffByteLength = diff?.byteLength ?? 0;
   const diffLongestLineLength = diff?.longestLineLength ?? 0;
   const diffPatch = diff?._tag === "patch" ? diff.patch : null;
   const diffClassification =
     diff === null
       ? null
-      : classifyDiffPayload({
-          byteLength: diffByteLength,
-          longestLineLength: diffLongestLineLength,
-          ...(diffTag === "image" ? { kind: "image" as const } : {}),
-        });
-  const currentDiffKey =
-    selectedFilePath === null || diffGeneration === null
-      ? null
-      : `${commit.sha}\u0000${selectedFilePath}\u0000${diffGeneration}`;
-  const largeDiffAllowed = currentDiffKey !== null && largeDiffOverrideKey === currentDiffKey;
+      : diffTag === "unrenderable"
+        ? ("unrenderable" as const)
+        : diffTag === "large-text"
+          ? ("large-text" as const)
+          : classifyDiffPayload({
+              byteLength: diffByteLength,
+              longestLineLength: diffLongestLineLength,
+              ...(diffTag === "image" ? { kind: "image" as const } : {}),
+            });
   const renderablePatch = useMemo(() => {
     if (
       diffPatch === null ||
@@ -278,10 +289,11 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
   const fileDiffOptions = useMemo(
     () => ({
       collapsed: false,
-      diffStyle: "unified" as const,
+      diffStyle,
+      overflow: diffWrap ? ("wrap" as const) : ("scroll" as const),
       theme: resolveDiffThemeName(resolvedTheme),
     }),
-    [resolvedTheme],
+    [diffStyle, diffWrap, resolvedTheme],
   );
 
   const copySha = useCallback(() => {
@@ -293,8 +305,8 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
     );
   }, [commit.sha]);
   const showLargeDiff = useCallback(() => {
-    if (currentDiffKey !== null) setLargeDiffOverrideKey(currentDiffKey);
-  }, [currentDiffKey]);
+    if (requestScopeKey !== null) setLargeDiffOverrideKey(requestScopeKey);
+  }, [requestScopeKey]);
 
   return (
     <section
@@ -375,67 +387,96 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
           ) : null}
         </div>
 
-        <div className="min-h-0 overflow-auto p-2" aria-live="polite">
-          {selectedFilePath === null ? (
-            <p className="p-3 text-xs text-muted-foreground">
-              Select a changed file to view its diff.
-            </p>
-          ) : diffQuery.isPending && diff === null ? (
-            <p role="status" className="p-3 text-xs text-muted-foreground">
-              Loading diff…
-            </p>
-          ) : diffQuery.error !== null && diff === null ? (
-            <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
-          ) : diffClassification === "unrenderable" || diffTag === "unrenderable" ? (
-            <p className="p-3 text-xs text-muted-foreground">
-              This diff is too large to render safely.
-            </p>
-          ) : diffClassification === "large-text" && diffPatch !== null && !largeDiffAllowed ? (
-            <div className="space-y-2 p-3">
-              <p className="text-xs text-muted-foreground">
-                This is a large text diff and may take time to render.
+        <div className="flex min-h-0 flex-1 flex-col">
+          <GitManagerDiffToolbar
+            diffStyle={diffStyle}
+            diffWrap={diffWrap}
+            openFileDisabledReason={
+              selectedFilePath === null ? "Select a changed file first." : openFileDisabledReason
+            }
+            onDiffStyleChange={setDiffStyle}
+            onDiffWrapChange={setDiffWrap}
+            {...(onOpenCheckoutFile !== undefined
+              ? {
+                  onOpenFile: () => {
+                    if (selectedFilePath !== null) {
+                      onOpenCheckoutFile(cwd, selectedFilePath);
+                    }
+                  },
+                }
+              : {})}
+          />
+          <div className="min-h-0 flex-1 overflow-auto p-2" aria-live="polite">
+            {selectedFilePath === null ? (
+              <p className="p-3 text-xs text-muted-foreground">
+                Select a changed file to view its diff.
               </p>
-              <button
-                type="button"
-                className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
-                onClick={showLargeDiff}
-              >
-                Show diff anyway
-              </button>
-            </div>
-          ) : diffTag === "large-text" ? (
-            <p className="p-3 text-xs text-muted-foreground">
-              This diff is too large to transfer for rendering.
-            </p>
-          ) : diffClassification === "image" && diff?._tag === "image" ? (
-            <GitManagerStoredImageDiff
-              after={buildImageDataUri(diff.after)}
-              before={buildImageDataUri(diff.before)}
-            />
-          ) : renderablePatch?.kind === "files" ? (
-            <Suspense fallback={DIFF_PREPARING_FALLBACK}>
-              <DiffWorkerPoolProvider>
-                <div className="space-y-2">
-                  {renderablePatch.files.map((fileDiff) => (
-                    <FileDiff
-                      key={buildFileDiffRenderKey(fileDiff)}
-                      fileDiff={fileDiff}
-                      options={fileDiffOptions}
-                    />
-                  ))}
-                </div>
-              </DiffWorkerPoolProvider>
-            </Suspense>
-          ) : renderablePatch?.kind === "raw" ? (
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
-              <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
-                {renderablePatch.text}
-              </pre>
-            </div>
-          ) : diff === null ? null : (
-            <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
-          )}
+            ) : diffQuery.isPending && diff === null ? (
+              <p role="status" className="p-3 text-xs text-muted-foreground">
+                Loading diff…
+              </p>
+            ) : diffQuery.error !== null && diff === null ? (
+              <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+            ) : diffClassification === "unrenderable" || diffTag === "unrenderable" ? (
+              <p className="p-3 text-xs text-muted-foreground">
+                This diff is too large to render safely.
+              </p>
+            ) : diffClassification === "large-text" && !largeDiffAllowed ? (
+              <div className="space-y-2 p-3">
+                <p className="text-xs text-muted-foreground">
+                  This is a large text diff and may take time to render.
+                </p>
+                <button
+                  type="button"
+                  className="rounded-md border border-border px-2.5 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+                  onClick={showLargeDiff}
+                >
+                  Show diff anyway
+                </button>
+              </div>
+            ) : diffTag === "large-text" && largeDiffAllowed ? (
+              diffQuery.isPending ? (
+                <p role="status" className="p-3 text-xs text-muted-foreground">
+                  Loading full diff…
+                </p>
+              ) : diffQuery.error !== null ? (
+                <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+              ) : (
+                <p className="p-3 text-xs text-muted-foreground">
+                  This server does not support loading large diffs on demand. Open the file in your
+                  editor to inspect it.
+                </p>
+              )
+            ) : diffClassification === "image" && diff?._tag === "image" ? (
+              <GitManagerStoredImageDiff
+                after={buildImageDataUri(diff.after)}
+                before={buildImageDataUri(diff.before)}
+              />
+            ) : renderablePatch?.kind === "files" ? (
+              <Suspense fallback={DIFF_PREPARING_FALLBACK}>
+                <DiffWorkerPoolProvider>
+                  <div className="space-y-2">
+                    {renderablePatch.files.map((fileDiff) => (
+                      <FileDiff
+                        key={buildFileDiffRenderKey(fileDiff)}
+                        fileDiff={fileDiff}
+                        options={fileDiffOptions}
+                      />
+                    ))}
+                  </div>
+                </DiffWorkerPoolProvider>
+              </Suspense>
+            ) : renderablePatch?.kind === "raw" ? (
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">{renderablePatch.reason}</p>
+                <pre className="overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/25 p-3 font-mono text-xs">
+                  {renderablePatch.text}
+                </pre>
+              </div>
+            ) : diff === null ? null : (
+              <p className="p-3 text-xs text-muted-foreground">No diff content.</p>
+            )}
+          </div>
         </div>
       </div>
     </section>

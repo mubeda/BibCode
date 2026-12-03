@@ -85,20 +85,61 @@ export function createGitManagerEnvironmentAtoms<R, E>(
         label: "environment-data:git-manager:history-first-page",
         staleTimeMs: 10_000,
         idleTtlMs: 0,
-        transportCutoffKey: (input) => ({ cwd: input.cwd, limit: input.limit }),
+        transportCutoffKey: (input) => ({
+          cwd: input.cwd,
+          limit: input.limit,
+          ...(input.historyScope === undefined ? {} : { historyScope: input.historyScope }),
+          ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+        }),
         execute: (input: {
           readonly cwd: string;
+          readonly historyScope?: "branch" | "all" | "head" | undefined;
+          readonly pinnedTips?: ReadonlyArray<string> | undefined;
           readonly limit: number;
           /** Local query-cache identity, unique per read and never reused; never sent over RPC. */
           readonly refreshCacheKey: string;
         }) =>
           request(WS_METHODS.gitManagerGetCommits, {
             cwd: input.cwd,
+            ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
             limit: input.limit,
             fitFirstCommit: true,
           }),
       }),
     ),
+    searchCommits: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:search-commits",
+      staleTimeMs: 10_000,
+      idleTtlMs: 0,
+      transportCutoffKey: (input) => ({
+        cwd: input.cwd,
+        query: input.query,
+        ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+        ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+      }),
+      execute: (input: {
+        readonly cwd: string;
+        readonly query: string;
+        readonly pinnedTips?: ReadonlyArray<string> | undefined;
+        readonly cursor?: string | null | undefined;
+        readonly limit?: number | undefined;
+        /** Local query-cache identity, never sent over RPC. */
+        readonly refreshCacheKey?: string | undefined;
+      }) =>
+        request(WS_METHODS.gitManagerSearchCommits, {
+          cwd: input.cwd,
+          query: input.query,
+          ...(input.pinnedTips === undefined ? {} : { pinnedTips: input.pinnedTips }),
+          ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          ...(input.limit === undefined ? {} : { limit: input.limit }),
+        }),
+    }),
+    compareBranch: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:compare-branch",
+      tag: WS_METHODS.gitManagerCompareBranch,
+      staleTimeMs: 10_000,
+    }),
     getRetainedCommitPages: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:git-manager:retained-history",
       staleTimeMs: 10_000,
@@ -135,6 +176,22 @@ export function createGitManagerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.gitManagerGetDiff,
       staleTimeMs: 5_000,
     }),
+    // Project overview is read on demand when Repo Overview opens or refreshes.
+    getProjectOverview: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:git-manager:get-project-overview",
+      tag: WS_METHODS.gitManagerGetProjectOverview,
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+    }),
+    // Reflog is read only while the Reflog tab (or Undo picker) is active.
+    getReflog: refreshOnDegradedFocus(
+      createEnvironmentRpcQueryAtomFamily(runtime, {
+        label: "environment-data:git-manager:get-reflog",
+        tag: WS_METHODS.gitManagerGetReflog,
+        staleTimeMs: 5_000,
+        idleTtlMs: 0,
+      }),
+    ),
     // The Stashes panel reads the list only while it is open. Dropping the query
     // when it closes keeps a reconnect from re-reading a list nobody shows.
     getStashes: refreshOnDegradedFocus(

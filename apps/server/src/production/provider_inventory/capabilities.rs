@@ -269,7 +269,8 @@ where
                 }
                 cursor::IncomingEvent::Notification { .. }
                 | cursor::IncomingEvent::Request { .. }
-                | cursor::IncomingEvent::Stderr { .. } => {}
+                | cursor::IncomingEvent::Stderr { .. }
+                | cursor::IncomingEvent::SkippedOversizedNotification { .. } => {}
             }
         }
         let mut state = collector

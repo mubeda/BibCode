@@ -18,6 +18,8 @@ import * as Tracer from "effect/Tracer";
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionDriver from "./driver.ts";
+import { SLIDING_RENEWAL_WINDOW_MS } from "./driver.ts";
+import { isDesktopLocalConnectionId } from "./presentation.ts";
 import {
   type ConnectionAttemptError,
   type ConnectionTarget,
@@ -46,6 +48,8 @@ const CONNECTION_CONFIGURING_TIMEOUT_MS = 120_000;
 const SLOW_SETUP_NOTICE_DELAY_MS = 5_000;
 const CONNECTION_PROBE_TIMEOUT = "15 seconds";
 const BACKOFF_RESET_AFTER_MS = 30_000;
+/** Bounded sleep chunk so multi-week waits never overflow 32-bit timer limits (~24.8 days). */
+const RENEWAL_SLEEP_CHUNK_MS = 24 * 60 * 60 * 1_000;
 
 interface SupervisorIntent {
   readonly desired: boolean;
@@ -138,6 +142,8 @@ export interface EnvironmentSupervisorOptions {
   readonly initiallyDesired: boolean;
   /** Registry-owned target metadata; label changes preserve this supervisor. */
   readonly targetRef: Ref.Ref<ConnectionTarget>;
+  /** Updates in-memory catalog profile expiry when an E2EE session authenticates. */
+  readonly onProfileExpiresAt?: (expiresAt: string) => Effect.Effect<void>;
 }
 
 function retryDelayMs(failureCount: number): number {
@@ -162,6 +168,46 @@ function annotateTarget(target: ConnectionTarget) {
     "environment.id": target.environmentId,
     "environment.label": target.label,
     "environment.target.kind": target._tag,
+  });
+}
+
+function renewalWindowWakeAtMs(
+  lease: ConnectionDriver.EnvironmentConnectionLease,
+  nowMs: number,
+): number | null {
+  if (
+    lease.prepared.target._tag !== "BearerConnectionTarget" ||
+    isDesktopLocalConnectionId(lease.prepared.target.connectionId) ||
+    lease.renewalFailed === true
+  ) {
+    return null;
+  }
+  const supportsRenewal =
+    (lease.sessionRenewal ?? lease.prepared.descriptor.capabilities.sessionRenewal) === true;
+  if (!supportsRenewal) return null;
+  const expiresAtIso = lease.expiresAt;
+  if (expiresAtIso === undefined || expiresAtIso === null) return null;
+  const expiresAtMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(expiresAtMs)) return null;
+  // Wake 1 ms inside `< SLIDING_RENEWAL_WINDOW_MS` so the reconnect enters
+  // `ConnectionDriver`'s sliding renewal branch rather than sitting on the boundary.
+  const wakeAtMs = expiresAtMs - SLIDING_RENEWAL_WINDOW_MS + 1;
+  return wakeAtMs > nowMs ? wakeAtMs : null;
+}
+
+function waitForRenewalWindow(wakeAtMs: number): Effect.Effect<never, ConnectionAttemptError> {
+  return Effect.gen(function* () {
+    for (;;) {
+      const currentMs = yield* Clock.currentTimeMillis;
+      const remainingMs = wakeAtMs - currentMs;
+      if (remainingMs <= 0) break;
+      yield* Effect.sleep(Math.min(remainingMs, RENEWAL_SLEEP_CHUNK_MS));
+    }
+    return yield* new ConnectionTransientError({
+      reason: "connection-closed",
+      detail: "Session entered sliding renewal window; reconnecting to renew credential.",
+      immediateReconnect: true,
+    });
   });
 }
 
@@ -224,6 +270,7 @@ function labelDisconnectFailure(
   error: ConnectionAttemptError,
 ): ConnectionAttemptError {
   if (error._tag !== "ConnectionTransientError") return error;
+  if (error.immediateReconnect === true) return error;
   const label = target.label;
   switch (error.reason) {
     case "liveness-timeout":
@@ -391,9 +438,21 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (
       "session" in progress &&
       progress.session !== undefined &&
-      progress.stage === "configuring"
+      progress.session !== null &&
+      (progress.stage === "configuring" || progress.stage === "synchronizing") &&
+      Option.getOrNull(yield* SubscriptionRef.get(subscriptionSession)) !== progress.session
     ) {
       yield* SubscriptionRef.set(subscriptionSession, Option.some(progress.session));
+    }
+    const currentState = yield* SubscriptionRef.get(state);
+    if (
+      progress.stage === "configuring" &&
+      currentState.phase === "connecting" &&
+      currentState.stage === "configuring" &&
+      currentState.generation === generation &&
+      currentState.attempt === attempt
+    ) {
+      return;
     }
     yield* setState(
       connectingState(yield* Ref.get(intent), generation, attempt, lastFailure, progress.stage),
@@ -698,6 +757,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     if (Option.getOrNull(yield* SubscriptionRef.get(session)) !== active.lease.session) {
       yield* SubscriptionRef.set(session, Option.some(active.lease.session));
     }
+    if (
+      active.lease.expiresAt !== undefined &&
+      active.lease.expiresAt !== null &&
+      options.onProfileExpiresAt !== undefined
+    ) {
+      yield* options.onProfileExpiresAt(active.lease.expiresAt);
+    }
     yield* setState({
       desired: true,
       network: currentIntent.network,
@@ -707,11 +773,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       generation,
       lastFailure: null,
       retryAt: null,
+      ...(active.lease.renewalFailed === true ? { renewalFailed: true } : {}),
     });
     // Only now: data the session held while unverified must find the environment connected.
     yield* active.lease.open ?? Effect.void;
 
-    const connectedExit = yield* Effect.raceFirst(
+    const wakeAtMs = renewalWindowWakeAtMs(active.lease, connectedAt);
+    const connectedExit = yield* Effect.raceAllFirst([
       active.lease.session.closed.pipe(
         Effect.mapError((error): TracedAttemptFailure => ({
           error,
@@ -724,7 +792,17 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           attemptSpan: active.attemptSpan,
         })),
       ),
-    ).pipe(exitUnlessInterrupted);
+      ...(wakeAtMs !== null
+        ? [
+            waitForRenewalWindow(wakeAtMs).pipe(
+              Effect.mapError((error): TracedAttemptFailure => ({
+                error,
+                attemptSpan: active.attemptSpan,
+              })),
+            ),
+          ]
+        : []),
+    ]).pipe(exitUnlessInterrupted);
     const connectedForMs = (yield* Clock.currentTimeMillis) - connectedAt;
     return failureFromExit(
       currentTarget(),
@@ -819,6 +897,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           retryAt: null,
         });
         yield* waitForSignal;
+        continue;
+      }
+
+      if (error.immediateReconnect === true) {
+        streak = NO_FAILURES;
         continue;
       }
 

@@ -89,11 +89,10 @@ describe("gitManagerStore", () => {
     );
   });
 
-  it("persists stash selection by sha and the stash pane state", async () => {
+  it("persists stash selection by sha and collapsed tag sections", async () => {
     const project = ref("env-a", "p1");
     const store = useGitManagerStore.getState();
     store.setSelectedStash(project, "stable-stash-sha");
-    store.setStashPaneOpen(project, true);
     store.setTagSectionCollapsed(project, "remote:origin", true);
     store.setTagSectionCollapsed(project, "local", true);
     store.setTagSectionCollapsed(project, "local", false);
@@ -101,12 +100,11 @@ describe("gitManagerStore", () => {
     const serialized = persisted.get(GIT_MANAGER_STORAGE_KEY);
     const parsed = JSON.parse(serialized!) as {
       state: {
-        byProjectKey: Record<string, { selectedStashSha: string | null; stashPaneOpen: boolean }>;
+        byProjectKey: Record<string, { selectedStashSha: string | null }>;
       };
     };
     expect(parsed.state.byProjectKey[projectKey(project)]).toMatchObject({
       selectedStashSha: "stable-stash-sha",
-      stashPaneOpen: true,
     });
     useGitManagerStore.setState({ byProjectKey: {} });
     persisted.set(GIT_MANAGER_STORAGE_KEY, serialized!);
@@ -114,7 +112,6 @@ describe("gitManagerStore", () => {
 
     expect(useGitManagerStore.getState().selectViewState(project)).toMatchObject({
       selectedStashSha: "stable-stash-sha",
-      stashPaneOpen: true,
       collapsedTagSections: ["remote:origin"],
       selectedWorktreeCwd: null,
     });
@@ -286,5 +283,47 @@ describe("gitManagerStore", () => {
       imageDiffMode: "onion",
       providerPaneOpen: true,
     });
+  });
+
+  it("supports all redesigned Git Manager tabs and restores legacy persisted state cleanly", async () => {
+    const project = ref("env-a", "p1");
+    const store = useGitManagerStore.getState();
+    for (const tab of [
+      "history",
+      "changes",
+      "worktrees",
+      "stash",
+      "reflog",
+      "tags",
+      "overview",
+    ] as const) {
+      store.setActiveTab(project, tab);
+      expect(useGitManagerStore.getState().selectViewState(project).activeTab).toBe(tab);
+    }
+
+    persisted.set(
+      GIT_MANAGER_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        state: {
+          byProjectKey: {
+            [projectKey(project)]: {
+              activeTab: "stash",
+              stashPaneOpen: true,
+              selectedStashSha: "abc",
+              lastUsedAt: 5,
+            },
+          },
+        },
+      }),
+    );
+
+    await useGitManagerStore.persist.rehydrate();
+    const restored = useGitManagerStore.getState().selectViewState(project);
+    expect(restored).toMatchObject({
+      activeTab: "history",
+      selectedStashSha: "abc",
+    });
+    expect(restored).not.toHaveProperty("stashPaneOpen");
   });
 });

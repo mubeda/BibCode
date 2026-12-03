@@ -253,6 +253,9 @@ vi.mock("../state/shell", () => ({
   environmentShell: {
     stateAtom: (environmentId: string) => ({ key: `shell:${environmentId}` }),
   },
+  shellEnvironment: {
+    openInEditor: { key: "shell.openInEditor" },
+  },
 }));
 
 vi.mock("./device/deviceAvailability", () => ({
@@ -454,6 +457,8 @@ vi.mock("../hooks/useMediaQuery", () => ({
 
 vi.mock("~/hooks/useLocalStorage", () => ({
   useLocalStorage: (_key: string, initialValue: unknown) => [initialValue, () => undefined],
+  getLocalStorageItem: () => null,
+  setLocalStorageItem: () => undefined,
 }));
 
 vi.mock("../previewStateStore", () => ({
@@ -801,6 +806,12 @@ vi.mock("./SourceControlPanel", () => ({
   default: (props: Record<string, unknown>) => {
     h.captured["sourceControlPanel"] = props;
     return <div data-mock="source-control-panel" />;
+  },
+}));
+vi.mock("./gitManager/GitManagerPanel", () => ({
+  GitManagerPanel: (props: Record<string, unknown>) => {
+    h.captured["gitManagerPanel"] = props;
+    return <div data-mock="git-manager-panel" />;
   },
 }));
 vi.mock("./files/FilePreviewPanel", () => {
@@ -6484,6 +6495,63 @@ describe("ChatView handlers (captured from mocked children)", () => {
       }
     });
 
+    it("passes reviewLauncher and checkout-correct onOpenCheckoutFile to embedded GitManagerPanel", async () => {
+      seedReviewEnvironment({ reviewer: { kind: "chat", instanceId: codexInstanceId } });
+      seedServerThread(makeThread());
+      h.atomValuesByKey.set("atom:editors", ["vscode"]);
+      useRightPanelStore.getState().open(threadRef, "gitManager");
+      vi.unstubAllGlobals();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <ChatView environmentId={environmentId} threadId={threadId} routeKind="server" />,
+        );
+        await Promise.resolve();
+      });
+      await vi.waitFor(() => expect(h.captured["gitManagerPanel"]).toBeDefined());
+      try {
+        const panelProps = h.captured["gitManagerPanel"] as {
+          reviewLauncher?: { threadId: string; threadCwd: string; onStartReview: () => void };
+          onOpenCheckoutFile?: (checkoutCwd: string, relativePath: string) => void;
+        };
+        expect(panelProps.reviewLauncher?.threadId).toBe(threadId);
+        expect(panelProps.reviewLauncher?.threadCwd).toBe("X:/demo");
+
+        // Mismatched worktree opens external editor and NEVER opens host thread's file surface
+        await act(async () => {
+          panelProps.onOpenCheckoutFile?.("X:/other-worktree", "src/other.ts");
+        });
+        expect(commandCallsFor("shell.openInEditor")).toEqual([
+          {
+            key: "shell.openInEditor",
+            input: {
+              environmentId,
+              input: {
+                cwd: "X:/other-worktree/src/other.ts",
+                editor: "vscode",
+              },
+            },
+          },
+        ]);
+        const afterExternal = useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)];
+        expect(afterExternal?.surfaces.map((s) => s.kind)).toEqual(["gitManager"]);
+
+        // Matching thread cwd opens host thread's right-panel file preview
+        await act(async () => {
+          panelProps.onOpenCheckoutFile?.("X:/demo", "src/local.ts");
+        });
+        const afterMatching = useRightPanelStore.getState().byThreadKey[scopedThreadKey(threadRef)];
+        const fileSurface = afterMatching?.surfaces.find((s) => s.kind === "file");
+        expect(fileSurface).toMatchObject({ kind: "file", relativePath: "src/local.ts" });
+      } finally {
+        await act(async () => root.unmount());
+        container.remove();
+      }
+    });
+
     it.each(["windows", "darwin", "linux"])("offers a Claude Terminal review on %s", async (os) => {
       seedReviewEnvironment({
         reviewer: { kind: "terminal", instanceId: claudeInstanceId },
@@ -9955,6 +10023,114 @@ describe("ChatView composer model picker provider scope (#347)", () => {
           (surface) => surface.kind === "diff",
         );
       expect(diffSurface).toEqual({ id: "diff", kind: "diff", threadId: childThreadId });
+    });
+
+    it.each([
+      ["antigravity", "Antigravity sent an update that was too large to display"],
+      ["cursor", "Cursor sent an update that was too large to display"],
+      ["grok", "Grok sent an update that was too large to display"],
+    ] as const)(
+      "renders oversized-update continuation copy from a server thread snapshot with lastErrorReason line_too_long (%s)",
+      async (providerName, expectedAttribution) => {
+        const expectedBody =
+          "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+        vi.unstubAllGlobals();
+        Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+        h.realChildren = true;
+        try {
+          for (const rawLastError of [
+            expectedBody,
+            "Provider event stream ended unexpectedly: BiBCode lost its connection",
+            null,
+          ]) {
+            seedEnvironment(makeEnvironmentPresentation({ label: "Local" }));
+            seedProject(makeProject({ workspaceRoot: "/workspace/bibcode" }));
+            seedServerThread(
+              makeThread({
+                modelSelection: {
+                  instanceId: ProviderInstanceId.make(providerName),
+                  model: "auto",
+                },
+                session: {
+                  threadId: ThreadId.make("thread-1"),
+                  providerName,
+                  status: "error",
+                  runtimeMode: "full-access",
+                  activeTurnId: null,
+                  updatedAt: "2026-11-30T18:00:02.000Z",
+                  lastError: rawLastError,
+                  lastErrorClass: "transport_error",
+                  lastErrorReason: "line_too_long",
+                },
+              }),
+            );
+            const container = document.createElement("div");
+            document.body.append(container);
+            const root = createRoot(container);
+            await act(async () => {
+              root.render(serverRoute);
+              await Promise.resolve();
+            });
+            try {
+              const text = container.textContent ?? "";
+              expect(text).toContain(expectedAttribution);
+              expect(text).toContain(expectedBody);
+              expect(text).not.toContain("lost its connection");
+              expect(text).not.toContain("—");
+            } finally {
+              await act(async () => root.unmount());
+              container.remove();
+            }
+          }
+        } finally {
+          h.realChildren = false;
+        }
+      },
+    );
+
+    it("keeps connection-lost banner copy for transport_error without lastErrorReason (older servers)", async () => {
+      vi.unstubAllGlobals();
+      Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+      h.realChildren = true;
+      try {
+        seedEnvironment(makeEnvironmentPresentation({ label: "Local" }));
+        seedProject(makeProject({ workspaceRoot: "/workspace/bibcode" }));
+        seedServerThread(
+          makeThread({
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("antigravity"),
+              model: "auto",
+            },
+            session: {
+              threadId: ThreadId.make("thread-1"),
+              providerName: "antigravity",
+              status: "error",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              updatedAt: "2026-11-30T18:00:02.000Z",
+              lastError: "Provider event stream ended unexpectedly.",
+              lastErrorClass: "transport_error",
+            },
+          }),
+        );
+        const container = document.createElement("div");
+        document.body.append(container);
+        const root = createRoot(container);
+        await act(async () => {
+          root.render(serverRoute);
+          await Promise.resolve();
+        });
+        try {
+          const text = container.textContent ?? "";
+          expect(text).toContain("BiBCode lost its connection to Antigravity");
+          expect(text).toContain("Provider event stream ended unexpectedly.");
+        } finally {
+          await act(async () => root.unmount());
+          container.remove();
+        }
+      } finally {
+        h.realChildren = false;
+      }
     });
   });
 });

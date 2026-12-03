@@ -10,6 +10,7 @@ import {
 } from "./catalog.ts";
 import {
   BearerConnectionTarget,
+  ConnectionBlockedError,
   ConnectionTransientError,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
@@ -421,5 +422,146 @@ describe("connection presentation", () => {
     );
     expect(connectionPhaseMessage("error", "Remote", "online")).toBe("Connection failed");
     expect(connectionPhaseMessage("offline", "Remote", "online")).toBe("You are offline");
+  });
+
+  it("projects store_error as retryable transient failure without Pair again", () => {
+    const projected = presentConnectionState(
+      supervisorState({
+        phase: "backoff",
+        attempt: 2,
+        retryAt: 1_000,
+        lastFailure: new ConnectionTransientError({
+          reason: "store-error",
+          detail: "Temporary server storage error.",
+          traceId: "tr-456",
+        }),
+      }),
+      ENTRY,
+    );
+    expect(projected).toEqual({
+      phase: "reconnecting",
+      error: "Temporary server storage error.",
+      traceId: "tr-456",
+      reason: "store_error",
+      retryable: true,
+      canPairAgain: false,
+    });
+  });
+
+  it("projects auth-blocked rejection reason, expiredAt, traceId, and bearer-only canPairAgain", () => {
+    const expired = presentConnectionState(
+      supervisorState({
+        phase: "blocked",
+        lastFailure: new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "The saved pairing credential has expired.",
+          rejectionReason: "expired",
+          expiredAt: "2026-11-29T12:00:00.000Z",
+          traceId: "tr-123",
+        }),
+      }),
+      ENTRY,
+    );
+    expect(expired).toEqual({
+      phase: "error",
+      error: "The saved pairing credential has expired.",
+      traceId: "tr-123",
+      reason: "expired",
+      expiredAt: "2026-11-29T12:00:00.000Z",
+      canPairAgain: true,
+    });
+
+    const unknownFuture = presentConnectionState(
+      supervisorState({
+        phase: "blocked",
+        lastFailure: new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "The remote environment rejected the saved credential.",
+          rejectionReason: "future_reason",
+          traceId: "tr-future",
+        }),
+      }),
+      ENTRY,
+    );
+    expect(unknownFuture).toEqual({
+      phase: "error",
+      error: "The remote environment rejected the saved credential.",
+      traceId: "tr-future",
+      reason: "future_reason",
+      canPairAgain: true,
+    });
+
+    const legacyGeneric = presentConnectionState(
+      supervisorState({
+        phase: "blocked",
+        lastFailure: new ConnectionBlockedError({
+          reason: "authentication",
+          detail: "The remote environment rejected the saved credential.",
+        }),
+      }),
+      ENTRY,
+    );
+    expect(legacyGeneric).toEqual({
+      phase: "error",
+      error: "The remote environment rejected the saved credential.",
+      traceId: null,
+      reason: "unauthorized",
+      canPairAgain: true,
+    });
+
+    for (const nonBearerEntry of [
+      {
+        target: new SshConnectionTarget({
+          environmentId: TARGET.environmentId,
+          label: "SSH",
+          connectionId: "ssh:1",
+        }),
+        profile: Option.none(),
+      },
+      {
+        target: new RelayConnectionTarget({
+          environmentId: TARGET.environmentId,
+          label: "Relay",
+        }),
+        profile: Option.none(),
+      },
+      {
+        target: new BearerConnectionTarget({
+          environmentId: TARGET.environmentId,
+          label: "WSL",
+          connectionId: "local:wsl:Ubuntu",
+          serverEnvironmentId: null,
+        }),
+        profile: Option.none(),
+      },
+    ] satisfies ReadonlyArray<ConnectionCatalogEntry>) {
+      const blocked = presentConnectionState(
+        supervisorState({
+          phase: "blocked",
+          lastFailure: new ConnectionBlockedError({
+            reason: "authentication",
+            detail: "Rejected.",
+            traceId: "tr-non-bearer",
+          }),
+        }),
+        nonBearerEntry,
+      );
+      expect(blocked.canPairAgain).toBe(false);
+    }
+
+    expect(
+      presentConnectionState(
+        supervisorState({
+          phase: "connected",
+          renewalFailed: true,
+        }),
+        ENTRY,
+      ),
+    ).toEqual({
+      phase: "connected",
+      error: null,
+      traceId: null,
+      renewalFailed: true,
+    });
   });
 });

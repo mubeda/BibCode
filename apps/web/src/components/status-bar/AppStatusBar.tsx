@@ -1,6 +1,7 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentId,
+  ProviderUsageAccess,
   ServerProviderUsageProvider,
   ServerProviderUsageResult,
 } from "@bibcode/contracts";
@@ -18,20 +19,33 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 
-import { useClientSettings } from "../../hooks/useSettings";
+import { useClientSettings, useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useHasSlowRpcAckRequests } from "../../rpc/requestLatencyState";
 import { useActiveEnvironmentId } from "../../state/entities";
 import { useEnvironment, usePrimaryLocalEnvironmentForSelected } from "../../state/environments";
+import {
+  consumePendingForcedProviderUsageRefresh,
+  filterRevokedProviderUsage,
+  resolveEffectiveUsageAccess,
+  setFallbackUsageAccess,
+  useFallbackUsageAccess,
+  useInvalidateUsageOnConsentRevoke,
+  type UsageConsentProvider,
+} from "../../state/providerUsageFallbackConsent";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useKnownTerminalSessions } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { ClaudeAI, OpenAI } from "../Icons";
+import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ProviderUsageControl } from "./ProviderUsageControl";
 import { McpAgentIndicator } from "./McpAgentIndicator";
 import { ProfilerRecordingSegment } from "./ProfilerRecordingSegment";
@@ -43,6 +57,7 @@ import {
 } from "./statusBarPresentation";
 import {
   buildProviderUsageViewModels,
+  providerUsageLabel,
   providerUsageRelativeLabelKey,
   type ProviderUsageViewModel,
 } from "./providerUsagePresentation";
@@ -54,6 +69,18 @@ export const STATUS_BAR_USAGE_ICON_ONLY_BREAKPOINT_PX = 820;
 // The bar's own look, shared by the full status bar and the hosted app's slow-request bar.
 const STATUS_BAR_CLASS_NAME =
   "relative z-20 flex h-6 min-h-6 shrink-0 items-center gap-3 border-t border-panel-separator bg-background px-3 text-xs";
+
+const STATUS_BAR_TABBABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "[tabindex]:not([tabindex='-1'])",
+  "[contenteditable='true']",
+].join(", ");
+const STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR =
+  "[inert], [hidden], [aria-hidden='true'], [data-base-ui-focus-guard]";
 
 type StatusBarUsageRefresh = () => void | Promise<unknown>;
 type ProviderUsageQueryEmission = AsyncResult.AsyncResult<ServerProviderUsageResult, unknown>;
@@ -68,6 +95,8 @@ interface ProviderUsagePresentation {
   readonly percentageDisplay: UsagePercentageDisplay;
   readonly showClaudeUsage: boolean;
   readonly showCodexUsage: boolean;
+  readonly claudeUsageAccess: ProviderUsageAccess;
+  readonly codexUsageAccess: ProviderUsageAccess;
   readonly relativeLabelKey: string;
   readonly providers: ReadonlyArray<ProviderUsageViewModel>;
 }
@@ -84,6 +113,10 @@ const EMPTY_PROVIDER_USAGE_CACHE_ATOM = Atom.make<ProviderUsageResetOverlay | nu
 const providerUsageResetCacheAtom = Atom.family((_environmentId: EnvironmentId) =>
   Atom.make<ProviderUsageResetOverlay | null>(null),
 );
+
+function providerGrantKey(environmentId: EnvironmentId, provider: UsageConsentProvider): string {
+  return `${environmentId}:${provider}`;
+}
 
 const selectStatusBarClientSettings = (settings: ClientSettings): StatusBarClientSettings => ({
   showClaudeUsage: settings.statusBarItems.includes("claude"),
@@ -129,8 +162,8 @@ function buildProviderUsagePresentation(
     ...input,
     providers: (["claude", "codex"] as const).flatMap((provider) => {
       const visible = {
-        claude: input.showClaudeUsage,
-        codex: input.showCodexUsage,
+        claude: input.showClaudeUsage && input.claudeUsageAccess === "allow",
+        codex: input.showCodexUsage && input.codexUsageAccess === "allow",
       }[provider];
       if (!visible) return [];
       const viewModel = byProvider.get(provider);
@@ -186,6 +219,15 @@ function pageWindowActivity(): StatusBarWindowActivity | null {
     : { window, document };
 }
 
+function isStatusBarWindowActive(
+  activity: StatusBarWindowActivity | null = pageWindowActivity(),
+): boolean {
+  return (
+    activity === null ||
+    (activity.document.visibilityState === "visible" && activity.document.hasFocus())
+  );
+}
+
 /**
  * Refreshes now and then every `intervalMs` while the window is visible and focused. A
  * hidden or unfocused window polls nothing (#168); it refreshes once when it is used again.
@@ -194,15 +236,15 @@ export function startStatusBarUsageAutoRefresh({
   refresh,
   intervalMs = STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
   activity = pageWindowActivity(),
+  refreshOnStart = true,
 }: {
   readonly refresh: StatusBarUsageRefresh;
   readonly intervalMs?: number;
   /** `null` polls regardless, where there is no page to watch. */
   readonly activity?: StatusBarWindowActivity | null;
+  readonly refreshOnStart?: boolean;
 }): () => void {
-  const isActive = () =>
-    activity === null ||
-    (activity.document.visibilityState === "visible" && activity.document.hasFocus());
+  const isActive = () => isStatusBarWindowActive(activity);
   let intervalId: ReturnType<typeof globalThis.setInterval> | null = null;
   const poll = () => {
     if (intervalId !== null) return;
@@ -226,7 +268,7 @@ export function startStatusBarUsageAutoRefresh({
   };
 
   // One read even in a background window, so the bar is not empty when it is first seen.
-  runStatusBarUsageRefresh(refresh);
+  if (refreshOnStart) runStatusBarUsageRefresh(refresh);
   if (isActive()) poll();
   activity?.window.addEventListener("focus", follow);
   activity?.window.addEventListener("blur", follow);
@@ -241,6 +283,7 @@ export function startStatusBarUsageAutoRefresh({
 
 export function createStatusBarRefreshHandler(input: {
   readonly environmentId: EnvironmentId | null;
+  readonly providers?: readonly ServerProviderUsageProvider[];
   readonly refreshProviderUsage: (value: {
     readonly environmentId: EnvironmentId;
     readonly input: {
@@ -252,14 +295,19 @@ export function createStatusBarRefreshHandler(input: {
   readonly refreshProcessDiagnostics: () => void;
   readonly refreshLocalProcessDiagnostics: (() => void) | null;
 }) {
+  const providers = input.providers ?? (["claude", "codex"] as const);
   return async (force: boolean) => {
     if (input.environmentId === null) return;
-    const providerRefresh = input.refreshProviderUsage({
-      environmentId: input.environmentId,
-      input: { providers: ["claude", "codex"], force },
-    });
+    const providerRefresh =
+      providers.length > 0
+        ? input.refreshProviderUsage({
+            environmentId: input.environmentId,
+            input: { providers, force },
+          })
+        : null;
     input.refreshProcessDiagnostics();
     input.refreshLocalProcessDiagnostics?.();
+    if (providerRefresh === null) return;
     try {
       await providerRefresh;
     } finally {
@@ -299,6 +347,208 @@ export function createStatusBarResourceRefreshHandler(input: {
   };
 }
 
+function ConsentProviderIcon({ provider }: { readonly provider: UsageConsentProvider }) {
+  return provider === "claude" ? (
+    <ClaudeAI aria-hidden className="size-3 shrink-0" data-provider-icon="claude" />
+  ) : (
+    <OpenAI aria-hidden className="size-3 shrink-0 text-foreground" data-provider-icon="codex" />
+  );
+}
+
+function ProviderUsageConsentControl({
+  provider,
+  environmentLabel,
+  iconOnly,
+  onDecide,
+  onRestoreFocus,
+}: {
+  readonly provider: UsageConsentProvider;
+  readonly environmentLabel: string | null;
+  readonly iconOnly: boolean;
+  readonly onDecide: (
+    provider: UsageConsentProvider,
+    decision: "allow" | "deny",
+  ) => Promise<boolean>;
+  readonly onRestoreFocus?:
+    | ((
+        provider: UsageConsentProvider,
+        decision: "allow" | "deny",
+        candidates: readonly HTMLElement[],
+      ) => void)
+    | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popupRef = useRef<HTMLDivElement | null>(null);
+  const pendingDecisionRef = useRef<{
+    readonly decision: "allow" | "deny";
+    readonly hadFocus: boolean;
+    readonly candidates: readonly HTMLElement[];
+  } | null>(null);
+  const providerName = providerUsageLabel(provider) ?? provider;
+  const triggerLabel = `Allow ${providerName}?`;
+
+  useLayoutEffect(
+    () => () => {
+      const pending = pendingDecisionRef.current;
+      if (pending === null) return;
+      const trigger = triggerRef.current;
+      const popup = popupRef.current;
+      const ownerDoc = trigger?.ownerDocument ?? popup?.ownerDocument;
+      const activeElement = ownerDoc?.activeElement ?? null;
+      const isLeaving =
+        activeElement !== null &&
+        ((trigger?.contains(activeElement) ?? false) || (popup?.contains(activeElement) ?? false));
+      if (
+        isLeaving ||
+        (pending.hadFocus && (activeElement === null || activeElement === ownerDoc?.body))
+      ) {
+        pendingDecisionRef.current = null;
+        onRestoreFocus?.(provider, pending.decision, pending.candidates);
+      }
+    },
+    [onRestoreFocus, provider],
+  );
+
+  const handleDecision = async (decision: "allow" | "deny") => {
+    if (isSubmitting) return;
+    const trigger = triggerRef.current;
+    const popup = popupRef.current;
+    const ownerDoc = trigger?.ownerDocument ?? popup?.ownerDocument;
+    const activeElement = ownerDoc?.activeElement ?? null;
+    const hadFocus =
+      activeElement !== null &&
+      ((trigger?.contains(activeElement) ?? false) || (popup?.contains(activeElement) ?? false));
+    const statusBar = trigger?.closest("[data-status-bar]") ?? null;
+    const tabbable = statusBar
+      ? Array.from(statusBar.querySelectorAll<HTMLElement>(STATUS_BAR_TABBABLE_SELECTOR))
+      : [];
+    const triggerIndex = trigger === null ? -1 : tabbable.indexOf(trigger);
+    const candidates =
+      triggerIndex < 0
+        ? tabbable.filter((element) => element !== trigger)
+        : [
+            ...tabbable.slice(triggerIndex + 1).filter((element) => element !== trigger),
+            ...tabbable
+              .slice(0, triggerIndex)
+              .filter((element) => element !== trigger)
+              .toReversed(),
+          ];
+    pendingDecisionRef.current = { decision, hadFocus, candidates };
+    setIsSubmitting(true);
+    setError(null);
+    try {
+      const ok = await onDecide(provider, decision);
+      if (ok) {
+        setOpen(false);
+        const pending = pendingDecisionRef.current;
+        if (pending !== null && pending.hadFocus) {
+          if (!(triggerRef.current?.isConnected ?? false)) {
+            pendingDecisionRef.current = null;
+            onRestoreFocus?.(provider, decision, candidates);
+          } else if (
+            triggerRef.current !== null &&
+            ownerDoc !== undefined &&
+            (ownerDoc.activeElement === null ||
+              ownerDoc.activeElement === ownerDoc.body ||
+              (popupRef.current?.contains(ownerDoc.activeElement) ?? false))
+          ) {
+            triggerRef.current.focus({ preventScroll: true });
+          }
+        }
+      } else {
+        pendingDecisionRef.current = null;
+        setError("Could not save usage access setting. Try again.");
+      }
+    } catch {
+      pendingDecisionRef.current = null;
+      setError("Could not save usage access setting. Try again.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!isSubmitting) {
+          setOpen(nextOpen);
+          if (nextOpen) {
+            pendingDecisionRef.current = null;
+          } else {
+            setError(null);
+          }
+        }
+      }}
+    >
+      <PopoverTrigger
+        aria-label={iconOnly ? `Allow ${providerName} usage` : undefined}
+        className="inline-flex h-5 shrink-0 items-center gap-1 rounded border-0 bg-transparent px-1 text-xs text-muted-foreground outline-none hover:bg-accent/70 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        ref={triggerRef}
+        title={`${providerName} usage permission`}
+      >
+        <ConsentProviderIcon provider={provider} />
+        {iconOnly ? (
+          <span aria-hidden className="size-1.5 rounded-full bg-muted-foreground" />
+        ) : (
+          <span>{triggerLabel}</span>
+        )}
+      </PopoverTrigger>
+      <PopoverPopup
+        align="start"
+        aria-label={`${providerName} usage permission`}
+        className="w-[min(20rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)]"
+        ref={popupRef}
+        side="top"
+        viewportClassName="p-3"
+      >
+        <div className="space-y-2.5 text-xs" data-text-surface="popover">
+          <div>
+            <h2 className="font-medium text-popover-foreground text-sm">
+              Allow {providerName} usage?
+            </h2>
+            <p className="mt-1 text-popover-foreground">
+              Read {providerName} sign-in on {environmentLabel ?? "this environment"} to show usage
+              in the status bar.
+            </p>
+          </div>
+          {error !== null ? (
+            <p
+              className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-foreground text-xs"
+              role="alert"
+            >
+              {error}
+            </p>
+          ) : null}
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              disabled={isSubmitting}
+              size="xs"
+              variant="outline"
+              onClick={() => void handleDecision("deny")}
+            >
+              Don&apos;t allow
+            </Button>
+            <Button
+              aria-busy={isSubmitting}
+              className="border-foreground bg-foreground text-background [:hover,[data-pressed]]:bg-foreground/90 [:active,[data-pressed]]:bg-foreground/80"
+              disabled={isSubmitting}
+              size="xs"
+              variant="secondary"
+              onClick={() => void handleDecision("allow")}
+            >
+              Allow
+            </Button>
+          </div>
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
 export function AppStatusBarView({
   usage,
   diagnostics,
@@ -309,12 +559,18 @@ export function AppStatusBarView({
   iconOnly = false,
   showClaudeUsage = true,
   showCodexUsage = true,
+  claudeUsageAccess = "allow",
+  codexUsageAccess = "allow",
+  canPromptUsageConsent = false,
+  consentEnvironmentLabel = null,
   showResourceUsage = true,
   statusBarUsageMode = "detailed",
   usagePercentageDisplay = "remaining",
   presentationNow,
   providerStateKey,
   onRefresh,
+  onUsageConsentDecision,
+  onRestoreUsageConsentFocus,
   onOpenProviderSettings = NOOP_OPEN_PROVIDER_SETTINGS,
   onConsumeCodexRateLimitReset,
 }: {
@@ -329,12 +585,26 @@ export function AppStatusBarView({
   readonly iconOnly?: boolean;
   readonly showClaudeUsage?: boolean;
   readonly showCodexUsage?: boolean;
+  readonly claudeUsageAccess?: ProviderUsageAccess;
+  readonly codexUsageAccess?: ProviderUsageAccess;
+  readonly canPromptUsageConsent?: boolean;
+  readonly consentEnvironmentLabel?: string | null;
   readonly showResourceUsage?: boolean;
   readonly statusBarUsageMode?: StatusBarUsageMode;
   readonly usagePercentageDisplay?: UsagePercentageDisplay;
   readonly presentationNow?: DateTime.Utc;
   readonly providerStateKey?: string;
   readonly onRefresh: () => void;
+  readonly onUsageConsentDecision?:
+    | ((provider: UsageConsentProvider, decision: "allow" | "deny") => Promise<boolean>)
+    | undefined;
+  readonly onRestoreUsageConsentFocus?:
+    | ((
+        provider: UsageConsentProvider,
+        decision: "allow" | "deny",
+        candidates: readonly HTMLElement[],
+      ) => void)
+    | undefined;
   readonly onOpenProviderSettings?: () => void;
   readonly onConsumeCodexRateLimitReset?: React.ComponentProps<
     typeof ProviderUsageControl
@@ -353,6 +623,8 @@ export function AppStatusBarView({
     percentageDisplay: usagePercentageDisplay,
     showClaudeUsage,
     showCodexUsage,
+    claudeUsageAccess,
+    codexUsageAccess,
     relativeLabelKey,
   };
   // Rederive only when an input or a countdown label bucket changes, not on every clock tick.
@@ -365,29 +637,61 @@ export function AppStatusBarView({
     presentation.percentageDisplay !== usagePercentageDisplay ||
     presentation.showClaudeUsage !== showClaudeUsage ||
     presentation.showCodexUsage !== showCodexUsage ||
+    presentation.claudeUsageAccess !== claudeUsageAccess ||
+    presentation.codexUsageAccess !== codexUsageAccess ||
     presentation.relativeLabelKey !== relativeLabelKey
   ) {
     presentation = buildProviderUsagePresentation(presentationInput, presentationNow);
     setCachedPresentation(presentation);
   }
   const providers = presentation.providers;
+  const providersByKind = new Map(providers.map((viewModel) => [viewModel.provider, viewModel]));
+  const visibilityByProvider = {
+    claude: showClaudeUsage,
+    codex: showCodexUsage,
+  } as const;
+  const accessByProvider = {
+    claude: claudeUsageAccess,
+    codex: codexUsageAccess,
+  } as const;
   return (
     <div
-      className={`${STATUS_BAR_CLASS_NAME} justify-between`}
+      className={`${STATUS_BAR_CLASS_NAME} justify-between outline-none`}
       data-status-bar=""
       data-testid="app-status-bar"
+      tabIndex={-1}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-        {providers.map((viewModel) => (
-          <ProviderUsageControl
-            iconOnly={iconOnly}
-            key={`${providerStateKey ?? "provider-usage"}:${viewModel.provider}`}
-            statusBarUsageMode={statusBarUsageMode}
-            viewModel={viewModel}
-            onConsumeCodexRateLimitReset={onConsumeCodexRateLimitReset}
-            onOpenProviderSettings={onOpenProviderSettings}
-          />
-        ))}
+        {(["claude", "codex"] as const).map((provider) => {
+          if (!visibilityByProvider[provider]) return null;
+          const access = accessByProvider[provider];
+          if (access === "allow") {
+            const viewModel = providersByKind.get(provider);
+            return viewModel === undefined ? null : (
+              <ProviderUsageControl
+                iconOnly={iconOnly}
+                key={`${providerStateKey ?? "provider-usage"}:${provider}`}
+                statusBarUsageMode={statusBarUsageMode}
+                viewModel={viewModel}
+                onConsumeCodexRateLimitReset={onConsumeCodexRateLimitReset}
+                onOpenProviderSettings={onOpenProviderSettings}
+              />
+            );
+          }
+          if (access === "ask" && canPromptUsageConsent && onUsageConsentDecision !== undefined) {
+            return (
+              <ProviderUsageConsentControl
+                environmentLabel={consentEnvironmentLabel}
+                iconOnly={iconOnly}
+                key={`${providerStateKey ?? "provider-usage"}:${provider}:consent`}
+                provider={provider}
+                onDecide={onUsageConsentDecision}
+                onRestoreFocus={onRestoreUsageConsentFocus}
+              />
+            );
+          }
+          return null;
+        })}
         {providers.length > 0 ? (
           <button
             aria-busy={isRefreshing}
@@ -443,11 +747,13 @@ export function AppStatusBar() {
   const atomRegistry = useContext(RegistryContext);
   const navigate = useNavigate();
   const environmentId = useActiveEnvironmentId();
+  const environment = useEnvironment(environmentId);
   // The bar reads only the selected environment; when that one is down, say so rather
   // than leave its readout silently empty.
-  const notConnectedReason = environmentNotConnectedReason(useEnvironment(environmentId));
+  const notConnectedReason = environmentNotConnectedReason(environment);
   const primaryLocalEnvironment = usePrimaryLocalEnvironmentForSelected(environmentId);
   const primaryLocalEnvironmentId = primaryLocalEnvironment?.environmentId ?? null;
+  const fallbackConsent = useFallbackUsageAccess(environmentId);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const refreshRef = useRef<() => Promise<unknown>>(async () => undefined);
   const resourceRefreshRef = useRef<() => void>(() => undefined);
@@ -457,10 +763,21 @@ export function AppStatusBar() {
   const resourceAutoRefreshEnvironmentRef = useRef<EnvironmentId | null>(null);
   const refreshFlightsRef = useRef(new Map<EnvironmentId, Promise<void>>());
   const manualRefreshPendingRef = useRef(new Set<EnvironmentId>());
+  const skipImmediateAutoRefreshProvidersRef = useRef(new Set<string>());
+  const pendingAllowProvidersRef = useRef(new Set<string>());
+  const consentRefreshedProvidersRef = useRef(new Set<string>());
+  const previousAutoRefreshStateRef = useRef<{
+    readonly environmentId: EnvironmentId;
+    readonly providers: Set<UsageConsentProvider>;
+    readonly access: Record<UsageConsentProvider, ProviderUsageAccess>;
+  } | null>(null);
+  const polledProvidersRef = useRef<readonly UsageConsentProvider[]>([]);
+  const restoreFocusFrameRef = useRef<number | null>(null);
   const [iconOnly, setIconOnly] = useState(false);
   const [manualRefreshPending, setManualRefreshPending] = useState<ReadonlySet<EnvironmentId>>(
     () => new Set(),
   );
+  const clientSettingsHydrated = useClientSettingsHydrated();
   const {
     showClaudeUsage,
     showCodexUsage,
@@ -468,6 +785,30 @@ export function AppStatusBar() {
     statusBarUsageMode,
     usagePercentageDisplay,
   } = useClientSettings(selectStatusBarClientSettings, equalStatusBarClientSettings);
+  const effectiveShowClaudeUsage = clientSettingsHydrated && showClaudeUsage;
+  const effectiveShowCodexUsage = clientSettingsHydrated && showCodexUsage;
+  const capabilities = environment?.serverConfig?.environment.capabilities;
+  const serverSettings = environment?.serverConfig?.settings;
+  const claudeUsageAccess = resolveEffectiveUsageAccess(
+    environmentId,
+    "claude",
+    capabilities,
+    serverSettings,
+    fallbackConsent,
+  );
+  const codexUsageAccess = resolveEffectiveUsageAccess(
+    environmentId,
+    "codex",
+    capabilities,
+    serverSettings,
+    fallbackConsent,
+  );
+  const polledProviders = useMemo<readonly UsageConsentProvider[]>(() => {
+    const providers: UsageConsentProvider[] = [];
+    if (effectiveShowClaudeUsage && claudeUsageAccess === "allow") providers.push("claude");
+    if (effectiveShowCodexUsage && codexUsageAccess === "allow") providers.push("codex");
+    return providers;
+  }, [claudeUsageAccess, codexUsageAccess, effectiveShowClaudeUsage, effectiveShowCodexUsage]);
   const usageAtom =
     environmentId === null ? null : serverEnvironment.providerUsage({ environmentId, input: {} });
   const usage = useEnvironmentQuery(usageAtom);
@@ -496,10 +837,21 @@ export function AppStatusBar() {
   const consumeCodexRateLimitReset = useAtomCommand(serverEnvironment.consumeCodexRateLimitReset, {
     reportFailure: false,
   });
+  const updateEnvironmentSettings = useAtomCommand(serverEnvironment.updateSettings, {
+    reportFailure: false,
+  });
   const performRefresh = useCallback(
-    (force: boolean) =>
-      createStatusBarRefreshHandler({
+    (force: boolean) => {
+      const providers =
+        environmentId === null
+          ? []
+          : polledProviders.filter(
+              (provider) =>
+                !pendingAllowProvidersRef.current.has(providerGrantKey(environmentId, provider)),
+            );
+      return createStatusBarRefreshHandler({
         environmentId,
+        providers,
         refreshProviderUsage,
         refreshUsageQuery: rereadFor({
           force,
@@ -519,13 +871,15 @@ export function AppStatusBar() {
                 refresh: localDiagnostics.refresh,
                 revalidate: localDiagnostics.revalidate,
               }),
-      })(force),
+      })(force);
+    },
     [
       diagnostics.refresh,
       diagnostics.revalidate,
       environmentId,
       localDiagnostics.refresh,
       localDiagnostics.revalidate,
+      polledProviders,
       primaryLocalEnvironmentId,
       refreshProviderUsage,
       usage.refresh,
@@ -537,7 +891,7 @@ export function AppStatusBar() {
     return joinRefreshFlight(refreshFlightsRef.current, environmentId, () => performRefresh(false));
   }, [environmentId, performRefresh]);
   const handleRefresh = useCallback(() => {
-    if (environmentId === null) return;
+    if (environmentId === null || polledProviders.length === 0) return;
     if (manualRefreshPendingRef.current.has(environmentId)) return;
 
     manualRefreshPendingRef.current.add(environmentId);
@@ -548,7 +902,85 @@ export function AppStatusBar() {
       setManualRefreshPending(new Set(manualRefreshPendingRef.current));
     };
     void flight.then(finish, finish);
-  }, [environmentId, performRefresh]);
+  }, [environmentId, performRefresh, polledProviders.length]);
+  const supportsUsageAccess =
+    environment?.serverConfig?.environment.capabilities.usageAccess === true;
+  const refreshUsageQuery = usage.refresh;
+  const revalidateUsageQuery = usage.revalidate;
+  const handleUsageConsentDecision = async (
+    provider: UsageConsentProvider,
+    decision: "allow" | "deny",
+  ): Promise<boolean> => {
+    if (environmentId === null) return false;
+    const grantKey = providerGrantKey(environmentId, provider);
+    if (decision === "allow") {
+      pendingAllowProvidersRef.current.add(grantKey);
+      if (autoRefreshEnvironmentRef.current !== environmentId) {
+        skipImmediateAutoRefreshProvidersRef.current.add(grantKey);
+      }
+    }
+    try {
+      if (supportsUsageAccess) {
+        const result = await updateEnvironmentSettings({
+          environmentId,
+          input: {
+            patch: {
+              usageAccess: { [provider]: decision },
+            },
+          },
+        });
+        if (result._tag === "Failure") {
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
+          return false;
+        }
+      } else {
+        setFallbackUsageAccess(environmentId, provider, decision);
+      }
+
+      if (decision === "allow") {
+        if (
+          autoRefreshEnvironmentRef.current === environmentId &&
+          previousAutoRefreshStateRef.current?.environmentId === environmentId &&
+          polledProvidersRef.current.includes(provider)
+        ) {
+          previousAutoRefreshStateRef.current.providers.add(provider);
+          previousAutoRefreshStateRef.current.access[provider] = "allow";
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
+        } else if (autoRefreshEnvironmentRef.current === environmentId) {
+          consentRefreshedProvidersRef.current.add(grantKey);
+          skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
+        } else {
+          consentRefreshedProvidersRef.current.add(grantKey);
+        }
+        consumePendingForcedProviderUsageRefresh(environmentId, provider);
+
+        let refreshPromise: Promise<unknown> | undefined;
+        try {
+          refreshPromise = refreshProviderUsage({
+            environmentId,
+            input: { providers: [provider], force: true },
+          });
+        } finally {
+          pendingAllowProvidersRef.current.delete(grantKey);
+        }
+        try {
+          await refreshPromise;
+        } finally {
+          refreshUsageQuery();
+        }
+      } else {
+        revalidateUsageQuery();
+      }
+      return true;
+    } catch (error) {
+      skipImmediateAutoRefreshProvidersRef.current.delete(grantKey);
+      throw error;
+    } finally {
+      if (decision === "allow") {
+        pendingAllowProvidersRef.current.delete(grantKey);
+      }
+    }
+  };
   const resourceRefresh = useMemo(
     () =>
       createStatusBarResourceRefreshHandler({
@@ -604,24 +1036,153 @@ export function AppStatusBar() {
       resourceAutoRefreshEnvironmentRef.current = null;
       refreshFlightsRef.current.clear();
       manualRefreshPendingRef.current.clear();
+      skipImmediateAutoRefreshProvidersRef.current.clear();
+      pendingAllowProvidersRef.current.clear();
+      consentRefreshedProvidersRef.current.clear();
+      previousAutoRefreshStateRef.current = null;
+      if (restoreFocusFrameRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(restoreFocusFrameRef.current);
+        restoreFocusFrameRef.current = null;
+      }
     },
     [],
   );
 
+  const shouldAutoRefreshUsage =
+    environmentId !== null && usage.data !== null && polledProviders.length > 0;
   useEffect(() => {
-    if (environmentId === null) {
+    const dispatchAddedRefresh = (
+      targetEnvironmentId: EnvironmentId,
+      providers: readonly UsageConsentProvider[],
+      force: boolean,
+    ) => {
+      if (providers.length === 0) return;
+      void Promise.resolve(
+        refreshProviderUsage({
+          environmentId: targetEnvironmentId,
+          input: { providers, force },
+        }),
+      )
+        .catch(() => {
+          // Background refreshes report through the query layer once committed.
+        })
+        .finally(() => {
+          revalidateUsageQuery();
+        });
+    };
+
+    if (!shouldAutoRefreshUsage || environmentId === null) {
       autoRefreshCleanupRef.current?.();
       autoRefreshCleanupRef.current = null;
       autoRefreshEnvironmentRef.current = null;
+      previousAutoRefreshStateRef.current = null;
+      for (const key of Array.from(skipImmediateAutoRefreshProvidersRef.current)) {
+        const keepKey =
+          environmentId !== null &&
+          key.startsWith(`${environmentId}:`) &&
+          (pendingAllowProvidersRef.current.has(key) ||
+            consentRefreshedProvidersRef.current.has(key));
+        if (!keepKey) {
+          skipImmediateAutoRefreshProvidersRef.current.delete(key);
+        }
+      }
       return;
     }
-    if (usage.data === null || autoRefreshEnvironmentRef.current === environmentId) return;
+
+    const nonPendingProviders = polledProviders.filter(
+      (provider) =>
+        !pendingAllowProvidersRef.current.has(providerGrantKey(environmentId, provider)),
+    );
+
+    if (autoRefreshEnvironmentRef.current === environmentId) {
+      for (const provider of nonPendingProviders) {
+        skipImmediateAutoRefreshProvidersRef.current.delete(
+          providerGrantKey(environmentId, provider),
+        );
+      }
+      const prevState = previousAutoRefreshStateRef.current;
+      if (prevState !== null && prevState.environmentId === environmentId) {
+        for (const provider of ["claude", "codex"] as const) {
+          if (!polledProviders.includes(provider)) {
+            consentRefreshedProvidersRef.current.delete(providerGrantKey(environmentId, provider));
+          }
+        }
+        const forcedAdded: UsageConsentProvider[] = [];
+        const softAdded: UsageConsentProvider[] = [];
+        for (const provider of nonPendingProviders) {
+          if (prevState.providers.has(provider)) continue;
+          const key = providerGrantKey(environmentId, provider);
+          const alreadyRefreshed = consentRefreshedProvidersRef.current.delete(key);
+          const requestedForced = consumePendingForcedProviderUsageRefresh(environmentId, provider);
+          if (alreadyRefreshed) continue;
+          if (requestedForced) {
+            forcedAdded.push(provider);
+          } else {
+            softAdded.push(provider);
+          }
+        }
+        dispatchAddedRefresh(environmentId, forcedAdded, true);
+        if (isStatusBarWindowActive()) {
+          dispatchAddedRefresh(environmentId, softAdded, false);
+        }
+      }
+      previousAutoRefreshStateRef.current = {
+        environmentId,
+        providers: new Set(nonPendingProviders),
+        access: { claude: claudeUsageAccess, codex: codexUsageAccess },
+      };
+      return;
+    }
+
     autoRefreshCleanupRef.current?.();
     autoRefreshEnvironmentRef.current = environmentId;
+    for (const provider of nonPendingProviders) {
+      consentRefreshedProvidersRef.current.delete(providerGrantKey(environmentId, provider));
+    }
+    const skippedProviders: UsageConsentProvider[] = [];
+    const immediateProviders: UsageConsentProvider[] = [];
+    for (const provider of nonPendingProviders) {
+      const key = providerGrantKey(environmentId, provider);
+      if (skipImmediateAutoRefreshProvidersRef.current.delete(key)) {
+        skippedProviders.push(provider);
+      } else {
+        immediateProviders.push(provider);
+      }
+    }
+    const forcedOnStart: UsageConsentProvider[] = [];
+    const softOnStart: UsageConsentProvider[] = [];
+    for (const provider of immediateProviders) {
+      if (consumePendingForcedProviderUsageRefresh(environmentId, provider)) {
+        forcedOnStart.push(provider);
+      } else {
+        softOnStart.push(provider);
+      }
+    }
+    const hasImmediateStart = immediateProviders.length > 0;
+    const useSplitStartRefresh =
+      hasImmediateStart && (forcedOnStart.length > 0 || skippedProviders.length > 0);
+    if (useSplitStartRefresh) {
+      dispatchAddedRefresh(environmentId, forcedOnStart, true);
+      dispatchAddedRefresh(environmentId, softOnStart, false);
+    }
+    previousAutoRefreshStateRef.current = {
+      environmentId,
+      providers: new Set(nonPendingProviders),
+      access: { claude: claudeUsageAccess, codex: codexUsageAccess },
+    };
     autoRefreshCleanupRef.current = startStatusBarUsageAutoRefresh({
       refresh: () => refreshRef.current(),
+      refreshOnStart: hasImmediateStart && !useSplitStartRefresh,
     });
-  }, [environmentId, usage.data]);
+  }, [
+    claudeUsageAccess,
+    codexUsageAccess,
+    environmentId,
+    polledProviders,
+    refreshProviderUsage,
+    revalidateUsageQuery,
+    shouldAutoRefreshUsage,
+  ]);
 
   useEffect(() => {
     if (environmentId === null) {
@@ -656,23 +1217,104 @@ export function AppStatusBar() {
     if (
       environmentId === null ||
       resetUsage === null ||
-      isProviderUsageResetCurrent(resetUsage, usage.emission)
+      (codexUsageAccess === "allow" && isProviderUsageResetCurrent(resetUsage, usage.emission))
     ) {
       return;
     }
     if (atomRegistry.get(resetUsageAtom) === resetUsage) {
       atomRegistry.set(resetUsageAtom, null);
     }
-  }, [atomRegistry, environmentId, resetUsage, resetUsageAtom, usage.emission]);
+  }, [atomRegistry, codexUsageAccess, environmentId, resetUsage, resetUsageAtom, usage.emission]);
+
+  useEffect(() => {
+    polledProvidersRef.current = polledProviders;
+  }, [polledProviders]);
+
+  const rawUsage = visibleProviderUsage(usage.data, usage.emission, resetUsage);
+  const effectiveUsageAccess = useMemo(
+    () => ({ claude: claudeUsageAccess, codex: codexUsageAccess }),
+    [claudeUsageAccess, codexUsageAccess],
+  );
+  const watermarkVersion = useInvalidateUsageOnConsentRevoke(
+    environmentId,
+    effectiveUsageAccess,
+    revalidateUsageQuery,
+    rawUsage,
+  );
+  const displayedUsage = filterRevokedProviderUsage(environmentId, rawUsage, watermarkVersion);
+
+  const scheduleConsentFocusRestore = useCallback(
+    (
+      provider: UsageConsentProvider,
+      decision: "allow" | "deny",
+      candidates: readonly HTMLElement[],
+    ) => {
+      if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+        return;
+      }
+      if (restoreFocusFrameRef.current !== null) {
+        window.cancelAnimationFrame(restoreFocusFrameRef.current);
+      }
+      restoreFocusFrameRef.current = window.requestAnimationFrame(() => {
+        restoreFocusFrameRef.current = null;
+        const statusBar =
+          containerRef.current?.querySelector<HTMLElement>("[data-status-bar]") ?? null;
+        if (statusBar === null) return;
+        const ownerDoc = statusBar.ownerDocument;
+        if (
+          ownerDoc.activeElement !== null &&
+          ownerDoc.activeElement !== ownerDoc.body &&
+          ownerDoc.activeElement.isConnected
+        ) {
+          return;
+        }
+        if (decision === "allow") {
+          const replacement = statusBar.querySelector<HTMLElement>(
+            `[data-provider-usage-trigger="${provider}"]`,
+          );
+          if (
+            replacement !== null &&
+            replacement.isConnected &&
+            replacement.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) === null
+          ) {
+            replacement.focus({ preventScroll: true });
+            if (ownerDoc.activeElement === replacement) return;
+          }
+        }
+        const fallbackPool = [
+          ...candidates,
+          ...Array.from(statusBar.querySelectorAll<HTMLElement>(STATUS_BAR_TABBABLE_SELECTOR)),
+        ];
+        for (const candidate of fallbackPool) {
+          if (
+            !candidate.isConnected ||
+            !statusBar.contains(candidate) ||
+            candidate.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) !== null
+          ) {
+            continue;
+          }
+          candidate.focus({ preventScroll: true });
+          if (ownerDoc.activeElement === candidate) return;
+        }
+        if (statusBar.closest(STATUS_BAR_UNFOCUSABLE_ANCESTOR_SELECTOR) === null) {
+          statusBar.focus({ preventScroll: true });
+        }
+      });
+    },
+    [],
+  );
 
   const isUsageRefreshing =
-    (showClaudeUsage || showCodexUsage) &&
+    polledProviders.length > 0 &&
     (usage.isPending || (environmentId !== null && manualRefreshPending.has(environmentId)));
+  const canPromptUsageConsent =
+    environmentId !== null &&
+    (environment === null ? usage.data !== null : environment.connection.phase === "connected");
 
   return (
     <div ref={containerRef}>
       <AppStatusBarView
-        usage={visibleProviderUsage(usage.data, usage.emission, resetUsage)}
+        usage={displayedUsage}
         diagnostics={{
           diagnostics: diagnostics.data,
           queryError: notConnectedReason ?? diagnostics.error,
@@ -689,8 +1331,12 @@ export function AppStatusBar() {
         isRefreshing={isUsageRefreshing}
         isRefreshDisabled={isUsageRefreshing}
         iconOnly={iconOnly}
-        showClaudeUsage={showClaudeUsage}
-        showCodexUsage={showCodexUsage}
+        showClaudeUsage={effectiveShowClaudeUsage}
+        showCodexUsage={effectiveShowCodexUsage}
+        claudeUsageAccess={claudeUsageAccess}
+        codexUsageAccess={codexUsageAccess}
+        canPromptUsageConsent={canPromptUsageConsent}
+        consentEnvironmentLabel={environment?.label ?? null}
         showResourceUsage={showResourceUsage}
         providerStateKey={environmentId ?? "no-environment"}
         statusBarUsageMode={statusBarUsageMode}
@@ -700,6 +1346,8 @@ export function AppStatusBar() {
         }
         onOpenProviderSettings={handleOpenProviderSettings}
         onRefresh={handleRefresh}
+        onRestoreUsageConsentFocus={scheduleConsentFocusRestore}
+        onUsageConsentDecision={environmentId === null ? undefined : handleUsageConsentDecision}
       />
     </div>
   );

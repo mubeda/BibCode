@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
@@ -21,8 +22,11 @@ use crate::source_control::{self, ProviderHosts};
 use super::clone_policy::ClonePlan;
 use super::manager::graph::MAX_DIFF_BUFFER_SIZE;
 use super::manager::in_progress::detect_in_progress_operation;
-use super::process::{GitWriteRegistry, LOCK_UNCHANGED_WAIT, QuiesceOutcome};
-use super::worktree::{WorktreePruneDryRunRecord, parse_worktree_prune_dry_run};
+use super::process::{GitWriteRegistry, LOCK_UNCHANGED_WAIT, LineControl, QuiesceOutcome};
+use super::worktree::{
+    WorktreeCheckoutIdentity, WorktreePruneDryRunRecord, capture_worktree_checkout_identity,
+    parse_worktree_prune_dry_run,
+};
 use super::{
     ChangeRequest, CreateWorktreeInput, GitCommandDiagnostics, GitCommandError,
     GitPrunableWorktree, GitWorktreeInventory, GitWorktreeRecord, GitWorktreeRemovalInspection,
@@ -42,7 +46,7 @@ const DEFAULT_OUTPUT_LIMIT: usize = 1_000_000;
 const SUMMARY_STATUS_OUTPUT_LIMIT: usize = 64 * 1024;
 const WATCH_ROOTS_OUTPUT_LIMIT: usize = 16 * 1024;
 const WORKTREE_INVENTORY_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-const GIT_MANAGER_HISTORY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const GIT_MANAGER_HISTORY_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const GIT_MANAGER_TIPS_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const GIT_MANAGER_STASH_REFLOG_LIMIT: usize = 4 * 1024 * 1024;
 const WORKTREE_REMOVAL_STATUS_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -139,6 +143,23 @@ pub(crate) trait GitProcessRunner: Send + Sync {
     ) -> BoxGitProcessFuture<'a> {
         self.run(request, cancellation)
     }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(async move {
+            let output = self.run(request, cancellation).await?;
+            for line in output.stdout.lines() {
+                if matches!(on_line(line), LineControl::Stop) {
+                    break;
+                }
+            }
+            Ok(output)
+        })
+    }
 }
 
 /// The server runtime's runner: [`ProcessRunner`], with each write admitted by the runtime's
@@ -171,6 +192,15 @@ impl GitProcessRunner for RegisteredGitRunner {
     ) -> BoxGitProcessFuture<'a> {
         Box::pin(ProcessRunner.run_write(request, &self.writes, cancellation))
     }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(ProcessRunner.run_streaming_lines(request, cancellation, on_line))
+    }
 }
 
 /// A chosen Source Control push of the current branch (see
@@ -196,6 +226,201 @@ pub struct GitManagerHeadCommit {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum GitManagerRepoRootCheck {
+    Valid,
+    WorkspaceUnavailable(&'static str),
+    NotRepository(&'static str),
+    ReadError(String),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitManagerProjectOverviewHealth {
+    NeedsFixing,
+    SomethingToDo,
+    Clean,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitManagerProjectOverview {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub remote_name: Option<String>,
+    pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_remote_branch: Option<String>,
+    pub is_dirty: bool,
+    pub changed_count: u64,
+    pub ahead: u64,
+    pub behind: u64,
+    pub in_progress_kind: Option<super::GitManagerInProgressKind>,
+    pub has_conflicts: bool,
+    pub latest_tag: Option<String>,
+    pub health: GitManagerProjectOverviewHealth,
+    pub error_message: Option<String>,
+}
+
+impl GitManagerProjectOverview {
+    fn non_repo(message: impl Into<String>) -> Self {
+        Self {
+            is_repo: false,
+            branch: None,
+            detached: false,
+            remote_name: None,
+            upstream: None,
+            upstream_remote_branch: None,
+            is_dirty: false,
+            changed_count: 0,
+            ahead: 0,
+            behind: 0,
+            in_progress_kind: None,
+            has_conflicts: false,
+            latest_tag: None,
+            health: GitManagerProjectOverviewHealth::NeedsFixing,
+            error_message: Some(message.into()),
+        }
+    }
+
+    fn unreadable_repo(message: impl Into<String>) -> Self {
+        Self {
+            is_repo: true,
+            ..Self::non_repo(message)
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverviewPorcelainStatus {
+    branch: Option<String>,
+    detached: bool,
+    upstream: Option<String>,
+    ahead: u64,
+    behind: u64,
+    changed_count: u64,
+    has_conflicts: bool,
+}
+
+fn parse_overview_porcelain_v2_z(stdout: &str) -> OverviewPorcelainStatus {
+    let mut parsed = OverviewPorcelainStatus::default();
+    let entries = stdout.split('\0').collect::<Vec<_>>();
+    let mut index = 0;
+    while index < entries.len() {
+        let entry = entries[index];
+        if entry.is_empty() {
+            index += 1;
+            continue;
+        }
+        if let Some(head) = entry.strip_prefix("# branch.head ") {
+            let trimmed = head.trim();
+            if trimmed == "(detached)" {
+                parsed.detached = true;
+                parsed.branch = None;
+            } else if !trimmed.is_empty() {
+                parsed.detached = false;
+                parsed.branch = Some(trimmed.to_owned());
+            }
+        } else if let Some(upstream) = entry.strip_prefix("# branch.upstream ") {
+            let trimmed = upstream.trim();
+            if !trimmed.is_empty() {
+                parsed.upstream = Some(trimmed.to_owned());
+            }
+        } else if let Some(ab) = entry.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            if let (Some(ahead_raw), Some(behind_raw)) = (parts.next(), parts.next()) {
+                if let Some(ahead) = ahead_raw
+                    .strip_prefix('+')
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    parsed.ahead = ahead;
+                }
+                if let Some(behind) = behind_raw
+                    .strip_prefix('-')
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    parsed.behind = behind;
+                }
+            }
+        } else if entry.starts_with("2 ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+            // Porcelain v2 `-z` emits `origPath` as the next NUL-delimited field.
+            index += 1;
+        } else if entry.starts_with("u ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+            parsed.has_conflicts = true;
+        } else if entry.starts_with("1 ") || entry.starts_with("? ") {
+            parsed.changed_count = parsed.changed_count.saturating_add(1);
+        }
+        index += 1;
+    }
+    parsed
+}
+
+enum OverviewUpstreamMeta {
+    None,
+    Local,
+    Remote {
+        remote: String,
+        remote_branch: Option<String>,
+    },
+}
+
+fn parse_overview_upstream_meta(stdout: &str) -> OverviewUpstreamMeta {
+    let Some(line) = stdout.lines().next() else {
+        return OverviewUpstreamMeta::None;
+    };
+    let mut fields = line.split('\t');
+    let Some(remote_raw) = fields
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return OverviewUpstreamMeta::None;
+    };
+    if remote_raw == "." {
+        return OverviewUpstreamMeta::Local;
+    }
+    let remote_branch = fields
+        .next()
+        .map(str::trim)
+        .map(|value| value.strip_prefix("refs/heads/").unwrap_or(value).trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    OverviewUpstreamMeta::Remote {
+        remote: remote_raw.to_owned(),
+        remote_branch,
+    }
+}
+
+fn match_remote_prefix_for_upstream(
+    remotes: &[String],
+    upstream: &str,
+) -> Option<(String, Option<String>)> {
+    let mut best: Option<(&str, &str)> = None;
+    for remote in remotes {
+        if let Some(rest) = upstream.strip_prefix(remote.as_str())
+            && let Some(branch) = rest.strip_prefix('/')
+            && !branch.is_empty()
+            && best.is_none_or(|(current, _)| remote.len() > current.len())
+        {
+            best = Some((remote.as_str(), branch));
+        }
+    }
+    best.map(|(remote, branch)| (remote.to_owned(), Some(branch.to_owned())))
+}
+
+fn default_overview_remote(remotes: &[String]) -> Option<String> {
+    if remotes.len() == 1 {
+        return remotes.first().cloned();
+    }
+    remotes
+        .iter()
+        .find(|remote| remote.as_str() == "origin")
+        .cloned()
+}
+
 impl GitProcessRunner for ProcessRunner {
     fn run<'a>(
         &'a self,
@@ -211,6 +436,20 @@ impl GitProcessRunner for ProcessRunner {
         cancellation: &'a CancellationToken,
     ) -> BoxGitProcessFuture<'a> {
         Box::pin(ProcessRunner::run_cleared(self, request, cancellation))
+    }
+
+    fn stream_lines<'a>(
+        &'a self,
+        request: ProcessRequest,
+        cancellation: &'a CancellationToken,
+        on_line: &'a mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> BoxGitProcessFuture<'a> {
+        Box::pin(ProcessRunner::run_streaming_lines(
+            self,
+            request,
+            cancellation,
+            on_line,
+        ))
     }
 }
 
@@ -332,6 +571,12 @@ impl WorktreePathPolicy {
     fn configured_base(&self) -> Option<&Path> {
         self.configured_base.as_deref()
     }
+}
+
+struct SuffixedWorktreeBase<'a> {
+    branch_prefix: &'a str,
+    start_point: &'a str,
+    base_ref_name: Option<&'a str>,
 }
 
 struct OwnedWorktreePath {
@@ -759,15 +1004,14 @@ impl GitRepository {
         .await
     }
 
-    pub(crate) async fn git_manager_log_page(
-        &self,
-        cwd: &Path,
+    fn git_manager_log_args(
+        filter_args: &[String],
         tips: &[String],
-        degraded_to_all_paging: bool,
+        all_refs: bool,
         offset: usize,
         limit: usize,
-        cancellation: &CancellationToken,
-    ) -> Result<ProcessOutput, GitCommandError> {
+        pathspecs: &[String],
+    ) -> Vec<String> {
         let format = concat!(
             "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
             "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
@@ -779,18 +1023,361 @@ impl GitRepository {
             "-z".to_owned(),
             "--date=raw".to_owned(),
             "--name-only".to_owned(),
+            "--date-order".to_owned(),
             format!("--skip={offset}"),
             format!("--max-count={limit}"),
-            format.to_owned(),
         ];
-        if degraded_to_all_paging {
+        args.extend(filter_args.iter().cloned());
+        args.push(format.to_owned());
+        if all_refs {
             args.push("--all".to_owned());
         } else {
             args.extend(tips.iter().cloned());
         }
         args.push("--".to_owned());
+        args.extend(pathspecs.iter().cloned());
+        args
+    }
+
+    pub(crate) async fn git_manager_log_page(
+        &self,
+        cwd: &Path,
+        tips: &[String],
+        degraded_to_all_paging: bool,
+        offset: usize,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args =
+            Self::git_manager_log_args(&[], tips, degraded_to_all_paging, offset, limit, &[]);
         self.execute_with_environment(
             "GitManager.getCommits",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn git_manager_search_rev_list_lines(
+        &self,
+        operation: &str,
+        cwd: &Path,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        allow_rejected_pathspec: bool,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
+        let mut args = vec!["rev-list".to_owned(), "--date-order".to_owned()];
+        self.git_manager_search_stream_lines(
+            operation,
+            cwd,
+            &mut args,
+            tips,
+            all_refs,
+            filter_args,
+            pathspecs,
+            allow_rejected_pathspec,
+            cancellation,
+            on_line,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn git_manager_search_log_lines(
+        &self,
+        operation: &str,
+        cwd: &Path,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        allow_rejected_pathspec: bool,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
+        let mut args = vec![
+            "log".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "--date-order".to_owned(),
+            "--format=%H".to_owned(),
+        ];
+        self.git_manager_search_stream_lines(
+            operation,
+            cwd,
+            &mut args,
+            tips,
+            all_refs,
+            filter_args,
+            pathspecs,
+            allow_rejected_pathspec,
+            cancellation,
+            on_line,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn git_manager_search_stream_lines(
+        &self,
+        operation: &str,
+        cwd: &Path,
+        args: &mut Vec<String>,
+        tips: &[String],
+        all_refs: bool,
+        filter_args: &[String],
+        pathspecs: &[String],
+        allow_rejected_pathspec: bool,
+        cancellation: &CancellationToken,
+        on_line: &mut (dyn FnMut(&str) -> LineControl + Send),
+    ) -> Result<(), GitCommandError> {
+        args.extend(filter_args.iter().cloned());
+        if all_refs {
+            args.push("--all".to_owned());
+        } else {
+            args.extend(tips.iter().cloned());
+        }
+        args.push("--".to_owned());
+        args.extend(pathspecs.iter().cloned());
+
+        let command_args = self
+            .command_config
+            .iter()
+            .map(OsString::from)
+            .chain(args.iter().map(OsString::from))
+            .collect::<Vec<_>>();
+        let argument_count = command_args.len();
+        let request = ProcessRequest {
+            operation: operation.to_owned(),
+            command: PathBuf::from("git"),
+            args: command_args,
+            cwd: cwd.to_path_buf(),
+            env: git_read_environment(),
+            stdin: None,
+            timeout: self.command_timeout,
+            max_output_bytes: DEFAULT_OUTPUT_LIMIT,
+            output_policy: OutputPolicy::Truncate,
+            append_truncation_marker: false,
+            allow_non_zero_exit: allow_rejected_pathspec,
+        };
+        let output = self
+            .runner
+            .stream_lines(request, cancellation, on_line)
+            .await
+            .map_err(|error| git_error(operation, cwd, argument_count, error))?;
+        if output.exit_code != 0 {
+            if allow_rejected_pathspec && is_rejected_pathspec_error(&output.stderr) {
+                return Ok(());
+            }
+            return Err(git_error(
+                operation,
+                cwd,
+                argument_count,
+                ProcessError::NonZeroExit {
+                    operation: operation.to_owned(),
+                    exit_code: output.exit_code,
+                    stdout_length: output.stdout.len(),
+                    stderr_length: output.stderr.len(),
+                    stdout: output.stdout.into(),
+                    stderr: output.stderr.into(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn git_manager_search_no_walk(
+        &self,
+        cwd: &Path,
+        commit_shas: &[String],
+        include_names: bool,
+        max_output_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let format = concat!(
+            "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
+            "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
+        );
+        let mut args = vec![
+            "log".to_owned(),
+            "--no-walk=unsorted".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-z".to_owned(),
+            "--date=raw".to_owned(),
+        ];
+        if include_names {
+            args.push("-m".to_owned());
+            args.push("--first-parent".to_owned());
+            args.push("--name-only".to_owned());
+        }
+        args.push(format.to_owned());
+        args.extend(commit_shas.iter().cloned());
+        args.push("--".to_owned());
+        self.execute_with_environment(
+            "GitManager.searchCommits.noWalk",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_search_no_walk_shortstat(
+        &self,
+        cwd: &Path,
+        commit_sha: &str,
+        max_output_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec![
+            "log".to_owned(),
+            "--no-walk=unsorted".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-m".to_owned(),
+            "--first-parent".to_owned(),
+            "--shortstat".to_owned(),
+            "--format=".to_owned(),
+            commit_sha.to_owned(),
+            "--".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.searchCommits.shortstat",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_disambiguate_prefix(
+        &self,
+        cwd: &Path,
+        prefix: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec!["rev-parse".to_owned(), format!("--disambiguate={prefix}")];
+        self.execute_with_environment(
+            "GitManager.searchCommits.disambiguate",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: true,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_check_commit_objects(
+        &self,
+        cwd: &Path,
+        candidates: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let mut stdin = Vec::new();
+        for candidate in candidates {
+            stdin.extend_from_slice(candidate.as_bytes());
+            stdin.push(b'\n');
+        }
+        self.execute_with_environment_and_stdin(
+            "GitManager.searchCommits.checkObjects",
+            cwd,
+            &strings(&["cat-file", "--batch-check=%(objectname) %(objecttype)"]),
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            GitExecutionInput {
+                environment: git_read_environment(),
+                stdin: Some(stdin),
+                cleared: false,
+            },
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_any_ref_contains(
+        &self,
+        cwd: &Path,
+        sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let args = vec![
+            "for-each-ref".to_owned(),
+            "--count=1".to_owned(),
+            format!("--contains={sha}"),
+            "refs/heads".to_owned(),
+            "refs/remotes".to_owned(),
+            "refs/tags".to_owned(),
+        ];
+        let output = self
+            .execute_with_environment(
+                "GitManager.searchCommits.refContains",
+                cwd,
+                &args,
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && !output.stdout.trim().is_empty())
+    }
+
+    pub(crate) async fn git_manager_refs_with_peeled_types(
+        &self,
+        cwd: &Path,
+        merged_tips: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let mut args = vec![
+            "for-each-ref".to_owned(),
+            "--format=%(refname)%09%(refname:short)%09%(if)%(*objecttype)%(then)%(*objecttype)%09%(*objectname)%(else)%(objecttype)%09%(objectname)%(end)".to_owned(),
+        ];
+        for tip in merged_tips {
+            args.push(format!("--merged={tip}"));
+        }
+        args.extend(
+            ["refs/heads", "refs/remotes", "refs/tags"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        self.execute_with_environment(
+            "GitManager.searchCommits.refs",
             cwd,
             &args,
             GitExecutionOptions {
@@ -814,7 +1401,7 @@ impl GitRepository {
             cwd,
             &strings(&[
                 "for-each-ref",
-                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)",
+                "--format=%(refname)%09%(objectname)%09%(upstream)%09%(worktreepath)%09%(HEAD)%09%(symref)%09%(committerdate:unix)%09%(upstream:remotename)%09%(upstream:remoteref)",
                 "refs/heads",
                 "refs/remotes",
                 "refs/tags",
@@ -1494,6 +2081,136 @@ impl GitRepository {
             .await
     }
 
+    pub(crate) async fn git_manager_range_diff(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        head_sha: &str,
+        path: &str,
+        old_path: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let range = format!("{base_sha}...{head_sha}");
+        let mut args = vec![
+            LITERAL_PATHSPECS.into(),
+            "diff".into(),
+            "--patch".into(),
+            "--no-color".into(),
+            "-M".into(),
+            range,
+            "--".into(),
+        ];
+        if let Some(old_path) = old_path.filter(|old| !old.is_empty() && *old != path) {
+            args.push(old_path.into());
+        }
+        args.push(path.into());
+        self.git_manager_diff_read("GitManager.getDiff.range", cwd, &args, false, cancellation)
+            .await
+    }
+
+    pub(crate) async fn git_manager_has_any_commits(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let output = self
+            .git_manager_bounded_read(
+                "GitManager.compareBranch.hasCommits",
+                cwd,
+                &strings(&["rev-list", "-n", "1", "--all", "--"]),
+                true,
+                4 * 1024,
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && !output.stdout.trim().is_empty())
+    }
+
+    pub(crate) async fn git_manager_compare_merge_base(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        target_sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        self.git_manager_bounded_read(
+            "GitManager.compareBranch.mergeBase",
+            cwd,
+            &["merge-base".into(), base_sha.into(), target_sha.into()],
+            true,
+            64 * 1024,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_compare_log(
+        &self,
+        cwd: &Path,
+        range: &str,
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let format = concat!(
+            "--format=%x1e%H%x1f%h%x1f%s%x1f%b%x1f%an%x1f%ae%x1f%at%x1f",
+            "%cn%x1f%ce%x1f%ct%x1f%P%x1f%D"
+        );
+        let args = vec![
+            "log".to_owned(),
+            "--no-show-signature".to_owned(),
+            "--no-color".to_owned(),
+            "-z".to_owned(),
+            "--date=raw".to_owned(),
+            "--name-only".to_owned(),
+            "--date-order".to_owned(),
+            format!("--max-count={limit}"),
+            format.to_owned(),
+            range.to_owned(),
+            "--".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.compareBranch.log",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: false,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_compare_files(
+        &self,
+        cwd: &Path,
+        base_sha: &str,
+        target_sha: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let range = format!("{base_sha}...{target_sha}");
+        self.git_manager_bounded_read(
+            "GitManager.compareBranch.files",
+            cwd,
+            &[
+                "diff".into(),
+                "--raw".into(),
+                "--numstat".into(),
+                "-z".into(),
+                "--no-color".into(),
+                "--find-renames".into(),
+                range,
+                "--".into(),
+            ],
+            false,
+            GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+            cancellation,
+        )
+        .await
+    }
+
     pub(crate) async fn git_manager_stash_list(
         &self,
         cwd: &Path,
@@ -2030,11 +2747,48 @@ impl GitRepository {
         record: &GitWorktreeRecord,
         cancellation: &CancellationToken,
     ) -> Result<GitWorktreeRemovalInspection, GitCommandError> {
+        self.inspect_worktree_removal_with_identity(anchor, record, None, cancellation)
+            .await
+    }
+
+    pub async fn inspect_worktree_removal_with_identity(
+        &self,
+        anchor: &Path,
+        record: &GitWorktreeRecord,
+        expected_identity: Option<&WorktreeCheckoutIdentity>,
+        cancellation: &CancellationToken,
+    ) -> Result<GitWorktreeRemovalInspection, GitCommandError> {
         validate_removable_worktree(anchor, record)?;
         let inventory = self.worktree_inventory(anchor, cancellation).await?;
-        let fresh = exact_worktree_record(&inventory, record).ok_or_else(|| {
-            worktree_record_mismatch_error("GitVcsDriver.inspectWorktreeRemoval", anchor, record)
-        })?;
+        let fresh = resolve_live_worktree_record_for_inspection(
+            "GitVcsDriver.inspectWorktreeRemoval",
+            anchor,
+            &inventory,
+            record,
+        )?;
+        let initial_checkout_identity = if let Some(expected_identity) = expected_identity {
+            let live_identity = capture_worktree_checkout_identity(&fresh.path)
+                .await
+                .map_err(|_| {
+                    simple_error(
+                        "GitVcsDriver.inspectWorktreeRemoval",
+                        anchor,
+                        "The registered worktree checkout was replaced before inspection.",
+                    )
+                })?;
+            if &live_identity != expected_identity {
+                return Err(simple_error(
+                    "GitVcsDriver.inspectWorktreeRemoval",
+                    anchor,
+                    "The registered worktree checkout was replaced before inspection.",
+                ));
+            }
+            Some(expected_identity.clone())
+        } else if !fresh.is_primary && !fresh.is_bare {
+            capture_worktree_checkout_identity(&fresh.path).await.ok()
+        } else {
+            None
+        };
         let inspection = match tokio::fs::symlink_metadata(&fresh.path).await {
             Ok(_) => {
                 let target_inventory = self.worktree_inventory(&fresh.path, cancellation).await?;
@@ -2052,7 +2806,6 @@ impl GitRepository {
                 .await?;
                 if normalized_worktree_path(&target_common_dir)
                     != normalized_worktree_path(&expected_common_dir)
-                    || exact_worktree_record(&target_inventory, record).is_none()
                 {
                     return Err(simple_error(
                         "GitVcsDriver.inspectWorktreeRemoval",
@@ -2060,6 +2813,12 @@ impl GitRepository {
                         "The path currently belongs to a different repository than the registered worktree.",
                     ));
                 }
+                let _ = resolve_live_worktree_record_for_inspection(
+                    "GitVcsDriver.inspectWorktreeRemoval",
+                    anchor,
+                    &target_inventory,
+                    record,
+                )?;
                 let output = self
                     .execute_with_environment(
                         "GitVcsDriver.inspectWorktreeRemoval.status",
@@ -2099,12 +2858,29 @@ impl GitRepository {
             }
         };
         let verified = self.worktree_inventory(anchor, cancellation).await?;
-        if exact_worktree_record(&verified, record).is_none() {
-            return Err(worktree_record_mismatch_error(
-                "GitVcsDriver.inspectWorktreeRemoval",
-                anchor,
-                record,
-            ));
+        let _ = resolve_live_worktree_record_for_inspection(
+            "GitVcsDriver.inspectWorktreeRemoval",
+            anchor,
+            &verified,
+            record,
+        )?;
+        if let Some(expected_identity) = initial_checkout_identity {
+            let live_identity = capture_worktree_checkout_identity(&fresh.path)
+                .await
+                .map_err(|_| {
+                    simple_error(
+                        "GitVcsDriver.inspectWorktreeRemoval",
+                        anchor,
+                        "The registered worktree checkout was replaced during inspection.",
+                    )
+                })?;
+            if live_identity != expected_identity {
+                return Err(simple_error(
+                    "GitVcsDriver.inspectWorktreeRemoval",
+                    anchor,
+                    "The registered worktree checkout was replaced during inspection.",
+                ));
+            }
         }
         Ok(inspection)
     }
@@ -2181,6 +2957,102 @@ impl GitRepository {
             "GitVcsDriver.removeWorktreeVerified.verify",
             anchor,
             "Protected Git worktree removal completed, but the exact target registration survived verification.",
+        ))
+    }
+
+    /// Removes an unadopted secondary Git worktree without `--force`, leaving dirty, locked, or
+    /// replaced checkouts untouched if Git or checkout identity verification refuses.
+    pub async fn remove_unadopted_worktree(
+        &self,
+        anchor: &Path,
+        path: &Path,
+        expected_identity: &WorktreeCheckoutIdentity,
+        cancellation: &CancellationToken,
+    ) -> Result<(), GitCommandError> {
+        let inventory = self.worktree_inventory(anchor, cancellation).await?;
+        let target_key = canonical_worktree_path_key(path).await.map_err(|error| {
+            simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                &format!(
+                    "The worktree path '{}' could not be resolved: {error}",
+                    display_path(path)
+                ),
+            )
+        })?;
+        let mut fresh = None;
+        for candidate in &inventory.records {
+            if canonical_worktree_path_key(&candidate.path)
+                .await
+                .ok()
+                .as_deref()
+                == Some(target_key.as_str())
+            {
+                fresh = Some(candidate.clone());
+                break;
+            }
+        }
+        let fresh = match fresh {
+            Some(fresh) => fresh,
+            None => {
+                if tokio::fs::symlink_metadata(path).await.is_ok() {
+                    return Err(simple_error(
+                        "GitVcsDriver.removeUnadoptedWorktree",
+                        anchor,
+                        "A replacement directory appeared at this path before removal.",
+                    ));
+                }
+                return Err(simple_error(
+                    "GitVcsDriver.removeUnadoptedWorktree",
+                    anchor,
+                    "The selected path is not a registered Git worktree of this repository.",
+                ));
+            }
+        };
+        validate_removable_worktree(anchor, &fresh)?;
+        if fresh.is_prunable {
+            return Err(simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "Prunable worktrees cannot be removed through unadopted cleanup.",
+            ));
+        }
+        if tokio::fs::symlink_metadata(&fresh.path).await.is_err() {
+            return Err(simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "The unadopted worktree folder is missing on disk and is prunable.",
+            ));
+        }
+        let live_identity = capture_worktree_checkout_identity(&fresh.path)
+            .await
+            .map_err(|_| {
+                simple_error(
+                    "GitVcsDriver.removeUnadoptedWorktree",
+                    anchor,
+                    "The unadopted worktree checkout was replaced before removal.",
+                )
+            })?;
+        if &live_identity != expected_identity {
+            return Err(simple_error(
+                "GitVcsDriver.removeUnadoptedWorktree",
+                anchor,
+                "The unadopted worktree checkout was replaced before removal.",
+            ));
+        }
+        let force = false;
+        self.remove_worktree(anchor, &fresh.path, force, cancellation)
+            .await?;
+        let verification = self
+            .worktree_inventory(anchor, &CancellationToken::new())
+            .await?;
+        if !inventory_contains_path(&verification, &fresh.path) {
+            return Ok(());
+        }
+        Err(simple_error(
+            "GitVcsDriver.removeUnadoptedWorktree.verify",
+            anchor,
+            "Unadopted Git worktree removal completed, but the worktree registration remained.",
         ))
     }
 
@@ -3392,22 +4264,61 @@ impl GitRepository {
         } else {
             false
         };
-        if new_ref_existed
-            && let Some(new_ref) = input.new_ref_name.as_deref()
-            && self
+        if new_ref_existed && let Some(new_ref) = input.new_ref_name.as_deref() {
+            let base_is_same_local_branch =
+                input.ref_name == new_ref || input.ref_name == format!("refs/heads/{new_ref}");
+            let occupied = self
                 .worktree_map(&input.cwd, cancellation)
                 .await?
-                .contains_key(new_ref)
-        {
-            return self
-                .create_suffixed_worktree_from_occupied_branch(
-                    &input.cwd,
-                    new_ref,
-                    requested_path.as_ref(),
-                    path_policy.as_ref(),
-                    cancellation,
-                )
-                .await;
+                .contains_key(new_ref);
+            if base_is_same_local_branch {
+                if occupied {
+                    return self
+                        .create_suffixed_worktree_from_base(
+                            &input.cwd,
+                            SuffixedWorktreeBase {
+                                branch_prefix: new_ref,
+                                start_point: new_ref,
+                                base_ref_name: input.base_ref_name.as_deref(),
+                            },
+                            requested_path.as_ref(),
+                            path_policy.as_ref(),
+                            cancellation,
+                        )
+                        .await;
+                }
+            } else {
+                let same_commit = if occupied {
+                    false
+                } else {
+                    let local_oid = self
+                        .resolve_worktree_commit_oid(
+                            &input.cwd,
+                            &format!("refs/heads/{new_ref}"),
+                            cancellation,
+                        )
+                        .await?;
+                    let base_oid = self
+                        .resolve_worktree_commit_oid(&input.cwd, &input.ref_name, cancellation)
+                        .await?;
+                    local_oid.is_some() && local_oid == base_oid
+                };
+                if occupied || !same_commit {
+                    return self
+                        .create_suffixed_worktree_from_base(
+                            &input.cwd,
+                            SuffixedWorktreeBase {
+                                branch_prefix: new_ref,
+                                start_point: &input.ref_name,
+                                base_ref_name: input.base_ref_name.as_deref(),
+                            },
+                            requested_path.as_ref(),
+                            path_policy.as_ref(),
+                            cancellation,
+                        )
+                        .await;
+                }
+            }
         }
         let owned_path = if requested_path.is_none()
             && path_policy
@@ -3549,8 +4460,35 @@ impl GitRepository {
         path_policy: Option<&WorktreePathPolicy>,
         cancellation: &CancellationToken,
     ) -> Result<VcsCreateWorktreeResult, GitCommandError> {
+        self.create_suffixed_worktree_from_base(
+            cwd,
+            SuffixedWorktreeBase {
+                branch_prefix: base_ref,
+                start_point: base_ref,
+                base_ref_name: None,
+            },
+            requested_path,
+            path_policy,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn create_suffixed_worktree_from_base(
+        &self,
+        cwd: &Path,
+        base: SuffixedWorktreeBase<'_>,
+        requested_path: Option<&PathBuf>,
+        path_policy: Option<&WorktreePathPolicy>,
+        cancellation: &CancellationToken,
+    ) -> Result<VcsCreateWorktreeResult, GitCommandError> {
+        let SuffixedWorktreeBase {
+            branch_prefix,
+            start_point,
+            base_ref_name,
+        } = base;
         for suffix in 2..(2 + MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS) {
-            let candidate = format!("{base_ref}-{suffix}");
+            let candidate = format!("{branch_prefix}-{suffix}");
             if self
                 .local_branch_exists(cwd, &candidate, cancellation)
                 .await?
@@ -3584,7 +4522,7 @@ impl GitRepository {
                     ));
                 }
             };
-            self.prepare_detached_owned_worktree(cwd, base_ref, &owned_path, cancellation)
+            self.prepare_detached_owned_worktree(cwd, start_point, &owned_path, cancellation)
                 .await?;
 
             match self
@@ -3592,6 +4530,43 @@ impl GitRepository {
                 .await
             {
                 Ok(()) => {
+                    let post_checkout = async {
+                        if let Some(base_ref) = base_ref_name {
+                            self.run(
+                                "GitVcsDriver.createWorktree.configureBaseRef",
+                                cwd,
+                                &[
+                                    "config".into(),
+                                    format!("branch.{candidate}.bibcode-base-ref"),
+                                    base_ref.into(),
+                                ],
+                                cancellation,
+                            )
+                            .await?;
+                        }
+                        Ok::<(), GitCommandError>(())
+                    };
+                    if let Err(mut error) = post_checkout.await {
+                        if let Err(cleanup_error) =
+                            self.cleanup_owned_worktree(cwd, &owned_path).await
+                        {
+                            error.detail = format!(
+                                "{}\nOwned worktree cleanup also failed: {}",
+                                error.detail, cleanup_error.detail
+                            )
+                            .into();
+                        }
+                        if let Err(rollback_error) =
+                            self.rollback_created_branch(cwd, &candidate).await
+                        {
+                            error.detail = format!(
+                                "{}\nWorktree branch rollback also failed: {}",
+                                error.detail, rollback_error.detail
+                            )
+                            .into();
+                        }
+                        return Err(error);
+                    }
                     let canonical_path = tokio::fs::canonicalize(owned_path.path())
                         .await
                         .unwrap_or(path);
@@ -3626,9 +4601,39 @@ impl GitRepository {
             "GitVcsDriver.createWorktree",
             cwd,
             &format!(
-                "No available worktree branch was found for '{base_ref}' after {MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS} attempts. Remove an unused suffixed branch or choose another base."
+                "No available worktree branch was found for '{branch_prefix}' after {MAX_AUTOMATIC_WORKTREE_SUFFIX_ATTEMPTS} attempts. Remove an unused suffixed branch or choose another base."
             ),
         ))
+    }
+
+    async fn resolve_worktree_commit_oid(
+        &self,
+        cwd: &Path,
+        reference: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitVcsDriver.createWorktree.resolveBase",
+                cwd,
+                &[
+                    "rev-parse".into(),
+                    "--verify".into(),
+                    "--end-of-options".into(),
+                    format!("{reference}^{{commit}}"),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok((output.exit_code == 0)
+            .then(|| output.stdout.trim().to_owned())
+            .filter(|sha| !sha.is_empty()))
     }
 
     async fn prepare_detached_owned_worktree(
@@ -4538,6 +5543,66 @@ impl GitRepository {
         Ok(vec![first, retry])
     }
 
+    pub(crate) async fn git_manager_lock_worktree(
+        &self,
+        cwd: &Path,
+        worktree_path: &Path,
+        reason: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        let mut args = strings(&["worktree", "lock"]);
+        if let Some(reason) = reason {
+            args.push("--reason".into());
+            args.push(reason.to_owned());
+        }
+        args.push("--".into());
+        args.push(display_path(worktree_path));
+        let output = self
+            .execute("GitManager.worktreeLock", cwd, &args, true, cancellation)
+            .await?;
+        Ok(vec![output])
+    }
+
+    pub(crate) async fn git_manager_unlock_worktree(
+        &self,
+        cwd: &Path,
+        worktree_path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        let args = vec![
+            "worktree".into(),
+            "unlock".into(),
+            "--".into(),
+            display_path(worktree_path),
+        ];
+        let output = self
+            .execute("GitManager.worktreeUnlock", cwd, &args, true, cancellation)
+            .await?;
+        Ok(vec![output])
+    }
+
+    pub(crate) async fn git_manager_set_upstream(
+        &self,
+        cwd: &Path,
+        branch: &str,
+        upstream: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        self.execute(
+            "GitManager.setUpstream",
+            cwd,
+            &[
+                "branch".into(),
+                format!("--set-upstream-to={upstream}"),
+                "--".into(),
+                branch.into(),
+            ],
+            true,
+            cancellation,
+        )
+        .await
+    }
+
     pub(crate) async fn git_manager_delete_branch(
         &self,
         cwd: &Path,
@@ -4705,7 +5770,19 @@ impl GitRepository {
     ) -> Result<ProcessOutput, GitCommandError> {
         let refspec = remote_branch.map_or_else(
             || local_branch.to_owned(),
-            |remote_branch| format!("{local_branch}:{remote_branch}"),
+            |remote_branch| {
+                let source = if local_branch.starts_with("refs/") {
+                    local_branch.to_owned()
+                } else {
+                    format!("refs/heads/{local_branch}")
+                };
+                let destination = if remote_branch.starts_with("refs/") {
+                    remote_branch.to_owned()
+                } else {
+                    format!("refs/heads/{remote_branch}")
+                };
+                format!("{source}:{destination}")
+            },
         );
         let mut args = vec!["push".into(), remote.into(), refspec];
         if set_upstream {
@@ -4731,8 +5808,16 @@ impl GitRepository {
         message: &str,
         paths: &[String],
         include_untracked: bool,
+        keep_index: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<ProcessOutput>, GitCommandError> {
+        if keep_index && !paths.is_empty() {
+            return Err(simple_error(
+                "GitManager.stashPush",
+                cwd,
+                "Keep staged cannot be combined with explicit file paths.",
+            ));
+        }
         let mut outputs = Vec::new();
         if !paths.is_empty() {
             let mut args = strings(&["add", "--"]);
@@ -4749,6 +5834,9 @@ impl GitRepository {
         if include_untracked {
             // Untracked files only; `--all` would also sweep ignored files.
             args.push("--include-untracked".into());
+        }
+        if keep_index {
+            args.push("--keep-index".into());
         }
         args.extend(["-m".into(), message.into()]);
         outputs.push(
@@ -5119,6 +6207,275 @@ impl GitRepository {
             cwd,
             &["reset".to_owned(), format!("--{mode}"), sha.to_owned()],
             true,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn git_manager_is_inside_work_tree(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.isInsideWorkTree",
+                cwd,
+                &strings(&["rev-parse", "--is-inside-work-tree"]),
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        Ok(output.exit_code == 0 && output.stdout.trim() == "true")
+    }
+
+    pub(crate) async fn git_manager_reflog_head_sha(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        self.git_manager_rev_parse_commit(cwd, "HEAD", cancellation)
+            .await
+    }
+
+    pub(crate) async fn git_manager_rev_parse_commit(
+        &self,
+        cwd: &Path,
+        revision: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let target = format!("{revision}^{{commit}}");
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revParse",
+                cwd,
+                &[
+                    "rev-parse".to_owned(),
+                    "--verify".to_owned(),
+                    "--quiet".to_owned(),
+                    target,
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let sha = output.stdout.trim();
+        Ok((!sha.is_empty()).then(|| sha.to_owned()))
+    }
+
+    pub(crate) async fn git_manager_merge_base(
+        &self,
+        cwd: &Path,
+        left: &str,
+        right: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.mergeBase",
+                cwd,
+                &["merge-base".to_owned(), left.to_owned(), right.to_owned()],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let sha = output.stdout.trim();
+        Ok((!sha.is_empty()).then(|| sha.to_owned()))
+    }
+
+    pub(crate) async fn git_manager_reflog_is_ancestor(
+        &self,
+        cwd: &Path,
+        ancestor: &str,
+        descendant: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.isAncestor",
+                cwd,
+                &[
+                    "merge-base".to_owned(),
+                    "--is-ancestor".to_owned(),
+                    ancestor.to_owned(),
+                    descendant.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        match output.exit_code {
+            0 => Ok(Some(true)),
+            1 => Ok(Some(false)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn git_manager_rev_list_bounded(
+        &self,
+        cwd: &Path,
+        rev_range: &str,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revList",
+                cwd,
+                &[
+                    "rev-list".to_owned(),
+                    format!("--max-count={max_count}"),
+                    rev_range.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) async fn git_manager_rev_list_ancestry_path_bounded(
+        &self,
+        cwd: &Path,
+        rev_range: &str,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<String>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.revListAncestryPath",
+                cwd,
+                &[
+                    "rev-list".to_owned(),
+                    "--ancestry-path".to_owned(),
+                    format!("--max-count={max_count}"),
+                    rev_range.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(Vec::new());
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) async fn git_manager_git_path(
+        &self,
+        cwd: &Path,
+        relative_git_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<PathBuf>, GitCommandError> {
+        let output = self
+            .execute_with_environment(
+                "GitManager.reflog.gitPath",
+                cwd,
+                &[
+                    "rev-parse".to_owned(),
+                    "--git-path".to_owned(),
+                    relative_git_path.to_owned(),
+                ],
+                GitExecutionOptions {
+                    allow_non_zero_exit: true,
+                    max_output_bytes: 64 * 1024,
+                    output_policy: OutputPolicy::Error,
+                },
+                git_read_environment(),
+                cancellation,
+            )
+            .await?;
+        if output.exit_code != 0 {
+            return Ok(None);
+        }
+        let raw = output.stdout.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(raw);
+        Ok(Some(if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        }))
+    }
+
+    pub(crate) async fn git_manager_reflog(
+        &self,
+        cwd: &Path,
+        max_count: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, GitCommandError> {
+        let args = vec![
+            "log".to_owned(),
+            "-g".to_owned(),
+            "--date=unix".to_owned(),
+            "-n".to_owned(),
+            max_count.to_string(),
+            "--format=%H%x1f%h%x1f%gd%x1f%gs%x1f%s%x1f%ct%x00".to_owned(),
+            "HEAD".to_owned(),
+        ];
+        self.execute_with_environment(
+            "GitManager.getReflog",
+            cwd,
+            &args,
+            GitExecutionOptions {
+                allow_non_zero_exit: true,
+                max_output_bytes: GIT_MANAGER_HISTORY_OUTPUT_LIMIT,
+                output_policy: OutputPolicy::Error,
+            },
+            git_read_environment(),
             cancellation,
         )
         .await
@@ -6005,6 +7362,314 @@ impl GitRepository {
             .filter(|tag| !tag.is_empty())
             .map(str::to_owned)
             .collect())
+    }
+
+    pub(crate) async fn git_manager_verify_repository_root(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<GitManagerRepoRootCheck, GitCommandError> {
+        match tokio::fs::metadata(cwd).await {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
+                    "Project path is not a directory.",
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
+                    "Repository directory does not exist.",
+                ));
+            }
+            Err(_) => {
+                return Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(
+                    "Repository directory could not be read.",
+                ));
+            }
+        }
+
+        let work_tree = match self
+            .git_manager_bounded_read(
+                "GitManager.getProjectOverview.workTree",
+                cwd,
+                &strings(&["rev-parse", "--show-toplevel"]),
+                true,
+                64 * 1024,
+                cancellation,
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerRepoRootCheck::ReadError(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git repository could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        let toplevel = work_tree.stdout.trim();
+        if work_tree.exit_code != 0 || toplevel.is_empty() {
+            return Ok(GitManagerRepoRootCheck::NotRepository(
+                "Directory is not a Git repository.",
+            ));
+        }
+        let (canonical_root, canonical_toplevel) = tokio::join!(
+            super::worktree::canonical_worktree_path_key(cwd),
+            super::worktree::canonical_worktree_path_key(Path::new(toplevel)),
+        );
+        match (canonical_root, canonical_toplevel) {
+            (Ok(root_key), Ok(toplevel_key)) if root_key == toplevel_key => {
+                Ok(GitManagerRepoRootCheck::Valid)
+            }
+            _ => Ok(GitManagerRepoRootCheck::NotRepository(
+                "Project directory is not a Git repository root.",
+            )),
+        }
+    }
+
+    pub async fn git_manager_project_overview(
+        &self,
+        cwd: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<GitManagerProjectOverview, GitCommandError> {
+        match self
+            .git_manager_verify_repository_root(cwd, cancellation)
+            .await?
+        {
+            GitManagerRepoRootCheck::Valid => {}
+            GitManagerRepoRootCheck::WorkspaceUnavailable(message)
+            | GitManagerRepoRootCheck::NotRepository(message) => {
+                return Ok(GitManagerProjectOverview::non_repo(message));
+            }
+            GitManagerRepoRootCheck::ReadError(message) => {
+                return Ok(GitManagerProjectOverview::non_repo(message));
+            }
+        }
+
+        let status_args = strings(&[
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ]);
+        let describe_args = strings(&["describe", "--tags", "--abbrev=0"]);
+        let (status_res, remotes_res, in_progress_res, describe_res) = tokio::join!(
+            self.git_manager_bounded_read(
+                "GitManager.getProjectOverview.status",
+                cwd,
+                &status_args,
+                false,
+                WORKTREE_REMOVAL_STATUS_OUTPUT_LIMIT,
+                cancellation,
+            ),
+            self.git_manager_remotes(cwd, cancellation),
+            detect_in_progress_operation(self, cwd, cancellation),
+            self.git_manager_bounded_read(
+                "GitManager.getProjectOverview.latestTag",
+                cwd,
+                &describe_args,
+                true,
+                64 * 1024,
+                cancellation,
+            ),
+        );
+
+        let status = match status_res {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git status could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        let remotes_output = match remotes_res {
+            Ok(output) => output,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(error) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    error
+                        .safe_failure_message()
+                        .unwrap_or_else(|| "Git remotes could not be inspected.".to_owned()),
+                ));
+            }
+        };
+        let in_progress_kind = match in_progress_res {
+            Ok(operation) => operation.map(|op| op.kind),
+            Err(super::manager::in_progress::GitManagerInProgressError::Git(error))
+                if cancellation.is_cancelled() =>
+            {
+                return Err(error);
+            }
+            Err(_) if cancellation.is_cancelled() => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    "Git repository inspection was cancelled.",
+                ));
+            }
+            Err(_) => {
+                return Ok(GitManagerProjectOverview::unreadable_repo(
+                    "Git repository operation state could not be inspected.",
+                ));
+            }
+        };
+
+        let mut latest_tag = match describe_res {
+            Ok(output) if output.exit_code == 0 => {
+                let tag = output.stdout.trim();
+                (!tag.is_empty()).then(|| tag.to_owned())
+            }
+            Ok(_) => None,
+            Err(error) if cancellation.is_cancelled() => return Err(error),
+            Err(_) => None,
+        };
+        if latest_tag.is_none() {
+            match self
+                .git_manager_bounded_read(
+                    "GitManager.getProjectOverview.latestTagFallback",
+                    cwd,
+                    &strings(&[
+                        "for-each-ref",
+                        "--sort=-creatordate",
+                        "--sort=-version:refname",
+                        "--count=1",
+                        "--format=%(refname:short)",
+                        "refs/tags",
+                    ]),
+                    true,
+                    64 * 1024,
+                    cancellation,
+                )
+                .await
+            {
+                Ok(output) if output.exit_code == 0 => {
+                    let tag = output.stdout.trim();
+                    latest_tag = (!tag.is_empty()).then(|| tag.to_owned());
+                }
+                Ok(_) => {}
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(_) => {}
+            }
+        }
+
+        let parsed = parse_overview_porcelain_v2_z(&status.stdout);
+        let remotes = remotes_output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+
+        let mut upstream = parsed.upstream;
+        let mut ahead = parsed.ahead;
+        let mut behind = parsed.behind;
+        let (mut remote_name, mut upstream_remote_branch) = if !parsed.detached
+            && let Some(branch_name) = parsed.branch.as_deref()
+            && upstream.is_some()
+        {
+            let full_ref = format!("refs/heads/{branch_name}");
+            match self
+                .git_manager_bounded_read(
+                    "GitManager.getProjectOverview.upstreamMeta",
+                    cwd,
+                    &[
+                        "for-each-ref".to_owned(),
+                        "--format=%(upstream:remotename)%09%(upstream:remoteref)".to_owned(),
+                        full_ref,
+                    ],
+                    true,
+                    64 * 1024,
+                    cancellation,
+                )
+                .await
+            {
+                Ok(output) if output.exit_code == 0 => {
+                    match parse_overview_upstream_meta(&output.stdout) {
+                        OverviewUpstreamMeta::Local => {
+                            // Local branch tracking another local branch (`branch.<name>.remote = .`)
+                            // stays separate from network remotes and network ahead/behind counts.
+                            upstream = None;
+                            ahead = 0;
+                            behind = 0;
+                            (None, None)
+                        }
+                        OverviewUpstreamMeta::Remote {
+                            remote,
+                            remote_branch,
+                        } => (Some(remote), remote_branch),
+                        OverviewUpstreamMeta::None => (None, None),
+                    }
+                }
+                Ok(_) => (None, None),
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        if remote_name.is_none()
+            && let Some(upstream_name) = upstream.as_deref()
+        {
+            if let Some((matched_remote, matched_branch)) =
+                match_remote_prefix_for_upstream(&remotes, upstream_name)
+            {
+                remote_name = Some(matched_remote);
+                if upstream_remote_branch.is_none() {
+                    upstream_remote_branch = matched_branch;
+                }
+            } else {
+                // Without an authoritative remote match, never pair a non-remote upstream
+                // with the default Fetch remote.
+                upstream = None;
+                upstream_remote_branch = None;
+                ahead = 0;
+                behind = 0;
+            }
+        } else if upstream_remote_branch.is_none()
+            && let Some(upstream_name) = upstream.as_deref()
+            && let Some((_, matched_branch)) =
+                match_remote_prefix_for_upstream(&remotes, upstream_name)
+        {
+            upstream_remote_branch = matched_branch;
+        }
+        if remote_name.is_none() {
+            remote_name = default_overview_remote(&remotes);
+        }
+
+        let is_dirty = parsed.changed_count > 0;
+        let health = if parsed.has_conflicts || in_progress_kind.is_some() {
+            GitManagerProjectOverviewHealth::NeedsFixing
+        } else if is_dirty || behind > 0 || ahead > 0 || parsed.detached {
+            GitManagerProjectOverviewHealth::SomethingToDo
+        } else {
+            GitManagerProjectOverviewHealth::Clean
+        };
+
+        Ok(GitManagerProjectOverview {
+            is_repo: true,
+            branch: parsed.branch,
+            detached: parsed.detached,
+            remote_name,
+            upstream,
+            upstream_remote_branch,
+            is_dirty,
+            changed_count: parsed.changed_count,
+            ahead,
+            behind,
+            in_progress_kind,
+            has_conflicts: parsed.has_conflicts,
+            latest_tag,
+            health,
+            error_message: None,
+        })
     }
 
     pub async fn push_current_branch(
@@ -8248,6 +9913,8 @@ fn takes_no_optional_locks(environment: &[(OsString, OsString)]) -> bool {
 pub(crate) fn git_read_environment() -> Vec<(OsString, OsString)> {
     let mut environment = git_environment();
     environment.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    environment.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    environment.push(("GIT_ALLOW_PROTOCOL".into(), "".into()));
     environment
 }
 
@@ -9536,6 +11203,21 @@ mod tests {
                 .iter()
                 .any(|(key, value)| key == "GIT_OPTIONAL_LOCKS" && value == "0")
         );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_NO_LAZY_FETCH" && value == "1")
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_ALLOW_PROTOCOL" && value.is_empty())
+        );
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == "GIT_TERMINAL_PROMPT" && value == "0")
+        );
     }
 
     #[tokio::test]
@@ -9911,6 +11593,20 @@ mod tests {
             .await
             .expect("push with tags succeeds");
 
+        repository
+            .git_manager_push(
+                Path::new("/repo"),
+                "origin",
+                "topic",
+                Some("refs/for/main"),
+                false,
+                false,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("push with qualified ref succeeds");
+
         let requests = runner.requests();
         let args = &requests[0].args;
         assert_network_transfer(
@@ -9918,7 +11614,7 @@ mod tests {
             &[
                 "push",
                 "origin",
-                "topic:review/topic",
+                "refs/heads/topic:refs/heads/review/topic",
                 "--set-upstream",
                 "--force-with-lease",
             ],
@@ -9928,6 +11624,11 @@ mod tests {
         assert_network_transfer(
             &requests[1],
             &["push", "origin", "topic", "--tags", "--atomic"],
+        );
+        // Already-qualified remote refs stay verbatim.
+        assert_network_transfer(
+            &requests[2],
+            &["push", "origin", "refs/heads/topic:refs/for/main"],
         );
     }
 
@@ -11602,6 +13303,31 @@ async fn registered_worktree_path_index(
     Ok(None)
 }
 
+fn resolve_live_worktree_record_for_inspection<'a>(
+    operation: &str,
+    anchor: &Path,
+    inventory: &'a GitWorktreeInventory,
+    expected: &GitWorktreeRecord,
+) -> Result<&'a GitWorktreeRecord, GitCommandError> {
+    let expected_path = normalized_worktree_path(&expected.path);
+    if let Some(live) = inventory
+        .records
+        .iter()
+        .find(|candidate| normalized_worktree_path(&candidate.path) == expected_path)
+    {
+        validate_removable_worktree(anchor, live)?;
+        if live.is_prunable && !expected.is_prunable {
+            return Err(simple_error(
+                operation,
+                anchor,
+                "The registered worktree became prunable during inspection.",
+            ));
+        }
+    }
+    exact_worktree_record(inventory, expected)
+        .ok_or_else(|| worktree_record_mismatch_error(operation, anchor, expected))
+}
+
 fn exact_worktree_record<'a>(
     inventory: &'a GitWorktreeInventory,
     expected: &GitWorktreeRecord,
@@ -12302,6 +14028,17 @@ fn git_error(
         })),
         detail: detail.into(),
     }
+}
+
+/// Whether Git's stderr reports a pathspec that points outside the repository
+/// or is not a valid repository path candidate (for literal commit-search queries).
+fn is_rejected_pathspec_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("is outside repository")
+        || lower.contains("invalid path")
+        || lower.contains("invalid pathspec")
+        || lower.contains("is in submodule")
+        || lower.contains("beyond a symbolic link")
 }
 
 /// Whether Git's output, or an error detail already mapped from it, reports that the
@@ -13310,6 +15047,171 @@ mod worktree_ownership_tests {
             !git(repo.path(), &["worktree", "list", "--porcelain"])
                 .replace('\\', "/")
                 .contains(&display_path(&path))
+        );
+    }
+
+    #[tokio::test]
+    async fn create_worktree_from_remote_ref_preserves_remote_tip_when_local_name_collides() {
+        let repo = repository();
+        let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+
+        // Local `topic` sits at commit A (base_sha).
+        git(repo.path(), &["branch", "topic"]);
+
+        // Remote `origin/topic` sits at a distinct commit B (remote_sha).
+        git(repo.path(), &["checkout", "-q", "--detach"]);
+        fs::write(repo.path().join("remote.txt"), "from remote\n").expect("remote file");
+        git(repo.path(), &["add", "remote.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "remote tip"]);
+        let remote_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(base_sha, remote_sha);
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/topic", &remote_sha],
+        );
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        // 1) Free local `topic` at commit A must not override `refs/remotes/origin/topic` at B.
+        let parent = tempfile::tempdir().expect("worktree parent");
+        let worktree_repo = GitRepository::default();
+        let created_free = worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(parent.path().join("wt-from-remote-1")),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("create worktree from remote ref with colliding free local branch");
+        assert_eq!(created_free.worktree.ref_name, "topic-2");
+        assert_eq!(
+            git(
+                Path::new(&created_free.worktree.path),
+                &["rev-parse", "HEAD"]
+            ),
+            remote_sha
+        );
+        assert_eq!(git(repo.path(), &["rev-parse", "topic"]), base_sha);
+
+        // 2) Occupied local `topic` at commit A must also preserve `refs/remotes/origin/topic` at B,
+        // picking the next unused suffix (`topic-3` since `topic-2` now exists).
+        let occupied_topic_path = parent.path().join("wt-occupied-local-topic");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                occupied_topic_path.to_str().unwrap(),
+                "topic",
+            ],
+        );
+        let created_occupied = worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(parent.path().join("wt-from-remote-2")),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("create worktree from remote ref with colliding occupied local branch");
+        assert_eq!(created_occupied.worktree.ref_name, "topic-3");
+        assert_eq!(
+            git(
+                Path::new(&created_occupied.worktree.path),
+                &["rev-parse", "HEAD"]
+            ),
+            remote_sha
+        );
+    }
+
+    #[tokio::test]
+    async fn suffixed_worktree_rolls_back_worktree_and_branch_when_configure_base_ref_fails() {
+        struct FailingConfigureBaseRefRunner;
+
+        impl GitProcessRunner for FailingConfigureBaseRefRunner {
+            fn run<'a>(
+                &'a self,
+                request: ProcessRequest,
+                cancellation: &'a CancellationToken,
+            ) -> super::BoxGitProcessFuture<'a> {
+                if request.operation == "GitVcsDriver.createWorktree.configureBaseRef" {
+                    let stderr = "simulated config write failure";
+                    return Box::pin(async move {
+                        Err(super::ProcessError::NonZeroExit {
+                            operation: request.operation,
+                            exit_code: 4,
+                            stdout_length: 0,
+                            stderr_length: stderr.len(),
+                            stdout: "".into(),
+                            stderr: stderr.into(),
+                        })
+                    });
+                }
+                Box::pin(async move { super::ProcessRunner.run(request, cancellation).await })
+            }
+        }
+
+        let repo = repository();
+        let base_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["branch", "topic"]);
+
+        git(repo.path(), &["checkout", "-q", "--detach"]);
+        fs::write(repo.path().join("remote.txt"), "from remote\n").expect("remote file");
+        git(repo.path(), &["add", "remote.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "remote tip"]);
+        let remote_sha = git(repo.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(base_sha, remote_sha);
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/topic", &remote_sha],
+        );
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        let parent = tempfile::tempdir().expect("worktree parent");
+        let worktree_path = parent.path().join("wt-suffixed-rollback");
+        let worktree_repo =
+            GitRepository::with_runner_for_test(Arc::new(FailingConfigureBaseRefRunner));
+        worktree_repo
+            .create_worktree(
+                CreateWorktreeInput {
+                    cwd: repo.path().to_path_buf(),
+                    ref_name: "refs/remotes/origin/topic".to_owned(),
+                    new_ref_name: Some("topic".to_owned()),
+                    base_ref_name: Some("refs/remotes/origin/topic".to_owned()),
+                    path: Some(worktree_path.clone()),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("configureBaseRef failure must fail create_worktree");
+
+        assert!(
+            !worktree_path.exists(),
+            "failed suffixed worktree directory must be removed"
+        );
+        assert!(
+            !git(repo.path(), &["worktree", "list", "--porcelain"])
+                .replace('\\', "/")
+                .contains(&display_path(&worktree_path)),
+            "failed suffixed worktree must not stay registered"
+        );
+        assert!(
+            git(repo.path(), &["branch", "--list", "topic-2"]).is_empty(),
+            "newly created suffixed branch topic-2 must be deleted on metadata failure"
+        );
+        assert_eq!(
+            git(repo.path(), &["branch", "--list", "topic"]),
+            "topic",
+            "pre-existing topic branch must remain untouched"
         );
     }
 }
@@ -14991,6 +16893,234 @@ mod index_lock_free_status_tests {
             files.stdout.contains("edited.txt"),
             "the stash lists its file: {:?}",
             files.stdout
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_unadopted_worktree_removes_clean_and_refuses_dirty_without_force() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let main = root.path().join("main");
+        let clean_wt = root.path().join("clean-wt");
+        let dirty_wt = root.path().join("dirty-wt");
+        fs::create_dir(&main).expect("create main");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&main, &["init", "-q", "-b", "main"]);
+        run_git(&main, &["config", "user.name", "Test User"]);
+        run_git(&main, &["config", "user.email", "test@example.test"]);
+        fs::write(main.join("tracked.txt"), "base\n").expect("tracked");
+        run_git(&main, &["add", "tracked.txt"]);
+        run_git(&main, &["commit", "-q", "-m", "initial"]);
+
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/clean",
+                clean_wt.to_str().expect("clean path"),
+            ],
+        );
+        run_git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/dirty",
+                dirty_wt.to_str().expect("dirty path"),
+            ],
+        );
+        fs::write(dirty_wt.join("untracked.txt"), "unsaved\n").expect("untracked dirty edit");
+
+        let repository = GitRepository::default();
+        let cancellation = CancellationToken::new();
+
+        let dirty_identity = super::capture_worktree_checkout_identity(&dirty_wt)
+            .await
+            .expect("dirty checkout identity");
+        repository
+            .remove_unadopted_worktree(&main, &dirty_wt, &dirty_identity, &cancellation)
+            .await
+            .expect_err("dirty unadopted worktree must be refused without --force");
+        assert!(
+            dirty_wt.join("untracked.txt").exists(),
+            "dirty unadopted worktree files must survive non-force refusal"
+        );
+
+        let clean_identity = super::capture_worktree_checkout_identity(&clean_wt)
+            .await
+            .expect("clean checkout identity");
+        repository
+            .remove_unadopted_worktree(&main, &clean_wt, &clean_identity, &cancellation)
+            .await
+            .expect("clean unlocked unadopted worktree removes cleanly");
+        assert!(
+            !clean_wt.exists(),
+            "clean unadopted worktree directory must be removed"
+        );
+        let inventory = repository
+            .worktree_inventory(&main, &cancellation)
+            .await
+            .expect("worktree inventory");
+        let dirty_canon = dirty_wt.canonicalize().expect("dirty path exists");
+        assert!(
+            inventory
+                .records
+                .iter()
+                .any(|record| record.path.canonicalize().ok().as_ref() == Some(&dirty_canon))
+        );
+        assert!(
+            !inventory
+                .records
+                .iter()
+                .any(|record| record.path.file_name() == clean_wt.file_name())
+        );
+    }
+
+    #[tokio::test]
+    async fn overview_reads_set_git_allow_protocol_empty_and_block_lazy_fetch_without_no_lazy_fetch()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let bare = root.path().join("partial-origin.git");
+        fs::create_dir(&bare).expect("bare");
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+
+        let seed = root.path().join("seed");
+        fs::create_dir(&seed).expect("seed");
+        run_git(&seed, &["init", "-q", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Test User"]);
+        run_git(&seed, &["config", "user.email", "user@example.test"]);
+        fs::write(seed.join("a.txt"), "alpha\n").expect("a.txt");
+        run_git(&seed, &["add", "a.txt"]);
+        run_git(&seed, &["commit", "-q", "-m", "first"]);
+        run_git(&seed, &["tag", "v1.0.0"]);
+        fs::write(seed.join("b.txt"), "beta\n").expect("b.txt");
+        run_git(&seed, &["add", "b.txt"]);
+        run_git(&seed, &["commit", "-q", "-m", "second"]);
+        run_git(
+            &seed,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        run_git(&seed, &["push", "-q", "origin", "main", "--tags"]);
+
+        let partial = root.path().join("partial-clone");
+        let bare_url = format!("file://{}", bare.display());
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=tree:0",
+                "--no-checkout",
+                &bare_url,
+                partial.to_str().expect("partial"),
+            ],
+        );
+
+        let sentinel_marker = root.path().join("transport-invoked.marker");
+        let sentinel_cmd = format!(
+            "sh -c 'printf invoked > \"{}\"; exit 1'",
+            sentinel_marker.display()
+        );
+        run_git(
+            &partial,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "ssh://example.test/partial.git",
+            ],
+        );
+        run_git(&partial, &["config", "core.sshCommand", &sentinel_cmd]);
+
+        // Wrap real ProcessRunner to record every env var passed on Overview reads AND also
+        // verify that stripping GIT_NO_LAZY_FETCH (simulating Git 2.38) STILL blocks every
+        // transport helper via GIT_ALLOW_PROTOCOL="".
+        struct StripNoLazyFetchRunner {
+            inner: crate::git::ProcessRunner,
+            recorded: Mutex<Vec<ProcessRequest>>,
+        }
+        impl GitProcessRunner for StripNoLazyFetchRunner {
+            fn run<'a>(
+                &'a self,
+                mut request: ProcessRequest,
+                cancellation: &'a CancellationToken,
+            ) -> BoxGitProcessFuture<'a> {
+                self.recorded
+                    .lock()
+                    .expect("record lock")
+                    .push(request.clone());
+                // Simulate Git 2.38 ignoring GIT_NO_LAZY_FETCH by removing it before execution;
+                // GIT_ALLOW_PROTOCOL="" alone must still deny all transport helpers.
+                request.env.retain(|(key, _)| key != "GIT_NO_LAZY_FETCH");
+                Box::pin(self.inner.run(request, cancellation))
+            }
+        }
+
+        let runner = Arc::new(StripNoLazyFetchRunner {
+            inner: crate::git::ProcessRunner,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let repository = GitRepository::with_runner_for_test(runner.clone());
+        let _overview = repository
+            .git_manager_project_overview(&partial, &CancellationToken::new())
+            .await
+            .expect("overview read completes");
+
+        let recorded = runner.recorded.lock().expect("record lock");
+        assert!(
+            !recorded.is_empty(),
+            "overview must execute bounded git reads"
+        );
+        for req in recorded.iter() {
+            assert!(
+                req.env
+                    .iter()
+                    .any(|(key, value)| key == "GIT_ALLOW_PROTOCOL" && value.is_empty()),
+                "every overview git read ({}) must set GIT_ALLOW_PROTOCOL=\"\"",
+                req.operation
+            );
+            assert!(
+                req.env
+                    .iter()
+                    .any(|(key, value)| key == "GIT_NO_LAZY_FETCH" && value == "1"),
+                "every overview git read ({}) must set GIT_NO_LAZY_FETCH=1",
+                req.operation
+            );
+        }
+        assert!(
+            !sentinel_marker.exists(),
+            "GIT_ALLOW_PROTOCOL=\"\" must deny promisor lazy fetch transports even when GIT_NO_LAZY_FETCH is absent (Git 2.38)"
         );
     }
 }

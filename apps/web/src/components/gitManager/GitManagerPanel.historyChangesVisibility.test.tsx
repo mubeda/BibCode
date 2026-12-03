@@ -270,23 +270,25 @@ it("returns from real History PNG selection to exactly one visible working-tree 
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  const tab = (name: string) =>
-    [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-      (node) => node.textContent?.trim() === name,
+  const tab = (name: string) => {
+    const uiLabel = name === "Changes" ? "Commit" : name === "History" ? "Graph" : name;
+    return [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((node) =>
+      node.textContent?.trim().startsWith(uiLabel),
     )!;
+  };
   const firstText = () =>
     container.querySelector<HTMLElement>('[role="option"][data-path="pierre-step5.ts"]');
   try {
     await act(async () =>
       root.render(<GitManagerPanel projectRef={{ environmentId, projectId }} />),
     );
-    await act(async () => container.querySelector<HTMLElement>('[aria-label="Worktree"]')!.click());
-    const managed = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) =>
-      node.textContent?.includes(branch),
-    )!;
-    expect(managed).toBeDefined();
-    await act(async () => managed.click());
-    await act(async () => tab("Changes").click());
+    await act(async () => tab("Worktrees").click());
+    const viewBranchHere = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="View ${branch} here"]`,
+    );
+    expect(viewBranchHere).not.toBeNull();
+    await act(async () => viewBranchHere!.click());
+    await act(async () => tab("Commit").click());
     expect(firstText()).not.toBeNull();
     expect(firstText()!.getBoundingClientRect().height).toBeGreaterThan(0);
     await act(async () =>
@@ -316,7 +318,7 @@ it("returns from real History PNG selection to exactly one visible working-tree 
       summary.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(summary.value).toBe("Owned layout draft");
-    await act(async () => tab("History").click());
+    await act(async () => tab("Graph").click());
     const baseline = [...container.querySelectorAll<HTMLElement>('button[role="option"]')].find(
       (node) => node.getAttribute("aria-label")?.includes("Visual qualification baseline"),
     )!;
@@ -329,8 +331,8 @@ it("returns from real History PNG selection to exactly one visible working-tree 
       container.querySelector('section[aria-label="Image diff"]')?.querySelectorAll("img"),
     ).toHaveLength(2);
     expect(firstText()).toBeNull();
-    await act(async () => tab("Changes").click());
-    expect(tab("Changes").getAttribute("aria-selected")).toBe("true");
+    await act(async () => tab("Commit").click());
+    expect(tab("Commit").getAttribute("aria-selected")).toBe("true");
     expect(container.querySelectorAll('[role="option"][data-path="pierre-step5.ts"]')).toHaveLength(
       1,
     );

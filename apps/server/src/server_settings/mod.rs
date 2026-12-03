@@ -199,6 +199,90 @@ const fn enabled_by_default() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderUsageAccess {
+    #[default]
+    Ask,
+    Allow,
+    Deny,
+}
+
+impl ProviderUsageAccess {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_lossy(value: &Value) -> Self {
+        match value.as_str() {
+            Some("allow") => Self::Allow,
+            Some("deny") => Self::Deny,
+            _ => Self::Ask,
+        }
+    }
+}
+
+fn deserialize_usage_access_or_ask<'de, D>(deserializer: D) -> Result<ProviderUsageAccess, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(ProviderUsageAccess::parse_lossy(&value))
+}
+
+fn deserialize_usage_access_settings_or_default<'de, D>(
+    deserializer: D,
+) -> Result<UsageAccessSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    let Some(object) = value.as_object() else {
+        return Ok(UsageAccessSettings::default());
+    };
+    Ok(UsageAccessSettings {
+        claude: object
+            .get("claude")
+            .map(ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+        codex: object
+            .get("codex")
+            .map(ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UsageAccessSettings {
+    #[serde(deserialize_with = "deserialize_usage_access_or_ask")]
+    pub claude: ProviderUsageAccess,
+    #[serde(deserialize_with = "deserialize_usage_access_or_ask")]
+    pub codex: ProviderUsageAccess,
+}
+
+impl UsageAccessSettings {
+    #[must_use]
+    pub const fn all_allowed() -> Self {
+        Self {
+            claude: ProviderUsageAccess::Allow,
+            codex: ProviderUsageAccess::Allow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UsageAccessPatch {
+    pub claude: Option<ProviderUsageAccess>,
+    pub codex: Option<ProviderUsageAccess>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProviderSettingsState {
@@ -218,6 +302,11 @@ pub struct ProviderSettingsState {
     pub provider_instances: BTreeMap<String, ProviderInstanceState>,
     #[serde(default)]
     pub provider_session_defaults: BTreeMap<String, ProviderSessionDefaultState>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_usage_access_settings_or_default"
+    )]
+    pub usage_access: UsageAccessSettings,
 }
 
 impl Default for ProviderSettingsState {
@@ -231,6 +320,7 @@ impl Default for ProviderSettingsState {
             providers: ProvidersState::default(),
             provider_instances: BTreeMap::new(),
             provider_session_defaults: BTreeMap::new(),
+            usage_access: UsageAccessSettings::default(),
         }
     }
 }
@@ -284,6 +374,7 @@ pub struct ServerSettingsPatch {
     pub providers: Option<ProvidersPatch>,
     pub provider_instances: Option<BTreeMap<String, ProviderInstanceInput>>,
     pub provider_session_defaults: Option<BTreeMap<String, ProviderSessionDefaultState>>,
+    pub usage_access: Option<UsageAccessPatch>,
 }
 
 #[derive(Debug, Error)]
@@ -599,6 +690,14 @@ fn apply_patch(
     }
     if let Some(defaults) = patch.provider_session_defaults {
         current.provider_session_defaults = defaults;
+    }
+    if let Some(usage_access) = patch.usage_access {
+        if let Some(claude) = usage_access.claude {
+            current.usage_access.claude = claude;
+        }
+        if let Some(codex) = usage_access.codex {
+            current.usage_access.codex = codex;
+        }
     }
     current
 }
@@ -1102,5 +1201,56 @@ mod tests {
             strip_defaults(&Value::String("value".to_owned()), &Value::Null),
             Some(Value::String("value".to_owned()))
         );
+    }
+
+    #[tokio::test]
+    async fn usage_access_defaults_to_ask_falls_back_on_corrupt_disk_values_and_merges_patches() {
+        let defaults = ProviderSettingsState::default();
+        assert_eq!(
+            defaults.usage_access,
+            UsageAccessSettings {
+                claude: ProviderUsageAccess::Ask,
+                codex: ProviderUsageAccess::Ask,
+            }
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = ProviderSettingsStore::new(temp.path());
+        fs::write(
+            temp.path().join("settings.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "usageAccess": {
+                    "claude": "bogus",
+                    "codex": "deny"
+                }
+            }))
+            .expect("json"),
+        )
+        .await
+        .expect("write settings");
+
+        let loaded = store.get().await.expect("corrupt usageAccess falls back");
+        assert_eq!(loaded.usage_access.claude, ProviderUsageAccess::Ask);
+        assert_eq!(loaded.usage_access.codex, ProviderUsageAccess::Deny);
+
+        let patched = store
+            .update(ServerSettingsPatch {
+                usage_access: Some(UsageAccessPatch {
+                    claude: Some(ProviderUsageAccess::Allow),
+                    codex: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("partial patch");
+        assert_eq!(patched.usage_access.claude, ProviderUsageAccess::Allow);
+        assert_eq!(patched.usage_access.codex, ProviderUsageAccess::Deny);
+
+        let reloaded = ProviderSettingsStore::new(temp.path())
+            .get()
+            .await
+            .expect("reload");
+        assert_eq!(reloaded.usage_access.claude, ProviderUsageAccess::Allow);
+        assert_eq!(reloaded.usage_access.codex, ProviderUsageAccess::Deny);
     }
 }

@@ -4,7 +4,10 @@ import {
   CONNECTION_DATABASE_NAME,
   deleteIncompatibleConnectionDatabase,
   getConnectionDatabaseHealth,
+  getConnectionDatabaseTimeoutGeneration,
+  markConnectionDatabaseRecoveredFromCatalog,
   monitorConnectionDatabaseOpenRequest,
+  reportConnectionDatabaseTimedOut,
   resetConnectionDatabaseHealthForTest,
   subscribeConnectionDatabaseHealth,
 } from "./databaseHealth";
@@ -226,5 +229,68 @@ describe("connection database health", () => {
 
     await expect(deleteIncompatibleConnectionDatabase()).resolves.toBe("deleted");
     expect(getConnectionDatabaseHealth().status).toBe("ready");
+  });
+
+  it("recovers from a catalog timeout only for a subsequent catalog operation started after the timeout", () => {
+    const beforeTimeout = getConnectionDatabaseTimeoutGeneration();
+    const timeoutGen = reportConnectionDatabaseTimedOut("catalog read timed out", "catalog");
+    expect(timeoutGen).toBeGreaterThan(beforeTimeout);
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "catalog",
+    });
+
+    // A stale in-flight catalog op started before the timeout must never clear it.
+    expect(markConnectionDatabaseRecoveredFromCatalog(beforeTimeout)).toBe(false);
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "catalog",
+    });
+
+    // A subsequent catalog op started at or after the timeout generation recovers to ready.
+    const afterTimeout = getConnectionDatabaseTimeoutGeneration();
+    expect(afterTimeout).toBe(timeoutGen);
+    expect(markConnectionDatabaseRecoveredFromCatalog(afterTimeout)).toBe(true);
+    expect(getConnectionDatabaseHealth()).toEqual({ status: "ready", message: null });
+  });
+
+  it("never recovers open timeouts, delete timeouts, or incompatible states via catalog success", () => {
+    const openGen = reportConnectionDatabaseTimedOut("open timed out", "open");
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "open",
+    });
+    expect(markConnectionDatabaseRecoveredFromCatalog(openGen)).toBe(false);
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "open",
+    });
+
+    const deleteGen = reportConnectionDatabaseTimedOut("delete timed out", "delete");
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "delete",
+    });
+    expect(markConnectionDatabaseRecoveredFromCatalog(deleteGen)).toBe(false);
+    expect(getConnectionDatabaseHealth()).toMatchObject({
+      status: "unavailable",
+      timedOut: true,
+      timeoutSource: "delete",
+    });
+
+    const open = new FakeRequest();
+    open.error = new DOMException("newer database", "VersionError");
+    monitorConnectionDatabaseOpenRequest(open);
+    open.fire("error");
+    expect(getConnectionDatabaseHealth().status).toBe("incompatible");
+    expect(
+      markConnectionDatabaseRecoveredFromCatalog(getConnectionDatabaseTimeoutGeneration()),
+    ).toBe(false);
+    expect(getConnectionDatabaseHealth().status).toBe("incompatible");
   });
 });

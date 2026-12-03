@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, IsoDateTime, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const REMOTE_PAIRING_CODE_VERSION = 1;
 
@@ -49,6 +49,7 @@ export const E2eeAuthenticatedMessage = Schema.Struct({
   credential: Schema.optionalKey(TrimmedNonEmptyString),
   environmentId: Schema.optionalKey(EnvironmentId),
   storageInstanceId: Schema.optionalKey(TrimmedNonEmptyString),
+  expiresAt: Schema.optionalKey(IsoDateTime),
   pairingConfirmationRequired: Schema.optionalKey(Schema.Literal(true)),
   /**
    * The minted credential's scopes (pairing replies from #202 on). Kept as strings, so a scope
@@ -62,8 +63,21 @@ export type E2eeAuthenticatedMessage = typeof E2eeAuthenticatedMessage.Type;
 export const E2eeErrorCode = Schema.Literals(["unauthorized", "protocol"]);
 export type E2eeErrorCode = typeof E2eeErrorCode.Type;
 
+export const E2eeAuthRejectionReason = Schema.Literals([
+  "expired",
+  "revoked",
+  "unknown_session",
+  "pending_delivery",
+  "claim_mismatch",
+  "store_error",
+]);
+export type E2eeAuthRejectionReason = typeof E2eeAuthRejectionReason.Type;
+
 export const E2eeErrorMessage = Schema.Struct({
   type: Schema.Literal("e2ee_error"),
   code: E2eeErrorCode,
+  reason: Schema.optionalKey(TrimmedNonEmptyString),
+  expiredAt: Schema.optionalKey(IsoDateTime),
+  traceId: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type E2eeErrorMessage = typeof E2eeErrorMessage.Type;

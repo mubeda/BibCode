@@ -726,6 +726,12 @@ fn register_diagnostics_rpcs(registry: &mut RpcRegistry, services: &ServerTermin
             async move { ingest_client_batch(request.payload, &environment_id) }
         },
     );
+    registry.register_unary_with_context(
+        "diagnostics.reportStorageTimeout",
+        move |request, context, _cancellation| async move {
+            handle_report_storage_timeout(&request.payload, &context)
+        },
+    );
 
     let sampler = services.resource_sampler.clone();
     registry.register_unary("server.signalProcess", move |request, _cancellation| {
@@ -1845,6 +1851,186 @@ fn decode_payload<T: for<'de> Deserialize<'de>>(payload: &Value) -> Result<T, Va
     serde_json::from_value(payload.clone()).map_err(|error| invalid_request(&error.to_string()))
 }
 
+const MAX_STORAGE_TIMEOUT_VALUE_BYTES: u64 = 256_000_000;
+const MAX_STORAGE_TIMEOUT_ELAPSED_MS: u64 = 3_600_000;
+const MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES: usize = 128;
+
+#[derive(Eq, PartialEq)]
+struct StorageTimeoutDeliveryKey {
+    report_id: String,
+    late_answer: &'static str,
+    late_elapsed_ms: Option<u64>,
+}
+
+/// Process-wide bounded deduplication ring so concurrent tabs or retries after a
+/// lost acknowledgement never write duplicate warning logs or profiler events for
+/// the same `(reportId, lateAnswer, lateElapsedMs)` delivery.
+fn record_storage_timeout_delivery(
+    report_id: &str,
+    late_answer: &'static str,
+    late_elapsed_ms: Option<u64>,
+) -> bool {
+    static RECENT: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<StorageTimeoutDeliveryKey>>,
+    > = std::sync::OnceLock::new();
+    let ring = RECENT.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+            MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES,
+        ))
+    });
+    let mut guard = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = StorageTimeoutDeliveryKey {
+        report_id: report_id.to_owned(),
+        late_answer,
+        late_elapsed_ms,
+    };
+    if guard.iter().any(|existing| existing == &key) {
+        return false;
+    }
+    if guard.len() >= MAX_RECENT_STORAGE_TIMEOUT_DELIVERIES {
+        guard.pop_front();
+    }
+    guard.push_back(key);
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageTimeoutReportInput {
+    #[serde(rename = "reportId")]
+    report_id: String,
+    operation: String,
+    store: String,
+    #[serde(rename = "valueBytes")]
+    value_bytes: Option<u64>,
+    #[serde(rename = "elapsedMs")]
+    elapsed_ms: u64,
+    #[serde(rename = "visibilityState")]
+    visibility_state: String,
+    #[serde(rename = "lateAnswer")]
+    late_answer: String,
+    #[serde(default, rename = "lateElapsedMs")]
+    late_elapsed_ms: Option<u64>,
+}
+
+fn handle_report_storage_timeout(
+    payload: &Value,
+    context: &crate::rpc::RpcSessionContext,
+) -> Result<Value, Value> {
+    // Enforce the per-connection budget before deserializing so malformed floods
+    // cannot persist rejected-request trace lines either.
+    if !context.check_storage_timeout_rate_limit() {
+        return Ok(json!({ "accepted": false, "rateLimited": true }));
+    }
+
+    // Never echo serde error text (which can quote unknown keys or raw string
+    // values supplied in numeric fields) into RpcRequestInvalid or trace logs.
+    let input: StorageTimeoutReportInput = serde_json::from_value(payload.clone())
+        .map_err(|_| invalid_request("invalid storage timeout diagnostic report"))?;
+    if input.report_id.len() != 16
+        || !input
+            .report_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid_request(
+            "reportId must be 16 lowercase hexadecimal characters",
+        ));
+    }
+    let operation = match input.operation.as_str() {
+        "open" => "open",
+        "read" => "read",
+        "write" => "write",
+        "delete" => "delete",
+        _ => {
+            return Err(invalid_request(
+                "operation must be open, read, write, or delete",
+            ));
+        }
+    };
+    let store = match input.store.as_str() {
+        "open" => "open",
+        "catalog" => "catalog",
+        "shell" => "shell",
+        "thread" => "thread",
+        _ => {
+            return Err(invalid_request(
+                "store must be open, catalog, shell, or thread",
+            ));
+        }
+    };
+    let visibility_state = match input.visibility_state.as_str() {
+        "visible" => "visible",
+        "hidden" => "hidden",
+        "unknown" => "unknown",
+        _ => {
+            return Err(invalid_request(
+                "visibilityState must be visible, hidden, or unknown",
+            ));
+        }
+    };
+    let late_answer = match input.late_answer.as_str() {
+        "none" => "none",
+        "success" => "success",
+        "complete" => "complete",
+        "error" => "error",
+        "abort" => "abort",
+        _ => {
+            return Err(invalid_request(
+                "lateAnswer must be none, success, complete, error, or abort",
+            ));
+        }
+    };
+    if let Some(value_bytes) = input.value_bytes
+        && value_bytes > MAX_STORAGE_TIMEOUT_VALUE_BYTES
+    {
+        return Err(invalid_request("valueBytes exceeds maximum bound"));
+    }
+    if input.elapsed_ms > MAX_STORAGE_TIMEOUT_ELAPSED_MS {
+        return Err(invalid_request("elapsedMs exceeds maximum bound"));
+    }
+    if let Some(late_elapsed_ms) = input.late_elapsed_ms
+        && late_elapsed_ms > MAX_STORAGE_TIMEOUT_ELAPSED_MS
+    {
+        return Err(invalid_request("lateElapsedMs exceeds maximum bound"));
+    }
+
+    if !record_storage_timeout_delivery(&input.report_id, late_answer, input.late_elapsed_ms) {
+        return Ok(json!({ "accepted": true, "rateLimited": false }));
+    }
+
+    tracing::warn!(
+        report_id = %input.report_id,
+        operation,
+        store,
+        value_bytes = ?input.value_bytes,
+        elapsed_ms = input.elapsed_ms,
+        visibility_state,
+        late_answer,
+        late_elapsed_ms = ?input.late_elapsed_ms,
+        "client IndexedDB storage request missed deadline"
+    );
+    if crate::diagnostics::profiler::is_enabled() {
+        crate::diagnostics::profiler::emit(
+            "client.storage_timeout",
+            json!({
+                "reportId": input.report_id,
+                "operation": operation,
+                "store": store,
+                "valueBytes": input.value_bytes,
+                "elapsedMs": input.elapsed_ms,
+                "visibilityState": visibility_state,
+                "lateAnswer": late_answer,
+                "lateElapsedMs": input.late_elapsed_ms,
+            }),
+        );
+    }
+
+    Ok(json!({ "accepted": true, "rateLimited": false }))
+}
+
 fn decode_process_identity(pid: u32, process_key: &str) -> Result<ProcessIdentity, Value> {
     let (key_pid, started_at) = process_key
         .split_once(':')
@@ -1878,7 +2064,7 @@ fn provider_usage_to_wire(result: ProviderUsageResult) -> Value {
 }
 
 fn provider_usage_snapshot_to_wire(snapshot: ProviderUsageSnapshot) -> Value {
-    json!({
+    let mut value = json!({
         "provider": match snapshot.provider {
             ProviderUsageProvider::Claude => "claude",
             ProviderUsageProvider::Codex => "codex",
@@ -1898,7 +2084,11 @@ fn provider_usage_snapshot_to_wire(snapshot: ProviderUsageSnapshot) -> Value {
         "updatedAt": format_time(snapshot.updated_at),
         "error": snapshot.error,
         "metadata": snapshot.metadata,
-    })
+    });
+    if let Some(usage_access) = snapshot.usage_access {
+        value["usageAccess"] = json!(usage_access);
+    }
+    value
 }
 
 fn rate_limit_reset_credits_to_wire(credits: RateLimitResetCredits) -> Value {
@@ -1922,10 +2112,14 @@ fn consume_codex_rate_limit_reset_to_wire(result: ConsumeCodexRateLimitResetResu
 }
 
 fn provider_usage_reset_error_to_wire(error: ProviderUsageCommandError) -> Value {
-    json!({
+    let mut value = json!({
         "_tag": "ServerProviderUsageResetError",
         "message": error.message,
-    })
+    });
+    if let Some(code) = error.code {
+        value["code"] = json!(code);
+    }
+    value
 }
 
 fn provider_usage_group_to_wire(group: ProviderUsageWindowGroup) -> Value {
@@ -3230,6 +3424,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             error: None,
             metadata: BTreeMap::new(),
+            usage_access: None,
         });
         assert_eq!(wire["provider"], "antigravity");
         assert_eq!(wire["windowGroups"][0]["id"], "gemini");
@@ -3807,6 +4002,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
                 ProviderUsageSnapshot {
                     provider: ProviderUsageProvider::Codex,
@@ -3820,6 +4016,7 @@ mod tests {
                     updated_at: now,
                     error: Some("unavailable".to_owned()),
                     metadata: BTreeMap::from([("source".to_owned(), "test".to_owned())]),
+                    usage_access: None,
                 },
             ],
         });
@@ -3977,6 +4174,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
                 ProviderUsageSnapshot {
                     provider: ProviderUsageProvider::Codex,
@@ -3999,6 +4197,7 @@ mod tests {
                     updated_at: now,
                     error: None,
                     metadata: BTreeMap::new(),
+                    usage_access: None,
                 },
             ],
         };
@@ -4041,6 +4240,55 @@ mod tests {
                 "message": "Codex reset request failed.",
             })
         );
+        assert_eq!(
+            provider_usage_reset_error_to_wire(ProviderUsageCommandError::usage_access_denied(
+                "Codex usage access is not allowed."
+            )),
+            json!({
+                "_tag": "ServerProviderUsageResetError",
+                "code": "usage_access_denied",
+                "message": "Codex usage access is not allowed.",
+            })
+        );
+
+        let consent_wire = provider_usage_to_wire(ProviderUsageResult {
+            read_at: now,
+            is_fetching: false,
+            providers: vec![
+                ProviderUsageSnapshot {
+                    provider: ProviderUsageProvider::Claude,
+                    status: ProviderUsageStatus::Unavailable,
+                    session: None,
+                    weekly: None,
+                    fable_weekly: None,
+                    window_groups: Vec::new(),
+                    plan_type: None,
+                    rate_limit_reset_credits: None,
+                    updated_at: now,
+                    error: Some("Claude usage access has not been allowed.".to_owned()),
+                    metadata: BTreeMap::new(),
+                    usage_access: Some(crate::server_settings::ProviderUsageAccess::Ask),
+                },
+                ProviderUsageSnapshot {
+                    provider: ProviderUsageProvider::Codex,
+                    status: ProviderUsageStatus::Unavailable,
+                    session: None,
+                    weekly: None,
+                    fable_weekly: None,
+                    window_groups: Vec::new(),
+                    plan_type: None,
+                    rate_limit_reset_credits: None,
+                    updated_at: now,
+                    error: Some("Codex usage access is denied.".to_owned()),
+                    metadata: BTreeMap::new(),
+                    usage_access: Some(crate::server_settings::ProviderUsageAccess::Deny),
+                },
+            ],
+        });
+        assert_eq!(consent_wire["providers"][0]["status"], "unavailable");
+        assert_eq!(consent_wire["providers"][0]["usageAccess"], "ask");
+        assert_eq!(consent_wire["providers"][1]["status"], "unavailable");
+        assert_eq!(consent_wire["providers"][1]["usageAccess"], "deny");
     }
 
     #[test]

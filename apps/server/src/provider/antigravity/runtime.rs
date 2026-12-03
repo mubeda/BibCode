@@ -25,8 +25,8 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use uuid::Uuid;
 
 use super::acp::{
-    AcpJsonRpcConnection, AcpProtocolError, IncomingEvent, JsonRpcErrorShape, acp_error_class,
-    acp_error_reason, acp_turn_state,
+    AcpCloseCause, AcpJsonRpcConnection, AcpProtocolError, IncomingEvent, JsonRpcErrorShape,
+    acp_error_class, acp_error_reason, acp_turn_state,
 };
 use crate::provider::{
     ANTIGRAVITY_MIN_STEER_VERSION, OptionRefusal, RefusedOption, model_unavailable_refusal,
@@ -191,14 +191,14 @@ impl AntigravityRuntimeError {
     }
 }
 
+const OVERSIZED_UPDATE_SKIPPED_WARNING: &str = "Skipped an oversized update; the turn continued.";
+const LINE_TOO_LONG_FAILURE_MESSAGE: &str = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+
 /// Fixed user-readable description for a sanitized ACP transport failure reason (no em dashes, no
 /// raw stderr, paths, tokens, or uncorrelated response IDs).
 pub(crate) fn antigravity_transport_message(reason: &str) -> String {
     match reason {
-        "line_too_long" => {
-            "Antigravity sent a message longer than BiBCode accepts (transport_error: line_too_long)"
-                .to_owned()
-        }
+        "line_too_long" => LINE_TOO_LONG_FAILURE_MESSAGE.to_owned(),
         "connection_closed" => {
             "Antigravity connection closed unexpectedly (transport_error: connection_closed)"
                 .to_owned()
@@ -254,6 +254,7 @@ impl AntigravityPromptReceipt {
         self.accepted.await.unwrap_or_else(|_| {
             Err(AcpProtocolError::Closed {
                 reason: "Antigravity prompt acceptance task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into())
         })
@@ -264,6 +265,7 @@ impl AntigravityPromptReceipt {
         self.completion.await.unwrap_or_else(|_| {
             Err(AcpProtocolError::Closed {
                 reason: "Antigravity prompt receipt task ended without an outcome".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
             }
             .into())
         })
@@ -353,6 +355,30 @@ impl PreviousPrompt {
     }
 }
 
+struct OpenToolItem {
+    item_type: &'static str,
+    detail: String,
+}
+
+#[derive(Default)]
+struct TurnToolSettlement {
+    open_items: HashMap<String, OpenToolItem>,
+    skipped_tool_ids: HashSet<String>,
+    skipped_unknown_tool: bool,
+}
+
+impl TurnToolSettlement {
+    fn into_items_to_settle(self) -> Vec<(String, OpenToolItem)> {
+        let mut items: Vec<(String, OpenToolItem)> = self
+            .open_items
+            .into_iter()
+            .filter(|(id, _)| self.skipped_unknown_tool || self.skipped_tool_ids.contains(id))
+            .collect();
+        items.sort_by(|(a, _), (b, _)| a.cmp(b));
+        items
+    }
+}
+
 struct Gate {
     /// `None` until the open call and every update queued before its answer are handled, so a
     /// replayed history is dropped and no request during the open is answered.
@@ -386,6 +412,8 @@ struct Gate {
     /// sent it, so an older answer never confirms a newer setting.
     mode_generation: u64,
     pending: HashMap<String, PendingRequest>,
+    /// Open tool items and skipped oversized tool updates keyed by `(session_id, turn_id)`.
+    tool_settlements: HashMap<(String, String), TurnToolSettlement>,
 }
 
 struct ClearedActiveTurn {
@@ -393,6 +421,7 @@ struct ClearedActiveTurn {
     quota_notice: Option<QuotaLimitNotice>,
     quota_published: Option<QuotaLimitNotice>,
     prev_unpublished_notice: Option<QuotaLimitNotice>,
+    tool_settlement: Option<TurnToolSettlement>,
 }
 
 impl Gate {
@@ -402,6 +431,10 @@ impl Gate {
     }
 
     fn clear_active_turn(&mut self, turn_id: &str) -> ClearedActiveTurn {
+        let tool_settlement = self.session_id.as_ref().and_then(|sid| {
+            self.tool_settlements
+                .remove(&(sid.clone(), turn_id.to_owned()))
+        });
         let (quota_notice, quota_published, prev_unpublished_notice) =
             if self.active_turn.as_deref() == Some(turn_id) {
                 self.active_turn = None;
@@ -426,6 +459,7 @@ impl Gate {
             quota_notice,
             quota_published,
             prev_unpublished_notice,
+            tool_settlement,
         }
     }
 
@@ -536,7 +570,7 @@ impl AntigravitySessionRuntime {
     pub fn new(
         options: AntigravitySessionOptions,
         connection: AcpJsonRpcConnection,
-        mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        mut incoming: mpsc::Receiver<IncomingEvent>,
     ) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let gate = Gate {
@@ -559,6 +593,7 @@ impl AntigravitySessionRuntime {
             mode_unconfirmed: true,
             mode_generation: 0,
             pending: HashMap::new(),
+            tool_settlements: HashMap::new(),
         };
         let runtime = Self {
             inner: Arc::new(RuntimeInner {
@@ -1066,6 +1101,7 @@ impl AntigravitySessionRuntime {
             return Err(AntigravityRuntimeError::Protocol(
                 AcpProtocolError::Closed {
                     reason: "Antigravity session retired".to_owned(),
+                    cause: AcpCloseCause::ConnectionClosed,
                 },
             ));
         }
@@ -1277,16 +1313,18 @@ impl AntigravitySessionRuntime {
         prev_has_update: bool,
         new_seq: u64,
     ) {
+        struct SettlePreviousState {
+            pending: Vec<(String, PendingRequest)>,
+            quota_notice: Option<QuotaLimitNotice>,
+            quota_published: Option<QuotaLimitNotice>,
+            delivery_accepted: bool,
+            prev_result: Result<Value, AntigravityRuntimeError>,
+            tool_settlement: Option<TurnToolSettlement>,
+        }
         enum RollbackOutcome {
             None,
             PublishRestoredNotice(QuotaLimitNotice),
-            SettlePrevious {
-                pending: Vec<(String, PendingRequest)>,
-                quota_notice: Option<QuotaLimitNotice>,
-                quota_published: Option<QuotaLimitNotice>,
-                delivery_accepted: bool,
-                prev_result: Result<Value, AntigravityRuntimeError>,
-            },
+            SettlePrevious(Box<SettlePreviousState>),
         }
         let outcome = {
             let mut gate = self.inner.gate.lock().await;
@@ -1306,13 +1344,14 @@ impl AntigravitySessionRuntime {
                         ..
                     }) if seq == prev_seq => {
                         let cleared = gate.clear_active_turn(turn_id);
-                        RollbackOutcome::SettlePrevious {
+                        RollbackOutcome::SettlePrevious(Box::new(SettlePreviousState {
                             pending: cleared.pending,
                             quota_notice,
                             quota_published,
                             delivery_accepted: had_update,
                             prev_result,
-                        }
+                            tool_settlement: cleared.tool_settlement,
+                        }))
                     }
                     other => {
                         gate.active_prompt_seq = prev_seq;
@@ -1343,13 +1382,15 @@ impl AntigravitySessionRuntime {
             RollbackOutcome::PublishRestoredNotice(notice) => {
                 self.emit_usage_limit_warning(turn_id, &notice);
             }
-            RollbackOutcome::SettlePrevious {
-                pending,
-                quota_notice,
-                quota_published,
-                delivery_accepted,
-                prev_result,
-            } => {
+            RollbackOutcome::SettlePrevious(state) => {
+                let SettlePreviousState {
+                    pending,
+                    quota_notice,
+                    quota_published,
+                    delivery_accepted,
+                    prev_result,
+                    tool_settlement,
+                } = *state;
                 self.cancel_pending_requests(pending).await;
                 let _ = self
                     .emit_prompt_completion(
@@ -1359,6 +1400,7 @@ impl AntigravitySessionRuntime {
                         quota_published,
                         None,
                         delivery_accepted,
+                        tool_settlement,
                     )
                     .await;
             }
@@ -1465,6 +1507,26 @@ impl AntigravitySessionRuntime {
         self.emit("runtime.warning", Some(turn_id.to_owned()), None, payload);
     }
 
+    fn settle_skipped_tools(&self, turn_id: &str, settlement: Option<TurnToolSettlement>) {
+        let Some(settlement) = settlement else {
+            return;
+        };
+        for (item_id, item) in settlement.into_items_to_settle() {
+            self.emit(
+                "item.completed",
+                Some(turn_id.to_owned()),
+                None,
+                json!({
+                    "itemType": item.item_type,
+                    "itemId": item_id,
+                    "status": "completed",
+                    "detail": item.detail,
+                }),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn emit_prompt_completion(
         &self,
         turn_id: String,
@@ -1473,6 +1535,7 @@ impl AntigravitySessionRuntime {
         published_quota_notice: Option<QuotaLimitNotice>,
         cancelled_prev_notice: Option<QuotaLimitNotice>,
         delivery_accepted: bool,
+        tool_settlement: Option<TurnToolSettlement>,
     ) -> Result<(), AntigravityRuntimeError> {
         let abandoned = self.inner.abandoned_turns.lock().await.remove(&turn_id);
         let emit_quota = |notice: QuotaLimitNotice, ensure_warning: bool| {
@@ -1527,6 +1590,9 @@ impl AntigravitySessionRuntime {
                     payload["errorMessage"] = json!(message);
                 }
                 if !abandoned {
+                    if stop_reason != "cancelled" {
+                        self.settle_skipped_tools(&turn_id, tool_settlement);
+                    }
                     self.emit("turn.completed", Some(turn_id), None, payload);
                 }
                 Ok(())
@@ -1603,6 +1669,7 @@ impl AntigravitySessionRuntime {
                 quota_published: Option<QuotaLimitNotice>,
                 delivery_accepted: bool,
                 prev_result: Result<Value, AntigravityRuntimeError>,
+                tool_settlement: Option<TurnToolSettlement>,
             },
             CompleteTurn {
                 pending: Vec<(String, PendingRequest)>,
@@ -1611,6 +1678,7 @@ impl AntigravitySessionRuntime {
                 cancelled_prev_notice: Option<QuotaLimitNotice>,
                 delivery_accepted: bool,
                 result: Result<Value, AntigravityRuntimeError>,
+                tool_settlement: Option<TurnToolSettlement>,
             },
         }
 
@@ -1668,6 +1736,7 @@ impl AntigravitySessionRuntime {
                                 quota_published: prev.quota_published,
                                 delivery_accepted: prev.had_update,
                                 prev_result,
+                                tool_settlement: cleared.tool_settlement,
                             }
                         } else {
                             gate.active_prompt_seq = prev.seq;
@@ -1702,6 +1771,7 @@ impl AntigravitySessionRuntime {
                             cancelled_prev_notice: cleared.prev_unpublished_notice,
                             delivery_accepted,
                             result,
+                            tool_settlement: cleared.tool_settlement,
                         }
                     }
                 } else {
@@ -1730,6 +1800,7 @@ impl AntigravitySessionRuntime {
                     quota_published,
                     delivery_accepted,
                     prev_result,
+                    tool_settlement,
                 } => {
                     runtime.cancel_pending_requests(pending).await;
                     let _ = runtime
@@ -1740,6 +1811,7 @@ impl AntigravitySessionRuntime {
                             quota_published,
                             None,
                             delivery_accepted,
+                            tool_settlement,
                         )
                         .await;
                     Err(steer_error)
@@ -1751,6 +1823,7 @@ impl AntigravitySessionRuntime {
                     cancelled_prev_notice,
                     delivery_accepted,
                     result,
+                    tool_settlement,
                 } => {
                     runtime.cancel_pending_requests(pending).await;
                     runtime
@@ -1761,6 +1834,7 @@ impl AntigravitySessionRuntime {
                             quota_published,
                             cancelled_prev_notice,
                             delivery_accepted,
+                            tool_settlement,
                         )
                         .await
                 }
@@ -1848,6 +1922,9 @@ impl AntigravitySessionRuntime {
                 gate.active_prompt_quota_notice = None;
                 gate.active_prompt_quota_published = None;
                 gate.steer_in_flight = None;
+                if let Some(sid) = gate.session_id.clone() {
+                    gate.tool_settlements.remove(&(sid, turn_id.clone()));
+                }
                 let unpublished_prev_notice = gate
                     .previous_prompt
                     .take()
@@ -1856,6 +1933,7 @@ impl AntigravitySessionRuntime {
                 gate.resolve_pending_accept(Err(AntigravityRuntimeError::Protocol(
                     AcpProtocolError::Closed {
                         reason: "Antigravity did not end the cancelled turn".to_owned(),
+                        cause: AcpCloseCause::ConnectionClosed,
                     },
                 )));
                 runtime
@@ -2072,8 +2150,51 @@ impl AntigravitySessionRuntime {
                     "dropped a provider stderr line"
                 );
             }
-            IncomingEvent::Closed { reason } => {
-                let error_reason = acp_error_reason(&AcpProtocolError::Closed { reason });
+            IncomingEvent::SkippedOversizedNotification {
+                session_id,
+                session_update,
+                tool_call_id,
+                bytes_seen: _,
+            } => {
+                let active_turn_id = {
+                    let mut gate = self.inner.gate.lock().await;
+                    let Some(current_session_id) = gate.session_id.clone() else {
+                        return;
+                    };
+                    if let Some(ref event_session_id) = session_id
+                        && event_session_id != &current_session_id
+                    {
+                        return;
+                    }
+                    let Some(turn_id) = gate
+                        .active_turn
+                        .clone()
+                        .filter(|turn| gate.cancelled_turn.as_ref() != Some(turn))
+                    else {
+                        return;
+                    };
+                    let entry = gate
+                        .tool_settlements
+                        .entry((current_session_id, turn_id.clone()))
+                        .or_default();
+                    if let Some(ref tc_id) = tool_call_id {
+                        entry.skipped_tool_ids.insert(tc_id.clone());
+                    } else if matches!(
+                        session_update.as_deref(),
+                        None | Some("tool_call" | "tool_call_update")
+                    ) {
+                        entry.skipped_unknown_tool = true;
+                    }
+                    turn_id
+                };
+                let mut payload = json!({ "message": OVERSIZED_UPDATE_SKIPPED_WARNING });
+                if let Some(tc_id) = tool_call_id {
+                    payload["toolCallId"] = json!(tc_id);
+                }
+                self.emit("runtime.warning", Some(active_turn_id), None, payload);
+            }
+            IncomingEvent::Closed { reason, cause } => {
+                let error_reason = acp_error_reason(&AcpProtocolError::Closed { reason, cause });
                 self.emit(
                     "session.exited",
                     None,
@@ -2228,15 +2349,52 @@ impl AntigravitySessionRuntime {
                     Some("failed") => ("item.completed", "failed"),
                     _ => ("item.updated", "inProgress"),
                 };
+                let tool_item_type = item_type(update.get("kind").and_then(Value::as_str));
+                let tool_item_id = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool-call");
+                let detail = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let (Some(sid), Some(active_turn)) = (session_id.as_ref(), turn_id.as_ref()) {
+                    let mut gate = self.inner.gate.lock().await;
+                    let key = (sid.clone(), active_turn.clone());
+                    if event_type == "item.completed" {
+                        if let Some(settlement) = gate.tool_settlements.get_mut(&key) {
+                            settlement.open_items.remove(tool_item_id);
+                            settlement.skipped_tool_ids.remove(tool_item_id);
+                        }
+                    } else {
+                        let settlement = gate.tool_settlements.entry(key).or_default();
+                        let resolved_detail = if detail.is_empty() {
+                            settlement
+                                .open_items
+                                .get(tool_item_id)
+                                .map(|existing| existing.detail.clone())
+                                .unwrap_or_default()
+                        } else {
+                            detail.to_owned()
+                        };
+                        settlement.open_items.insert(
+                            tool_item_id.to_owned(),
+                            OpenToolItem {
+                                item_type: tool_item_type,
+                                detail: resolved_detail,
+                            },
+                        );
+                    }
+                }
                 self.emit(
                     event_type,
                     turn_id,
                     None,
                     json!({
-                        "itemType": item_type(update.get("kind").and_then(Value::as_str)),
-                        "itemId": update.get("toolCallId").and_then(Value::as_str).unwrap_or("tool-call"),
+                        "itemType": tool_item_type,
+                        "itemId": tool_item_id,
                         "status": status,
-                        "detail": update.get("title").and_then(Value::as_str).unwrap_or_default(),
+                        "detail": detail,
                     }),
                 );
             }

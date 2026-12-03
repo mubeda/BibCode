@@ -5,12 +5,14 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import {
+  BearerConnectionProfile,
   type ConnectionCatalogEntry,
   type ConnectionRegistration,
   ConnectionCredential,
   ConnectionProfile,
 } from "../connection/catalog.ts";
 import {
+  BearerConnectionTarget,
   type ConnectionTarget,
   PersistedConnectionTarget,
   withPersistedTargetLabel,
@@ -19,6 +21,8 @@ import * as TokenStore from "../authorization/tokenStore.ts";
 import {
   AcceptedStorageIdentitySchema,
   type ConnectionRegistrationRemovalResult,
+  type ConnectionReplacement,
+  type ConnectionReplacementResult,
 } from "./persistence.ts";
 
 export const StoredConnectionCredential = Schema.Struct({
@@ -173,6 +177,213 @@ export function replaceSavedConnectionCredential(
       connectionId,
       credential,
     }),
+  };
+}
+
+/**
+ * Atomically updates a saved credential only while a saved environment owns
+ * `connectionId` and `predicate(current)` holds. Returns null otherwise.
+ */
+export function compareAndSwapCredentialInCatalog(
+  document: ConnectionCatalogDocument,
+  connectionId: string,
+  predicate: (current: ConnectionCredential) => boolean,
+  next: ConnectionCredential | ((current: ConnectionCredential) => ConnectionCredential),
+): ConnectionCatalogDocument | null {
+  if (!document.targets.some((target) => connectionIdOf(target) === connectionId)) {
+    return null;
+  }
+  const existing = document.credentials.find((entry) => entry.connectionId === connectionId);
+  if (existing === undefined || !predicate(existing.credential)) {
+    return null;
+  }
+  const nextCredential = typeof next === "function" ? next(existing.credential) : next;
+  return {
+    ...document,
+    credentials: replaceCatalogValue(document.credentials, (value) => value.connectionId, {
+      connectionId,
+      credential: nextCredential,
+    }),
+  };
+}
+
+export interface ProfileExpiresAtSwapResult {
+  readonly document: ConnectionCatalogDocument;
+  readonly swapped: boolean;
+}
+
+/**
+ * Atomically updates only `expiresAt` on the live `BearerConnectionProfile`
+ * when a saved environment still owns `connectionId` and the current saved
+ * bearer credential token equals `expectedToken`. Leaves `httpBaseUrl`,
+ * `wsBaseUrl`, `hostKey`, and `label` untouched.
+ */
+export function compareAndSwapProfileExpiresAtInCatalog(
+  document: ConnectionCatalogDocument,
+  connectionId: string,
+  expectedToken: string,
+  expiresAt: string,
+): ProfileExpiresAtSwapResult {
+  if (!document.targets.some((target) => connectionIdOf(target) === connectionId)) {
+    return { document, swapped: false };
+  }
+  const existingCredential = document.credentials.find(
+    (entry) => entry.connectionId === connectionId,
+  )?.credential;
+  if (
+    existingCredential === undefined ||
+    existingCredential._tag !== "BearerConnectionCredential" ||
+    existingCredential.token !== expectedToken
+  ) {
+    return { document, swapped: false };
+  }
+  const existingProfile = document.profiles.find(
+    (profile) => profile.connectionId === connectionId,
+  );
+  if (
+    existingProfile === undefined ||
+    existingProfile._tag !== "BearerConnectionProfile" ||
+    existingProfile.expiresAt === expiresAt
+  ) {
+    return { document, swapped: false };
+  }
+  const nextProfile = new BearerConnectionProfile({
+    ...existingProfile,
+    expiresAt,
+  });
+  return {
+    document: {
+      ...document,
+      profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, nextProfile),
+    },
+    swapped: true,
+  };
+}
+
+export interface ConditionalConnectionReplacement extends ConnectionReplacementResult {
+  readonly document: ConnectionCatalogDocument;
+}
+
+/**
+ * Replaces a saved bearer connection's endpoints, host key, expiry, and
+ * credential in place while preserving its local alias (`target.label`).
+ * Refuses concurrent deletion, mismatched `expectedHostKey`, or mismatched `expectedCredentialToken`.
+ */
+export function replaceConnectionInCatalog(
+  document: ConnectionCatalogDocument,
+  replacement: ConnectionReplacement,
+): ConditionalConnectionReplacement {
+  const currentTarget = document.targets.find(
+    (candidate) => candidate.environmentId === replacement.environmentId,
+  );
+  if (currentTarget === undefined) {
+    return { document, replaced: false, current: null, previous: null };
+  }
+  const current = connectionCatalogEntryFromDocument(document, currentTarget);
+  if (
+    currentTarget._tag !== "BearerConnectionTarget" ||
+    currentTarget.connectionId !== replacement.expectedConnectionId
+  ) {
+    return { document, replaced: false, current, previous: null };
+  }
+  const currentProfile = document.profiles.find(
+    (candidate) => candidate.connectionId === currentTarget.connectionId,
+  );
+  if (currentProfile === undefined || currentProfile._tag !== "BearerConnectionProfile") {
+    return { document, replaced: false, current, previous: null };
+  }
+  if (
+    replacement.expectedHostKey !== undefined &&
+    currentProfile.hostKey !== replacement.expectedHostKey
+  ) {
+    return { document, replaced: false, current, previous: null };
+  }
+  if (replacement.expectedAcceptedIdentity !== undefined) {
+    const expectedIdentity = replacement.expectedAcceptedIdentity;
+    const currentAccepted =
+      document.acceptedStorageIdentities.find(
+        (candidate) => candidate.targetKey === expectedIdentity.targetKey,
+      )?.storageInstanceId ?? null;
+    if (currentAccepted !== expectedIdentity.storageInstanceId) {
+      return { document, replaced: false, current, previous: null };
+    }
+  }
+  if (replacement.nextAcceptedIdentity !== undefined) {
+    const nextIdentity = replacement.nextAcceptedIdentity;
+    const currentAccepted =
+      document.acceptedStorageIdentities.find(
+        (candidate) => candidate.targetKey === nextIdentity.targetKey,
+      )?.storageInstanceId ?? null;
+    if (currentAccepted !== nextIdentity.expectedStorageInstanceId) {
+      return { document, replaced: false, current, previous: null };
+    }
+  }
+  const currentCredential =
+    document.credentials.find((candidate) => candidate.connectionId === currentTarget.connectionId)
+      ?.credential ?? null;
+  if (
+    replacement.expectedCredentialToken !== undefined &&
+    (currentCredential === null ||
+      currentCredential._tag !== "BearerConnectionCredential" ||
+      currentCredential.token !== replacement.expectedCredentialToken)
+  ) {
+    return { document, replaced: false, current, previous: null };
+  }
+
+  const nextTarget = new BearerConnectionTarget({
+    ...currentTarget,
+    serverEnvironmentId:
+      replacement.serverEnvironmentId !== undefined
+        ? replacement.serverEnvironmentId
+        : currentTarget.serverEnvironmentId,
+  });
+  const nextProfile = new BearerConnectionProfile({
+    ...currentProfile,
+    label: currentTarget.label,
+    httpBaseUrl: replacement.httpBaseUrl,
+    wsBaseUrl: replacement.wsBaseUrl,
+    hostKey: replacement.hostKey,
+    expiresAt: replacement.expiresAt,
+  });
+  const nextAcceptedStorageIdentities =
+    replacement.nextAcceptedIdentity === undefined
+      ? document.acceptedStorageIdentities
+      : replacement.nextAcceptedIdentity.storageInstanceId === null
+        ? removeCatalogValue(
+            document.acceptedStorageIdentities,
+            (value) => value.targetKey,
+            replacement.nextAcceptedIdentity.targetKey,
+          )
+        : replaceCatalogValue(document.acceptedStorageIdentities, (value) => value.targetKey, {
+            targetKey: replacement.nextAcceptedIdentity.targetKey,
+            storageInstanceId: replacement.nextAcceptedIdentity.storageInstanceId,
+          });
+  const nextDocument: ConnectionCatalogDocument = {
+    ...document,
+    targets: document.targets.map((candidate) =>
+      candidate.environmentId === replacement.environmentId ? nextTarget : candidate,
+    ),
+    profiles: replaceCatalogValue(document.profiles, (value) => value.connectionId, nextProfile),
+    credentials:
+      replacement.credential === null
+        ? document.credentials.filter((value) => value.connectionId !== currentTarget.connectionId)
+        : replaceCatalogValue(document.credentials, (value) => value.connectionId, {
+            connectionId: currentTarget.connectionId,
+            credential: replacement.credential,
+          }),
+    acceptedStorageIdentities: nextAcceptedStorageIdentities,
+  };
+
+  return {
+    document: nextDocument,
+    replaced: true,
+    current: { target: nextTarget, profile: Option.some(nextProfile) },
+    previous: {
+      target: currentTarget,
+      profile: currentProfile,
+      credential: currentCredential,
+    },
+    ...(replacement.nextAcceptedIdentity !== undefined ? { acceptedIdentityUpdated: true } : {}),
   };
 }
 

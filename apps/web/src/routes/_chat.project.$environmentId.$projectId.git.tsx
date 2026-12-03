@@ -55,7 +55,33 @@ function GitManagerRouteView() {
   if (!projectExists || hostThreadRef !== null) return null;
   return (
     <ChatRouteInset>
-      <GitManagerPanel projectRef={projectRef} />
+      <GitManagerPanel
+        projectRef={projectRef}
+        onOpenProject={(targetProjectRef) => {
+          void navigate({
+            to: "/project/$environmentId/$projectId/git",
+            params: {
+              environmentId: targetProjectRef.environmentId,
+              projectId: targetProjectRef.projectId,
+            },
+          });
+        }}
+        onOpenPullRequestsSurface={(targetProjectRef) => {
+          void navigate({
+            to: "/project/$environmentId/$projectId/pull-requests",
+            params: {
+              environmentId: targetProjectRef.environmentId,
+              projectId: targetProjectRef.projectId,
+            },
+          });
+        }}
+        onOpenThread={(targetThreadRef) => {
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(targetThreadRef),
+          });
+        }}
+      />
     </ChatRouteInset>
   );
 }

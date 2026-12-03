@@ -44,4 +44,19 @@ describe("ThreadErrorBanner", () => {
     const markup = renderToStaticMarkup(<ThreadErrorBanner error="Something failed." />);
     expect(markup).not.toContain("<button");
   });
+
+  it("renders line_too_long oversized-update attribution and continuation body without em dashes or connection-lost wording", () => {
+    const markup = renderToStaticMarkup(
+      <ThreadErrorBanner
+        attribution="Antigravity sent an update that was too large to display"
+        error="The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue."
+        onDismiss={() => {}}
+      />,
+    );
+    expect(markup).toContain("Antigravity sent an update that was too large to display");
+    expect(markup).toContain("8 MiB limit");
+    expect(markup).toContain("Send your next message to continue.");
+    expect(markup).not.toContain("lost its connection");
+    expect(markup).not.toContain("—");
+  });
 });

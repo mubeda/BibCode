@@ -229,9 +229,11 @@ async function assertPendingPairingCannotReconnect(
   const channel = await openEncryptedTestSocket(serverUrl!, hostKey);
   try {
     channel.sendMessage(JSON.stringify({ type: "e2ee_auth", bearer: credential }));
-    expect(JSON.parse(await channel.nextMessage())).toEqual({
+    expect(JSON.parse(await channel.nextMessage())).toMatchObject({
       type: "e2ee_error",
       code: "unauthorized",
+      reason: "pending_delivery",
+      traceId: expect.any(String),
     });
   } finally {
     channel.close();

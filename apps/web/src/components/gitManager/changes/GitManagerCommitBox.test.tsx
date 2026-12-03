@@ -165,6 +165,126 @@ describe("GitManagerCommitBox", () => {
       useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message,
     ).not.toContain("Co-Authored-By");
   });
+
+  it("populates the shared draft from AI commit message generation and gates Review with AI", async () => {
+    const onGenerateCommitMessage = vi.fn(async () => "feat: generated message\n\nBody text");
+    const onStartReview = vi.fn();
+
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      onGenerateCommitMessage,
+      generateCommitMessageDisabledReason: null,
+      reviewDisabledReason: null,
+      reviewLauncher: { threadId: "t-1", threadCwd: "/repo", onStartReview },
+    });
+
+    await act(async () => buttonWithText("Generate commit message").click());
+    await vi.waitFor(() => expect(onGenerateCommitMessage).toHaveBeenCalledOnce());
+    expect(useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message).toBe(
+      "feat: generated message\n\nBody text",
+    );
+
+    const reviewBtn = buttonWithText("Review with AI");
+    expect(reviewBtn.disabled).toBe(false);
+    await act(async () => reviewBtn.click());
+    expect(onStartReview).toHaveBeenCalledOnce();
+
+    // Worktree cwd mismatch disables Review with AI with an explicit explanation
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      reviewDisabledReason: null,
+      reviewLauncher: { threadId: "t-1", threadCwd: "/repo/other-worktree", onStartReview },
+    });
+    expect(buttonWithText("Review with AI").disabled).toBe(true);
+    expect(container.textContent).toContain("/repo/other-worktree");
+  });
+
+  it("uses an accurate generate tooltip, ignores stale async completions after user edits, and honors reviewLauncher.disabledReason", async () => {
+    let resolveGenerate: ((value: string | null) => void) | undefined;
+    const onGenerateCommitMessage = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveGenerate = resolve;
+        }),
+    );
+    const onStartReview = vi.fn();
+
+    await renderCommitBox({
+      includedPaths: ["src/panel.tsx"],
+      onGenerateCommitMessage,
+      generateCommitMessageDisabledReason: null,
+      reviewDisabledReason: null,
+      reviewLauncher: {
+        threadId: "t-1",
+        threadCwd: "/repo",
+        disabledReason: "Save or send a message before starting a code review.",
+        onStartReview,
+      },
+    });
+
+    const generateButton = buttonWithText("Generate commit message");
+    expect(generateButton.title).toBe("Generate commit message");
+    expect(buttonWithText("Review with AI").disabled).toBe(true);
+    await act(async () => buttonWithText("Review with AI").click());
+    expect(onStartReview).not.toHaveBeenCalled();
+
+    // Start commit message generation and type edits while the async request is in flight.
+    await act(async () => generateButton.click());
+    const summaryInput = container.querySelector<HTMLInputElement>("#git-manager-summary")!;
+    await changeInput(summaryInput, "wip: user typed summary");
+
+    await act(async () => {
+      resolveGenerate?.("feat: stale generated message");
+      await Promise.resolve();
+    });
+
+    expect(summaryInput.value).toBe("wip: user typed summary");
+    expect(useSourceControlPanelStore.getState().byCwdKey["environment-1::/repo"]?.message).toBe(
+      "wip: user typed summary",
+    );
+  });
+
+  it("preserves newer draft message and co-authors edited while a Git Manager commit is in flight", async () => {
+    const cwdKey = "environment-1::/repo";
+    const alice = { name: "Alice Example", email: "alice@example.test" };
+    const bob = { name: "Bob Example", email: "bob@example.test" };
+    useSourceControlPanelStore.getState().setCwdMessage(cwdKey, "Initial summary");
+    useSourceControlPanelStore.getState().setCwdCoAuthors(cwdKey, [alice]);
+
+    let resolveCommit: (() => void) | null = null;
+    const onCommit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCommit = resolve;
+        }),
+    );
+
+    await renderCommitBox({
+      includedPaths: ["src/app.ts"],
+      onCommit,
+    });
+
+    await act(async () => buttonWithText("Commit 1 files to main").click());
+    await vi.waitFor(() => expect(onCommit).toHaveBeenCalledOnce());
+
+    // Simulate another window updating the shared draft + co-authors while the commit is in flight.
+    await act(async () => {
+      useSourceControlPanelStore.getState().setCwdMessage(cwdKey, "Follow-up summary");
+      useSourceControlPanelStore.getState().setCwdCoAuthors(cwdKey, [bob]);
+    });
+
+    await act(async () => {
+      resolveCommit?.();
+      await Promise.resolve();
+    });
+
+    expect(useSourceControlPanelStore.getState().byCwdKey[cwdKey]).toEqual(
+      expect.objectContaining({
+        message: "Follow-up summary",
+        coAuthors: [bob],
+      }),
+    );
+  });
 });
 
 describe("GitManagerUndoCommitStrip", () => {

@@ -15,6 +15,9 @@ const decodeExecutionEnvironmentDescriptor = Schema.decodeUnknownSync(
 
 const gitManagerCapabilities = [
   "gitManagerReads",
+  "gitManagerCommitSearch",
+  "gitManagerSetUpstream",
+  "gitManagerBranchCompare",
   "gitManagerCommitOperations",
   "gitManagerBranchSyncOperations",
   "gitManagerStashMergeOperations",
@@ -22,6 +25,10 @@ const gitManagerCapabilities = [
   "gitManagerPartialStaging",
   "gitManagerRewriteOperations",
   "gitManagerTagOperations",
+  "gitManagerWorktreeLifecycle",
+  "gitManagerStashKeepIndex",
+  "gitManagerReflog",
+  "gitManagerRepoOverview",
   "gitManagerLiveSignal",
   "gitManagerPullRequests",
 ] as const;
@@ -78,6 +85,12 @@ describe("execution environment contracts", () => {
   it("sendRequests defaults to false and decodes true", () => {
     expect(decodeTerminalCapabilities({}).sendRequests).toBe(false);
     expect(decodeTerminalCapabilities({ sendRequests: true }).sendRequests).toBe(true);
+  });
+  it("defaults sessionRenewal and usageAccess off and preserves advertised support", () => {
+    expect(decodeTerminalCapabilities({}).sessionRenewal).toBe(false);
+    expect(decodeTerminalCapabilities({ sessionRenewal: true }).sessionRenewal).toBe(true);
+    expect(decodeTerminalCapabilities({}).usageAccess).toBe(false);
+    expect(decodeTerminalCapabilities({ usageAccess: true }).usageAccess).toBe(true);
   });
   it("reads host metrics as off for an older server and keeps advertised support", () => {
     expect(decodeTerminalCapabilities({}).hostMetrics).toBe(false);
@@ -141,6 +154,13 @@ describe("execution environment contracts", () => {
   it("defaults the diagnostic logs capability off for older servers", () => {
     expect(decodeTerminalCapabilities({}).diagnosticLogs).toBe(false);
     expect(decodeTerminalCapabilities({ diagnosticLogs: true }).diagnosticLogs).toBe(true);
+  });
+
+  it("defaults storageTimeoutDiagnostics off for older servers and preserves advertised support", () => {
+    expect(decodeTerminalCapabilities({}).storageTimeoutDiagnostics).toBe(false);
+    expect(
+      decodeTerminalCapabilities({ storageTimeoutDiagnostics: true }).storageTimeoutDiagnostics,
+    ).toBe(true);
   });
 
   it("defaults the profiler capability off for older servers and preserves advertised support", () => {

@@ -127,6 +127,10 @@
           },
           "agentMessaging": {
             "enabled": false
+          },
+          "usageAccess": {
+            "claude": "ask",
+            "codex": "ask"
           }
         }
       }

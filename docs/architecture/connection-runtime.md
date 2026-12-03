@@ -300,6 +300,88 @@ non-null bearer `hostKey` is `e2ee`, null is `unencrypted`, relay and SSH are
 direct profiles remain usable but surface re-pair guidance instead of silently
 claiming encrypted transport.
 
+`BearerConnectionProfile` and `BearerConnectionCredential` additively store
+nullable `expiresAt`, and `BearerConnectionCredential` additively stores optional
+`stagedBearerToken` and `stagedExpiresAt` for two-phase sliding renewal. All
+dual-slot credential transitions (`compareAndSwapCredential`) use compare-and-swap
+so a delayed tab or stale acknowledgement cannot overwrite a newer promoted or
+re-paired credential, and profile `expiresAt` backfill uses
+`ConnectionProfileStore.compareAndSwapExpiresAt` (keyed on matching the
+authenticated bearer token inside the catalog transaction) so it never restores
+stale endpoints or host keys. Re-pair replacements (`replaceBearerConnection`)
+also guard `expectedHostKey`, `expectedCredentialToken` (when a saved bearer
+credential exists), `expectedAcceptedIdentity`, and `nextAcceptedIdentity`,
+atomically verifying
+`currentStorageInstanceId === previousAccepted` and writing the accepted identity
+in the same catalog transaction as the profile and credential while keeping the
+new supervisor stopped (`desired: false`), and then uninterruptibly marking
+authority owned and waking the supervisor (`retryNow`) or restoring the prior
+entry and accepted identity on rollback.
+
+When a saved remote bearer connection has post-auth catalog work (promotion,
+expiry backfill, or renewal eligibility), `ConnectionDriver` reports
+`configuring` with `session: null` immediately upon authentication before those
+catalog operations so slow persistence stays under the 120-second settings
+budget instead of the 15-second establishment deadline. It computes a single
+renewal decision right after authentication: when within 15 days and either
+lacking a pending `stagedBearerToken` or authenticated via the fallback slot,
+consumer subscriptions stay withheld (`session: null`) until storage identity
+verification and sliding renewal finish (publishing `gate.session` at
+`synchronizing` if renewal is skipped or fails without reconnect). Connections
+that do not attempt renewal (outside the 15-day window, including
+`expiresAt === null`, or non-bearer targets) publish `gate.session` at
+`configuring` and never start renewal on that socket; when a saved remote
+bearer with `capabilities.sessionRenewal` enabled and a finite `expiresAt`
+connects outside the 15-day window without `renewalFailed`,
+`EnvironmentSupervisor` races a scoped renewal wakeup (sleeping in <=24-hour
+chunks) that triggers an immediate reconnect once `< 15` days remain so
+sliding renewal runs on reconnect. When
+`capabilities.sessionRenewal` is enabled and the saved credential still matches,
+`ConnectionDriver` runs `auth.renewSession`, stages the replacement token via
+CAS, and sends `auth.confirmSessionRenewal`. Because confirmation atomically
+promotes the replacement, revokes the superseded session, and closes the live
+socket, the driver requests an immediate zero-backoff reconnect in
+`EnvironmentSupervisor` on confirmation success, or on an initial normal
+confirmation hitting an ambiguous `RpcClientError` transport failure (whereas a
+fallback-recovery confirmation hitting `RpcClientError` omits
+`immediateReconnect` so normal supervisor backoff applies), and
+`ConnectionResolver` prepares the staged token first with the active token as
+`fallbackBearerCredential`. On a definitive `auth.confirmSessionRenewal`
+rejection (`AuthSessionRenewalError` with `reason: "invalid-replacement"` or
+`"ineligible"`), and only when this attempt originally transitioned
+`stagedBearerToken` from empty (`stagedFromEmpty`), the driver CAS-clears
+`stagedBearerToken` so the next connect can retry renewal cleanly; on
+`store-error` or any fallback-recovery failure it leaves `stagedBearerToken`
+intact, keeps the connection open, and sets `renewalFailed` on the lease so the
+UI keeps pre-expiry Pair again warnings visible rather than suppressing them. It
+likewise sets `renewalFailed` when `auth.renewSession` fails, when fallback
+recovery fails while `stagedBearerToken` remains present, or when an unresolved
+staged token remains inside the renewal window. On reconnect,
+`RpcSessionFactory` promotes `stagedBearerToken` only when
+`authenticatedSlot === "primary"`, discards the staged slot only on
+signature-verified `revoked`, `unknown_session`, or `expired` rejections, and
+preserves both slots when `authenticatedSlot === "fallback"` after
+`pending_delivery` or transient errors. Staged `store_error` preserves its retry
+classification and `traceId` if fallback is rejected; when staged
+`pending_delivery` is followed by an active `revoked` or `unknown_session`
+rejection (and no newer saved credential exists), `RpcSessionFactory` runs one
+bounded re-probe of the staged token (connecting on `primary` if a concurrent
+tab just confirmed it, preserving a transient or `store_error` re-probe failure
+and its `traceId` while keeping the staged slot so the supervisor retries, or
+failing with the active rejection otherwise, while active `expired` blocks
+immediately without re-probing); double authoritative
+rejections surface `ConnectionBlockedError`, and before blocking any bearer
+attempt `RpcSessionFactory` checks whether another tab already updated the saved
+credential and converts stale-credential rejections to `immediateReconnect: true`.
+
+Structured `e2ee_error` frames carry optional `reason`, `expiredAt`, and
+`traceId`. A server `store_error` rejection maps to a retryable
+`ConnectionTransientError` (`reason: "store-error"`, projected with
+`retryable: true` and `canPairAgain: false`) rather than hard auth-blocking into
+Pair again, while bearer authentication rejections (`expired`, `revoked`,
+`unknown_session`, `claim_mismatch`, unknown future reasons, and legacy generic
+`unauthorized`) project `canPairAgain: true` for saved bearer remotes.
+
 ## Accepted storage identity
 
 The schema-v1 connection catalog additively stores accepted non-null storage
@@ -464,33 +546,84 @@ observable platform scenarios and supported recovery actions.
 ## Local store deadlines
 
 WebKit can leave an IndexedDB request pending without any event (#381). Every
-request the web connection storage makes therefore has a 10-second deadline
-(`CONNECTION_DATABASE_DEADLINE_MS` in `apps/web/src/connection/databaseHealth.ts`):
-the open, whether or not `blocked` fired, each read, each write transaction,
-and the recovery deletion (15 seconds). A host timer enforces it, because the
-catalog compare-and-set runs inside uninterruptible regions. A missed deadline
-aborts the transaction when it can, and fails the request with the existing
+request the web connection storage makes therefore has a 10-second visible
+deadline (`CONNECTION_DATABASE_DEADLINE_MS` in
+`apps/web/src/connection/databaseHealth.ts`): the open, whether or not `blocked`
+fired, each read, each write transaction, and the recovery deletion (15
+seconds). While `document.visibilityState !== "visible"`, the 10-second visible
+budget pauses so macOS WebKit background timer throttling does not trigger false
+deadlines, up to a 5-minute wall-clock safety cap from request start
+(`CONNECTION_DATABASE_HIDDEN_MAX_MS = 300_000`) so uninterruptible catalog
+operations remain bounded; non-browser environments where `document` is
+undefined fall back to a plain 10-second wall-clock timer with
+`visibilityState: "unknown"`. A host timer enforces it, because the catalog
+compare-and-set runs inside uninterruptible regions, and every settle path
+removes its `visibilitychange` listener. A missed deadline aborts the
+transaction when it can, and fails the request with the existing
 `ConnectionTransientError`. A write that misses its deadline says that its
-outcome is unknown. It is never reported as saved and the storage layer does
-not retry it. A write whose transaction IndexedDB aborts fails at once as not
-saved and leaves the store available. An event that arrives after the deadline
-is ignored, and a late open is closed. A recovery deletion that misses its
+outcome is unknown. It is never reported as saved and the storage layer does not
+retry it. A write whose transaction IndexedDB aborts fails at once as not saved
+and leaves the store available. An event that arrives after the deadline is
+ignored for request settlement, and a late open is always closed (even past the
+60-second late-answer diagnostic window). A recovery deletion that misses its
 deadline, blocked or silent, enters the same timed-out state, and its later
 events change nothing.
 
-The miss is published as `unavailable` connection-database health with
-`timedOut: true`. Publishing it mutes open monitors that started earlier, so a
-late success cannot report the store as ready. `ConnectionDatabaseRecoveryDialog`
-shows a timed-out store as not responding and tells the user to quit BiBCode
-and open it again. It offers only Copy diagnostics: no reset, because a reset
-of an unprotected store deletes saved servers for a condition a restart
-clears, and no Reload, because nothing shows that a reload in the same process
-recovers. There is no in-memory or fallback store.
+Missed deadlines are scoped by store and criticality (`apps/web/src/connection/storage.ts`):
+
+- **Cache-only operations** (`shell` and `thread` object stores — `saveShell`,
+  `saveThread`, `loadShell`, `loadThread`, `removeThread`, `clear` — plus
+  best-effort `catalog` quarantine writes) fail locally and log a content-free
+  warning without reporting global timed-out health, opening the blocking
+  recovery dialog, showing a toast, or changing `data-connection-store` from
+  `ready`.
+- **Blocking operations** (`open` on any host, and blocking IndexedDB-backed
+  `catalog` reads/compares/compare-and-sets when the catalog lives in IndexedDB)
+  publish `unavailable` connection-database health with `timedOut: true` and
+  `timeoutSource` (`"open" | "catalog" | "delete"`). Publishing it mutes open
+  monitors that started earlier and increments `timeoutGeneration`, so neither a
+  late open success nor a stale pre-timeout `catalog` request can report ready.
+  When the store timed out on `"catalog"` over an already-open handle, a
+  subsequent blocking `catalog` operation started at or after
+  `timeoutGeneration` that completes successfully automatically republishes
+  `ready` and closes `ConnectionDatabaseRecoveryDialog`; late `open` callbacks,
+  `shell`/`thread`/quarantine successes, `"delete"` timeouts, and `incompatible`
+  states never clear global health.
+
+`ConnectionDatabaseRecoveryDialog` shows a timed-out store as not responding and
+tells the user to quit BiBCode and open it again. It offers only Copy
+diagnostics: no reset, because a reset of an unprotected store deletes saved
+servers for a condition a restart clears, and no Reload, because nothing shows
+that a reload in the same process recovers. There is no in-memory or fallback
+store.
+
+Every missed IndexedDB deadline — whether cache-only, `open`, or `catalog` —
+also emits a content-free diagnostic record (`apps/web/src/connection/storageTimeoutDiagnostics.ts`,
+wired from `apps/web/src/routes/__root.tsx` via `startStorageTimeoutDiagnostics.ts`)
+carrying only a 16-hex `reportId`, `operation`, `store`, bounded `valueBytes`
+(`null` for non-writes or circular/non-serializable values), `elapsedMs`,
+`visibilityState`, and `lateAnswer` / `lateElapsedMs`. Records buffer in a
+validated, 20-entry FIFO `localStorage` queue (with multi-tab claim leases and
+safe fallback when `localStorage` is unavailable) so startup `open` timeouts and
+offline stalls survive restart, update in place if a late event arrives within
+60 seconds before flush (or emit a correlated follow-up with the same `reportId`
+if already flushed), and flush paced below 20 reports/minute over
+`diagnostics.reportStorageTimeout` only when the verified connected session
+advertises `capabilities.storageTimeoutDiagnostics`. When a primary server
+target exists, diagnostics flush only to that primary server; on hosted static
+or remote-only pages without a primary target, they flush to the currently
+active connected remote environment when it advertises the capability. Because
+`withDeadline` calls `transaction.abort()` at the deadline, a slow write that
+later answers typically observes `lateAnswer: "abort"` (or `"error"`) from its
+own abort, whereas late reads and opens observe `"success"` (or `"error"`).
+Entries dequeue only after `{ accepted: true }`, retain on `{ rateLimited: true }`
+or disconnect, and drop with a local warning on permanent authorization or
+validation errors.
 
 The dialog, which is mounted on every route, also sets
 `data-connection-store` on `<html>` (`connection/connectionStoreReadiness.ts`):
 `pending` until the catalog is ready, `ready` once it is, and `failed` when the
-runtime failed or the store timed out. The E2E harness waits on it.
+runtime failed or a blocking store operation timed out. The E2E harness waits on it.
 
 A failed open fails the connection runtime layer. The catalog atom then holds a
 failure, which `createEnvironmentCatalogAtoms` publishes as `failed: true` and
@@ -937,26 +1070,34 @@ branch-selection capabilities. Every field decodes to `false` when an older or
 third-party server omits it, and current WebSocket server configurations
 advertise them as `true`:
 
-| Capability                       | Surface it describes                                                         | Shipped false-or-missing behavior                                                                                                            |
-| -------------------------------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gitManagerReads`                | Panel shell, refs, history, diffs, stashes, and merge preview                | The project route renders **Git Manager Unavailable**, names the missing capability, and starts no Git Manager query or signal subscription. |
-| `gitManagerCommitOperations`     | Commit/amend, undo, and whole-file discard                                   | The Changes view remains readable and keeps these controls disabled with an explanatory reason.                                              |
-| `gitManagerPartialStaging`       | Partial stage, unstage, and discard                                          | The diff remains readable, but line/hunk mutation controls are disabled with an explanatory reason.                                          |
-| `gitManagerBranchSyncOperations` | Branch lifecycle and fetch/pull/push                                         | Declared and advertised, but the current React toolbar does not yet consult this field.                                                      |
-| `gitManagerStashMergeOperations` | Stash and merge operations                                                   | Declared and advertised, but the current React repository surfaces do not yet consult this field.                                            |
-| `gitManagerMergeIntoOperations`  | `merge-into`: merge into a branch that is not checked out                    | The Merge dialog hides its **Into** picker, so merges target only the checked-out branch.                                                    |
-| `gitManagerRewriteOperations`    | Rebase, cherry-pick, squash, reorder, revert, reset, and conflict operations | Declared and advertised, but the current React surface does not yet consult this field.                                                      |
-| `gitManagerTagOperations`        | Tag create, delete, and push                                                 | Declared and advertised, but the current React tag surface does not yet consult this field.                                                  |
-| `gitManagerLiveSignal`           | `subscribeGitManagerSignal`                                                  | Declared and advertised, but the current React panel does not yet use the field to suppress the subscription.                                |
-| `gitManagerPullRequests`         | Explicit pull-request and check reads                                        | Declared and advertised, but the current React provider pane does not yet consult this field.                                                |
-| `gitPullRequestBranchSelection`  | Reviewed source/target branches for request creation                         | Default false; the creation dialog and mutation session require support so an older server cannot ignore selected branches.                  |
+| Capability                       | Surface it describes                                                          | Shipped false-or-missing behavior                                                                                                                                                                                                                                                                             |
+| -------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gitManagerReads`                | Panel shell, refs, history, diffs, stashes, and merge preview                 | The project route renders **Git Manager Unavailable**, names the missing capability, and starts no Git Manager query or signal subscription.                                                                                                                                                                  |
+| `gitManagerCommitSearch`         | Dedicated `gitManager.searchCommits` OR-union commit search                   | The Graph search box is disabled with `"Requires a newer BiBCode server"`, while `This branch`/`All branches`/`HEAD` scope toggling keeps working via `pinnedTips`.                                                                                                                                           |
+| `gitManagerSetUpstream`          | `set-upstream` branch tracking configuration operation                        | **Set upstream** linking to an existing remote ref is disabled with `"Requires a newer BiBCode server"`, while network publish remains available.                                                                                                                                                             |
+| `gitManagerBranchCompare`        | Bounded three-dot `gitManager.compareBranch` and `range` diff source          | **Compare with default** is disabled with `"Requires a newer BiBCode server"`.                                                                                                                                                                                                                                |
+| `gitManagerCommitOperations`     | Commit/amend, undo, and whole-file discard                                    | The Commit view remains readable and keeps commit/amend/discard disabled; legacy single-step Undo (header Undo and Command Search Undo when `gitManagerReflog` is false) and the `undoCommit` path in the Undo dialog are disabled with `"This environment does not support Git Manager commit operations."`. |
+| `gitManagerPartialStaging`       | Partial stage, unstage, and discard                                           | The diff remains readable, but line/hunk mutation controls are disabled with an explanatory reason.                                                                                                                                                                                                           |
+| `gitManagerBranchSyncOperations` | Branch lifecycle and fetch/pull/push                                          | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` disable branch create/checkout/rename/delete, fetch/pull/push/publish, and Repo Overview sync controls with `"This environment does not support Git Manager branch and sync operations."`.                                                              |
+| `gitManagerStashMergeOperations` | Stash and merge operations                                                    | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` disable stash and merge controls and suppress `gitManager.getStashes` queries with `"This environment does not support Git Manager stash and merge operations."`.                                                                                       |
+| `gitManagerMergeIntoOperations`  | `merge-into`: merge into a branch that is not checked out                     | The Merge dialog hides its **Into** picker, so merges target only the checked-out branch.                                                                                                                                                                                                                     |
+| `gitManagerRewriteOperations`    | Rebase, cherry-pick, squash, reorder, revert, reset, and conflict operations  | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` disable rewrite controls, Reflog resets, and reflog-based Undo with `"This environment does not support Git Manager rewrite operations."`.                                                                                                              |
+| `gitManagerTagOperations`        | Tag create, delete, and push                                                  | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` disable tag create, delete, and push controls with `"This environment does not support Git Manager tag operations."`.                                                                                                                                   |
+| `gitManagerWorktreeLifecycle`    | `worktree-lock`, `worktree-unlock`, and `worktree.removeUnadopted`            | Lock, unlock, and unadopted worktree removal stay unavailable with `"Requires a newer BiBCode server"`, while older servers keep `worktree.removeUnadopted` blocked.                                                                                                                                          |
+| `gitManagerStashKeepIndex`       | `stash-push` `keepIndex` (`--keep-index`) option                              | The Stash tab disables only the **Keep staged** option with `"Requires a newer BiBCode server"` and never sends `keepIndex`, while standard stash create, apply, pop, and drop stay available.                                                                                                                |
+| `gitManagerReflog`               | Bounded `gitManager.getReflog` read and confirmation-bound reset guard        | The Reflog tab displays `"Requires a newer BiBCode server"` and avoids issuing `gitManager.getReflog`; header Undo and Command Search Undo fall back to single-step `undoCommit` when `gitManagerCommitOperations` is true.                                                                                   |
+| `gitManagerRepoOverview`         | Ownership-verified per-project `gitManager.getProjectOverview` local-Git read | Repo Overview explains `"Requires a newer BiBCode server"` and avoids issuing `gitManager.getProjectOverview`.                                                                                                                                                                                                |
+| `gitManagerLiveSignal`           | `subscribeGitManagerSignal`                                                   | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` suppress `subscribeGitManagerSignal` and show `"This environment does not support Git Manager live updates. Use Refresh to load new repository data."` while reads continue via manual Refresh.                                                         |
+| `gitManagerPullRequests`         | Explicit pull-request and check reads                                         | `gitManagerAvailability.ts` and `GitManagerPanel.tsx` disable the Pull Requests / Merge Requests toggle and pass the disabled reason to the provider pane with `"This environment does not support Git Manager pull request operations."`.                                                                    |
+| `gitPullRequestBranchSelection`  | Reviewed source/target branches for request creation                          | Default false; the creation dialog and mutation session require support so an older server cannot ignore selected branches.                                                                                                                                                                                   |
 
-Consequently, the shipped older-server degradation is complete for the base
-panel, commit operations, partial staging, and reviewed request creation. The six remaining feature flags
-preserve wire compatibility by decoding false, but they do not yet prevent the
-corresponding React controls from issuing an unavailable method. Treat that as
-a current compatibility limitation rather than assuming the advertised
-feature-by-feature split is fully enforced by the client.
+All Git Manager capability flags above are wired into `resolveGitManagerCapabilityDisabledReasons`
+(`apps/web/src/components/gitManager/gitManagerAvailability.ts`) and consumed by
+`GitManagerPanel.tsx` and `GitManagerChangesView.tsx`, failing each missing capability closed with
+an explanatory disabled reason instead of issuing unavailable RPC methods. Current HTTP
+(`apps/server/src/http.rs`), Connect (`apps/server/src/lifecycle.rs`), and WebSocket
+(`apps/server/src/production/control.rs`) server environment descriptors all advertise the same
+Plan 4 Git Manager capability set.
 
 ## Shell projection authority
 

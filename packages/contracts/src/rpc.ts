@@ -82,6 +82,9 @@ import {
 import {
   AuthAccessStreamError,
   AuthAccessStreamEvent,
+  AuthConfirmSessionRenewalInput,
+  AuthRenewSessionResult,
+  AuthSessionRenewalError,
   EnvironmentAuthorizationError,
   EnvironmentRpcError,
 } from "./auth.ts";
@@ -201,12 +204,16 @@ import {
   GitManagerCommitInput,
   GitManagerCommitPage,
   GitManagerCommitResult,
+  GitManagerCompareBranchInput,
+  GitManagerCompareBranchResult,
   GitManagerCwdInput,
   GitManagerDiff,
   GitManagerDiscardInput,
   GitManagerDiscardResult,
   GitManagerGetCommitsInput,
   GitManagerGetDiffInput,
+  GitManagerGetProjectOverviewInput,
+  GitManagerGetReflogInput,
   GitManagerMergePreview,
   GitManagerOperationError,
   GitManagerOperationEvent,
@@ -214,10 +221,14 @@ import {
   GitManagerPartialSelectionInput,
   GitManagerPartialSelectionResult,
   GitManagerPreviewMergeInput,
+  GitManagerProjectOverview,
   GitManagerPullRequestsResult,
+  GitManagerReflogSnapshot,
   GitManagerRefsSnapshot,
   GitManagerRemoteTags,
   GitManagerRemoteTagsInput,
+  GitManagerSearchCommitsInput,
+  GitManagerSearchCommitsResult,
   GitManagerSignalEvent,
   GitManagerStashEntry,
   GitManagerUndoCommitResult,
@@ -546,6 +557,12 @@ export const WorktreeRemoveInput = Schema.Struct({
 });
 export type WorktreeRemoveInput = typeof WorktreeRemoveInput.Type;
 
+export const WorktreeRemoveUnadoptedInput = Schema.Struct({
+  projectId: ProjectId,
+  path: TrimmedNonEmptyString,
+});
+export type WorktreeRemoveUnadoptedInput = typeof WorktreeRemoveUnadoptedInput.Type;
+
 export const WS_METHODS = {
   uploadsBegin: "uploads.begin",
   uploadsAppend: "uploads.append",
@@ -553,6 +570,8 @@ export const WS_METHODS = {
   uploadsCancel: "uploads.cancel",
   // Authentication methods
   authConfirmPairing: "auth.confirmPairing",
+  authRenewSession: "auth.renewSession",
+  authConfirmSessionRenewal: "auth.confirmSessionRenewal",
 
   // Project registry methods
   projectsList: "projects.list",
@@ -578,6 +597,9 @@ export const WS_METHODS = {
 
   // Shell methods
   shellOpenInEditor: "shell.openInEditor",
+
+  // Diagnostics methods
+  diagnosticsReportStorageTimeout: "diagnostics.reportStorageTimeout",
 
   // Filesystem methods
   filesystemBrowse: "filesystem.browse",
@@ -608,11 +630,16 @@ export const WS_METHODS = {
   worktreeGetRemovalPlan: "worktree.getRemovalPlan",
   worktreeRemoveFromBibCode: "worktree.removeFromBibCode",
   worktreeRemove: "worktree.remove",
+  worktreeRemoveUnadopted: "worktree.removeUnadopted",
 
   // Git Manager methods
   gitManagerGetRefs: "gitManager.getRefs",
   gitManagerGetCommits: "gitManager.getCommits",
+  gitManagerSearchCommits: "gitManager.searchCommits",
+  gitManagerCompareBranch: "gitManager.compareBranch",
   gitManagerGetDiff: "gitManager.getDiff",
+  gitManagerGetProjectOverview: "gitManager.getProjectOverview",
+  gitManagerGetReflog: "gitManager.getReflog",
   gitManagerGetStashes: "gitManager.getStashes",
   gitManagerGetRemoteTags: "gitManager.getRemoteTags",
   gitManagerPreviewMerge: "gitManager.previewMerge",
@@ -801,6 +828,18 @@ export const WsAuthConfirmPairingRpc = Rpc.make(WS_METHODS.authConfirmPairing, {
   error: EnvironmentAuthorizationError,
 });
 
+export const WsAuthRenewSessionRpc = Rpc.make(WS_METHODS.authRenewSession, {
+  payload: AuthConfirmPairingEmpty,
+  success: AuthRenewSessionResult,
+  error: Schema.Union([AuthSessionRenewalError, EnvironmentRpcError]),
+});
+
+export const WsAuthConfirmSessionRenewalRpc = Rpc.make(WS_METHODS.authConfirmSessionRenewal, {
+  payload: AuthConfirmSessionRenewalInput,
+  success: AuthConfirmPairingEmpty,
+  error: Schema.Union([AuthSessionRenewalError, EnvironmentRpcError]),
+});
+
 export const WsAgentSessionsScanRpc = Rpc.make(WS_METHODS.agentSessionsScan, {
   payload: AgentSessionScanInput,
   success: AgentSessionScanResult,
@@ -911,6 +950,66 @@ export const WsServerGetTraceDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetTrace
   success: ServerTraceDiagnosticsResult,
   error: EnvironmentRpcError,
 });
+
+export const StorageTimeoutReportId = Schema.String.check(Schema.isPattern(/^[0-9a-f]{16}$/));
+export type StorageTimeoutReportId = typeof StorageTimeoutReportId.Type;
+
+export const StorageTimeoutOperation = Schema.Literals(["open", "read", "write", "delete"]);
+export type StorageTimeoutOperation = typeof StorageTimeoutOperation.Type;
+
+export const StorageTimeoutStore = Schema.Literals(["open", "catalog", "shell", "thread"]);
+export type StorageTimeoutStore = typeof StorageTimeoutStore.Type;
+
+export const StorageTimeoutVisibilityState = Schema.Literals(["visible", "hidden", "unknown"]);
+export type StorageTimeoutVisibilityState = typeof StorageTimeoutVisibilityState.Type;
+
+export const StorageTimeoutLateAnswer = Schema.Literals([
+  "none",
+  "success",
+  "complete",
+  "error",
+  "abort",
+]);
+export type StorageTimeoutLateAnswer = typeof StorageTimeoutLateAnswer.Type;
+
+export const StorageTimeoutValueBytes = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 256_000_000 }),
+);
+export const StorageTimeoutElapsedMs = Schema.Int.check(
+  Schema.isBetween({ minimum: 0, maximum: 3_600_000 }),
+);
+
+export const DiagnosticsReportStorageTimeoutInput = Schema.Struct({
+  reportId: StorageTimeoutReportId,
+  operation: StorageTimeoutOperation,
+  store: StorageTimeoutStore,
+  valueBytes: Schema.NullOr(StorageTimeoutValueBytes),
+  elapsedMs: StorageTimeoutElapsedMs,
+  visibilityState: StorageTimeoutVisibilityState,
+  lateAnswer: StorageTimeoutLateAnswer,
+  lateElapsedMs: Schema.optional(Schema.NullOr(StorageTimeoutElapsedMs)),
+});
+export type DiagnosticsReportStorageTimeoutInput = typeof DiagnosticsReportStorageTimeoutInput.Type;
+
+export const DiagnosticsReportStorageTimeoutResult = Schema.Struct({
+  accepted: Schema.Boolean,
+  rateLimited: Schema.Boolean,
+});
+export type DiagnosticsReportStorageTimeoutResult =
+  typeof DiagnosticsReportStorageTimeoutResult.Type;
+
+/**
+ * Content-free client IndexedDB deadline diagnostic report (#448). Advertised by the
+ * descriptor's `capabilities.storageTimeoutDiagnostics`; never sent to a server without it.
+ */
+export const WsDiagnosticsReportStorageTimeoutRpc = Rpc.make(
+  WS_METHODS.diagnosticsReportStorageTimeout,
+  {
+    payload: DiagnosticsReportStorageTimeoutInput,
+    success: DiagnosticsReportStorageTimeoutResult,
+    error: EnvironmentRpcError,
+  },
+);
 
 /**
  * The server's redacted diagnostic bundle over this connection (#194). Advertised by the
@@ -1574,6 +1673,17 @@ export const WsWorktreeRemoveRpc = Rpc.make(WS_METHODS.worktreeRemove, {
   ]),
 });
 
+export const WsWorktreeRemoveUnadoptedRpc = Rpc.make(WS_METHODS.worktreeRemoveUnadopted, {
+  payload: WorktreeRemoveUnadoptedInput,
+  success: WorktreeRemovalResult,
+  error: Schema.Union([
+    WorktreeRemovalError,
+    WorktreeOperationError,
+    WorkspaceIdentityError,
+    EnvironmentRpcError,
+  ]),
+});
+
 export const WsGitManagerGetRefsRpc = Rpc.make(WS_METHODS.gitManagerGetRefs, {
   payload: GitManagerCwdInput,
   success: GitManagerRefsSnapshot,
@@ -1586,9 +1696,33 @@ export const WsGitManagerGetCommitsRpc = Rpc.make(WS_METHODS.gitManagerGetCommit
   error: GitManagerOperationError,
 });
 
+export const WsGitManagerSearchCommitsRpc = Rpc.make(WS_METHODS.gitManagerSearchCommits, {
+  payload: GitManagerSearchCommitsInput,
+  success: GitManagerSearchCommitsResult,
+  error: GitManagerOperationError,
+});
+
+export const WsGitManagerCompareBranchRpc = Rpc.make(WS_METHODS.gitManagerCompareBranch, {
+  payload: GitManagerCompareBranchInput,
+  success: GitManagerCompareBranchResult,
+  error: GitManagerOperationError,
+});
+
 export const WsGitManagerGetDiffRpc = Rpc.make(WS_METHODS.gitManagerGetDiff, {
   payload: GitManagerGetDiffInput,
   success: GitManagerDiff,
+  error: GitManagerOperationError,
+});
+
+export const WsGitManagerGetProjectOverviewRpc = Rpc.make(WS_METHODS.gitManagerGetProjectOverview, {
+  payload: GitManagerGetProjectOverviewInput,
+  success: GitManagerProjectOverview,
+  error: GitManagerOperationError,
+});
+
+export const WsGitManagerGetReflogRpc = Rpc.make(WS_METHODS.gitManagerGetReflog, {
+  payload: GitManagerGetReflogInput,
+  success: GitManagerReflogSnapshot,
   error: GitManagerOperationError,
 });
 
@@ -2447,6 +2581,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsUploadsGetRpc,
   WsUploadsCancelRpc,
   WsAuthConfirmPairingRpc,
+  WsAuthRenewSessionRpc,
+  WsAuthConfirmSessionRenewalRpc,
   WsAgentSessionsScanRpc,
   WsAgentSessionsImportRpc,
   WsAgentSessionsListForThreadRpc,
@@ -2497,6 +2633,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsDeleteEntryRpc,
   WsProjectsDuplicateEntryRpc,
   WsShellOpenInEditorRpc,
+  WsDiagnosticsReportStorageTimeoutRpc,
   WsFilesystemBrowseRpc,
   WsAssetsCreateUrlRpc,
   WsProjectsCreateDownloadUrlRpc,
@@ -2530,9 +2667,14 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorktreeGetRemovalPlanRpc,
   WsWorktreeRemoveFromBibCodeRpc,
   WsWorktreeRemoveRpc,
+  WsWorktreeRemoveUnadoptedRpc,
   WsGitManagerGetRefsRpc,
   WsGitManagerGetCommitsRpc,
+  WsGitManagerSearchCommitsRpc,
+  WsGitManagerCompareBranchRpc,
   WsGitManagerGetDiffRpc,
+  WsGitManagerGetProjectOverviewRpc,
+  WsGitManagerGetReflogRpc,
   WsGitManagerGetStashesRpc,
   WsGitManagerGetRemoteTagsRpc,
   WsGitManagerPreviewMergeRpc,

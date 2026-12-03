@@ -325,6 +325,115 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
             });
         }
       }),
+    replaceConnection: (replacement) =>
+      Effect.gen(function* () {
+        const currentTarget = (yield* Ref.get(storedTargets)).get(replacement.environmentId);
+        if (currentTarget === undefined) {
+          return { replaced: false, current: null, previous: null };
+        }
+        const currentProfile =
+          currentTarget._tag === "BearerConnectionTarget" ||
+          currentTarget._tag === "SshConnectionTarget"
+            ? (yield* Ref.get(storedProfiles)).get(currentTarget.connectionId)
+            : undefined;
+        const currentEntry = {
+          target: currentTarget,
+          profile: Option.fromUndefinedOr(currentProfile),
+        };
+        if (
+          currentTarget._tag !== "BearerConnectionTarget" ||
+          currentTarget.connectionId !== replacement.expectedConnectionId ||
+          currentProfile === undefined ||
+          currentProfile._tag !== "BearerConnectionProfile" ||
+          (replacement.expectedHostKey !== undefined &&
+            currentProfile.hostKey !== replacement.expectedHostKey)
+        ) {
+          return { replaced: false, current: currentEntry, previous: null };
+        }
+        const currentIdentities = yield* Ref.get(acceptedStorageIdentities);
+        if (replacement.expectedAcceptedIdentity !== undefined) {
+          const currentAccepted =
+            currentIdentities.get(replacement.expectedAcceptedIdentity.targetKey) ?? null;
+          if (currentAccepted !== replacement.expectedAcceptedIdentity.storageInstanceId) {
+            return { replaced: false, current: currentEntry, previous: null };
+          }
+        }
+        if (replacement.nextAcceptedIdentity !== undefined) {
+          const currentAccepted =
+            currentIdentities.get(replacement.nextAcceptedIdentity.targetKey) ?? null;
+          if (currentAccepted !== replacement.nextAcceptedIdentity.expectedStorageInstanceId) {
+            return { replaced: false, current: currentEntry, previous: null };
+          }
+        }
+        const currentCredential =
+          (yield* Ref.get(storedCredentials)).get(currentTarget.connectionId) ?? null;
+        if (
+          replacement.expectedCredentialToken !== undefined &&
+          (currentCredential === null ||
+            currentCredential._tag !== "BearerConnectionCredential" ||
+            currentCredential.token !== replacement.expectedCredentialToken)
+        ) {
+          return { replaced: false, current: currentEntry, previous: null };
+        }
+        const nextTarget = new BearerConnectionTarget({
+          ...currentTarget,
+          serverEnvironmentId:
+            replacement.serverEnvironmentId !== undefined
+              ? replacement.serverEnvironmentId
+              : currentTarget.serverEnvironmentId,
+        });
+        const nextProfile = new BearerConnectionProfile({
+          ...currentProfile,
+          label: currentTarget.label,
+          httpBaseUrl: replacement.httpBaseUrl,
+          wsBaseUrl: replacement.wsBaseUrl,
+          hostKey: replacement.hostKey,
+          expiresAt: replacement.expiresAt,
+        });
+        yield* Ref.update(storedTargets, (current) => {
+          const next = new Map(current);
+          next.set(replacement.environmentId, nextTarget);
+          return next;
+        });
+        yield* Ref.update(storedProfiles, (current) => {
+          const next = new Map(current);
+          next.set(currentTarget.connectionId, nextProfile);
+          return next;
+        });
+        yield* Ref.update(storedCredentials, (current) => {
+          const next = new Map(current);
+          if (replacement.credential === null) {
+            next.delete(currentTarget.connectionId);
+          } else {
+            next.set(currentTarget.connectionId, replacement.credential);
+          }
+          return next;
+        });
+        if (replacement.nextAcceptedIdentity !== undefined) {
+          const nextIdentity = replacement.nextAcceptedIdentity;
+          yield* Ref.update(acceptedStorageIdentities, (current) => {
+            const next = new Map(current);
+            if (nextIdentity.storageInstanceId === null) {
+              next.delete(nextIdentity.targetKey);
+            } else {
+              next.set(nextIdentity.targetKey, nextIdentity.storageInstanceId);
+            }
+            return next;
+          });
+        }
+        return {
+          replaced: true,
+          current: { target: nextTarget, profile: Option.some(nextProfile) },
+          previous: {
+            target: currentTarget,
+            profile: currentProfile,
+            credential: currentCredential,
+          },
+          ...(replacement.nextAcceptedIdentity !== undefined
+            ? { acceptedIdentityUpdated: true }
+            : {}),
+        };
+      }),
     removeIfMatching: (registration) =>
       Effect.gen(function* () {
         const stored = (yield* Ref.get(storedRegistrations)).get(registration.target.environmentId);
@@ -509,6 +618,39 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         next.delete(connectionId);
         return next;
       }),
+    compareAndSwapExpiresAt: (connectionId, expectedToken, expiresAt) =>
+      Effect.gen(function* () {
+        const cred = (yield* Ref.get(storedCredentials)).get(connectionId);
+        if (
+          cred === undefined ||
+          cred._tag !== "BearerConnectionCredential" ||
+          cred.token !== expectedToken
+        ) {
+          return false;
+        }
+        let swapped = false;
+        yield* Ref.update(storedProfiles, (current) => {
+          const existing = current.get(connectionId);
+          if (
+            existing === undefined ||
+            existing._tag !== "BearerConnectionProfile" ||
+            existing.expiresAt === expiresAt
+          ) {
+            return current;
+          }
+          swapped = true;
+          const next = new Map(current);
+          next.set(
+            connectionId,
+            new BearerConnectionProfile({
+              ...existing,
+              expiresAt,
+            }),
+          );
+          return next;
+        });
+        return swapped;
+      }),
   });
   const credentialStore = ConnectionCredentialStore.ConnectionCredentialStore.of({
     get: (connectionId) =>
@@ -528,6 +670,17 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         return next;
       }),
     putIfSaved: () => Effect.die(new Error("SSH credential refresh is not used.")),
+    compareAndSwapCredential: (connectionId, predicate, next) =>
+      Ref.modify(storedCredentials, (current) => {
+        const existing = current.get(connectionId);
+        if (existing === undefined || !predicate(existing)) {
+          return [false, current] as const;
+        }
+        const resolved = typeof next === "function" ? next(existing) : next;
+        const nextMap = new Map(current);
+        nextMap.set(connectionId, resolved);
+        return [true, nextMap] as const;
+      }),
   });
   const tokenStore = TokenStore.RemoteDpopAccessTokenStore.of({
     get: (environmentId) =>
@@ -2409,4 +2562,155 @@ describe("persisted target labels", () => {
     expect(Equal.equals(changed, target)).toBe(false);
     expect({ ...changed }).toEqual({ ...target, label: "New name" });
   });
+});
+
+describe("EnvironmentRegistry.replaceBearerConnection", () => {
+  it.effect(
+    "replaces URLs, hostKey, expiry, and credential in place while preserving alias and concurrent rename",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [BEARER_TARGET],
+          [BEARER_PROFILE],
+          [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.rename(BEARER_TARGET.environmentId, "Build Box");
+          const result = yield* registry.replaceBearerConnection(
+            {
+              environmentId: BEARER_TARGET.environmentId,
+              expectedConnectionId: BEARER_TARGET.connectionId,
+              serverEnvironmentId: EnvironmentId.make("server-env-2"),
+              httpBaseUrl: "https://renewed.example.test",
+              wsBaseUrl: "wss://renewed.example.test",
+              hostKey: "pk-rotated",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+              credential: new BearerConnectionCredential({
+                token: "new-bearer-token",
+                expiresAt: "2026-12-31T00:00:00.000Z",
+              }),
+            },
+            { desired: true },
+          );
+          expect(result.replaced).toBe(true);
+          expect(result.previous?.profile.httpBaseUrl).toBe(BEARER_PROFILE.httpBaseUrl);
+          const entry = (yield* SubscriptionRef.get(registry.entries)).get(
+            BEARER_TARGET.environmentId,
+          );
+          expect(entry?.target.label).toBe("Build Box");
+          expect(
+            entry?.profile !== undefined &&
+              Option.isSome(entry.profile) &&
+              entry.profile.value._tag === "BearerConnectionProfile"
+              ? {
+                  httpBaseUrl: entry.profile.value.httpBaseUrl,
+                  hostKey: entry.profile.value.hostKey,
+                  expiresAt: entry.profile.value.expiresAt,
+                }
+              : null,
+          ).toEqual({
+            httpBaseUrl: "https://renewed.example.test",
+            hostKey: "pk-rotated",
+            expiresAt: "2026-12-31T00:00:00.000Z",
+          });
+          expect(
+            (yield* Ref.get(harness.storedCredentials)).get(BEARER_TARGET.connectionId),
+          ).toEqual(
+            new BearerConnectionCredential({
+              token: "new-bearer-token",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+            }),
+          );
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect("refuses replacement when deleted or expectedCredentialToken mismatches", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const mismatch = yield* registry.replaceBearerConnection({
+          environmentId: BEARER_TARGET.environmentId,
+          expectedConnectionId: BEARER_TARGET.connectionId,
+          httpBaseUrl: "https://other.example.test",
+          wsBaseUrl: "wss://other.example.test",
+          hostKey: "pk-other",
+          expiresAt: null,
+          credential: new BearerConnectionCredential({ token: "wrong-race" }),
+          expectedCredentialToken: "different-token",
+        });
+        expect(mismatch.replaced).toBe(false);
+
+        yield* registry.remove(BEARER_TARGET.environmentId);
+        const afterDelete = yield* registry.replaceBearerConnection({
+          environmentId: BEARER_TARGET.environmentId,
+          expectedConnectionId: BEARER_TARGET.connectionId,
+          httpBaseUrl: "https://other.example.test",
+          wsBaseUrl: "wss://other.example.test",
+          hostKey: "pk-other",
+          expiresAt: null,
+          credential: new BearerConnectionCredential({ token: "resurrect" }),
+        });
+        expect(afterDelete.replaced).toBe(false);
+        expect(afterDelete.current).toBeNull();
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect(
+    "keeps supervisor stopped on replaceBearerConnection(..., { desired: false }) and wakes cleanly on retryNow",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness(
+          [BEARER_TARGET],
+          [BEARER_PROFILE],
+          [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+        );
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(
+            registry,
+            BEARER_TARGET.environmentId,
+            (s) => s.phase === "connected",
+          );
+          const beforeSessions = (yield* Ref.get(harness.sessions)).length;
+
+          const result = yield* registry.replaceBearerConnection(
+            {
+              environmentId: BEARER_TARGET.environmentId,
+              expectedConnectionId: BEARER_TARGET.connectionId,
+              httpBaseUrl: "https://repaired.example.test",
+              wsBaseUrl: "wss://repaired.example.test",
+              hostKey: "pk-repaired",
+              expiresAt: "2026-12-31T00:00:00.000Z",
+              credential: new BearerConnectionCredential({ token: "new-token" }),
+            },
+            { desired: false },
+          );
+          expect(result.replaced).toBe(true);
+          expect(result.previousDesired).toBe(true);
+          for (let i = 0; i < 15; i += 1) yield* Effect.yieldNow;
+          const stoppedState = yield* registry.state(BEARER_TARGET.environmentId);
+          expect(stoppedState.desired).toBe(false);
+          expect(stoppedState.phase).toBe("available");
+          expect((yield* Ref.get(harness.sessions)).length).toBe(beforeSessions);
+
+          yield* registry.retryNow(BEARER_TARGET.environmentId);
+          const connected = yield* awaitConnectionState(
+            registry,
+            BEARER_TARGET.environmentId,
+            (s) => s.phase === "connected",
+          );
+          expect(connected.desired).toBe(true);
+          expect((yield* Ref.get(harness.sessions)).length).toBe(beforeSessions + 1);
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }),
+  );
 });

@@ -30,12 +30,16 @@ vi.mock("./ui/button", () => ({
   Button: (props: React.ButtonHTMLAttributes<HTMLButtonElement>) => <button {...props} />,
 }));
 
+import { it as effectIt } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import {
   monitorConnectionDatabaseOpenRequest,
   reportConnectionDatabaseTimedOut,
   reportConnectionDatabaseUnavailable,
   resetConnectionDatabaseHealthForTest,
 } from "../connection/databaseHealth";
+import { makeCatalogBackend } from "../connection/storage";
 import { ConnectionDatabaseRecoveryDialog } from "./ConnectionDatabaseRecoveryDialog";
 
 class FakeRequest extends EventTarget implements IDBOpenDBRequest {
@@ -266,7 +270,7 @@ describe("ConnectionDatabaseRecoveryDialog", () => {
     publishOpenEvent("error", new DOMException("newer database", "VersionError"));
     const message = "The local connection store did not answer the request to delete it.";
     const deleteDatabase = vi.fn(async (): Promise<"deleted"> => {
-      reportConnectionDatabaseTimedOut(message);
+      reportConnectionDatabaseTimedOut(message, "delete");
       throw new Error(message);
     });
     const reloadPage = vi.fn();
@@ -294,6 +298,7 @@ describe("ConnectionDatabaseRecoveryDialog", () => {
     await act(async () => {
       reportConnectionDatabaseTimedOut(
         "The local connection store did not answer within 10 seconds while opening it.",
+        "open",
       );
       root.render(<ConnectionDatabaseRecoveryDialog reloadPage={reloadPage} copyText={copyText} />);
     });
@@ -304,9 +309,131 @@ describe("ConnectionDatabaseRecoveryDialog", () => {
       (entry) => entry.textContent,
     );
     expect(labels).toEqual(["Copy diagnostics"]);
+    expect(labels).not.toContain("Reload");
+    expect(labels).not.toContain("Reset saved connection data");
     await act(async () => button("Copy diagnostics").click());
     expect(copyText).toHaveBeenCalledWith(expect.stringContaining("did not answer"));
   });
+
+  effectIt.effect(
+    "dismisses automatically when a subsequent blocking catalog op succeeds on an open handle, but never for quarantine or open timeouts",
+    () =>
+      Effect.gen(function* () {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+        return yield* Effect.ensuring(
+          Effect.gen(function* () {
+            class SilentTarget extends EventTarget {
+              result: unknown = undefined;
+              error: unknown = null;
+              readonly abort = vi.fn();
+              fire(type: string): void {
+                this.dispatchEvent(new Event(type));
+              }
+            }
+            const requests: SilentTarget[] = [];
+            const transactions: SilentTarget[] = [];
+            const database = {
+              addEventListener: () => undefined,
+              close: vi.fn(),
+              transaction: () => {
+                const tx = new SilentTarget();
+                transactions.push(tx);
+                const makeReq = () => {
+                  const req = new SilentTarget();
+                  requests.push(req);
+                  return req;
+                };
+                return Object.assign(tx, {
+                  objectStore: () => ({ get: makeReq, put: makeReq }),
+                });
+              },
+            } as unknown as IDBDatabase;
+            const backend = makeCatalogBackend(database);
+
+            yield* Effect.promise(() =>
+              act(async () => {
+                root.render(<ConnectionDatabaseRecoveryDialog reloadPage={vi.fn()} />);
+              }),
+            );
+
+            // Best-effort catalog quarantine write timeout must NOT open the dialog.
+            const quarantineFiber = yield* Effect.forkDetach(backend.quarantine!("corrupt"), {
+              startImmediately: true,
+            });
+            yield* Effect.promise(() =>
+              act(async () => {
+                await vi.advanceTimersByTimeAsync(10_000);
+              }),
+            );
+            yield* Fiber.await(quarantineFiber);
+            expect(container.textContent).toBe("");
+
+            // Blocking catalog read timeout opens the Quit-only dialog.
+            const staleRead = yield* Effect.forkDetach(backend.read, { startImmediately: true });
+            const timedOutRead = yield* Effect.forkDetach(backend.read, { startImmediately: true });
+            const staleReq = requests[requests.length - 2]!;
+            yield* Effect.promise(() =>
+              act(async () => {
+                await vi.advanceTimersByTimeAsync(10_000);
+              }),
+            );
+            yield* Fiber.await(timedOutRead);
+            expect(container.textContent).toContain("Connection storage is not responding");
+            expect(container.textContent).toContain("Quit BiBCode and open it again");
+            expect(
+              Array.from(container.querySelectorAll("button")).map((b) => b.textContent),
+            ).toEqual(["Copy diagnostics"]);
+
+            // A stale pre-timeout request answering late does NOT dismiss the dialog.
+            yield* Effect.promise(() =>
+              act(async () => {
+                staleReq.result = null;
+                staleReq.fire("success");
+              }),
+            );
+            yield* Fiber.await(staleRead);
+            expect(container.textContent).toContain("Connection storage is not responding");
+
+            // A subsequent blocking catalog read started after the timeout dismisses the dialog.
+            const recoveryRead = yield* Effect.forkDetach(backend.read, {
+              startImmediately: true,
+            });
+            const recoveryReq = requests[requests.length - 1]!;
+            recoveryReq.result = null;
+            yield* Effect.promise(() =>
+              act(async () => {
+                recoveryReq.fire("success");
+              }),
+            );
+            yield* Fiber.await(recoveryRead);
+            expect(container.textContent).toBe("");
+
+            // An open timeout is never dismissed by a subsequent catalog read.
+            yield* Effect.promise(() =>
+              act(async () => {
+                reportConnectionDatabaseTimedOut("open timed out", "open");
+              }),
+            );
+            expect(container.textContent).toContain("Connection storage is not responding");
+            const postOpenRead = yield* Effect.forkDetach(backend.read, {
+              startImmediately: true,
+            });
+            const postOpenReq = requests[requests.length - 1]!;
+            postOpenReq.result = null;
+            yield* Effect.promise(() =>
+              act(async () => {
+                postOpenReq.fire("success");
+              }),
+            );
+            yield* Fiber.await(postOpenRead);
+            expect(container.textContent).toContain("Connection storage is not responding");
+          }),
+          Effect.sync(() => {
+            vi.useRealTimers();
+          }),
+        );
+      }),
+  );
 
   it("keeps blocked and generic unavailable recovery non-destructive", async () => {
     publishOpenEvent("blocked");

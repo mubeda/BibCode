@@ -41,6 +41,7 @@ import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
 import { startClientCollector } from "../profiler/startClientCollector";
 import { startPreviewTunnelBroker } from "../browser/previewTunnelBroker";
+import { startStorageTimeoutDiagnostics } from "../connection/startStorageTimeoutDiagnostics";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   abandonServerAuthBootstrap,
@@ -285,6 +286,7 @@ function DocumentTitleSync() {
 function ProfilerClientCollector() {
   useEffect(() => startClientCollector(appAtomRegistry), []);
   useEffect(() => startPreviewTunnelBroker(appAtomRegistry), []);
+  useEffect(() => startStorageTimeoutDiagnostics(appAtomRegistry), []);
   return null;
 }
 

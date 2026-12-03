@@ -21,6 +21,7 @@ import {
   useState,
 } from "react";
 
+import { Button } from "~/components/ui/button";
 import { DraftId } from "~/composerDraftStore";
 import { useTheme } from "~/hooks/useTheme";
 import { diffChangeShortcutLabel } from "~/keybindings";
@@ -45,6 +46,8 @@ import {
   type AnnotatableCodeViewHandle,
 } from "../../diffs/AnnotatableCodeView";
 import { ChangeNavigationButton } from "../../diffs/ChangeNavigationButton";
+import { GitManagerDiffToolbar, useGitManagerDiffPreferences } from "../diff/GitManagerDiffToolbar";
+import { classifyDiffPayload } from "../history/diffLadder";
 import { type ChangeStep, resolveChangeStep } from "./changeNavigation.logic";
 import { GitManagerPartialDiscardDialog } from "../staging/GitManagerPartialDiscardDialog";
 import { GitManagerStagingGutter } from "../staging/GitManagerStagingGutter";
@@ -170,6 +173,8 @@ export interface GitManagerDiffPaneProps {
   readonly partialStagingDisabledReason: string | null;
   readonly whitespaceHidden?: boolean;
   readonly navigation?: GitManagerDiffNavigation;
+  readonly onOpenFile?: (() => void) | undefined;
+  readonly openFileDisabledReason?: string | null | undefined;
 }
 
 export const GitManagerDiffPane = memo(function GitManagerDiffPane({
@@ -181,9 +186,13 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
   partialStagingDisabledReason,
   whitespaceHidden = false,
   navigation,
+  onOpenFile,
+  openFileDisabledReason = null,
 }: GitManagerDiffPaneProps) {
   const { environmentId, cwd } = scope;
   const { resolvedTheme } = useTheme();
+  const { diffStyle, diffWrap, setDiffStyle, setDiffWrap } =
+    useGitManagerDiffPreferences(projectRef);
   const [preferredArea, setPreferredArea] = useState<GitManagerPartialArea>(
     () => availableAreas[0] ?? "unstaged",
   );
@@ -211,6 +220,10 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
     ),
   );
 
+  const [largeDiffOptInKey, setLargeDiffOptInKey] = useState<string | null>(null);
+  const requestScopeKey = `${cwd}\u0000${activeArea}\u0000${path}`;
+  const largeDiffAllowed = largeDiffOptInKey === requestScopeKey;
+
   const diffAtom = useMemo(
     () =>
       gitManagerEnvironment.getDiff?.({
@@ -218,22 +231,41 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
         input: {
           cwd,
           source: { _tag: "working-tree", path, staged: activeArea === "staged" },
+          ...(largeDiffAllowed ? { allowLargeText: true } : {}),
         },
       }) ?? null,
-    [activeArea, cwd, environmentId, path],
+    [activeArea, cwd, environmentId, largeDiffAllowed, path],
   );
   const diffQuery = useEnvironmentQuery(diffAtom);
   // Stale selections and finished partial mutations re-read automatically; no explicit Retry here.
   const revalidateDiff = diffQuery.revalidate;
   const diff = diffQuery.data;
   const patch = diff?._tag === "patch" ? diff.patch : null;
-  const renderablePatch = useMemo(
-    () =>
-      getRenderablePatch(patch ?? undefined, "git-manager-staging", {
-        compactPartialHunkOffsets: true,
-      }),
-    [patch],
-  );
+  const diffClassification = useMemo(() => {
+    if (diff === null) return null;
+    if (diff._tag === "unrenderable") return "unrenderable" as const;
+    if (diff._tag === "large-text") return "large-text" as const;
+    return classifyDiffPayload({
+      byteLength: diff.byteLength,
+      longestLineLength: diff.longestLineLength,
+      ...(diff._tag === "image" ? { kind: "image" as const } : {}),
+    });
+  }, [diff]);
+  const renderablePatch = useMemo(() => {
+    if (
+      patch === null ||
+      diffClassification === "unrenderable" ||
+      (diffClassification === "large-text" && !largeDiffAllowed)
+    ) {
+      return null;
+    }
+    return getRenderablePatch(patch, "git-manager-staging", {
+      compactPartialHunkOffsets: true,
+    });
+  }, [diffClassification, largeDiffAllowed, patch]);
+  const showLargeDiff = useCallback(() => {
+    setLargeDiffOptInKey(requestScopeKey);
+  }, [requestScopeKey]);
   const fileDiff = renderablePatch?.kind === "files" ? (renderablePatch.files[0] ?? null) : null;
   const selectable = useMemo(
     () =>
@@ -356,14 +388,14 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
   const codeViewOptions = useMemo(
     () => ({
       collapsed: false,
-      diffStyle: "unified" as const,
+      diffStyle,
       lineDiffType: "none" as const,
-      overflow: "scroll" as const,
+      overflow: diffWrap ? ("wrap" as const) : ("scroll" as const),
       theme: resolveDiffThemeName(resolvedTheme),
       themeType: resolvedTheme,
       stickyHeaders: true,
     }),
-    [resolvedTheme],
+    [diffStyle, diffWrap, resolvedTheme],
   );
   const composerDraftTarget = useMemo(
     () => DraftId.make(`git-manager-staging:${environmentId}:${projectRef.projectId}`),
@@ -441,13 +473,17 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
     setLineSelection(projectRef, path, null);
     revalidateDiff();
   }, [path, projectRef, revalidateDiff, setLineSelection]);
+  const splitModeDisabledReason =
+    diffStyle === "split" ? "Switch to Unified view to stage lines or hunks" : null;
   const disabledReason = mutationBusy
     ? "A commit is in progress."
     : partialBusy
       ? "Applying the selected lines."
       : whitespaceHidden
         ? "Show whitespace to select individual lines."
-        : partialStagingDisabledReason;
+        : diffClassification === "large-text"
+          ? "This diff is too large for partial staging; use whole-file staging."
+          : (partialStagingDisabledReason ?? splitModeDisabledReason);
   const handleRendererSelectionEnd = useCallback(
     (range: SelectedLineRange | null) => {
       if (range === null || fileDiff === null || disabledReason !== null) return;
@@ -527,6 +563,15 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
           </button>
         ) : null}
       </div>
+      <GitManagerDiffToolbar
+        diffStyle={diffStyle}
+        diffWrap={diffWrap}
+        openFileDisabledReason={openFileDisabledReason}
+        stagingModeHint={splitModeDisabledReason}
+        onDiffStyleChange={setDiffStyle}
+        onDiffWrapChange={setDiffWrap}
+        onOpenFile={onOpenFile}
+      />
       {diffQuery.error === null || diff === null ? null : (
         <p className="border-b border-border px-2 py-1 text-xs text-destructive" role="alert">
           {diffQuery.error}
@@ -544,11 +589,29 @@ export const GitManagerDiffPane = memo(function GitManagerDiffPane({
           </p>
         ) : diffQuery.error !== null && diff === null ? (
           <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
-        ) : diff?._tag === "large-text" ? (
-          <p className="p-3 text-xs text-muted-foreground">
-            This diff is too large for partial staging; use whole-file staging.
-          </p>
-        ) : diff?._tag === "unrenderable" ? (
+        ) : diffClassification === "large-text" && !largeDiffAllowed ? (
+          <div className="space-y-2 p-3">
+            <p className="text-xs text-muted-foreground">
+              This diff is too large for partial staging; use whole-file staging.
+            </p>
+            <Button size="sm" type="button" variant="outline" onClick={showLargeDiff}>
+              Show diff anyway
+            </Button>
+          </div>
+        ) : diff?._tag === "large-text" && largeDiffAllowed ? (
+          diffQuery.isPending ? (
+            <p className="p-3 text-xs text-muted-foreground" role="status">
+              Loading full diff…
+            </p>
+          ) : diffQuery.error !== null ? (
+            <p className="p-3 text-xs text-destructive">{diffQuery.error}</p>
+          ) : (
+            <p className="p-3 text-xs text-muted-foreground">
+              This server does not support loading large diffs on demand. Open the file in your
+              editor to inspect it.
+            </p>
+          )
+        ) : diffClassification === "unrenderable" ? (
           <p className="p-3 text-xs text-muted-foreground">This diff cannot be rendered safely.</p>
         ) : diff?._tag === "image" ? (
           <p className="p-3 text-xs text-muted-foreground">

@@ -38,7 +38,10 @@ import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import {
   PairingAddError,
+  PairingIdentityChangeConfirmationRequiredError,
   PairingLoopbackAcknowledgementRequiredError,
+  PairingRePairUnsupportedTargetError,
+  rePairSavedBearerServer,
   type VerifyPairingCodeInput,
   verifyAndAddPairingCode,
 } from "./pairingAdd.ts";
@@ -61,6 +64,13 @@ export interface BearerConnectionUpdateInput {
   readonly httpBaseUrl: string;
 }
 
+export interface RePairRemoteServerInput {
+  readonly environmentId: EnvironmentId;
+  readonly code: string;
+  readonly confirmIdentityChange?: boolean;
+  readonly allowLoopbackTunnel?: boolean;
+}
+
 export class ConnectionOnboarding extends Context.Service<
   ConnectionOnboarding,
   {
@@ -76,6 +86,19 @@ export class ConnectionOnboarding extends Context.Service<
       EnvironmentId,
       | PairingAddError
       | PairingLoopbackAcknowledgementRequiredError
+      | PairingCodeParseError
+      | PairingCodeUnsupportedVersionError
+      | ConnectionAttemptError
+      | Persistence.ConnectionPersistenceError
+    >;
+    readonly rePairSavedBearerServer: (
+      input: RePairRemoteServerInput,
+    ) => Effect.Effect<
+      EnvironmentId,
+      | PairingAddError
+      | PairingIdentityChangeConfirmationRequiredError
+      | PairingLoopbackAcknowledgementRequiredError
+      | PairingRePairUnsupportedTargetError
       | PairingCodeParseError
       | PairingCodeUnsupportedVersionError
       | ConnectionAttemptError
@@ -302,6 +325,21 @@ export const make = Effect.gen(function* () {
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(RpcSession.RpcSessionFactory, sessions),
         Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
+      ),
+    rePairSavedBearerServer: (input) =>
+      rePairSavedBearerServer(input.environmentId, input.code, {
+        ...(input.confirmIdentityChange === undefined
+          ? {}
+          : { confirmIdentityChange: input.confirmIdentityChange }),
+        ...(input.allowLoopbackTunnel === undefined
+          ? {}
+          : { allowLoopbackTunnel: input.allowLoopbackTunnel }),
+      }).pipe(
+        Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(RpcSession.RpcSessionFactory, sessions),
+        Effect.provideService(Persistence.AcceptedStorageIdentityStore, identities),
+        Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),
       ),
     registerSsh: (input) =>
       registerSshConnection(input).pipe(

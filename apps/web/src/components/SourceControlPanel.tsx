@@ -3,6 +3,7 @@ import {
   type DefaultAgentSelection,
   GitSignInRequiredError,
   type GitActionProgressEvent,
+  type GitManagerCoAuthor,
   type GitManagerOperationEvent,
   type GitManagerOperationRequest,
   type GitManagerRefEntry,
@@ -34,6 +35,7 @@ import {
   SparklesIcon,
   SquareIcon,
   Undo2Icon,
+  XIcon,
 } from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -80,7 +82,7 @@ import { readLocalApi } from "~/localApi";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useSourceControlPanelStore } from "~/sourceControlPanelStore";
 import { getSourceControlPresentation } from "~/sourceControlPresentation";
-import { useSourceControlDraft } from "~/sourceControlDraft";
+import { appendCoAuthorTrailers, useSourceControlDraft } from "~/sourceControlDraft";
 import { useServerConfigs } from "~/state/entities";
 import { usePrimaryEnvironmentId } from "~/state/environments";
 import {
@@ -114,6 +116,7 @@ import { SourceControlChangesList } from "./SourceControlChangesList";
 import { SourceControlCommits } from "./SourceControlCommits";
 import {
   BUSY_REASON,
+  CO_AUTHORS_REQUIRE_MESSAGE_REASON,
   buildSourceControlMenuItems,
   resolveSourceControlPrimaryAction,
   type SourceControlMenuItem,
@@ -178,6 +181,7 @@ interface SourceControlPanelProps {
 }
 
 const EMPTY_REFS: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
+const EMPTY_CO_AUTHORS: ReadonlyArray<GitManagerCoAuthor> = Object.freeze([]);
 const MERGE_IN_PROGRESS = { kind: "merge", current: null, total: null } as const;
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
 
@@ -243,7 +247,12 @@ export default function SourceControlPanel({
     cwd: gitCwd ?? "",
     legacyThreadKey: scopedThreadKey(threadRef),
   });
-  const { clear: clearDraft, setMessage: setDraftMessage } = draft;
+  const {
+    clear: clearDraft,
+    coAuthors: draftCoAuthors = EMPTY_CO_AUTHORS,
+    setCoAuthors: setDraftCoAuthors,
+    setMessage: setDraftMessage,
+  } = draft;
 
   const groupByFolder = useSourceControlPanelStore((state) => state.sourceControlGroupByFolder);
   const setGroupByFolder = useSourceControlPanelStore(
@@ -294,6 +303,8 @@ export default function SourceControlPanel({
   const [pendingPullRequest, setPendingPullRequest] = useState<{
     scope: GitManagerCreatePullRequestDialogProps["scope"];
     commitInput?: GitManagerCreatePullRequestDialogProps["commitInput"];
+    submittedDraft?: string;
+    submittedCoAuthors?: ReadonlyArray<GitManagerCoAuthor>;
   } | null>(null);
   // Files staged for discard, awaiting the destructive-action confirm dialog.
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
@@ -459,6 +470,7 @@ export default function SourceControlPanel({
   // Commit, else Stage All, else the remote ladder).
   const stagedCount = groups.staged.length;
   const stageableCount = groups.unstaged.length + groups.untracked.length;
+  const coAuthorsWithoutMessage = draftCoAuthors.length > 0 && draft.message.trim().length === 0;
   const primaryActionInput = useMemo(
     () => ({
       gitStatus: status,
@@ -469,6 +481,7 @@ export default function SourceControlPanel({
       stageableCount,
       mergeAvailable,
       canOpenInPanel,
+      coAuthorsWithoutMessage,
     }),
     [
       status,
@@ -479,6 +492,7 @@ export default function SourceControlPanel({
       stageableCount,
       mergeAvailable,
       canOpenInPanel,
+      coAuthorsWithoutMessage,
     ],
   );
   const primaryAction = useMemo(
@@ -543,7 +557,22 @@ export default function SourceControlPanel({
       }
 
       const submittedDraft = draft.message;
-      const message = submittedDraft.trim();
+      const submittedCoAuthors = draftCoAuthors;
+      const trimmedDraft = submittedDraft.trim();
+      if (actionCanCommit && trimmedDraft.length === 0 && submittedCoAuthors.length > 0) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Commit message required",
+            description: CO_AUTHORS_REQUIRE_MESSAGE_REASON,
+            data: threadToastData,
+          }),
+        );
+        return;
+      }
+      const message = actionCanCommit
+        ? appendCoAuthorTrailers(trimmedDraft, submittedCoAuthors)
+        : trimmedDraft;
       // Commit semantics:
       //  - Real staging server (hasAreas): commit the staged index as-is; never
       //    send filePaths (which would trigger the legacy reset+add path).
@@ -561,6 +590,8 @@ export default function SourceControlPanel({
         setPendingPullRequest({
           scope: { environmentId, cwd: gitCwd },
           commitInput: { ...commitInput, ...(message ? { commitMessage: message } : {}) },
+          ...(message ? { submittedDraft } : {}),
+          submittedCoAuthors,
         });
         return;
       }
@@ -640,9 +671,9 @@ export default function SourceControlPanel({
         );
         return;
       }
-      // Commit succeeded: clear the drafted message.
+      // Commit succeeded: clear the drafted message and co-authors conditionally as one draft operation.
       if (actionCanCommit) {
-        clearDraft(submittedDraft);
+        clearDraft(submittedDraft, submittedCoAuthors);
       }
       // Refresh the commits list (and the relative-time clock) after any success.
       reloadCommits();
@@ -659,6 +690,7 @@ export default function SourceControlPanel({
     },
     [
       draft.message,
+      draftCoAuthors,
       clearDraft,
       files,
       hasAreas,
@@ -1404,6 +1436,35 @@ export default function SourceControlPanel({
             )}
           </button>
         </div>
+        {draftCoAuthors.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1" aria-label="Co-authors">
+            {draftCoAuthors.map((coAuthor) => (
+              <span
+                key={coAuthor.email}
+                className="inline-flex max-w-full items-center gap-1 rounded border border-border bg-muted/40 px-1.5 py-0.5 text-xs text-foreground"
+              >
+                <span className="truncate">
+                  {coAuthor.name} &lt;{coAuthor.email}&gt;
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove co-author ${coAuthor.name}`}
+                  className="shrink-0 rounded text-muted-foreground hover:text-foreground"
+                  onClick={() =>
+                    setDraftCoAuthors?.(
+                      draftCoAuthors.filter((entry) => entry.email !== coAuthor.email),
+                    )
+                  }
+                >
+                  <XIcon aria-hidden="true" className="size-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        {coAuthorsWithoutMessage ? (
+          <p className="text-xs text-muted-foreground">{CO_AUTHORS_REQUIRE_MESSAGE_REASON}</p>
+        ) : null}
         {gitCwd === null ? null : (
           <SourceControlDraftConflict environmentId={environmentId} cwd={gitCwd} />
         )}
@@ -1788,10 +1849,11 @@ export default function SourceControlPanel({
             if (!open) setPendingPullRequest(null);
           }}
           onSettled={(result) => {
-            // Clear only the text this commit sent; with none sent, a draft typed since stays.
-            const submitted = pendingPullRequest.commitInput?.commitMessage;
+            // Clear only the draft (message + co-authors) this commit sent; newer edits stay.
+            const submitted =
+              pendingPullRequest.submittedDraft ?? pendingPullRequest.commitInput?.commitMessage;
             if (result.commit.status === "created" && submitted !== undefined) {
-              draft.clear(submitted);
+              draft.clear(submitted, pendingPullRequest.submittedCoAuthors ?? []);
             }
             reloadCommits();
           }}

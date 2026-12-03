@@ -10,7 +10,7 @@ use std::{
 
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
 use tokio_util::sync::CancellationToken;
@@ -182,6 +182,164 @@ where
     run_supervised_with_observer(request, cancellation, Some(deadline), None, observer).await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LineControl {
+    Continue,
+    Stop,
+}
+
+#[derive(Debug)]
+pub(crate) struct SupervisedStreamLinesOutput {
+    pub(crate) status: Option<ExitStatus>,
+    pub(crate) stderr: SupervisedStreamOutput,
+    pub(crate) stopped_early: bool,
+}
+
+pub(crate) async fn run_supervised_streaming_lines<F>(
+    request: SupervisedRunRequest,
+    cancellation: &CancellationToken,
+    on_line: &std::sync::Mutex<F>,
+) -> Result<SupervisedStreamLinesOutput, SupervisedRunError>
+where
+    F: FnMut(&str) -> LineControl + Send,
+{
+    if cancellation.is_cancelled() {
+        return Err(SupervisedRunError::Cancelled);
+    }
+    let SupervisedRunRequest {
+        command,
+        stdin,
+        timeout,
+        cleanup_timeout,
+        max_output_bytes,
+        overflow,
+        stop_policy,
+    } = request;
+    let execution = SupervisedExecution {
+        stdin,
+        timeout,
+        max_output_bytes,
+        overflow,
+    };
+    let watched =
+        exits::watching().then(|| (command.as_std().get_program().to_owned(), Instant::now()));
+    let overall_deadline = tokio::time::Instant::now() + execution.timeout;
+    let child = spawn_supervised_child(
+        command,
+        cancellation,
+        overall_deadline,
+        cleanup_timeout,
+        None,
+    )
+    .await?;
+
+    let mut guard = SupervisedChildGuard::arm_with(child, stop_policy, None);
+    let pid = guard.child().id();
+
+    let outcome = execute_streaming_child(
+        guard.child_mut(),
+        &execution,
+        cancellation,
+        overall_deadline,
+        on_line,
+    )
+    .await;
+    let stopped_early = matches!(outcome, Ok(StreamingExecutionOutcome::StoppedEarly));
+    let needs_stop = outcome.is_err() || stopped_early;
+    let stopped_when_asked = needs_stop && ask_to_stop(&mut guard, stop_policy).await;
+    let child = guard.disarm();
+    if needs_stop {
+        terminate_and_wait_owned(
+            child,
+            cleanup_timeout,
+            if stopped_early {
+                "supervised streaming process (early stop)"
+            } else {
+                "supervised streaming process"
+            },
+            stopped_when_asked,
+            None,
+        )
+        .await;
+    }
+    match outcome {
+        Ok(StreamingExecutionOutcome::StoppedEarly) => Ok(SupervisedStreamLinesOutput {
+            status: None,
+            stderr: SupervisedStreamOutput {
+                bytes: Vec::new(),
+                observed_bytes: 0,
+            },
+            stopped_early: true,
+        }),
+        Ok(StreamingExecutionOutcome::Exited { status, stderr }) => {
+            if let (Some((program, spawned)), Some(pid)) = (&watched, pid) {
+                report_command_exit(program, pid, &status, *spawned);
+            }
+            Ok(SupervisedStreamLinesOutput {
+                status: Some(status),
+                stderr,
+                stopped_early: false,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn spawn_supervised_child(
+    command: Command,
+    cancellation: &CancellationToken,
+    overall_deadline: tokio::time::Instant,
+    cleanup_timeout: Duration,
+    reports: Option<TerminationReports>,
+) -> Result<Box<dyn ChildWrapper>, SupervisedRunError> {
+    let mut command = CommandWrap::from(command);
+    configure_supervised_background_command_wrap(&mut command);
+    #[cfg(windows)]
+    let child = {
+        let queued = cancellation.clone();
+        let mut spawn = tokio::task::spawn_blocking(move || {
+            (!queued.is_cancelled()).then(|| spawn_wrapped(&mut command))
+        });
+        match tokio::time::timeout_at(overall_deadline, &mut spawn).await {
+            Ok(joined) => joined
+                .map_err(|error| {
+                    SupervisedRunError::Spawn(io::Error::other(format!(
+                        "supervised process spawn task failed: {error}"
+                    )))
+                })?
+                .ok_or(SupervisedRunError::Cancelled)?
+                .map_err(SupervisedRunError::Spawn)?,
+            Err(_) => {
+                tokio::spawn(async move {
+                    if let Ok(Some(Ok(child))) = spawn.await {
+                        terminate_and_wait_owned(
+                            child,
+                            cleanup_timeout,
+                            "late supervised spawn",
+                            false,
+                            reports,
+                        )
+                        .await;
+                    }
+                });
+                return Err(SupervisedRunError::Timeout);
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let child = {
+        let _ = (cleanup_timeout, reports);
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(SupervisedRunError::Cancelled),
+            spawned = spawn_retrying_busy_executable(&mut command, overall_deadline) => {
+                spawned.map_err(SupervisedRunError::Spawn)?
+            }
+        }
+    };
+    Ok(child)
+}
+
 async fn run_supervised_with_observer<F>(
     request: SupervisedRunRequest,
     cancellation: &CancellationToken,
@@ -213,61 +371,19 @@ where
     // What a crash report names, read before the command is wrapped.
     let watched =
         exits::watching().then(|| (command.as_std().get_program().to_owned(), Instant::now()));
-    let mut command = CommandWrap::from(command);
-    configure_supervised_background_command_wrap(&mut command);
     // One absolute budget covers spawn and execution: a stalled process
     // creation (AV/EDR-wrapped CreateProcess) must not hold the caller — and
     // whatever lock the caller holds — for longer than the run itself may.
     let overall_deadline =
         deadline.unwrap_or_else(|| tokio::time::Instant::now() + execution.timeout);
-    #[cfg(windows)]
-    let child = {
-        // A spawn still queued on the blocking pool when the run is cancelled never starts.
-        // shortcut: a cancellation that arrives while CreateProcess is already running is not
-        // observed until the spawn returns (the run then stops the child as usual), and a caller
-        // dropped meanwhile leaves the child to its job's kill-on-close; upgrade if a Windows
-        // caller needs cancellation to interrupt process creation.
-        let queued = cancellation.clone();
-        let mut spawn = tokio::task::spawn_blocking(move || {
-            (!queued.is_cancelled()).then(|| spawn_wrapped(&mut command))
-        });
-        match tokio::time::timeout_at(overall_deadline, &mut spawn).await {
-            Ok(joined) => joined
-                .map_err(|error| {
-                    SupervisedRunError::Spawn(io::Error::other(format!(
-                        "supervised process spawn task failed: {error}"
-                    )))
-                })?
-                .ok_or(SupervisedRunError::Cancelled)?
-                .map_err(SupervisedRunError::Spawn)?,
-            Err(_) => {
-                // The blocking spawn cannot be interrupted; reap whatever it
-                // eventually produces so a late child never runs unsupervised.
-                tokio::spawn(async move {
-                    if let Ok(Some(Ok(child))) = spawn.await {
-                        terminate_and_wait_owned(
-                            child,
-                            cleanup_timeout,
-                            "late supervised spawn",
-                            false,
-                            reports,
-                        )
-                        .await;
-                    }
-                });
-                return Err(SupervisedRunError::Timeout);
-            }
-        }
-    };
-    // Dropping the retry loop on cancellation is safe: it holds a child only when it returns.
-    #[cfg(not(windows))]
-    let child = tokio::select! {
-        biased;
-        () = cancellation.cancelled() => return Err(SupervisedRunError::Cancelled),
-        spawned = spawn_retrying_busy_executable(&mut command, overall_deadline) => {
-            spawned.map_err(SupervisedRunError::Spawn)?
-        }
-    };
+    let child = spawn_supervised_child(
+        command,
+        cancellation,
+        overall_deadline,
+        cleanup_timeout,
+        reports.clone(),
+    )
+    .await?;
     let mut guard = SupervisedChildGuard::arm_with(child, stop_policy, reports.clone());
     let pid = guard.child().id();
     observer(pid);
@@ -623,6 +739,156 @@ async fn execute_child(
                 select_execution_outcome(execution.as_mut(), request.timeout, cancellation).await
             }
         }
+    };
+
+    match outcome {
+        ExecutionOutcome::Completed(result) => result,
+        ExecutionOutcome::TimedOut => Err(SupervisedRunError::Timeout),
+        ExecutionOutcome::Cancelled => Err(SupervisedRunError::Cancelled),
+    }
+}
+
+const MAX_STREAM_LINE_BYTES: usize = 1024 * 1024;
+
+enum StdoutLineOutcome {
+    Eof,
+    StoppedEarly,
+}
+
+enum StreamingExecutionOutcome {
+    StoppedEarly,
+    Exited {
+        status: ExitStatus,
+        stderr: SupervisedStreamOutput,
+    },
+}
+
+async fn stream_stdout_lines<F>(
+    stdout: impl AsyncRead + Unpin,
+    on_line: &std::sync::Mutex<F>,
+) -> Result<StdoutLineOutcome, SupervisedRunError>
+where
+    F: FnMut(&str) -> LineControl + Send,
+{
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::with_capacity(128);
+    loop {
+        line_buf.clear();
+        let read = (&mut reader)
+            .take((MAX_STREAM_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
+            .await
+            .map_err(|source| SupervisedRunError::Read {
+                stream: "stdout",
+                source,
+            })?;
+        if read == 0 {
+            return Ok(StdoutLineOutcome::Eof);
+        }
+        if line_buf.len() > MAX_STREAM_LINE_BYTES {
+            return Err(SupervisedRunError::OutputLimit {
+                stream: "stdout",
+                max_bytes: MAX_STREAM_LINE_BYTES,
+                observed_bytes: line_buf.len(),
+            });
+        }
+        let trimmed = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        let line = String::from_utf8_lossy(trimmed);
+        let control = {
+            let mut callback = on_line
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            callback(line.as_ref())
+        };
+        if matches!(control, LineControl::Stop) {
+            return Ok(StdoutLineOutcome::StoppedEarly);
+        }
+    }
+}
+
+async fn execute_streaming_child<F>(
+    child: &mut dyn ChildWrapper,
+    request: &SupervisedExecution,
+    cancellation: &CancellationToken,
+    deadline: tokio::time::Instant,
+    on_line: &std::sync::Mutex<F>,
+) -> Result<StreamingExecutionOutcome, SupervisedRunError>
+where
+    F: FnMut(&str) -> LineControl + Send,
+{
+    let stdout = child
+        .stdout()
+        .take()
+        .ok_or(SupervisedRunError::Pipe { stream: "stdout" })?;
+    let stderr = child
+        .stderr()
+        .take()
+        .ok_or(SupervisedRunError::Pipe { stream: "stderr" })?;
+    let stdin = match request.stdin.as_ref() {
+        Some(_) => Some(
+            child
+                .stdin()
+                .take()
+                .ok_or(SupervisedRunError::Pipe { stream: "stdin" })?,
+        ),
+        None => {
+            drop(child.stdin().take());
+            None
+        }
+    };
+
+    let outcome = {
+        let execution = async {
+            let stdin_fut = write_stdin(stdin, request.stdin.as_deref());
+            let stderr_fut =
+                collect_output(stderr, "stderr", request.max_output_bytes, request.overflow);
+            let stdout_fut = stream_stdout_lines(stdout, on_line);
+            tokio::pin!(stdin_fut, stderr_fut, stdout_fut);
+
+            let mut stdin_done = request.stdin.is_none();
+            let mut stderr_output: Option<SupervisedStreamOutput> = None;
+            let mut stdout_eof = false;
+
+            while !(stdin_done && stderr_output.is_some() && stdout_eof) {
+                tokio::select! {
+                    result = &mut stdin_fut, if !stdin_done => {
+                        result?;
+                        stdin_done = true;
+                    }
+                    result = &mut stderr_fut, if stderr_output.is_none() => {
+                        stderr_output = Some(result?);
+                    }
+                    result = &mut stdout_fut, if !stdout_eof => {
+                        match result? {
+                            StdoutLineOutcome::Eof => stdout_eof = true,
+                            StdoutLineOutcome::StoppedEarly => {
+                                if let Some(status) =
+                                    child.try_wait().map_err(SupervisedRunError::Wait)?
+                                {
+                                    let stderr = match stderr_output {
+                                        Some(output) => output,
+                                        None => stderr_fut.await?,
+                                    };
+                                    return Ok(StreamingExecutionOutcome::Exited {
+                                        status,
+                                        stderr,
+                                    });
+                                }
+                                return Ok(StreamingExecutionOutcome::StoppedEarly);
+                            }
+                        }
+                    }
+                }
+            }
+            let status = child.wait().await.map_err(SupervisedRunError::Wait)?;
+            Ok(StreamingExecutionOutcome::Exited {
+                status,
+                stderr: stderr_output.expect("stderr completed before wait"),
+            })
+        };
+        tokio::pin!(execution);
+        select_execution_outcome_until(execution.as_mut(), deadline, cancellation).await
     };
 
     match outcome {
@@ -2316,6 +2582,55 @@ mod tests {
                 exited: true,
                 before_force: None
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_lines_preserves_exit_code_and_stderr_when_child_exits_before_stop() {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "printf 'first-line\\n'; printf 'fatal error\\n' >&2; exit 42",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancellation = CancellationToken::new();
+        let callback = std::sync::Mutex::new(|_line: &str| {
+            std::thread::sleep(Duration::from_millis(80));
+            LineControl::Stop
+        });
+
+        let output = run_supervised_streaming_lines(
+            SupervisedRunRequest {
+                command,
+                stdin: None,
+                timeout: Duration::from_secs(5),
+                cleanup_timeout: PROCESS_CLEANUP_WAIT_TIMEOUT,
+                max_output_bytes: 16 * 1024,
+                overflow: SupervisedOverflow::Truncate,
+                stop_policy: StopPolicy::AskThenForce,
+            },
+            &cancellation,
+            &callback,
+        )
+        .await
+        .expect("streaming lines completes");
+
+        assert!(
+            !output.stopped_early,
+            "already-exited child is not stopped early"
+        );
+        assert_eq!(
+            output.status.and_then(|status| status.code()),
+            Some(42),
+            "must preserve exit code 42 instead of masking as stopped_early"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr.bytes).trim(),
+            "fatal error"
         );
     }
 }

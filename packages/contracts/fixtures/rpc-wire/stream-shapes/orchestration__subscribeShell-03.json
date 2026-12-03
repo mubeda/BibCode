@@ -29,20 +29,19 @@
         "updatedAt": "\t",
         "archivedAt": "😀",
         "session": {
-          "threadId": "|",
-          "status": "interrupted",
-          "providerName": "",
-          "providerInstanceId": "aCXq3j7V",
+          "threadId": "",
+          "status": "error",
+          "providerName": null,
           "runtimeMode": "approval-required",
-          "activeTurnId": null,
-          "lastError": "toString",
-          "lastErrorClass": "validation_error",
-          "updatedAt": "0"
+          "activeTurnId": "",
+          "lastError": null,
+          "lastErrorClass": "session_stopped",
+          "updatedAt": "\t"
         },
-        "latestUserMessageAt": null,
-        "hasPendingApprovals": true,
-        "hasPendingUserInput": false,
-        "hasActionableProposedPlan": true
+        "latestUserMessageAt": "",
+        "hasPendingApprovals": false,
+        "hasPendingUserInput": true,
+        "hasActionableProposedPlan": false
       }
     }
   ]

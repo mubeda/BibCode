@@ -5,12 +5,13 @@
  */
 import type {
   ProviderDriverKind,
-  ServerProviderUsageProvider,
+  ProviderUsageAccessSettings,
   ServerProviderUsageResult,
   ServerProviderUsageWindow,
 } from "@bibcode/contracts";
 import * as DateTime from "effect/DateTime";
 
+import type { UsageConsentProvider } from "../../state/providerUsageFallbackConsent";
 import type { AgentRow } from "../sidebar/agentsSection.logic";
 import { clampPercent } from "../status-bar/statusBarFormat";
 
@@ -28,9 +29,7 @@ export const USAGE_SNAPSHOT_FRESH_MS = 30 * 60_000;
 const OUT_OF_USAGE = "Out of usage";
 const OUT_OF_USAGE_UNTIL = `${OUT_OF_USAGE} until `;
 
-export function usageProviderOf(
-  driver: ProviderDriverKind | null,
-): ServerProviderUsageProvider | null {
+export function usageProviderOf(driver: ProviderDriverKind | null): UsageConsentProvider | null {
   if (driver === "claudeAgent") return "claude";
   if (driver === "codex") return "codex";
   return null;
@@ -66,6 +65,7 @@ export function formatResetTime(
 export function resolveOutOfTokensHint(input: {
   row: AgentRow;
   usage: ServerProviderUsageResult | null;
+  effectiveUsageAccess?: ProviderUsageAccessSettings | undefined;
   now: Date;
   locale?: string;
   timeZone?: string;
@@ -78,6 +78,13 @@ export function resolveOutOfTokensHint(input: {
     return { kind: "context-full", text: "Context window full" };
   }
   const provider = usageProviderOf(row.providerDriverKind);
+  if (provider === null) return null;
+  if (
+    input.effectiveUsageAccess !== undefined &&
+    input.effectiveUsageAccess[provider] !== "allow"
+  ) {
+    return null;
+  }
   const snapshot = input.usage?.providers.find(
     (entry) => entry.provider === provider && entry.status === "ok",
   );

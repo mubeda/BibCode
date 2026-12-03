@@ -271,6 +271,9 @@ vi.mock("../state/shell", () => ({
   environmentShell: {
     stateAtom: (environmentId: string) => ({ key: `shell:${environmentId}` }),
   },
+  shellEnvironment: {
+    openInEditor: { key: "shell.openInEditor" },
+  },
 }));
 
 vi.mock("./device/deviceAvailability", () => ({

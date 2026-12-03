@@ -7,6 +7,7 @@ import {
   type EditorId,
   type EnvironmentId,
   type GitManagerKeptInStaging,
+  type GitManagerRefsSnapshot,
   type GitManagerUndoCommitResult,
   type ScopedProjectRef,
   type VcsStatusResult,
@@ -57,6 +58,7 @@ import { GitManagerRepositoryUnavailable } from "../GitManagerRepositoryUnavaila
 import type { RepositoryUnavailable } from "../gitManagerRepositoryAvailability";
 import { joinWorkspacePath, parentRelativePath } from "../../files/FileTreeContextMenu.logic";
 import { GitManagerAgentActivity } from "./GitManagerAgentActivity";
+import type { GitManagerReviewLauncher } from "../branches/GitManagerBranchContextMenu";
 import { GitManagerChangesSplit, GitManagerCommitPane } from "./GitManagerChangesPanes";
 import { GitManagerCommitBox, type GitManagerCommitSubmission } from "./GitManagerCommitBox";
 import { GitManagerDiscardDialog } from "./GitManagerDiscardDialog";
@@ -75,6 +77,15 @@ import {
 } from "./changesList.logic";
 import { GitManagerDisabledReasonButton } from "../GitManagerDisabledReasonButton";
 
+export interface GitManagerSharedRefsQuery {
+  readonly data: GitManagerRefsSnapshot | null;
+  readonly error: string | null;
+  readonly isPending: boolean;
+  readonly emission: AsyncResult.AsyncResult<GitManagerRefsSnapshot, unknown>;
+  readonly refresh: () => void;
+  readonly revalidate: () => void;
+}
+
 export interface GitManagerChangesViewProps {
   readonly scope: { readonly environmentId: EnvironmentId; readonly cwd: string };
   readonly projectRef: ScopedProjectRef;
@@ -83,6 +94,15 @@ export interface GitManagerChangesViewProps {
   readonly refsRecovering: boolean;
   readonly retrying: boolean;
   readonly onRetry: () => void;
+  /** Shared `getRefs` state owned by `GitManagerPanel` to avoid duplicate subscriptions. */
+  readonly sharedRefs?: GitManagerSharedRefsQuery;
+  /** Shared header-aware undo handler owned by `GitManagerPanel`. */
+  readonly onUndoCommit?: () => Promise<GitManagerUndoCommitResult | null>;
+  readonly codeReviewDisabledReason?: string | null | undefined;
+  readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
+  readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
+  readonly openCheckoutFileDisabledReason?: string | null | undefined;
+  readonly onWorkingTreeMutationStarted?: (() => void) | undefined;
 }
 
 type ChangeContextAction =
@@ -239,6 +259,13 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   refsRecovering,
   retrying,
   onRetry,
+  sharedRefs,
+  onUndoCommit,
+  codeReviewDisabledReason = null,
+  reviewLauncher = null,
+  onOpenCheckoutFile,
+  openCheckoutFileDisabledReason,
+  onWorkingTreeMutationStarted,
 }: GitManagerChangesViewProps) {
   const { environmentId, cwd } = scope;
   const { projectId } = projectRef;
@@ -275,7 +302,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const addRecoveryNotice = useGitDiscardRecoveryStore((state) => state.addNotice);
   const dismissRecoveryNotices = useGitDiscardRecoveryStore((state) => state.dismissNotices);
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscard | null>(null);
-  const readsAvailable = typeof gitManagerEnvironment.getRefs === "function";
+  const readsAvailable =
+    sharedRefs !== undefined || typeof gitManagerEnvironment.getRefs === "function";
   const project = useProject(stableProjectRef);
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
 
@@ -284,9 +312,10 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     [cwd, environmentId, readsAvailable],
   );
   const refsAtom = useMemo(() => {
+    if (sharedRefs !== undefined) return null;
     const getRefs = gitManagerEnvironment.getRefs;
     return typeof getRefs === "function" ? getRefs({ environmentId, input: { cwd } }) : null;
-  }, [cwd, environmentId]);
+  }, [cwd, environmentId, sharedRefs]);
   const latestCommitAtom = useMemo(() => {
     const getCommits = gitManagerEnvironment.getCommits;
     return typeof getCommits === "function"
@@ -294,7 +323,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       : null;
   }, [cwd, environmentId]);
   const statusQuery = useEnvironmentQuery(statusAtom);
-  const refsQuery = useEnvironmentQuery(refsAtom);
+  const ownRefsQuery = useEnvironmentQuery(refsAtom);
+  const refsQuery = sharedRefs ?? ownRefsQuery;
   const latestCommitQuery = useEnvironmentQuery(latestCommitAtom);
   // Finished mutations revalidate without clearing a transport cut-off.
   const revalidateRefs = refsQuery.revalidate;
@@ -337,6 +367,10 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const refreshStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
   const stageFiles = useAtomCommand(vcsEnvironment.stageFiles, { reportFailure: false });
   const unstageFiles = useAtomCommand(vcsEnvironment.unstageFiles, { reportFailure: false });
+  const generateCommitMessage = useAtomCommand(
+    vcsEnvironment.generateCommitMessage ?? vcsEnvironment.refreshStatus,
+    { label: "generateCommitMessage", reportFailure: false },
+  );
   const commit = useAtomCommand(gitManagerEnvironment.commit, { reportFailure: false });
   const undoCommit = useAtomCommand(gitManagerEnvironment.undoCommit, { reportFailure: false });
   const discard = useAtomCommand(gitManagerEnvironment.discard, { reportFailure: false });
@@ -480,6 +514,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       const selectedAtInvocation = new Set(includedPaths);
       return runWhileBusy(setMutationBusy, async () => {
         setMutationError(null);
+        onWorkingTreeMutationStarted?.();
         const freshStatus = await refreshStatus({ environmentId, input: { cwd } });
         if (freshStatus._tag === "Failure") {
           const message = gitManagerMutationErrorMessage(squashAtomCommandFailure(freshStatus));
@@ -554,6 +589,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
       cwd,
       environmentId,
       includedPaths,
+      onWorkingTreeMutationStarted,
       revalidateLatestCommit,
       revalidateRefs,
       refreshStatus,
@@ -565,6 +601,13 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     () =>
       runWhileBusy(setMutationBusy, async (): Promise<GitManagerUndoCommitResult | null> => {
         setMutationError(null);
+        if (onUndoCommit !== undefined) {
+          const restored = await onUndoCommit();
+          if (restored === null) return null;
+          revalidateRefs();
+          revalidateLatestCommit();
+          return restored;
+        }
         const result = await undoCommit({ environmentId, input: { cwd } });
         if (result._tag === "Failure") {
           setMutationError(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
@@ -574,7 +617,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         revalidateLatestCommit();
         return result.value;
       }),
-    [cwd, environmentId, revalidateLatestCommit, revalidateRefs, undoCommit],
+    [cwd, environmentId, onUndoCommit, revalidateLatestCommit, revalidateRefs, undoCommit],
   );
   const requestDiscardAll = useCallback(() => {
     if (allChangedPaths.length > 0) {
@@ -589,6 +632,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     if (requested === null) return;
     return runWhileBusy(setMutationBusy, async (): Promise<"keep-open" | void> => {
       setMutationError(null);
+      onWorkingTreeMutationStarted?.();
       const result = await discard({
         environmentId,
         input: {
@@ -617,13 +661,68 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         setMutationError(keptAfterPermanentDiscard(result.value.trashUnavailable));
       }
     });
-  }, [addRecoveryNotice, cwd, discard, environmentId, pendingDiscard, recoveryKey]);
+  }, [
+    addRecoveryNotice,
+    cwd,
+    discard,
+    environmentId,
+    onWorkingTreeMutationStarted,
+    pendingDiscard,
+    recoveryKey,
+  ]);
+  const handleGenerateCommitMessage = useCallback(async (): Promise<string | null> => {
+    if (vcsEnvironment.generateCommitMessage === undefined) return null;
+    const result = await generateCommitMessage({
+      environmentId,
+      input: {
+        cwd,
+        ...(includedPaths.length > 0 ? { filePaths: includedPaths } : {}),
+      },
+    });
+    if (result._tag === "Failure") {
+      throw new Error(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
+    }
+    const generated = result.value;
+    if (
+      generated !== null &&
+      typeof generated === "object" &&
+      "message" in generated &&
+      typeof generated.message === "string"
+    ) {
+      return generated.message;
+    }
+    return null;
+  }, [cwd, environmentId, generateCommitMessage, includedPaths]);
+  const generateCommitMessageDisabledReason =
+    files.length === 0
+      ? "Modify or stage files before generating a commit message."
+      : vcsEnvironment.generateCommitMessage === undefined
+        ? "Commit message generation is unavailable in this environment."
+        : null;
+
+  const resolvedOpenFileDisabledReason =
+    openCheckoutFileDisabledReason !== undefined
+      ? openCheckoutFileDisabledReason
+      : onOpenCheckoutFile === undefined && availableEditors.length === 0
+        ? "No configured editor."
+        : null;
   const handleOpenExternal = useCallback(
     (path: string) => {
+      if (resolvedOpenFileDisabledReason !== null) return;
+      if (onOpenCheckoutFile !== undefined) {
+        onOpenCheckoutFile(cwd, path);
+        return;
+      }
       if (availableEditors.length === 0) return;
       void openInPreferredEditor(joinWorkspacePath(cwd, path));
     },
-    [availableEditors.length, cwd, openInPreferredEditor],
+    [
+      availableEditors.length,
+      cwd,
+      onOpenCheckoutFile,
+      openInPreferredEditor,
+      resolvedOpenFileDisabledReason,
+    ],
   );
   const handleContextMenu = useCallback(
     (path: string, position: { x: number; y: number }) => {
@@ -853,6 +952,8 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
                   path={selectedRow.path}
                   projectRef={stableProjectRef}
                   scope={scope}
+                  openFileDisabledReason={resolvedOpenFileDisabledReason}
+                  onOpenFile={() => handleOpenExternal(selectedRow.path)}
                 />
               )
             }
@@ -907,12 +1008,16 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         <GitManagerCommitBox
           branch={branch}
           disabledReason={commitDisabledReason}
+          generateCommitMessageDisabledReason={generateCommitMessageDisabledReason}
           includedPaths={includedPaths}
           isBusy={mutationBusy}
           latestCommit={latestLocalCommit}
+          reviewDisabledReason={codeReviewDisabledReason}
+          reviewLauncher={reviewLauncher}
           scope={scope}
           workingTreeDirty={refsQuery.data.isDirty === true}
           onCommit={handleCommit}
+          onGenerateCommitMessage={handleGenerateCommitMessage}
           onUndo={handleUndo}
         />
       </GitManagerCommitPane>

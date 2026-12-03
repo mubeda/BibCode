@@ -36,6 +36,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   ),
   vcsStatusSummary: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerReads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerCommitSearch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerSetUpstream: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerBranchCompare: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerCommitOperations: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -53,6 +56,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   gitManagerTagOperations: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerWorktreeLifecycle: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  gitManagerStashKeepIndex: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerReflog: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  gitManagerRepoOverview: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerLiveSignal: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   gitManagerPullRequests: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Stacked request actions honor reviewed target and source branches before publication. */
@@ -91,6 +100,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   profiler: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `server.downloadDiagnosticLogs`: the diagnostic bundle over RPC (#194). */
   diagnosticLogs: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** `diagnostics.reportStorageTimeout`: content-free browser IndexedDB deadline diagnostics (#448). */
+  storageTimeoutDiagnostics: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `device.*` methods, the device media socket, and `enableDevicePreviews`. */
   devicePreviews: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `device.refreshCatalog` reruns device discovery past its cache (#169). */
@@ -123,6 +134,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   hostMetrics: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `sendRequests.*`: a person's request to a specific agent. */
   sendRequests: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** `auth.renewSession` and `auth.confirmSessionRenewal`: two-phase sliding renewal for E2EE paired sessions. */
+  sessionRenewal: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Per-environment consent setting controlling whether host provider usage metrics are readable (`server.getProviderUsage`). */
+  usageAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

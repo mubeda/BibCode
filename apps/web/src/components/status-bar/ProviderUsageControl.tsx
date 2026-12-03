@@ -97,6 +97,7 @@ export function ProviderUsageControl({
       <PopoverTrigger
         aria-label={label}
         className="inline-flex h-5 shrink-0 items-center rounded border-0 bg-transparent px-1 text-xs outline-none hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-ring"
+        data-provider-usage-trigger={viewModel.provider}
         title={label}
       >
         {iconOnly ? (

@@ -14,6 +14,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import {
+  BearerConnectionProfile,
   type ConnectionCatalogEntry,
   type ConnectionProfile,
   type ConnectionRegistration,
@@ -34,7 +35,11 @@ import {
   isPersistedConnectionTarget,
   withPersistedTargetLabel,
 } from "./model.ts";
-import { PLATFORM_ENVIRONMENT_NAME_MESSAGE, SERVER_NAME_REQUIRED_MESSAGE } from "./presentation.ts";
+import {
+  PLATFORM_ENVIRONMENT_NAME_MESSAGE,
+  SERVER_NAME_REQUIRED_MESSAGE,
+  isDesktopLocalConnectionId,
+} from "./presentation.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
 import * as ConnectionDriver from "./driver.ts";
@@ -84,6 +89,13 @@ export class EnvironmentRegistry extends Context.Service<
       | ConnectionAttemptError
       | EnvironmentNotRegisteredError
       | PlatformEnvironmentRemovalError
+    >;
+    readonly replaceBearerConnection: (
+      replacement: Persistence.ConnectionReplacement,
+      options?: { readonly desired?: boolean },
+    ) => Effect.Effect<
+      Persistence.ConnectionReplacementResult & { readonly previousDesired?: boolean },
+      Persistence.ConnectionPersistenceError
     >;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
     readonly reconcilePlatform: (
@@ -344,6 +356,37 @@ export const make = Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor.make(entry, {
             targetRef,
             initiallyDesired: desired,
+            onProfileExpiresAt: (expiresAt) =>
+              SubscriptionRef.get(entries).pipe(
+                Effect.flatMap((currentEntries) => {
+                  const currentEntry = currentEntries.get(environmentId);
+                  if (
+                    currentEntry === undefined ||
+                    currentEntry.target._tag !== "BearerConnectionTarget" ||
+                    isDesktopLocalConnectionId(currentEntry.target.connectionId) ||
+                    Option.isNone(currentEntry.profile) ||
+                    currentEntry.profile.value._tag !== "BearerConnectionProfile" ||
+                    currentEntry.profile.value.expiresAt === expiresAt
+                  ) {
+                    return Effect.void;
+                  }
+                  const updatedProfile = new BearerConnectionProfile({
+                    ...currentEntry.profile.value,
+                    expiresAt,
+                  });
+                  const updatedEntry: ConnectionCatalogEntry = {
+                    target: currentEntry.target,
+                    profile: Option.some(updatedProfile),
+                  };
+                  return SubscriptionRef.update(serviceScopes, (current) => {
+                    const lease = current.get(environmentId);
+                    if (lease === undefined) return current;
+                    const next = new Map(current);
+                    next.set(environmentId, { ...lease, entry: updatedEntry });
+                    return next;
+                  }).pipe(Effect.andThen(relabelEntryLocked(updatedEntry)));
+                }),
+              ),
           }).pipe(
             Effect.provideService(Connectivity.Connectivity, connectivity),
             Effect.provideService(ConnectionDriver.ConnectionDriver, driver),
@@ -791,6 +834,57 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const replaceBearerConnection = Effect.fn("EnvironmentRegistry.replaceBearerConnection")(
+    function* (
+      replacement: Persistence.ConnectionReplacement,
+      options?: { readonly desired?: boolean },
+    ) {
+      const environmentId = replacement.environmentId;
+      return yield* withLeaseLock(
+        environmentId,
+        Effect.gen(function* () {
+          const previousDesired = (yield* Ref.get(desiredStates)).get(environmentId) ?? false;
+          if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
+            const currentEntry = (yield* SubscriptionRef.get(entries)).get(environmentId) ?? null;
+            return { replaced: false, current: currentEntry, previous: null, previousDesired };
+          }
+          const result = yield* registrations.replaceConnection(replacement);
+          if (result.current === null) {
+            yield* Ref.update(persistedTargetsByEnvironment, (current) => {
+              const next = new Map(current);
+              next.delete(environmentId);
+              return next;
+            });
+            const runtimeEntry = (yield* SubscriptionRef.get(entries)).get(environmentId);
+            if (runtimeEntry !== undefined) {
+              yield* cleanupRemovedEntryLocked(runtimeEntry, runtimeEntry.profile);
+            }
+            return { ...result, previousDesired };
+          }
+          const currentEntry = result.current;
+          yield* Ref.update(persistedTargetsByEnvironment, (current) => {
+            const next = new Map(current);
+            next.set(environmentId, currentEntry.target);
+            return next;
+          });
+          if (result.replaced) {
+            if (options?.desired !== undefined) {
+              yield* Ref.update(desiredStates, (current) => {
+                const next = new Map(current);
+                next.set(environmentId, options.desired!);
+                return next;
+              });
+            }
+            yield* installEntryLocked(currentEntry);
+          } else {
+            yield* installEntryLocked(currentEntry, { retainEquivalentRuntime: true });
+          }
+          return { ...result, previousDesired };
+        }),
+      );
+    },
+  );
+
   const removeRelayEnvironments = Effect.fn("EnvironmentRegistry.removeRelayEnvironments")(
     function* () {
       const relayEnvironmentIds = [...(yield* SubscriptionRef.get(entries)).values()]
@@ -883,6 +977,7 @@ export const make = Effect.gen(function* () {
         // a silent no-op for an environment the user had disconnected, and so
         // later catalog drift cannot resurrect a stale desired=false.
         yield* getEntry(environmentId);
+        const wasDesired = (yield* Ref.get(desiredStates)).get(environmentId) ?? false;
         yield* Ref.update(desiredStates, (current) => {
           const next = new Map(current);
           next.set(environmentId, true);
@@ -890,9 +985,12 @@ export const make = Effect.gen(function* () {
         });
         const acquired = yield* acquireSupervisorLocked(environmentId);
         if (!acquired.created) {
-          yield* acquired.supervisor.connect;
+          if (!wasDesired) {
+            yield* acquired.supervisor.connect;
+          } else {
+            yield* acquired.supervisor.retryNow;
+          }
         }
-        yield* acquired.supervisor.retryNow;
       }),
     ).pipe(
       Effect.catchTag("EnvironmentNotRegisteredError", () => Effect.void),
@@ -1025,6 +1123,7 @@ export const make = Effect.gen(function* () {
     start,
     register,
     rollbackRegistration,
+    replaceBearerConnection,
     registerPlatform,
     reconcilePlatform,
     remove,

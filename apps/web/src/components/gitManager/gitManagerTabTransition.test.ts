@@ -127,6 +127,18 @@ describe("resolveGitManagerTabTransition", () => {
       resolveGitManagerTabTransition(inputs("clean", true), inputs("clean"), "tags"),
     ).toBeNull();
   });
+
+  it.each(["tags", "stash", "reflog", "worktrees", "overview"] as const)(
+    "never switches away from %s when the working tree becomes clean",
+    (tab) => {
+      expect(resolveGitManagerTabTransition(null, inputs("clean"), tab)).toBeNull();
+      expect(resolveGitManagerTabTransition(inputs("dirty"), inputs("clean"), tab)).toBeNull();
+      expect(resolveGitManagerTabTransition(inputs("loading"), inputs("clean"), tab)).toBeNull();
+      expect(
+        resolveGitManagerTabTransition(inputs("clean", true), inputs("clean"), tab),
+      ).toBeNull();
+    },
+  );
 });
 
 describe("resolveGitManagerTabTransitionBaseline", () => {

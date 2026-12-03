@@ -41,14 +41,23 @@ export function resolveGitManagerTabTransitionBaseline(
   };
 }
 
+const CLEAN_TRANSITION_EXEMPT_TABS: ReadonlySet<GitManagerTab> = new Set([
+  "tags",
+  "stash",
+  "reflog",
+  "worktrees",
+  "overview",
+]);
+
 /**
  * The tab to select when the inputs change from `previous` to `next`, or null to keep the
  * selected tab. `previous` is null when the panel opens or moves to another project or
  * checkout, so each of those starts like an opening. Only these transitions move the tab:
  * - a merge that appears, or is pending on opening, selects Changes, where it is finished;
  * - a checkout that becomes clean selects History: opening on a clean checkout, a commit or
- *   discard that cleans a dirty one, or a merge that ends on a clean tree. Tags is unrelated
- *   to the working tree, so this never pulls the user off Tags.
+ *   discard that cleans a dirty one, or a merge that ends on a clean tree. Tags, Stash,
+ *   Reflog, Worktrees, and Repo Overview are unrelated to the working tree, so this never
+ *   pulls the user off them.
  *
  * A manual tab pick changes no input, so it is never overridden. An unreadable status is not
  * a clean checkout, and the readable status after it starts a new baseline rather than a
@@ -61,7 +70,7 @@ export function resolveGitManagerTabTransition(
 ): GitManagerTab | null {
   const mergePending = next.mergePending ?? previous?.mergePending ?? null;
   if (mergePending) return previous?.mergePending === true ? null : "changes";
-  if (next.workingTree !== "clean" || currentTab === "tags") return null;
+  if (next.workingTree !== "clean" || CLEAN_TRANSITION_EXEMPT_TABS.has(currentTab)) return null;
   if (previous === null || previous.mergePending) return "history";
   return previous.workingTree === "loading" || previous.workingTree === "dirty" ? "history" : null;
 }

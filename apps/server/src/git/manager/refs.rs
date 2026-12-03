@@ -45,14 +45,22 @@ pub struct GitManagerWorktreeEntry {
 #[serde(rename_all = "camelCase")]
 pub struct GitManagerRefEntry {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
     pub tip_sha: String,
     pub upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_remote_branch: Option<String>,
     pub ahead: u64,
     pub behind: u64,
     pub current: bool,
     pub is_default: bool,
     pub worktree_path: Option<String>,
     pub blocked: Vec<GitManagerBlockedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_commit_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -184,12 +192,16 @@ enum RawRefKind {
 struct RawRef {
     kind: RawRefKind,
     name: String,
+    full_name: String,
     tip_sha: String,
     upstream: Option<String>,
+    upstream_remote: Option<String>,
+    upstream_remote_branch: Option<String>,
     worktree_path: Option<String>,
     current: bool,
     /// The target of a symbolic ref, such as `refs/remotes/origin/HEAD`.
     symref: Option<String>,
+    last_commit_at: Option<u64>,
 }
 
 pub async fn build_refs_snapshot(
@@ -346,9 +358,16 @@ pub async fn build_refs_snapshot(
         };
         let mut entry = GitManagerRefEntry {
             name: reference.name,
+            full_name: Some(reference.full_name),
             tip_sha: reference.tip_sha,
             upstream: (!is_tag && !is_remote)
                 .then_some(reference.upstream)
+                .flatten(),
+            upstream_remote: (!is_tag && !is_remote)
+                .then_some(reference.upstream_remote)
+                .flatten(),
+            upstream_remote_branch: (!is_tag && !is_remote)
+                .then_some(reference.upstream_remote_branch)
                 .flatten(),
             ahead: 0,
             behind: 0,
@@ -358,6 +377,7 @@ pub async fn build_refs_snapshot(
                 .then_some(reference.worktree_path)
                 .flatten(),
             blocked: Vec::new(),
+            last_commit_at: reference.last_commit_at,
         };
         if let Some(upstream) = entry.upstream.as_deref()
             && available_ref_names.contains(upstream)
@@ -415,22 +435,132 @@ fn parse_refs(output: &str) -> Result<Vec<RawRef>, GitManagerRefsError> {
         .lines()
         .map(|line| {
             let fields = line.split('\t').collect::<Vec<_>>();
-            let [name, tip_sha, upstream, worktree_path, head, symref] = fields.as_slice() else {
-                return Err(GitManagerRefsError::MalformedRefs);
+            let (
+                name,
+                tip_sha,
+                upstream,
+                worktree_path,
+                head,
+                symref,
+                committer_date,
+                upstream_remote,
+                upstream_remote_branch,
+            ) = match fields.as_slice() {
+                [name, tip_sha, upstream, worktree_path, head, symref] => (
+                    *name,
+                    *tip_sha,
+                    *upstream,
+                    *worktree_path,
+                    *head,
+                    *symref,
+                    "",
+                    "",
+                    "",
+                ),
+                [
+                    name,
+                    tip_sha,
+                    upstream,
+                    worktree_path,
+                    head,
+                    symref,
+                    committer_date,
+                ] => (
+                    *name,
+                    *tip_sha,
+                    *upstream,
+                    *worktree_path,
+                    *head,
+                    *symref,
+                    *committer_date,
+                    "",
+                    "",
+                ),
+                [
+                    name,
+                    tip_sha,
+                    upstream,
+                    worktree_path,
+                    head,
+                    symref,
+                    committer_date,
+                    upstream_remote,
+                ] => (
+                    *name,
+                    *tip_sha,
+                    *upstream,
+                    *worktree_path,
+                    *head,
+                    *symref,
+                    *committer_date,
+                    *upstream_remote,
+                    "",
+                ),
+                [
+                    name,
+                    tip_sha,
+                    upstream,
+                    worktree_path,
+                    head,
+                    symref,
+                    committer_date,
+                    upstream_remote,
+                    upstream_remote_branch,
+                ] => (
+                    *name,
+                    *tip_sha,
+                    *upstream,
+                    *worktree_path,
+                    *head,
+                    *symref,
+                    *committer_date,
+                    *upstream_remote,
+                    *upstream_remote_branch,
+                ),
+                _ => return Err(GitManagerRefsError::MalformedRefs),
             };
-            let (kind, name) = parse_ref_name(name).ok_or(GitManagerRefsError::MalformedRefs)?;
+            let (kind, short_name) =
+                parse_ref_name(name).ok_or(GitManagerRefsError::MalformedRefs)?;
             if !valid_object_id(tip_sha) {
                 return Err(GitManagerRefsError::MalformedRefs);
             }
+            let last_commit_at = (!committer_date.trim().is_empty())
+                .then(|| {
+                    committer_date
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .map(|seconds| seconds.saturating_mul(1_000))
+                })
+                .flatten();
+            let trimmed_upstream_remote = upstream_remote.trim();
+            let upstream_remote = (!trimmed_upstream_remote.is_empty()
+                && trimmed_upstream_remote != ".")
+                .then(|| trimmed_upstream_remote.to_owned());
+            let trimmed_upstream_remote_branch = upstream_remote_branch.trim();
+            let upstream_remote_branch = (upstream_remote.is_some()
+                && !trimmed_upstream_remote_branch.is_empty())
+            .then(|| {
+                trimmed_upstream_remote_branch
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(trimmed_upstream_remote_branch)
+                    .trim()
+            })
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
             Ok(RawRef {
                 kind,
-                name: name.to_owned(),
+                name: short_name.to_owned(),
+                full_name: (*name).to_owned(),
                 tip_sha: (*tip_sha).to_owned(),
                 upstream: (!upstream.is_empty()).then(|| short_ref_name(upstream).to_owned()),
+                upstream_remote,
+                upstream_remote_branch,
                 worktree_path: (!worktree_path.is_empty())
                     .then(|| display_path(Path::new(worktree_path))),
                 current: head.trim() == "*",
                 symref: (!symref.is_empty()).then(|| short_ref_name(symref).to_owned()),
+                last_commit_at,
             })
         })
         .collect()
@@ -1131,5 +1261,192 @@ mod tests {
             Some(GitManagerInProgressKind::Merge)
         );
         assert_eq!(snapshot.conflicted_paths, vec!["tracked.txt"]);
+    }
+
+    #[tokio::test]
+    async fn ref_entries_include_last_commit_at_from_for_each_ref_committer_date() {
+        let repository = repository_with_one_commit();
+        git(
+            repository.path(),
+            &["tag", "-a", "annotated-v1", "-m", "release"],
+        );
+
+        let snapshot = snapshot(&repository).await;
+        let serialized = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        let main = serialized["localBranches"]
+            .as_array()
+            .and_then(|branches| branches.first())
+            .expect("main branch entry");
+        let last_commit_at = main
+            .get("lastCommitAt")
+            .and_then(|value| value.as_u64())
+            .expect("main branch should include numeric lastCommitAt");
+        assert!(
+            last_commit_at >= 1_000_000_000_000,
+            "lastCommitAt should be epoch milliseconds, got {last_commit_at}"
+        );
+
+        let tag = serialized["tags"]
+            .as_array()
+            .and_then(|tags| tags.first())
+            .expect("annotated tag entry");
+        assert!(
+            tag.get("lastCommitAt").is_none()
+                || tag.get("lastCommitAt") == Some(&serde_json::Value::Null),
+            "annotated tag without committerdate should omit or null lastCommitAt, got {tag:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ref_entries_expose_authoritative_upstream_remote_and_parse_6_7_or_8_fields() {
+        let repository = repository_with_one_commit();
+        let path = repository.path();
+        let url = path.to_str().expect("fixture path should be UTF-8");
+        git(path, &["remote", "add", "origin", url]);
+        git(path, &["config", "remote.origin/fork.url", url]);
+        git(
+            path,
+            &[
+                "config",
+                "remote.origin/fork.fetch",
+                "+refs/heads/*:refs/remotes/origin/fork/*",
+            ],
+        );
+        git(
+            path,
+            &["update-ref", "refs/remotes/origin/fork/topic", "HEAD"],
+        );
+        git(path, &["switch", "-q", "-c", "topic"]);
+        git(path, &["config", "branch.topic.remote", "origin"]);
+        git(
+            path,
+            &["config", "branch.topic.merge", "refs/heads/fork/topic"],
+        );
+
+        let snapshot = snapshot(&repository).await;
+        let topic = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == "topic")
+            .expect("topic branch");
+        assert_eq!(topic.upstream.as_deref(), Some("origin/fork/topic"));
+        assert_eq!(topic.upstream_remote.as_deref(), Some("origin"));
+
+        let main = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == "main")
+            .expect("main branch");
+        assert_eq!(main.upstream_remote, None);
+
+        let serialized = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        let serialized_topic = serialized["localBranches"]
+            .as_array()
+            .and_then(|branches| branches.iter().find(|entry| entry["name"] == "topic"))
+            .expect("serialized topic branch");
+        assert_eq!(serialized_topic["upstreamRemote"], "origin");
+        let serialized_main = serialized["localBranches"]
+            .as_array()
+            .and_then(|branches| branches.iter().find(|entry| entry["name"] == "main"))
+            .expect("serialized main branch");
+        assert!(serialized_main.get("upstreamRemote").is_none());
+
+        let sha = "a".repeat(40);
+        let six_fields = format!("refs/heads/main\t{sha}\t\t\t*\t");
+        let seven_fields = format!("refs/heads/main\t{sha}\t\t\t*\t\t1700000000");
+        let eight_fields = format!(
+            "refs/heads/topic\t{sha}\trefs/remotes/origin/fork/topic\t\t\t\t1700000000\torigin"
+        );
+        assert_eq!(
+            parse_refs(&six_fields).expect("6 fields")[0].upstream_remote,
+            None
+        );
+        assert_eq!(
+            parse_refs(&seven_fields).expect("7 fields")[0].upstream_remote,
+            None
+        );
+        assert_eq!(
+            parse_refs(&eight_fields).expect("8 fields")[0]
+                .upstream_remote
+                .as_deref(),
+            Some("origin")
+        );
+        assert_eq!(
+            parse_refs(&eight_fields).expect("8 fields")[0].upstream_remote_branch,
+            None
+        );
+
+        let nine_fields = format!(
+            "refs/heads/topic\t{sha}\trefs/remotes/origin/review\t\t\t\t1700000000\torigin\trefs/heads/published"
+        );
+        assert_eq!(
+            parse_refs(&nine_fields).expect("9 fields")[0]
+                .upstream_remote_branch
+                .as_deref(),
+            Some("published")
+        );
+        let nine_fields_non_head = format!(
+            "refs/heads/topic\t{sha}\trefs/remotes/origin/review\t\t\t\t1700000000\torigin\trefs/tags/v1"
+        );
+        assert_eq!(
+            parse_refs(&nine_fields_non_head).expect("9 fields non-head")[0]
+                .upstream_remote_branch
+                .as_deref(),
+            Some("refs/tags/v1")
+        );
+    }
+
+    #[tokio::test]
+    async fn ref_entries_expose_upstream_remote_branch_across_custom_fetch_refspec() {
+        let repository = repository_with_one_commit();
+        let path = repository.path();
+        let url = path.to_str().expect("fixture path should be UTF-8");
+        git(path, &["remote", "add", "origin", url]);
+        git(
+            path,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/published:refs/remotes/origin/review",
+            ],
+        );
+        git(path, &["update-ref", "refs/remotes/origin/review", "HEAD"]);
+        git(path, &["switch", "-q", "-c", "topic"]);
+        git(path, &["config", "branch.topic.remote", "origin"]);
+        git(
+            path,
+            &["config", "branch.topic.merge", "refs/heads/published"],
+        );
+        git(path, &["switch", "-q", "-c", "local-track"]);
+        git(path, &["config", "branch.local-track.remote", "."]);
+        git(
+            path,
+            &["config", "branch.local-track.merge", "refs/heads/main"],
+        );
+
+        let snapshot = snapshot(&repository).await;
+        let topic = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == "topic")
+            .expect("topic branch");
+        assert_eq!(topic.upstream.as_deref(), Some("origin/review"));
+        assert_eq!(topic.upstream_remote.as_deref(), Some("origin"));
+        assert_eq!(topic.upstream_remote_branch.as_deref(), Some("published"));
+
+        let local_track = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == "local-track")
+            .expect("local-track branch");
+        assert_eq!(local_track.upstream_remote, None);
+        assert_eq!(local_track.upstream_remote_branch, None);
+
+        let serialized = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        let serialized_topic = serialized["localBranches"]
+            .as_array()
+            .and_then(|branches| branches.iter().find(|entry| entry["name"] == "topic"))
+            .expect("serialized topic branch");
+        assert_eq!(serialized_topic["upstreamRemoteBranch"], "published");
     }
 }

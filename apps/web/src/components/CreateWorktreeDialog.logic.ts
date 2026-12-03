@@ -67,10 +67,22 @@ export function sanitizeBranchName(input: string): string {
 
 export interface RefLike {
   readonly name: string;
+  readonly fullName?: string | undefined;
   readonly isRemote?: boolean | undefined;
   readonly remoteName?: string | undefined;
   readonly current?: boolean | undefined;
+  readonly isDefault?: boolean | undefined;
   readonly worktreePath?: string | null | undefined;
+}
+
+/** Canonical full ref name (`refs/heads/...` or `refs/remotes/...`) when `fullName` is absent. */
+export function canonicalRefFullName(ref: RefLike): string {
+  return ref.fullName ?? `refs/${ref.isRemote === true ? "remotes" : "heads"}/${ref.name}`;
+}
+
+/** Stable identity key distinguishing local vs remote refs even when short names collide. */
+export function refIdentityKey(ref: RefLike): string {
+  return canonicalRefFullName(ref);
 }
 
 /** Orca parity: only a free local branch can be checked out as-is. */
@@ -113,13 +125,22 @@ export function suggestNextAvailableBranchName(name: string, refs: ReadonlyArray
   return `${name}-${suffix}`;
 }
 
-export function suggestWorktreeNameFromRef(ref: RefLike): string {
+export function suggestWorktreeNameFromRef(ref: RefLike, refs?: ReadonlyArray<RefLike>): string {
   if (ref.isRemote !== true) return ref.name;
+  let stripped: string;
   if (ref.remoteName && ref.name.startsWith(`${ref.remoteName}/`)) {
-    return ref.name.slice(ref.remoteName.length + 1);
+    stripped = ref.name.slice(ref.remoteName.length + 1);
+  } else {
+    const separator = ref.name.indexOf("/");
+    stripped = separator === -1 ? ref.name : ref.name.slice(separator + 1);
   }
-  const separator = ref.name.indexOf("/");
-  return separator === -1 ? ref.name : ref.name.slice(separator + 1);
+  if (
+    refs !== undefined &&
+    refs.some((candidate) => candidate.isRemote !== true && candidate.name === stripped)
+  ) {
+    return suggestNextAvailableBranchName(stripped, refs);
+  }
+  return stripped;
 }
 
 /** True when `query` exactly matches a known ref name (case-sensitive, git refs are). */
@@ -250,6 +271,7 @@ export function resolveWorktreeCreateInput(input: {
   const selectedBranch = (): WorktreeCreateResolution | null => {
     if (!input.selectedBranchRefName) return null;
     if (input.selectedBranchRef === null) return null;
+    const baseTarget = input.selectedBranchRef?.fullName ?? input.selectedBranchRefName;
     // An occupied branch can't be checked out again: a Name of its own becomes the new
     // branch. Its own name is left to the server, which picks the next free suffix.
     if (
@@ -258,14 +280,14 @@ export function resolveWorktreeCreateInput(input: {
       namedBranch.length > 0 &&
       namedBranch !== input.selectedBranchRefName
     ) {
-      return newBranch(namedBranch, input.selectedBranchRefName);
+      return newBranch(namedBranch, baseTarget);
     }
     if (
       input.selectedBranchRef &&
       !isOccupiedLocalBranch(input.selectedBranchRef) &&
       !(canReuseBranch(input.selectedBranchRef) && input.reuseSelectedBranch === true)
     ) {
-      return namedBranch.length > 0 ? newBranch(namedBranch, input.selectedBranchRefName) : null;
+      return namedBranch.length > 0 ? newBranch(namedBranch, baseTarget) : null;
     }
     return existingRef(input.selectedBranchRefName);
   };

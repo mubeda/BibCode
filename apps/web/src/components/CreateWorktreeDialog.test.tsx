@@ -428,7 +428,11 @@ function collectText(node: ReactNode): string {
   return "";
 }
 
-function render(open = true, defaultProjectRef?: ScopedProjectRef | null): string {
+function render(
+  open = true,
+  defaultProjectRef?: ScopedProjectRef | null,
+  initialBranch?: string | null,
+): string {
   const renderPass = () => {
     hooks.beginRender();
     return renderToStaticMarkup(
@@ -436,6 +440,7 @@ function render(open = true, defaultProjectRef?: ScopedProjectRef | null): strin
         open={open}
         onOpenChange={testState.onOpenChange}
         {...(defaultProjectRef === undefined ? {} : { defaultProjectRef })}
+        {...(initialBranch === undefined ? {} : { initialBranch })}
       />,
     );
   };
@@ -1310,6 +1315,18 @@ staticDescribe("CreateWorktreeDialog", () => {
     render();
     captured.dialogs[0]?.onOpenChange?.(false);
     expect(testState.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("pre-populates Branch mode and worktree name when initialBranch is supplied", () => {
+    testState.refs = [
+      { name: "main", current: true },
+      { name: "feature/branch-menu", current: false },
+    ];
+    render(true, PROJECT_REF, "feature/branch-menu");
+
+    expect(button("Branch")["aria-pressed"]).toBe(true);
+    expect(input("Search branches").value).toBe("feature/branch-menu");
+    expect(input("Worktree name").value).toBe("feature/branch-menu");
   });
 });
 
@@ -2989,6 +3006,214 @@ if (browserRuntime) {
       await React.act(async () => root.unmount());
       container.remove();
       testState.refsError = null;
+    });
+
+    it("pre-populates Branch mode and worktree name when initialBranch is supplied", async () => {
+      testState.refs = [
+        { name: "main", current: true },
+        { name: "feature/branch-menu", current: false },
+      ];
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+      await React.act(async () => {
+        root.render(
+          <CreateWorktreeDialog
+            open
+            defaultProjectRef={PROJECT_REF}
+            initialBranch="feature/branch-menu"
+            onOpenChange={testState.onOpenChange}
+          />,
+        );
+      });
+
+      const branchTab = requiredButton(container, "Branch");
+      expect(branchTab.getAttribute("aria-pressed")).toBe("true");
+      const sourceInput = container.querySelector<HTMLInputElement>(
+        'input[placeholder="Search branches"]',
+      );
+      expect(sourceInput?.value).toBe("feature/branch-menu");
+      const nameInput = container.querySelector<HTMLInputElement>(
+        'input[placeholder="Worktree name"]',
+      );
+      expect(nameInput?.value).toBe("feature/branch-menu");
+
+      await React.act(async () => root.unmount());
+      container.remove();
+    });
+
+    it("resolves colliding or unpaged remote initialBranchRef directly as a selectable start point", async () => {
+      // Simulate server returning only 200 other local branches including a colliding local `origin/topic`.
+      testState.refs = [
+        { name: "main", current: true, isRemote: false },
+        { name: "origin/topic", current: false, isRemote: false },
+      ];
+      testState.createWorktree.mockResolvedValue(
+        success({
+          thread: { id: "thread-created" },
+          worktree: { path: "/repo/.worktrees/topic", refName: "topic" },
+        }),
+      );
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+
+      await React.act(async () => {
+        root.render(
+          <CreateWorktreeDialog
+            open
+            defaultProjectRef={PROJECT_REF}
+            initialBranch="origin/topic"
+            initialBranchRef={{
+              name: "origin/topic",
+              fullName: "refs/remotes/origin/topic",
+              isRemote: true,
+              remoteName: "origin",
+              current: false,
+            }}
+            onOpenChange={testState.onOpenChange}
+          />,
+        );
+      });
+
+      const nameInput = container.querySelector<HTMLInputElement>(
+        'input[placeholder="Worktree name"]',
+      );
+      expect(nameInput?.value).toBe("topic");
+      const createBtn = requiredButton(container, "Create worktree");
+      expect(createBtn.disabled).toBe(false);
+      await React.act(async () => createBtn.click());
+
+      expect(testState.createWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            refName: "refs/remotes/origin/topic",
+            newRefName: "topic",
+            baseRefName: "refs/remotes/origin/topic",
+          }),
+        }),
+      );
+
+      await React.act(async () => root.unmount());
+      container.remove();
+    });
+
+    it("keeps Create worktree enabled when vcs.listRefs page 1 returns a matching row without fullName", async () => {
+      testState.refs = [
+        { name: "main", current: true, isRemote: false, worktreePath: "/repo" },
+        { name: "feature", current: false, isRemote: false, worktreePath: null },
+      ];
+      testState.createWorktree.mockResolvedValue(
+        success({
+          thread: { id: "thread-created" },
+          worktree: { path: "/repo/.worktrees/feature", refName: "feature" },
+        }),
+      );
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+
+      await React.act(async () => {
+        root.render(
+          <CreateWorktreeDialog
+            open
+            defaultProjectRef={PROJECT_REF}
+            initialBranch="feature"
+            initialBranchRef={{
+              name: "feature",
+              fullName: "refs/heads/feature",
+              isRemote: false,
+              current: false,
+            }}
+            onOpenChange={testState.onOpenChange}
+          />,
+        );
+      });
+
+      const submitBtn = Array.from(document.body.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Create worktree"),
+      );
+      expect(submitBtn).toBeDefined();
+      expect(submitBtn?.disabled).toBe(false);
+
+      await React.act(async () => {
+        submitBtn?.click();
+      });
+
+      expect(testState.createWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            refName: "refs/heads/feature",
+            baseRefName: "refs/heads/feature",
+          }),
+        }),
+      );
+
+      await React.act(async () => root.unmount());
+      container.remove();
+    });
+
+    it("avoids colliding local branch name when selecting a remote start point and preserves remote baseRefName", async () => {
+      testState.refs = [
+        { name: "main", current: true, isRemote: false, worktreePath: "/repo" },
+        { name: "topic", current: false, isRemote: false, worktreePath: null },
+        {
+          name: "origin/topic",
+          current: false,
+          isRemote: true,
+          remoteName: "origin",
+          worktreePath: null,
+        },
+      ];
+      testState.createWorktree.mockResolvedValue(
+        success({
+          thread: { id: "thread-created" },
+          worktree: { path: "/repo/.worktrees/topic-2", refName: "topic-2" },
+        }),
+      );
+      const container = document.createElement("div");
+      document.body.append(container);
+      const root = createRoot(container);
+
+      await React.act(async () => {
+        root.render(
+          <CreateWorktreeDialog
+            open
+            defaultProjectRef={PROJECT_REF}
+            initialBranch="origin/topic"
+            initialBranchRef={{
+              name: "origin/topic",
+              fullName: "refs/remotes/origin/topic",
+              isRemote: true,
+              remoteName: "origin",
+              current: false,
+            }}
+            onOpenChange={testState.onOpenChange}
+          />,
+        );
+      });
+
+      const submitBtn = Array.from(document.body.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Create worktree"),
+      );
+      expect(submitBtn?.disabled).toBe(false);
+
+      await React.act(async () => {
+        submitBtn?.click();
+      });
+
+      expect(testState.createWorktree).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            refName: "refs/remotes/origin/topic",
+            newRefName: "topic-2",
+            baseRefName: "refs/remotes/origin/topic",
+          }),
+        }),
+      );
+
+      await React.act(async () => root.unmount());
+      container.remove();
     });
   });
 }

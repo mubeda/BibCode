@@ -1,17 +1,28 @@
 import { scopedThreadKey } from "@bibcode/client-runtime/environment";
-import type { ScopedThreadRef } from "@bibcode/contracts";
+import type { GitManagerCoAuthor, ScopedThreadRef } from "@bibcode/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
 import { resolveStorage } from "./lib/storage";
 
+export interface SourceControlDraftAlternate {
+  readonly message: string;
+  readonly coAuthors?: readonly GitManagerCoAuthor[];
+}
+
 export interface SourceControlDraft {
   message: string;
+  coAuthors?: readonly GitManagerCoAuthor[];
   /**
    * Other versions of this folder's message that two windows wrote at once (#219), newest
    * first and at most {@link MOST_ALTERNATES}. They stay until the person uses or dismisses one.
    */
   alternates?: readonly string[];
+  /**
+   * Recoverable full drafts (message + co-authors) displaced by Undo or concurrent edits,
+   * newest first and at most {@link MOST_ALTERNATES}.
+   */
+  alternateDrafts?: readonly SourceControlDraftAlternate[];
 }
 
 /**
@@ -62,14 +73,28 @@ interface SourceControlPanelStoreState {
   clearDraft: (ref: ScopedThreadRef) => void;
   removeThread: (ref: ScopedThreadRef) => void;
   setCwdMessage: (cwdKey: string, message: string) => void;
+  setCwdCoAuthors: (cwdKey: string, coAuthors: readonly GitManagerCoAuthor[]) => void;
+  /** Restores summary+description and co-authors together from an undoCommit result. */
+  restoreCwdUndoDraft: (
+    cwdKey: string,
+    message: string,
+    coAuthors: readonly GitManagerCoAuthor[],
+  ) => void;
   /**
-   * A commit of `submitted` landed: the message goes only while it is still `submitted`, so text
-   * typed since stays. Alternates stay too.
+   * A commit of `submitted` (and optional `submittedCoAuthors`) landed: the draft goes only while
+   * it still matches what was submitted, so text or co-authors edited since stay. Alternates stay too.
    */
-  clearCwdDraft: (cwdKey: string, submitted: string) => void;
+  clearCwdDraft: (
+    cwdKey: string,
+    submitted: string,
+    submittedCoAuthors?: readonly GitManagerCoAuthor[],
+  ) => void;
   /** Puts an alternate in the box; the message it replaces becomes an alternate. */
   useCwdAlternate: (cwdKey: string, alternate: string) => void;
   dismissCwdAlternate: (cwdKey: string, alternate: string) => void;
+  /** Puts a saved full draft alternate (message + co-authors) in the box, keeping the displaced draft. */
+  useCwdAlternateDraft: (cwdKey: string, alternate: SourceControlDraftAlternate) => void;
+  dismissCwdAlternateDraft: (cwdKey: string, alternate: SourceControlDraftAlternate) => void;
   promoteThreadDraft: (threadKey: string, cwdKey: string) => void;
   /**
    * A suggestion arrived. The thread's draft from before folder drafts (`legacyThreadKey`) is
@@ -113,7 +138,7 @@ function isHandled(state: SourceControlPanelStoreState, cwdKey: string, intentId
 }
 
 const hasText = (draft: SourceControlDraft | undefined) =>
-  draft !== undefined && draft.message.trim().length > 0;
+  draft !== undefined && (draft.message.trim().length > 0 || (draft.coAuthors?.length ?? 0) > 0);
 
 /** Moves the thread's draft from before folder drafts to the folder, unless the folder has one. */
 function promote(
@@ -153,6 +178,107 @@ function currentStorage() {
   }
 }
 
+function sanitizeCoAuthors(value: unknown): readonly GitManagerCoAuthor[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: GitManagerCoAuthor[] = [];
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object") continue;
+    const candidate = entry as { name?: unknown; email?: unknown };
+    if (typeof candidate.name !== "string" || typeof candidate.email !== "string") continue;
+    const name = candidate.name.trim();
+    const email = candidate.email.trim();
+    if (name.length === 0 || email.length === 0) continue;
+    const emailKey = email.toLowerCase();
+    if (seen.has(emailKey)) continue;
+    seen.add(emailKey);
+    result.push({ name, email });
+  }
+  return result;
+}
+
+function coAuthorsEqual(
+  left: readonly GitManagerCoAuthor[] = [],
+  right: readonly GitManagerCoAuthor[] = [],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every(
+    (entry, index) => entry.name === right[index]?.name && entry.email === right[index]?.email,
+  );
+}
+
+function hasDraftContent(draft: SourceControlDraftAlternate | undefined): boolean {
+  return (
+    draft !== undefined && (draft.message.trim().length > 0 || (draft.coAuthors?.length ?? 0) > 0)
+  );
+}
+
+function sameDraftContent(
+  left: SourceControlDraftAlternate,
+  right: SourceControlDraftAlternate,
+): boolean {
+  return left.message === right.message && coAuthorsEqual(left.coAuthors, right.coAuthors);
+}
+
+function stringArraysEqual(left: readonly string[] = [], right: readonly string[] = []): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => entry === right[index]);
+}
+
+function alternateDraftArraysEqual(
+  left: readonly SourceControlDraftAlternate[] = [],
+  right: readonly SourceControlDraftAlternate[] = [],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => {
+    const other = right[index];
+    return other !== undefined && sameDraftContent(entry, other);
+  });
+}
+
+function draftsEqual(
+  left: SourceControlDraft | undefined,
+  right: SourceControlDraft | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.message === right.message &&
+    coAuthorsEqual(left.coAuthors, right.coAuthors) &&
+    stringArraysEqual(left.alternates, right.alternates) &&
+    alternateDraftArraysEqual(left.alternateDrafts, right.alternateDrafts)
+  );
+}
+
+function normalizeAlternateDraft(
+  alternate: SourceControlDraftAlternate,
+): SourceControlDraftAlternate {
+  const coAuthors = sanitizeCoAuthors(alternate.coAuthors);
+  return {
+    message: alternate.message,
+    ...(coAuthors.length > 0 ? { coAuthors } : {}),
+  };
+}
+
+function sanitizeAlternateDrafts(value: unknown): readonly SourceControlDraftAlternate[] {
+  if (!Array.isArray(value)) return [];
+  const result: SourceControlDraftAlternate[] = [];
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object") continue;
+    const candidate = entry as { message?: unknown; coAuthors?: unknown };
+    if (typeof candidate.message !== "string") continue;
+    const coAuthors = sanitizeCoAuthors(candidate.coAuthors);
+    const normalized: SourceControlDraftAlternate = {
+      message: candidate.message,
+      ...(coAuthors.length > 0 ? { coAuthors } : {}),
+    };
+    if (!hasDraftContent(normalized)) continue;
+    if (result.some((existing) => sameDraftContent(existing, normalized))) continue;
+    result.push(normalized);
+  }
+  return result;
+}
+
 /** The draft saved for the folder; `undefined` when none, or storage answers later. */
 function readDraft(cwdKey: string): SourceControlDraft | undefined {
   let saved;
@@ -164,12 +290,17 @@ function readDraft(cwdKey: string): SourceControlDraft | undefined {
   if (saved === null || saved === undefined || saved instanceof Promise) return undefined;
   const draft = saved.state as unknown as Partial<SourceControlDraft> | undefined;
   if (typeof draft?.message !== "string") return undefined;
+  const coAuthors = sanitizeCoAuthors(draft.coAuthors);
   const alternates = Array.isArray(draft.alternates)
     ? draft.alternates.filter((text): text is string => typeof text === "string")
     : [];
-  return alternates.length > 0
-    ? { message: draft.message, alternates }
-    : { message: draft.message };
+  const alternateDrafts = sanitizeAlternateDrafts(draft.alternateDrafts);
+  return {
+    message: draft.message,
+    ...(coAuthors.length > 0 ? { coAuthors } : {}),
+    ...(alternates.length > 0 ? { alternates } : {}),
+    ...(alternateDrafts.length > 0 ? { alternateDrafts } : {}),
+  };
 }
 
 let warnedAboutDraftStorage = false;
@@ -245,10 +376,35 @@ function readAllDrafts(): Record<string, SourceControlDraft> {
   return drafts;
 }
 
-/** A draft of `message` offering `alternates`, newest first, without blanks or repeats. */
-function withAlternates(message: string, alternates: readonly string[]): SourceControlDraft {
+/** A draft of `message` offering `alternates` and `alternateDrafts`, newest first, without blanks or repeats. */
+function withAlternates(
+  message: string,
+  alternates: readonly string[],
+  coAuthors: readonly GitManagerCoAuthor[] = [],
+  alternateDrafts: readonly SourceControlDraftAlternate[] = [],
+): SourceControlDraft {
   const kept = [...new Set(alternates)].filter((text) => text.trim() !== "" && text !== message);
-  return kept.length === 0 ? { message } : { message, alternates: kept.slice(0, MOST_ALTERNATES) };
+  const active: SourceControlDraftAlternate = {
+    message,
+    ...(coAuthors.length > 0 ? { coAuthors } : {}),
+  };
+  const keptDrafts: SourceControlDraftAlternate[] = [];
+  for (const entry of alternateDrafts) {
+    const sanitizedEntryCoAuthors = sanitizeCoAuthors(entry.coAuthors);
+    const normalized: SourceControlDraftAlternate = {
+      message: entry.message,
+      ...(sanitizedEntryCoAuthors.length > 0 ? { coAuthors: sanitizedEntryCoAuthors } : {}),
+    };
+    if (!hasDraftContent(normalized) || sameDraftContent(normalized, active)) continue;
+    if (keptDrafts.some((existing) => sameDraftContent(existing, normalized))) continue;
+    keptDrafts.push(normalized);
+  }
+  return {
+    message,
+    ...(coAuthors.length > 0 ? { coAuthors } : {}),
+    ...(kept.length > 0 ? { alternates: kept.slice(0, MOST_ALTERNATES) } : {}),
+    ...(keptDrafts.length > 0 ? { alternateDrafts: keptDrafts.slice(0, MOST_ALTERNATES) } : {}),
+  };
 }
 
 /**
@@ -262,16 +418,41 @@ function composeMessage(
   local: SourceControlDraft | undefined,
   message: string,
   extra: readonly string[] = [],
+  coAuthors: readonly GitManagerCoAuthor[] = local?.coAuthors ?? [],
 ): SourceControlDraft {
   // shortcut: read-then-write is not atomic across windows; a save landing in that gap can still lose one version; upgrade to navigator.locks if users hit it
   const stored = readDraft(cwdKey);
   const theirs = stored?.message ?? "";
-  const unseen = theirs.trim() !== "" && theirs !== message && theirs !== (local?.message ?? "");
-  return withAlternates(message, [
-    ...(unseen ? [theirs] : []),
-    ...(stored?.alternates ?? []),
-    ...extra,
-  ]);
+  const storedCoAuthors = stored?.coAuthors ?? [];
+  const effectiveCoAuthors = coAuthors.length > 0 ? coAuthors : storedCoAuthors;
+  const unseenMessage =
+    theirs.trim() !== "" && theirs !== message && theirs !== (local?.message ?? "");
+  const unseenCoAuthors =
+    stored !== undefined &&
+    !coAuthorsEqual(storedCoAuthors, effectiveCoAuthors) &&
+    !coAuthorsEqual(storedCoAuthors, local?.coAuthors);
+  const preserveFullStoredDraft =
+    stored !== undefined &&
+    hasDraftContent(stored) &&
+    ((unseenMessage && (storedCoAuthors.length > 0 || unseenCoAuthors)) || unseenCoAuthors);
+  const displacedDraft: readonly SourceControlDraftAlternate[] = preserveFullStoredDraft
+    ? [
+        {
+          message: theirs,
+          ...(storedCoAuthors.length > 0 ? { coAuthors: storedCoAuthors } : {}),
+        },
+      ]
+    : [];
+  return withAlternates(
+    message,
+    [
+      ...(unseenMessage && !preserveFullStoredDraft ? [theirs] : []),
+      ...(stored?.alternates ?? []),
+      ...extra,
+    ],
+    effectiveCoAuthors,
+    [...displacedDraft, ...(stored?.alternateDrafts ?? []), ...(local?.alternateDrafts ?? [])],
+  );
 }
 
 /** Saves `message` as the folder's draft (see {@link composeMessage}). */
@@ -286,6 +467,109 @@ function saveMessage(
     ...extra,
     ...(unmigrated === undefined ? [] : [unmigrated.message]),
   ]);
+  if (writeDraft(cwdKey, draft)) delete unmigratedDrafts[cwdKey];
+  return draft;
+}
+
+/** Saves `coAuthors` on the folder's draft while preserving newer stored messages and alternates. */
+function saveCoAuthors(
+  cwdKey: string,
+  local: SourceControlDraft | undefined,
+  coAuthors: readonly GitManagerCoAuthor[],
+): SourceControlDraft | undefined {
+  const stored = readDraft(cwdKey);
+  const sanitized = sanitizeCoAuthors(coAuthors);
+  const lastKnownMessage = knownStored.get(cwdKey)?.message ?? "";
+  const unsavedLocal = hasUnsavedEdit(cwdKey, local);
+  const message = unsavedLocal ? local.message : (stored?.message ?? "");
+  const storedMessage = stored?.message ?? "";
+  const storedCoAuthors = stored?.coAuthors ?? [];
+  const unseenStored =
+    unsavedLocal &&
+    storedMessage.trim() !== "" &&
+    storedMessage !== local.message &&
+    storedMessage !== lastKnownMessage;
+  const existingAlternates = stored?.alternates ?? local?.alternates ?? [];
+  const existingAlternateDrafts = stored?.alternateDrafts ?? local?.alternateDrafts ?? [];
+  const preserveFullStored =
+    unseenStored &&
+    (storedCoAuthors.length > 0 || !coAuthorsEqual(storedCoAuthors, local?.coAuthors));
+  const alternates =
+    unseenStored && !preserveFullStored
+      ? [storedMessage, ...existingAlternates]
+      : existingAlternates;
+  const alternateDrafts = preserveFullStored
+    ? [
+        {
+          message: storedMessage,
+          ...(storedCoAuthors.length > 0 ? { coAuthors: storedCoAuthors } : {}),
+        },
+        ...existingAlternateDrafts,
+      ]
+    : existingAlternateDrafts;
+  if (
+    message === "" &&
+    sanitized.length === 0 &&
+    alternates.length === 0 &&
+    alternateDrafts.length === 0
+  ) {
+    writeDraft(cwdKey, undefined);
+    return undefined;
+  }
+  const draft = withAlternates(message, alternates, sanitized, alternateDrafts);
+  writeDraft(cwdKey, draft);
+  return draft;
+}
+
+/** Saves `message` and `coAuthors` together when restoring an undone commit, preserving any displaced draft. */
+function saveUndoDraft(
+  cwdKey: string,
+  local: SourceControlDraft | undefined,
+  message: string,
+  coAuthors: readonly GitManagerCoAuthor[],
+): SourceControlDraft {
+  const sanitized = sanitizeCoAuthors(coAuthors);
+  const unmigrated = unmigratedDrafts[cwdKey];
+  const stored = readDraft(cwdKey);
+  const activeTarget: SourceControlDraftAlternate = {
+    message,
+    ...(sanitized.length > 0 ? { coAuthors: sanitized } : {}),
+  };
+  const displacedLocal: SourceControlDraftAlternate | undefined =
+    local !== undefined && hasDraftContent(local)
+      ? {
+          message: local.message,
+          ...((local.coAuthors?.length ?? 0) > 0 ? { coAuthors: local.coAuthors } : {}),
+        }
+      : undefined;
+  const displacedStored: SourceControlDraftAlternate | undefined =
+    stored !== undefined && hasDraftContent(stored)
+      ? {
+          message: stored.message,
+          ...((stored.coAuthors?.length ?? 0) > 0 ? { coAuthors: stored.coAuthors } : {}),
+        }
+      : undefined;
+  const displacedDrafts: SourceControlDraftAlternate[] = [];
+  if (displacedLocal !== undefined && !sameDraftContent(displacedLocal, activeTarget)) {
+    displacedDrafts.push(displacedLocal);
+  }
+  if (
+    displacedStored !== undefined &&
+    !sameDraftContent(displacedStored, activeTarget) &&
+    (displacedLocal === undefined || !sameDraftContent(displacedStored, displacedLocal))
+  ) {
+    displacedDrafts.push(displacedStored);
+  }
+  const draft = withAlternates(
+    message,
+    [
+      ...(stored?.alternates ?? []),
+      ...(local?.alternates ?? []),
+      ...(unmigrated === undefined ? [] : [unmigrated.message]),
+    ],
+    sanitized,
+    [...displacedDrafts, ...(stored?.alternateDrafts ?? []), ...(local?.alternateDrafts ?? [])],
+  );
   if (writeDraft(cwdKey, draft)) delete unmigratedDrafts[cwdKey];
   return draft;
 }
@@ -341,24 +625,97 @@ function takeStored(
 }
 
 /**
- * The commit of `submitted` landed: its message goes from storage, and from memory only while
- * memory still holds it. Alternates and newer text stay, saved or not.
+ * Reconciles unsaved in-memory draft state (for example a restored Undo draft whose storage
+ * write failed) with the latest draft persisted in storage.
+ */
+function reconcileDraftWithStorage(
+  cwdKey: string,
+  local: SourceControlDraft | undefined,
+): SourceControlDraft | undefined {
+  const stored = readDraft(cwdKey);
+  const known = knownStored.get(cwdKey);
+  if (draftsEqual(local, stored)) return stored;
+  if (local === undefined || draftsEqual(local, known)) return stored;
+  if (stored === undefined || draftsEqual(stored, known)) return local;
+
+  const storedActive: SourceControlDraftAlternate = {
+    message: stored.message,
+    ...((stored.coAuthors?.length ?? 0) > 0 ? { coAuthors: stored.coAuthors } : {}),
+  };
+  const localActive: SourceControlDraftAlternate = {
+    message: local.message,
+    ...((local.coAuthors?.length ?? 0) > 0 ? { coAuthors: local.coAuthors } : {}),
+  };
+  const storedChangedActive =
+    hasDraftContent(stored) &&
+    (stored.message !== (known?.message ?? "") ||
+      !coAuthorsEqual(stored.coAuthors, known?.coAuthors)) &&
+    !sameDraftContent(storedActive, localActive);
+  const preserveFullStored =
+    storedChangedActive &&
+    ((stored.coAuthors?.length ?? 0) > 0 || !coAuthorsEqual(stored.coAuthors, known?.coAuthors));
+  const extraStoredDrafts = preserveFullStored ? [storedActive] : [];
+  const extraStoredText =
+    storedChangedActive && !preserveFullStored && stored.message.trim() !== ""
+      ? [stored.message]
+      : [];
+  return withAlternates(
+    local.message,
+    [...(local.alternates ?? []), ...extraStoredText, ...(stored.alternates ?? [])],
+    local.coAuthors ?? [],
+    [...(local.alternateDrafts ?? []), ...extraStoredDrafts, ...(stored.alternateDrafts ?? [])],
+  );
+}
+
+function keepReconciledWhenMissing(
+  state: Pick<SourceControlPanelStoreState, "byCwdKey">,
+  cwdKey: string,
+  reconciled: SourceControlDraft | undefined,
+): Record<string, SourceControlDraft> {
+  if (reconciled === undefined) {
+    const { [cwdKey]: _removed, ...others } = state.byCwdKey;
+    knownStored.set(cwdKey, undefined);
+    return others;
+  }
+  const stored = readDraft(cwdKey);
+  if (draftsEqual(reconciled, stored)) {
+    return takeStored(state, cwdKey);
+  }
+  return { ...state.byCwdKey, [cwdKey]: reconciled };
+}
+
+/**
+ * The commit of `submitted` (and optional `submittedCoAuthors`) landed: its message and
+ * co-authors go from storage, and from memory only while memory still holds the exact submitted
+ * draft. Alternates and newer edits (message or co-authors) stay, saved or not.
  */
 function clearSubmitted(
   state: Pick<SourceControlPanelStoreState, "byCwdKey">,
   cwdKey: string,
   submitted: string,
+  submittedCoAuthors?: readonly GitManagerCoAuthor[],
 ): Record<string, SourceControlDraft> {
   // shortcut: read-then-write is not atomic across windows; a save landing in that gap can still lose one version; upgrade to navigator.locks if users hit it
   const stored = readDraft(cwdKey);
   const local = state.byCwdKey[cwdKey];
   const sent = submitted.trim();
-  const localIsSent = local !== undefined && local.message.trim() === sent;
+  const sentCoAuthors =
+    submittedCoAuthors === undefined ? undefined : sanitizeCoAuthors(submittedCoAuthors);
+  const matchesSubmitted = (candidate: SourceControlDraft | undefined): boolean =>
+    candidate !== undefined &&
+    candidate.message.trim() === sent &&
+    (sentCoAuthors === undefined || coAuthorsEqual(candidate.coAuthors, sentCoAuthors));
+  const localIsSent = matchesSubmitted(local);
   const unsaved = hasUnsavedEdit(cwdKey, local);
-  const remaining = (alternates: readonly string[] = []) =>
-    alternates.length === 0 ? undefined : withAlternates("", alternates);
-  if (stored !== undefined && stored.message.trim() === sent) {
-    const cleared = remaining(stored.alternates);
+  const remaining = (
+    alternates: readonly string[] = [],
+    alternateDrafts: readonly SourceControlDraftAlternate[] = [],
+  ) =>
+    alternates.length === 0 && alternateDrafts.length === 0
+      ? undefined
+      : withAlternates("", alternates, [], alternateDrafts);
+  if (matchesSubmitted(stored)) {
+    const cleared = remaining(stored?.alternates, stored?.alternateDrafts);
     if (!unsaved || localIsSent) return showWritten(state, cwdKey, cleared);
     writeDraft(cwdKey, cleared); // an edit only in memory stays
     return state.byCwdKey;
@@ -366,7 +723,7 @@ function clearSubmitted(
   if (!unsaved) return takeStored(state, cwdKey);
   if (!localIsSent || local === undefined) return state.byCwdKey;
   const { [cwdKey]: _sent, ...others } = state.byCwdKey;
-  const left = remaining(local.alternates);
+  const left = remaining(local.alternates, local.alternateDrafts);
   return left === undefined ? others : { ...others, [cwdKey]: left };
 }
 
@@ -428,31 +785,120 @@ const persistedStore = persist<SourceControlPanelStoreState>(
       }),
     setCwdMessage: (cwdKey, message) =>
       set((state) => ({ byCwdKey: putDraft(state, cwdKey, message) })),
-    clearCwdDraft: (cwdKey, submitted) =>
-      set((state) => ({ byCwdKey: clearSubmitted(state, cwdKey, submitted) })),
+    setCwdCoAuthors: (cwdKey, coAuthors) =>
+      set((state) => {
+        const draft = saveCoAuthors(cwdKey, state.byCwdKey[cwdKey], coAuthors);
+        if (draft === undefined) {
+          const { [cwdKey]: _removed, ...others } = state.byCwdKey;
+          return { byCwdKey: others };
+        }
+        return { byCwdKey: { ...state.byCwdKey, [cwdKey]: draft } };
+      }),
+    restoreCwdUndoDraft: (cwdKey, message, coAuthors) =>
+      set((state) => ({
+        byCwdKey: {
+          ...state.byCwdKey,
+          [cwdKey]: saveUndoDraft(cwdKey, state.byCwdKey[cwdKey], message, coAuthors),
+        },
+      })),
+    clearCwdDraft: (cwdKey, submitted, submittedCoAuthors) =>
+      set((state) => ({
+        byCwdKey: clearSubmitted(state, cwdKey, submitted, submittedCoAuthors),
+      })),
     useCwdAlternate: (cwdKey, alternate) =>
       set((state) => {
-        const stored = readDraft(cwdKey);
-        if (stored?.alternates?.includes(alternate) !== true) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        if (current?.alternates?.includes(alternate) !== true) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = stored.alternates.filter((text) => text !== alternate);
+        const others = current.alternates.filter((text) => text !== alternate);
         return {
           byCwdKey: showWritten(
             state,
             cwdKey,
-            withAlternates(alternate, [stored.message, ...others]),
+            withAlternates(
+              alternate,
+              [current.message, ...others],
+              current.coAuthors,
+              current.alternateDrafts ?? [],
+            ),
           ),
         };
       }),
     dismissCwdAlternate: (cwdKey, alternate) =>
       set((state) => {
-        const stored = readDraft(cwdKey);
-        if (stored?.alternates?.includes(alternate) !== true) {
-          return { byCwdKey: takeStored(state, cwdKey) };
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        if (current?.alternates?.includes(alternate) !== true) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
         }
-        const others = stored.alternates.filter((text) => text !== alternate);
-        return { byCwdKey: showWritten(state, cwdKey, withAlternates(stored.message, others)) };
+        const others = current.alternates.filter((text) => text !== alternate);
+        return {
+          byCwdKey: showWritten(
+            state,
+            cwdKey,
+            withAlternates(
+              current.message,
+              others,
+              current.coAuthors,
+              current.alternateDrafts ?? [],
+            ),
+          ),
+        };
+      }),
+    useCwdAlternateDraft: (cwdKey, alternate) =>
+      set((state) => {
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        const target = normalizeAlternateDraft(alternate);
+        const existing = current?.alternateDrafts ?? [];
+        const chosen = existing.find((entry) => sameDraftContent(entry, target));
+        if (current === undefined || chosen === undefined) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
+        }
+        const others = existing.filter((entry) => !sameDraftContent(entry, chosen));
+        const displaced: SourceControlDraftAlternate | undefined = hasDraftContent(current)
+          ? {
+              message: current.message,
+              ...((current.coAuthors?.length ?? 0) > 0 ? { coAuthors: current.coAuthors } : {}),
+            }
+          : undefined;
+        return {
+          byCwdKey: showWritten(
+            state,
+            cwdKey,
+            withAlternates(
+              chosen.message,
+              current.alternates ?? [],
+              chosen.coAuthors ?? [],
+              displaced === undefined ? others : [displaced, ...others],
+            ),
+          ),
+        };
+      }),
+    dismissCwdAlternateDraft: (cwdKey, alternate) =>
+      set((state) => {
+        const current = reconcileDraftWithStorage(cwdKey, state.byCwdKey[cwdKey]);
+        const target = normalizeAlternateDraft(alternate);
+        const existing = current?.alternateDrafts;
+        if (
+          current === undefined ||
+          existing === undefined ||
+          !existing.some((entry) => sameDraftContent(entry, target))
+        ) {
+          return { byCwdKey: keepReconciledWhenMissing(state, cwdKey, current) };
+        }
+        const others = existing.filter((entry) => !sameDraftContent(entry, target));
+        const alternates = current.alternates ?? [];
+        const coAuthors = current.coAuthors ?? [];
+        const next =
+          current.message === "" &&
+          coAuthors.length === 0 &&
+          alternates.length === 0 &&
+          others.length === 0
+            ? undefined
+            : withAlternates(current.message, alternates, coAuthors, others);
+        return {
+          byCwdKey: showWritten(state, cwdKey, next),
+        };
       }),
     promoteThreadDraft: (threadKey, cwdKey) =>
       set((state) => (threadKey in state.byThreadKey ? promote(state, threadKey, cwdKey) : state)),

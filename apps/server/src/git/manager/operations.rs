@@ -20,8 +20,8 @@ use crate::git::sign_in::{
 };
 use crate::git::{
     GitCommandError, GitManagerBlockedReason, GitManagerInProgressKind, GitManagerRefsSnapshot,
-    GitRepository, NETWORK_TRANSFER_STALLED, OutputPolicy, ProcessOutput, ProcessRequest,
-    ProcessRunner, StatusBroadcaster, reports_stalled_transfer, validate_pathspecs,
+    GitManagerRepoRootCheck, GitRepository, NETWORK_TRANSFER_STALLED, OutputPolicy, ProcessOutput,
+    ProcessRequest, ProcessRunner, StatusBroadcaster, reports_stalled_transfer, validate_pathspecs,
 };
 use crate::worktree_catalog::{ProjectMutationAttempt, WorktreeCatalogService};
 
@@ -330,6 +330,12 @@ pub enum GitManagerOperationRequest {
         name: String,
         new_name: String,
     },
+    SetUpstream {
+        cwd: PathBuf,
+        project_id: String,
+        branch: String,
+        upstream: String,
+    },
     BranchDelete {
         cwd: PathBuf,
         project_id: String,
@@ -373,6 +379,14 @@ pub enum GitManagerOperationRequest {
         remote: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_upstream: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_remote_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require_clean: Option<bool>,
     },
     Push {
         cwd: PathBuf,
@@ -384,6 +398,12 @@ pub enum GitManagerOperationRequest {
         push_tags: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_destination: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_upstream: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_remote_branch: Option<String>,
     },
     PublishBranch {
         cwd: PathBuf,
@@ -414,6 +434,8 @@ pub enum GitManagerOperationRequest {
         paths: Vec<String>,
         #[serde(default)]
         include_untracked: bool,
+        #[serde(default)]
+        keep_index: bool,
     },
     StashApply {
         cwd: PathBuf,
@@ -453,6 +475,10 @@ pub enum GitManagerOperationRequest {
         project_id: String,
         base: String,
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
     },
     CherryPick {
         cwd: PathBuf,
@@ -481,6 +507,12 @@ pub enum GitManagerOperationRequest {
         project_id: String,
         sha: String,
         mode: GitManagerResetMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_dirty: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_pushed: Option<bool>,
     },
     Continue {
         cwd: PathBuf,
@@ -519,6 +551,18 @@ pub enum GitManagerOperationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_destination: Option<String>,
     },
+    WorktreeLock {
+        cwd: PathBuf,
+        project_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    WorktreeUnlock {
+        cwd: PathBuf,
+        project_id: String,
+        path: String,
+    },
 }
 
 impl GitManagerOperationRequest {
@@ -528,6 +572,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { .. } => "branch-create",
             Self::BranchCheckout { .. } => "branch-checkout",
             Self::BranchRename { .. } => "branch-rename",
+            Self::SetUpstream { .. } => "set-upstream",
             Self::BranchDelete { .. } => "branch-delete",
             Self::RemoteBranchDelete { .. } => "remote-branch-delete",
             Self::Fetch { .. } => "fetch",
@@ -554,6 +599,8 @@ impl GitManagerOperationRequest {
             Self::TagCreate { .. } => "tag-create",
             Self::TagDelete { .. } => "tag-delete",
             Self::TagPush { .. } => "tag-push",
+            Self::WorktreeLock { .. } => "worktree-lock",
+            Self::WorktreeUnlock { .. } => "worktree-unlock",
         }
     }
 
@@ -563,6 +610,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { cwd, .. }
             | Self::BranchCheckout { cwd, .. }
             | Self::BranchRename { cwd, .. }
+            | Self::SetUpstream { cwd, .. }
             | Self::BranchDelete { cwd, .. }
             | Self::RemoteBranchDelete { cwd, .. }
             | Self::Fetch { cwd, .. }
@@ -588,7 +636,9 @@ impl GitManagerOperationRequest {
             | Self::ResolveConflict { cwd, .. }
             | Self::TagCreate { cwd, .. }
             | Self::TagDelete { cwd, .. }
-            | Self::TagPush { cwd, .. } => cwd,
+            | Self::TagPush { cwd, .. }
+            | Self::WorktreeLock { cwd, .. }
+            | Self::WorktreeUnlock { cwd, .. } => cwd,
         }
     }
 
@@ -601,6 +651,7 @@ impl GitManagerOperationRequest {
         !matches!(
             self,
             Self::RemoteBranchDelete { .. }
+                | Self::SetUpstream { .. }
                 | Self::Fetch { .. }
                 | Self::Push { .. }
                 | Self::PublishBranch { .. }
@@ -617,6 +668,7 @@ impl GitManagerOperationRequest {
             Self::BranchCreate { project_id, .. }
             | Self::BranchCheckout { project_id, .. }
             | Self::BranchRename { project_id, .. }
+            | Self::SetUpstream { project_id, .. }
             | Self::BranchDelete { project_id, .. }
             | Self::RemoteBranchDelete { project_id, .. }
             | Self::Fetch { project_id, .. }
@@ -642,7 +694,9 @@ impl GitManagerOperationRequest {
             | Self::ResolveConflict { project_id, .. }
             | Self::TagCreate { project_id, .. }
             | Self::TagDelete { project_id, .. }
-            | Self::TagPush { project_id, .. } => project_id,
+            | Self::TagPush { project_id, .. }
+            | Self::WorktreeLock { project_id, .. }
+            | Self::WorktreeUnlock { project_id, .. } => project_id,
         }
     }
 
@@ -656,6 +710,7 @@ impl GitManagerOperationRequest {
                     ..
                 }
                 | Self::BranchRename { .. }
+                | Self::SetUpstream { .. }
                 | Self::BranchDelete { .. }
                 | Self::RemoteBranchDelete { .. }
                 | Self::Fetch { .. }
@@ -682,6 +737,8 @@ impl GitManagerOperationRequest {
                 | Self::TagCreate { .. }
                 | Self::TagDelete { .. }
                 | Self::TagPush { .. }
+                | Self::WorktreeLock { .. }
+                | Self::WorktreeUnlock { .. }
         )
     }
 }
@@ -1042,6 +1099,19 @@ pub async fn run_branch_or_sync_operation(
                 mutation = locked_broadcaster.begin_mutation(locked_request.cwd()) => mutation,
             };
             let result = async {
+                if matches!(
+                    locked_request,
+                    GitManagerOperationRequest::Fetch { .. }
+                        | GitManagerOperationRequest::Pull { .. }
+                        | GitManagerOperationRequest::Push { .. }
+                ) {
+                    verify_sync_repository_root(
+                        &locked_repository,
+                        &locked_request,
+                        &operation_cancellation,
+                    )
+                    .await?;
+                }
                 let mut snapshot = build_refs_snapshot(
                     &locked_repository,
                     locked_request.cwd(),
@@ -1062,6 +1132,12 @@ pub async fn run_branch_or_sync_operation(
                         "Git repository operation state could not be revalidated.",
                     )
                 })?;
+                if let Some(error) = refuse_stale_rebase_target(&snapshot, &locked_request) {
+                    return Err(error);
+                }
+                if let Some(error) = refuse_stale_sync_preconditions(&snapshot, &locked_request) {
+                    return Err(error);
+                }
                 if let Some(reason) = blocked_reason_for_operation(&snapshot, &locked_request) {
                     return Err(blocked_operation_error(operation, reason));
                 }
@@ -1126,6 +1202,9 @@ fn blocked_reason_for_operation(
         GitManagerOperationRequest::BranchRename { name, .. } => {
             (Some(name.as_str()), "rename-branch")
         }
+        GitManagerOperationRequest::SetUpstream { branch, .. } => {
+            (Some(branch.as_str()), "set-upstream")
+        }
         GitManagerOperationRequest::BranchDelete { name, .. } => {
             (Some(name.as_str()), "delete-branch")
         }
@@ -1168,6 +1247,12 @@ fn blocked_reason_for_operation(
         GitManagerOperationRequest::Reorder { .. } => (snapshot.head_ref.as_deref(), "reorder"),
         GitManagerOperationRequest::Revert { .. } => (snapshot.head_ref.as_deref(), "revert"),
         GitManagerOperationRequest::Reset { .. } => (snapshot.head_ref.as_deref(), "reset"),
+        GitManagerOperationRequest::WorktreeLock { .. } => {
+            (snapshot.head_ref.as_deref(), "worktree-lock")
+        }
+        GitManagerOperationRequest::WorktreeUnlock { .. } => {
+            (snapshot.head_ref.as_deref(), "worktree-unlock")
+        }
         GitManagerOperationRequest::Continue { .. }
         | GitManagerOperationRequest::Abort { .. }
         | GitManagerOperationRequest::ResolveConflict { .. } => return None,
@@ -1626,6 +1711,53 @@ async fn execute_operation_steps(
                 .map_err(|error| git_command_error(operation, error, Vec::new()))?;
             require_last_success(operation, outputs)?
         }
+        GitManagerOperationRequest::SetUpstream {
+            cwd,
+            branch,
+            upstream,
+            ..
+        } => {
+            if !is_branch_name(branch) {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The branch name is invalid.",
+                ));
+            }
+            if !snapshot
+                .local_branches
+                .iter()
+                .any(|reference| reference.name == *branch)
+            {
+                return Err(local_branch_not_found(operation));
+            }
+            let remote_ref_name = upstream.strip_prefix("refs/remotes/").unwrap_or(upstream);
+            if !is_branch_name(remote_ref_name) {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The upstream ref name is invalid.",
+                ));
+            }
+            let Some(remote_entry) = snapshot
+                .remote_branches
+                .iter()
+                .find(|reference| reference.name == remote_ref_name)
+            else {
+                return Err(operation_error(
+                    operation,
+                    "remote-branch-not-found",
+                    "The selected upstream branch does not exist on any configured remote. Fetch and choose an upstream branch again.",
+                ));
+            };
+            let qualified_upstream = format!("refs/remotes/{}", remote_entry.name);
+            one_output(
+                operation,
+                repository
+                    .git_manager_set_upstream(cwd, branch, &qualified_upstream, cancellation)
+                    .await,
+            )?
+        }
         GitManagerOperationRequest::BranchDelete {
             cwd,
             name,
@@ -1759,6 +1891,7 @@ async fn execute_operation_steps(
             message,
             paths,
             include_untracked,
+            keep_index,
             ..
         } => {
             if message.is_empty() || message.trim() != message {
@@ -1766,6 +1899,13 @@ async fn execute_operation_steps(
                     operation,
                     "invalid-request",
                     "The stash message must be trimmed and non-empty.",
+                ));
+            }
+            if *keep_index && !paths.is_empty() {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "Keep staged cannot be combined with explicit file paths because preserving the staged index requires stashing the working tree without re-staging files.",
                 ));
             }
             validate_pathspecs("GitManager.stashPush", cwd, paths).map_err(|_| {
@@ -1781,6 +1921,7 @@ async fn execute_operation_steps(
                 message,
                 paths,
                 *include_untracked,
+                *keep_index,
                 cancellation,
             )
             .await
@@ -1989,8 +2130,57 @@ async fn execute_operation_steps(
                     .await,
             )?
         }
-        GitManagerOperationRequest::Reset { cwd, sha, mode, .. } => {
+        GitManagerOperationRequest::Reset {
+            cwd,
+            sha,
+            mode,
+            expected_head_sha,
+            allow_dirty,
+            allow_pushed,
+            ..
+        } => {
             validate_revision(operation, sha)?;
+            if expected_head_sha.is_some() || allow_dirty.is_some() || allow_pushed.is_some() {
+                if let Some(expected_head_sha) = expected_head_sha.as_deref() {
+                    let live_head_sha = snapshot
+                        .local_branches
+                        .iter()
+                        .find(|branch| branch.current)
+                        .map(|branch| branch.tip_sha.as_str())
+                        .or(snapshot.detached_sha.as_deref());
+                    if live_head_sha != Some(expected_head_sha) {
+                        return Err(operation_error(
+                            operation,
+                            "head-moved",
+                            "HEAD changed before reset started. Refresh and review the target commit again.",
+                        ));
+                    }
+                }
+                let enforce_dirty = *allow_dirty == Some(false)
+                    || (expected_head_sha.is_some() && *allow_dirty != Some(true));
+                if enforce_dirty && snapshot.is_dirty {
+                    return Err(operation_error(
+                        operation,
+                        "dirty-worktree-reset-blocked",
+                        "Working tree has uncommitted changes. Confirm handling dirty changes before resetting.",
+                    ));
+                }
+                let enforce_pushed = *allow_pushed == Some(false)
+                    || (expected_head_sha.is_some() && *allow_pushed != Some(true));
+                if enforce_pushed {
+                    let rewinds =
+                        super::reflog::target_rewinds_pushed(repository, cwd, sha, cancellation)
+                            .await
+                            .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+                    if rewinds == Some(true) {
+                        return Err(operation_error(
+                            operation,
+                            "pushed-history-reset-blocked",
+                            "Resetting to this commit rewinds history already pushed to the upstream branch. Confirm rewinding pushed history to continue.",
+                        ));
+                    }
+                }
+            }
             one_output(
                 operation,
                 repository
@@ -2123,6 +2313,58 @@ async fn execute_operation_steps(
                 .map_err(|error| tag_operation_error(operation, error))?;
             require_last_success(operation, vec![output])?
         }
+        GitManagerOperationRequest::WorktreeLock {
+            cwd, path, reason, ..
+        } => {
+            if let Some(reason_text) = reason.as_deref()
+                && (reason_text.trim().is_empty()
+                    || reason_text.trim() != reason_text
+                    || reason_text.contains(['\0', '\r', '\n']))
+            {
+                return Err(operation_error(
+                    operation,
+                    "invalid-request",
+                    "The lock reason must be trimmed, non-empty, and a single line.",
+                ));
+            }
+            let record =
+                resolve_worktree_target(operation, repository, cwd, path, cancellation).await?;
+            if record.is_prunable {
+                return Err(operation_error(
+                    operation,
+                    "prunable",
+                    "Prunable worktrees cannot be locked.",
+                ));
+            }
+            if record.locked {
+                return Err(operation_error(
+                    operation,
+                    "worktree-locked",
+                    "This worktree is already locked.",
+                ));
+            }
+            let outputs = repository
+                .git_manager_lock_worktree(cwd, &record.path, reason.as_deref(), cancellation)
+                .await
+                .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+            require_last_success(operation, outputs)?
+        }
+        GitManagerOperationRequest::WorktreeUnlock { cwd, path, .. } => {
+            let record =
+                resolve_worktree_target(operation, repository, cwd, path, cancellation).await?;
+            if !record.locked {
+                return Err(operation_error(
+                    operation,
+                    "worktree-not-locked",
+                    "This worktree is not locked.",
+                ));
+            }
+            let outputs = repository
+                .git_manager_unlock_worktree(cwd, &record.path, cancellation)
+                .await
+                .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+            require_last_success(operation, outputs)?
+        }
     };
     Ok(GitManagerOperationOutcome {
         operation: operation.to_owned(),
@@ -2161,6 +2403,62 @@ fn validate_revision(operation: &str, revision: &str) -> Result<(), GitManagerOp
         ));
     }
     Ok(())
+}
+
+async fn resolve_worktree_target(
+    operation: &str,
+    repository: &GitRepository,
+    cwd: &Path,
+    target_path: &str,
+    cancellation: &CancellationToken,
+) -> Result<crate::git::GitWorktreeRecord, GitManagerOperationError> {
+    if target_path.trim().is_empty() || target_path.trim() != target_path {
+        return Err(operation_error(
+            operation,
+            "invalid-request",
+            "The worktree path must be trimmed and non-empty.",
+        ));
+    }
+    let target_key = crate::git::canonical_worktree_path_key(Path::new(target_path))
+        .await
+        .map_err(|_| {
+            operation_error(
+                operation,
+                "worktree-not-found",
+                "The selected worktree path could not be resolved.",
+            )
+        })?;
+    let inventory = repository
+        .worktree_inventory(cwd, cancellation)
+        .await
+        .map_err(|error| git_command_error(operation, error, Vec::new()))?;
+    let mut matched = None;
+    for candidate in inventory.records {
+        if crate::git::canonical_worktree_path_key(&candidate.path)
+            .await
+            .ok()
+            .as_deref()
+            == Some(target_key.as_str())
+        {
+            matched = Some(candidate);
+            break;
+        }
+    }
+    let record = matched.ok_or_else(|| {
+        operation_error(
+            operation,
+            "worktree-not-found",
+            "The selected worktree is not registered in this repository.",
+        )
+    })?;
+    if record.is_primary || record.is_bare {
+        return Err(operation_error(
+            operation,
+            "protected-target",
+            "The main worktree cannot be locked or unlocked.",
+        ));
+    }
+    Ok(record)
 }
 
 /// Whether `name` is a branch name `git check-ref-format --branch` would accept, kept strict so
@@ -2411,6 +2709,195 @@ async fn local_branch_tip(
         cancellation,
     )
     .await
+}
+
+fn refuse_stale_rebase_target(
+    snapshot: &GitManagerRefsSnapshot,
+    request: &GitManagerOperationRequest,
+) -> Option<GitManagerOperationError> {
+    let GitManagerOperationRequest::Rebase {
+        target,
+        expected_branch,
+        expected_head_sha,
+        ..
+    } = request
+    else {
+        return None;
+    };
+    let operation = request.operation();
+    if let Some(expected_branch) = expected_branch.as_deref()
+        && (snapshot.head_ref.as_deref() != Some(expected_branch) || target != expected_branch)
+    {
+        return Some(operation_error(
+            operation,
+            "head-moved",
+            &format!(
+                "The checked-out branch changed before rebase started (expected {expected_branch}). Refresh and try again."
+            ),
+        ));
+    }
+    if let Some(expected_head_sha) = expected_head_sha.as_deref() {
+        let live_head_sha = snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.current)
+            .map(|branch| branch.tip_sha.as_str())
+            .or(snapshot.detached_sha.as_deref());
+        if live_head_sha != Some(expected_head_sha) {
+            return Some(operation_error(
+                operation,
+                "head-moved",
+                "The current branch moved to a different commit before rebase started. Refresh and try again.",
+            ));
+        }
+    }
+    None
+}
+
+async fn verify_sync_repository_root(
+    repository: &GitRepository,
+    request: &GitManagerOperationRequest,
+    cancellation: &CancellationToken,
+) -> Result<(), GitManagerOperationError> {
+    let operation = request.operation();
+    match repository
+        .git_manager_verify_repository_root(request.cwd(), cancellation)
+        .await
+    {
+        Ok(GitManagerRepoRootCheck::Valid) => Ok(()),
+        Ok(GitManagerRepoRootCheck::WorkspaceUnavailable(message)) => {
+            Err(operation_error(operation, "workspace-unavailable", message))
+        }
+        Ok(GitManagerRepoRootCheck::NotRepository(message)) => {
+            Err(operation_error(operation, "not-a-repository", message))
+        }
+        Ok(GitManagerRepoRootCheck::ReadError(message)) => {
+            Err(operation_error(operation, "not-a-repository", &message))
+        }
+        Err(_) if cancellation.is_cancelled() => Err(cancelled_error(operation)),
+        Err(error) => Err(operation_error(
+            operation,
+            "not-a-repository",
+            &error
+                .safe_failure_message()
+                .unwrap_or_else(|| "Git repository root could not be verified.".to_owned()),
+        )),
+    }
+}
+
+fn verify_expected_upstream_target(
+    snapshot: &GitManagerRefsSnapshot,
+    operation: &str,
+    branch_name: Option<&str>,
+    remote: &str,
+    expected_upstream: Option<&str>,
+    expected_remote_branch: Option<&str>,
+) -> Option<GitManagerOperationError> {
+    if expected_upstream.is_none() && expected_remote_branch.is_none() {
+        return None;
+    }
+    let target_branch = branch_name.and_then(|name| {
+        snapshot
+            .local_branches
+            .iter()
+            .find(|branch| branch.name == name)
+    });
+    let live_remote = target_branch.and_then(|branch| branch.upstream_remote.as_deref());
+    let live_upstream = target_branch.and_then(|branch| branch.upstream.as_deref());
+    let live_remote_branch =
+        target_branch.and_then(|branch| branch.upstream_remote_branch.as_deref());
+    let remote_matches = live_remote == Some(remote) && live_remote != Some(".");
+    let upstream_matches = expected_upstream.is_none_or(|expected| live_upstream == Some(expected));
+    let remote_branch_matches =
+        expected_remote_branch.is_none_or(|expected| live_remote_branch == Some(expected));
+    if !remote_matches || !upstream_matches || !remote_branch_matches {
+        let branch_label = branch_name.unwrap_or("the current branch");
+        return Some(operation_error(
+            operation,
+            "head-moved",
+            &format!(
+                "The upstream tracking target for {branch_label} changed before {operation} started. Refresh and try again."
+            ),
+        ));
+    }
+    None
+}
+
+fn refuse_stale_sync_preconditions(
+    snapshot: &GitManagerRefsSnapshot,
+    request: &GitManagerOperationRequest,
+) -> Option<GitManagerOperationError> {
+    let operation = request.operation();
+    match request {
+        GitManagerOperationRequest::Pull {
+            remote,
+            expected_branch,
+            expected_upstream,
+            expected_remote_branch,
+            require_clean,
+            ..
+        } => {
+            if let Some(expected_branch) = expected_branch.as_deref()
+                && snapshot.head_ref.as_deref() != Some(expected_branch)
+            {
+                return Some(operation_error(
+                    operation,
+                    "head-moved",
+                    &format!(
+                        "The checked-out branch changed before pull started (expected {expected_branch}). Refresh and try again."
+                    ),
+                ));
+            }
+            if let Some(error) = verify_expected_upstream_target(
+                snapshot,
+                operation,
+                snapshot.head_ref.as_deref(),
+                remote,
+                expected_upstream.as_deref(),
+                expected_remote_branch.as_deref(),
+            ) {
+                return Some(error);
+            }
+            if *require_clean == Some(true) && snapshot.is_dirty {
+                return Some(operation_error(
+                    operation,
+                    "dirty-worktree",
+                    "The working tree has uncommitted changes. Commit or stash before pulling.",
+                ));
+            }
+            None
+        }
+        GitManagerOperationRequest::Push {
+            remote,
+            local_branch,
+            expected_branch,
+            expected_upstream,
+            expected_remote_branch,
+            ..
+        } => {
+            if let Some(expected_branch) = expected_branch.as_deref()
+                && (snapshot.head_ref.as_deref() != Some(expected_branch)
+                    || local_branch != expected_branch)
+            {
+                return Some(operation_error(
+                    operation,
+                    "head-moved",
+                    &format!(
+                        "The checked-out branch changed before push started (expected {expected_branch}). Refresh and try again."
+                    ),
+                ));
+            }
+            verify_expected_upstream_target(
+                snapshot,
+                operation,
+                Some(local_branch.as_str()),
+                remote,
+                expected_upstream.as_deref(),
+                expected_remote_branch.as_deref(),
+            )
+        }
+        _ => None,
+    }
 }
 
 /// #397 round 3: a delete with its remote resumed after a sign-in refuses, before anything is
@@ -4310,14 +4797,18 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "main".into(),
+                full_name: None,
                 tip_sha: git(cwd, &["rev-parse", "HEAD"]),
                 upstream: None,
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: true,
                 is_default: true,
                 worktree_path: Some(cwd.to_string_lossy().into_owned()),
                 blocked: Vec::new(),
+                last_commit_at: None,
             }],
             remote_branches: Vec::new(),
             tags: Vec::new(),
@@ -4599,6 +5090,25 @@ mod tests {
                 if base == "main" && target == "topic"
         ));
 
+        let pinned_rebase: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
+            "_tag": "rebase",
+            "cwd": "/repo",
+            "projectId": "project-1",
+            "base": "main",
+            "target": "topic",
+            "expectedBranch": "topic",
+            "expectedHeadSha": "a".repeat(40),
+        }))
+        .expect("pinned rebase request");
+        assert!(matches!(
+            pinned_rebase,
+            GitManagerOperationRequest::Rebase {
+                expected_branch: Some(ref branch),
+                expected_head_sha: Some(ref sha),
+                ..
+            } if branch == "topic" && sha == &"a".repeat(40)
+        ));
+
         let squash: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
             "_tag": "squash",
             "cwd": "/repo",
@@ -4764,14 +5274,18 @@ mod tests {
             remotes: vec!["origin".into()],
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "topic".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/topic".into()),
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
                 is_default: false,
                 worktree_path: Some(worktree_path.into()),
                 blocked: Vec::new(),
+                last_commit_at: None,
             }],
             remote_branches: Vec::new(),
             tags: Vec::new(),
@@ -4825,14 +5339,18 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "topic".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
                 is_default: false,
                 worktree_path: Some(worktree_path.into()),
                 blocked: Vec::new(),
+                last_commit_at: None,
             }],
             remote_branches: Vec::new(),
             tags: Vec::new(),
@@ -4845,6 +5363,8 @@ mod tests {
             project_id: "project-1".into(),
             base: "main".into(),
             target: "topic".into(),
+            expected_branch: None,
+            expected_head_sha: None,
         };
 
         let reason = blocked_reason_for_operation(&snapshot, &request)
@@ -4868,14 +5388,18 @@ mod tests {
             remotes: Vec::new(),
             local_branches: vec![crate::git::GitManagerRefEntry {
                 name: "release".into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: None,
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
                 is_default: false,
                 worktree_path: worktree_path.map(Into::into),
                 blocked: Vec::new(),
+                last_commit_at: None,
             }],
             remote_branches: Vec::new(),
             tags: Vec::new(),
@@ -7650,6 +8174,126 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn set_upstream_links_existing_remote_ref_through_guards_without_network() {
+        let remote = tempfile::tempdir().expect("bare remote");
+        git(remote.path(), &["init", "--bare", "-q"]);
+        let repository = tempfile::tempdir().expect("temporary repository");
+        git(repository.path(), &["init", "-q", "-b", "main"]);
+        git(
+            repository.path(),
+            &["config", "user.email", "git-manager@example.test"],
+        );
+        git(
+            repository.path(),
+            &["config", "user.name", "Git Manager Test"],
+        );
+        std::fs::write(repository.path().join("base.txt"), "base\n").expect("base file");
+        git(repository.path(), &["add", "base.txt"]);
+        git(repository.path(), &["commit", "-q", "-m", "base"]);
+        git(
+            repository.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote.path().to_str().expect("remote path"),
+            ],
+        );
+        git(repository.path(), &["push", "-q", "origin", "main"]);
+        git(repository.path(), &["checkout", "-q", "-b", "topic"]);
+
+        // Remove the bare remote directory so any network call would fail, proving set-upstream is local.
+        std::fs::remove_dir_all(remote.path()).expect("remove remote after fetch");
+
+        let decoded: GitManagerOperationRequest = serde_json::from_value(serde_json::json!({
+            "_tag": "set-upstream",
+            "cwd": repository.path(),
+            "projectId": "project-1",
+            "branch": "topic",
+            "upstream": "origin/main"
+        }))
+        .expect("set-upstream request decodes");
+        assert!(decoded.is_implemented_through_phase_16());
+
+        let snapshot = build_refs_snapshot(
+            &GitRepository::default(),
+            repository.path(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("snapshot");
+
+        let mut local_deleted = false;
+        let outcome = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &decoded,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("set-upstream succeeds locally");
+        assert_eq!(outcome.operation, "set-upstream");
+
+        let configured_remote = git(
+            repository.path(),
+            &["config", "--get", "branch.topic.remote"],
+        );
+        let configured_merge = git(
+            repository.path(),
+            &["config", "--get", "branch.topic.merge"],
+        );
+        assert_eq!(configured_remote.trim(), "origin");
+        assert_eq!(configured_merge.trim(), "refs/heads/main");
+
+        let missing_remote = GitManagerOperationRequest::SetUpstream {
+            cwd: repository.path().to_path_buf(),
+            project_id: "project-1".to_owned(),
+            branch: "topic".to_owned(),
+            upstream: "origin/does-not-exist".to_owned(),
+        };
+        let error = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &missing_remote,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing remote ref fails");
+        assert_eq!(error.code, "remote-branch-not-found");
+        assert!(error.blocked.is_none());
+
+        let invalid_branch = GitManagerOperationRequest::SetUpstream {
+            cwd: repository.path().to_path_buf(),
+            project_id: "project-1".to_owned(),
+            branch: "--bad".to_owned(),
+            upstream: "origin/main".to_owned(),
+        };
+        let invalid_error = execute_operation_steps(
+            &GitRepository::default(),
+            &snapshot,
+            &invalid_branch,
+            &mut local_deleted,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("option-like branch fails");
+        assert_eq!(invalid_error.code, "invalid-request");
+        assert!(invalid_error.blocked.is_none());
+
+        let mut merge_snapshot = snapshot.clone();
+        merge_snapshot.in_progress_operation = Some(crate::git::GitManagerInProgressOperation {
+            kind: crate::git::GitManagerInProgressKind::Merge,
+            current: None,
+            total: None,
+        });
+        let blocked = blocked_reason_for_operation(&merge_snapshot, &decoded)
+            .expect("merge in progress blocks set-upstream");
+        assert_eq!(blocked.code, "merge-in-progress");
+    }
 }
 
 /// Status reads during a held Git Manager network step (#345, R19, R21).
@@ -8077,5 +8721,1326 @@ mod transfer_gate_tests {
                 "{outcome}: no status read was admitted after the push ended"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rebase_refuses_head_moved_when_expected_branch_or_tip_changed_externally() {
+        let harness = harness().await;
+        // Advance `main` with a file commit and create `topic` with a distinct commit.
+        std::fs::write(harness.cwd.join("main.txt"), "main\n").expect("write main");
+        git(&harness.cwd, &["add", "main.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "main progress"]);
+
+        git(&harness.cwd, &["checkout", "-q", "-b", "topic", "HEAD~1"]);
+        std::fs::write(harness.cwd.join("topic.txt"), "topic\n").expect("write topic");
+        git(&harness.cwd, &["add", "topic.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "topic work"]);
+        let topic_sha_output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse topic");
+        let topic_sha = String::from_utf8_lossy(&topic_sha_output.stdout)
+            .trim()
+            .to_owned();
+
+        // Simulate external checkout to `other` while confirmation was open for `topic`.
+        git(&harness.cwd, &["checkout", "-q", "-b", "other", "topic"]);
+        let stale_branch_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": topic_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("external checkout must refuse stale rebase");
+        assert_eq!(stale_branch_error.code, "head-moved");
+        let topic_after = Command::new("git")
+            .args(["rev-parse", "topic"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse topic after");
+        assert_eq!(
+            String::from_utf8_lossy(&topic_after.stdout).trim(),
+            topic_sha
+        );
+
+        // Switch back to `topic`, then move its tip externally; stale SHA must also refuse.
+        git(&harness.cwd, &["checkout", "-q", "topic"]);
+        std::fs::write(harness.cwd.join("topic2.txt"), "topic2\n").expect("write topic2");
+        git(&harness.cwd, &["add", "topic2.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "topic extra"]);
+        let moved_sha_output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("rev-parse moved");
+        let moved_sha = String::from_utf8_lossy(&moved_sha_output.stdout)
+            .trim()
+            .to_owned();
+        assert_ne!(moved_sha, topic_sha);
+
+        let stale_sha_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": topic_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("moved tip must refuse stale rebase");
+        assert_eq!(stale_sha_error.code, "head-moved");
+
+        // Matching branch + tip succeeds.
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "rebase",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "base": "main",
+                "target": "topic",
+                "expectedBranch": "topic",
+                "expectedHeadSha": moved_sha,
+            }))
+            .expect("rebase request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("matching branch and head SHA should rebase cleanly");
+    }
+
+    #[tokio::test]
+    async fn worktree_lock_and_unlock_toggle_registration_state_and_reject_arbitrary_paths() {
+        let harness = harness().await;
+        let sibling = harness._root.path().join("linked-lock");
+        let outside = harness._root.path().join("outside-dir");
+        std::fs::create_dir(&outside).expect("outside dir");
+        git(
+            &harness.cwd,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "topic/lockable",
+                sibling.to_str().expect("sibling path"),
+            ],
+        );
+
+        let lock_with_reason: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "worktree-lock",
+            "cwd": harness.cwd,
+            "projectId": "project-1",
+            "path": sibling,
+            "reason": "active review",
+        }))
+        .expect("worktree-lock request");
+        assert!(lock_with_reason.is_implemented_through_phase_16());
+
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            lock_with_reason,
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("lock secondary worktree succeeds");
+
+        let porcelain = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("worktree list");
+        let porcelain_text = String::from_utf8_lossy(&porcelain.stdout);
+        assert!(
+            porcelain_text.contains("locked active review"),
+            "worktree must be locked with reason: {porcelain_text}"
+        );
+
+        let unlock: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "worktree-unlock",
+            "cwd": harness.cwd,
+            "projectId": "project-1",
+            "path": sibling,
+        }))
+        .expect("worktree-unlock request");
+        assert!(unlock.is_implemented_through_phase_16());
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            unlock,
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("unlock secondary worktree succeeds");
+
+        let porcelain_after = Command::new("git")
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("worktree list after unlock");
+        let porcelain_after_text = String::from_utf8_lossy(&porcelain_after.stdout);
+        assert!(
+            !porcelain_after_text.contains("\nlocked"),
+            "worktree must be unlocked: {porcelain_after_text}"
+        );
+
+        let outside_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "worktree-lock",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "path": outside,
+            }))
+            .expect("outside worktree-lock"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("arbitrary outside path must be rejected");
+        assert_eq!(outside_error.code, "worktree-not-found");
+
+        let main_error = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "worktree-lock",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "path": harness.cwd,
+            }))
+            .expect("primary worktree-lock"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("primary worktree cannot be locked");
+        assert_eq!(main_error.code, "protected-target");
+    }
+
+    #[tokio::test]
+    async fn stash_push_keep_index_preserves_staged_entries_and_refuses_empty_message() {
+        let harness = harness().await;
+        // `HeldNetworkRunner` intercepts any git invocation containing the arg `"push"`,
+        // including `git stash push`; run this local stash test with the real `GitRepository`.
+        let repository = Arc::new(GitRepository::default());
+        std::fs::write(harness.cwd.join("README.md"), "base\n").expect("base readme");
+        git(&harness.cwd, &["add", "README.md"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "add readme"]);
+        std::fs::write(harness.cwd.join("staged.txt"), "staged content\n").expect("staged");
+        std::fs::write(harness.cwd.join("README.md"), "unstaged edit\n").expect("unstaged");
+        git(&harness.cwd, &["add", "staged.txt"]);
+
+        // Empty message still refused even with keepIndex: true.
+        let empty_err = run_branch_or_sync_operation(
+            repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "",
+                "paths": [],
+                "keepIndex": true,
+            }))
+            .expect("empty stash request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("empty stash message must be refused");
+        assert_eq!(empty_err.code, "invalid-request");
+
+        // keepIndex: true preserves staged.txt in the Git index while stashing unstaged edit.
+        run_branch_or_sync_operation(
+            repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "keep staged work",
+                "paths": [],
+                "keepIndex": true,
+            }))
+            .expect("keep-index stash request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("stash-push with keepIndex succeeds");
+
+        let staged_names = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff --cached");
+        assert_eq!(
+            String::from_utf8_lossy(&staged_names.stdout).trim(),
+            "staged.txt",
+            "staged index entries must stay staged with keepIndex"
+        );
+        let unstaged_names = Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff");
+        assert_eq!(
+            String::from_utf8_lossy(&unstaged_names.stdout).trim(),
+            "",
+            "unstaged working tree changes must be stashed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_enforces_confirmation_bound_guards_and_preserves_legacy_when_absent() {
+        let harness = harness().await;
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let remote_root = tempfile::tempdir().expect("remote tempdir");
+        let remote_dir = remote_root.path().join("origin.git");
+        std::fs::create_dir_all(&remote_dir).expect("remote dir");
+        run_git(&remote_dir, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(
+            &harness.cwd,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                remote_dir.to_str().expect("remote path"),
+            ],
+        );
+
+        let c1 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        std::fs::write(harness.cwd.join("README.md"), "pushed 2\n").expect("c2");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "pushed 2"]);
+        let c2 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        run_git(&harness.cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        std::fs::write(harness.cwd.join("README.md"), "local 3\n").expect("c3");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "local 3"]);
+        let c3 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+
+        // 1. Stale expectedHeadSha fails with "head-moved" and no blocked code.
+        let head_moved = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c2,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("stale head reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("stale expectedHeadSha must refuse with head-moved");
+        assert_eq!(head_moved.code, "head-moved");
+        assert!(head_moved.blocked.is_none());
+
+        // 2. Dirty worktree with allowDirty: false fails with "dirty-worktree-reset-blocked".
+        std::fs::write(harness.cwd.join("dirty.txt"), "dirty\n").expect("dirty file");
+        let dirty_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("dirty reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty tree with allowDirty: false must refuse");
+        assert_eq!(dirty_err.code, "dirty-worktree-reset-blocked");
+        assert!(dirty_err.blocked.is_none());
+        std::fs::remove_file(harness.cwd.join("dirty.txt")).expect("clean dirty file");
+
+        // 3. Target strictly behind merge-base(HEAD, upstream) with allowPushed: false fails.
+        let pushed_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c1,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("pushed reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("rewinding pushed history with allowPushed: false must refuse");
+        assert_eq!(pushed_err.code, "pushed-history-reset-blocked");
+        assert!(pushed_err.blocked.is_none());
+
+        // 4. Resetting back to upstream tip c2 with allowPushed: false succeeds (local-only!).
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c2,
+                "mode": "mixed",
+                "expectedHeadSha": c3,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("local reset to upstream tip"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reset to upstream tip only affects local commits");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), c2);
+
+        // 5. Legacy reset with all guard fields absent preserves legacy behavior even when dirty & pushed.
+        std::fs::write(harness.cwd.join("legacy-dirty.txt"), "dirty\n").expect("legacy dirty");
+        run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": c1,
+                "mode": "soft",
+            }))
+            .expect("legacy reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("legacy reset without guard fields preserves previous behavior");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), c1);
+    }
+
+    #[tokio::test]
+    async fn stash_push_rejects_keep_index_with_explicit_paths_without_staging_unstaged_files() {
+        let harness = harness().await;
+        let repository = Arc::new(GitRepository::default());
+        std::fs::write(harness.cwd.join("A.txt"), "base A\n").expect("base A");
+        std::fs::write(harness.cwd.join("B.txt"), "base B\n").expect("base B");
+        git(&harness.cwd, &["add", "A.txt", "B.txt"]);
+        git(&harness.cwd, &["commit", "-q", "-m", "add A and B"]);
+
+        std::fs::write(harness.cwd.join("A.txt"), "staged A\n").expect("staged A");
+        git(&harness.cwd, &["add", "A.txt"]);
+        std::fs::write(harness.cwd.join("B.txt"), "unstaged B\n").expect("unstaged B");
+
+        let err = run_branch_or_sync_operation(
+            repository,
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "stash-push",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "message": "invalid combo",
+                "paths": ["B.txt"],
+                "keepIndex": true,
+            }))
+            .expect("keepIndex + paths request"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("keepIndex: true with non-empty paths must be refused");
+        assert_eq!(err.code, "invalid-request");
+
+        let staged_names = Command::new("git")
+            .args(["diff", "--cached", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff --cached");
+        assert_eq!(
+            String::from_utf8_lossy(&staged_names.stdout).trim(),
+            "A.txt",
+            "B.txt must NEVER be left staged when keepIndex is combined with explicit paths"
+        );
+        let unstaged_names = Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&harness.cwd)
+            .output()
+            .expect("git diff");
+        assert_eq!(
+            String::from_utf8_lossy(&unstaged_names.stdout).trim(),
+            "B.txt",
+            "B.txt unstaged edit must remain intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_bound_reset_blocks_omitted_flags_and_merged_side_branch_history() {
+        let harness = harness().await;
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let remote_root = tempfile::tempdir().expect("remote tempdir");
+        let remote_dir = remote_root.path().join("origin.git");
+        std::fs::create_dir_all(&remote_dir).expect("remote dir");
+        run_git(&remote_dir, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(
+            &harness.cwd,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                remote_dir.to_str().expect("remote path"),
+            ],
+        );
+
+        let c0 = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        std::fs::write(harness.cwd.join("README.md"), "pushed c1\n").expect("c1");
+        run_git(&harness.cwd, &["add", "README.md"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "pushed c1"]);
+        run_git(&harness.cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        // Fork a side branch from c0 (before pushed c1) and merge it into main.
+        run_git(&harness.cwd, &["checkout", "-q", "-b", "side", &c0]);
+        std::fs::write(harness.cwd.join("side.txt"), "side\n").expect("side");
+        run_git(&harness.cwd, &["add", "side.txt"]);
+        run_git(&harness.cwd, &["commit", "-q", "-m", "side commit"]);
+        let side_sha = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+        run_git(&harness.cwd, &["checkout", "-q", "main"]);
+        run_git(
+            &harness.cwd,
+            &["merge", "-q", "--no-ff", "side", "-m", "merge side"],
+        );
+        let head_sha = run_git(&harness.cwd, &["rev-parse", "HEAD"]);
+
+        // 1. Confirmation-bound reset with omitted allowDirty/allowPushed STILL enforces dirty check.
+        std::fs::write(harness.cwd.join("dirty.txt"), "uncommitted\n").expect("dirty");
+        let dirty_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+            }))
+            .expect("omitted flags dirty reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expectedHeadSha without allowDirty must enforce dirty check");
+        assert_eq!(dirty_err.code, "dirty-worktree-reset-blocked");
+        std::fs::remove_file(harness.cwd.join("dirty.txt")).expect("clean dirty");
+
+        // 2. Confirmation-bound reset with omitted allowPushed (and with allowPushed: false)
+        // MUST block resetting to a merged side commit forked before upstream tip.
+        let pushed_omitted_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+            }))
+            .expect("omitted allowPushed reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("expectedHeadSha without allowPushed must enforce pushed-history check");
+        assert_eq!(pushed_omitted_err.code, "pushed-history-reset-blocked");
+
+        let pushed_false_err = run_branch_or_sync_operation(
+            harness.repository.clone(),
+            harness.broadcaster.clone(),
+            harness.catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "reset",
+                "cwd": harness.cwd,
+                "projectId": "project-1",
+                "sha": side_sha,
+                "mode": "mixed",
+                "expectedHeadSha": head_sha,
+                "allowDirty": false,
+                "allowPushed": false,
+            }))
+            .expect("allowPushed false merged side reset"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("merged side commit forked before upstream must be blocked");
+        assert_eq!(pushed_false_err.code, "pushed-history-reset-blocked");
+        assert_eq!(run_git(&harness.cwd, &["rev-parse", "HEAD"]), head_sha);
+    }
+
+    #[tokio::test]
+    async fn pull_and_push_enforce_preconditions_under_lock_including_resumed_requests() {
+        let root = tempfile::tempdir().expect("repository root");
+        let cwd = root.path().canonicalize().expect("canonical root");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let remote_root = tempfile::tempdir().expect("remote tempdir");
+        let bare = remote_root.path().join("origin.git");
+        std::fs::create_dir(&bare).expect("bare dir");
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&cwd, &["init", "-q", "-b", "main"]);
+        run_git(&cwd, &["config", "user.name", "Test User"]);
+        run_git(&cwd, &["config", "user.email", "user@example.test"]);
+        std::fs::write(cwd.join("README.md"), "base\n").expect("readme");
+        run_git(&cwd, &["add", "README.md"]);
+        run_git(&cwd, &["commit", "-q", "-m", "base"]);
+        run_git(
+            &cwd,
+            &["remote", "add", "origin", bare.to_str().expect("bare path")],
+        );
+        run_git(&cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        let repository = Arc::new(GitRepository::with_runner_for_test(Arc::new(ProcessRunner)));
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let catalog = WorktreeCatalogService::new_with_options_for_test(
+            Arc::new(Repositories::new(database)),
+            repository.clone(),
+            WorkspaceAvailabilityRegistry::new(),
+            CatalogServiceOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..CatalogServiceOptions::default()
+            },
+        );
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+
+        // Peer pushes a new commit so a pull would advance main if not blocked.
+        let peer = remote_root.path().join("peer");
+        run_git(
+            remote_root.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().expect("bare path"),
+                peer.to_str().expect("peer path"),
+            ],
+        );
+        run_git(&peer, &["config", "user.name", "Test User"]);
+        run_git(&peer, &["config", "user.email", "user@example.test"]);
+        std::fs::write(peer.join("remote.txt"), "from peer\n").expect("peer file");
+        run_git(&peer, &["add", "remote.txt"]);
+        run_git(&peer, &["commit", "-q", "-m", "peer commit"]);
+        run_git(&peer, &["push", "-q", "origin", "main"]);
+        let local_main_before = run_git(&cwd, &["rev-parse", "main"]);
+
+        // 1. Clean checkout becomes dirty after overview loads -> batch Pull refuses cleanly.
+        std::fs::write(cwd.join("dirty.txt"), "local edits\n").expect("dirty file");
+        let dirty_pull_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "pull",
+                "cwd": cwd,
+                "projectId": "project-1",
+                "remote": "origin",
+                "expectedBranch": "main",
+                "requireClean": true,
+            }))
+            .expect("pull request with preconditions"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("dirty checkout must refuse pull when requireClean is true");
+        assert_eq!(dirty_pull_err.code, "dirty-worktree");
+        assert_eq!(
+            run_git(&cwd, &["rev-parse", "main"]),
+            local_main_before,
+            "refused pull must not move main"
+        );
+
+        // Resumed pull (with expectedDestination) also enforces preconditions under lock.
+        let resumed_dirty_pull_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "pull",
+                "cwd": cwd,
+                "projectId": "project-1",
+                "remote": "origin",
+                "expectedDestination": "https://git.example.test/repo.git",
+                "expectedBranch": "main",
+                "requireClean": true,
+            }))
+            .expect("resumed pull request with preconditions"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("resumed pull must still refuse when worktree became dirty");
+        assert_eq!(resumed_dirty_pull_err.code, "dirty-worktree");
+        std::fs::remove_file(cwd.join("dirty.txt")).expect("remove dirty file");
+
+        // 2. Make a local commit on `main`, then switch to `other` after overview loads.
+        std::fs::write(cwd.join("local.txt"), "local\n").expect("local file");
+        run_git(&cwd, &["add", "local.txt"]);
+        run_git(&cwd, &["commit", "-q", "-m", "local commit"]);
+        let bare_main_before_push = run_git(&bare, &["rev-parse", "refs/heads/main"]);
+        run_git(&cwd, &["checkout", "-q", "-b", "other"]);
+
+        // Pull expecting `main` refuses with `head-moved`.
+        let stale_branch_pull_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "pull",
+                "cwd": cwd,
+                "projectId": "project-1",
+                "remote": "origin",
+                "expectedBranch": "main",
+                "requireClean": true,
+            }))
+            .expect("stale branch pull"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("pull must refuse when checked-out branch switched");
+        assert_eq!(stale_branch_pull_err.code, "head-moved");
+
+        // Push expecting `main` refuses with `head-moved` instead of pushing the previous branch.
+        let stale_branch_push_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "push",
+                "cwd": cwd,
+                "projectId": "project-1",
+                "remote": "origin",
+                "localBranch": "main",
+                "remoteBranch": "main",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+            }))
+            .expect("stale branch push"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("push must refuse when checked-out branch switched");
+        assert_eq!(stale_branch_push_err.code, "head-moved");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before_push,
+            "refused push must not update remote branch"
+        );
+
+        // 3. Switch back to `main` and retarget its upstream -> push with stale expectedUpstream refuses.
+        run_git(&cwd, &["checkout", "-q", "main"]);
+        run_git(&cwd, &["branch", "--set-upstream-to=other", "main"]);
+        let stale_upstream_push_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "push",
+                "cwd": cwd,
+                "projectId": "project-1",
+                "remote": "origin",
+                "localBranch": "main",
+                "remoteBranch": "main",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+            }))
+            .expect("stale upstream push"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("push must refuse when branch upstream changed");
+        assert_eq!(stale_upstream_push_err.code, "head-moved");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before_push
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_operations_refuse_nested_checkout_whose_git_dir_was_removed_without_touching_parent_repo()
+     {
+        let root = tempfile::tempdir().expect("tempdir");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        let parent_bare = root.path().join("parent-origin.git");
+        std::fs::create_dir(&parent_bare).expect("parent bare");
+        run_git(&parent_bare, &["init", "-q", "--bare", "-b", "main"]);
+
+        let parent = root.path().join("parent-repo");
+        std::fs::create_dir(&parent).expect("parent repo");
+        run_git(&parent, &["init", "-q", "-b", "main"]);
+        run_git(&parent, &["config", "user.name", "Test User"]);
+        run_git(&parent, &["config", "user.email", "user@example.test"]);
+        std::fs::write(parent.join("README.md"), "parent\n").expect("parent readme");
+        run_git(&parent, &["add", "README.md"]);
+        run_git(&parent, &["commit", "-q", "-m", "parent initial"]);
+        run_git(
+            &parent,
+            &[
+                "remote",
+                "add",
+                "origin",
+                parent_bare.to_str().expect("parent bare"),
+            ],
+        );
+        run_git(&parent, &["push", "-q", "-u", "origin", "main"]);
+
+        // Push a new parent commit from a peer so a leaked fetch/pull would advance parent refs.
+        let peer = root.path().join("parent-peer");
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                parent_bare.to_str().expect("parent bare"),
+                peer.to_str().expect("peer"),
+            ],
+        );
+        run_git(&peer, &["config", "user.name", "Test User"]);
+        run_git(&peer, &["config", "user.email", "user@example.test"]);
+        std::fs::write(peer.join("peer.txt"), "peer update\n").expect("peer update");
+        run_git(&peer, &["add", "peer.txt"]);
+        run_git(&peer, &["commit", "-q", "-m", "peer commit"]);
+        run_git(&peer, &["push", "-q", "origin", "main"]);
+
+        // Create a nested checkout inside `parent`, then remove `nested/.git`.
+        let nested = parent.join("nested-child");
+        std::fs::create_dir(&nested).expect("nested dir");
+        run_git(&nested, &["init", "-q", "-b", "main"]);
+        run_git(&nested, &["config", "user.name", "Test User"]);
+        run_git(&nested, &["config", "user.email", "user@example.test"]);
+        std::fs::write(nested.join("child.txt"), "child\n").expect("child");
+        run_git(&nested, &["add", "child.txt"]);
+        run_git(&nested, &["commit", "-q", "-m", "child initial"]);
+        std::fs::remove_dir_all(nested.join(".git")).expect("remove nested .git");
+
+        let parent_head_before = run_git(&parent, &["rev-parse", "HEAD"]);
+        let parent_origin_main_before =
+            run_git(&parent, &["rev-parse", "refs/remotes/origin/main"]);
+        let bare_main_before = run_git(&parent_bare, &["rev-parse", "refs/heads/main"]);
+
+        let repository = Arc::new(GitRepository::with_runner_for_test(Arc::new(ProcessRunner)));
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let catalog = WorktreeCatalogService::new_with_options_for_test(
+            Arc::new(Repositories::new(database)),
+            repository.clone(),
+            WorkspaceAvailabilityRegistry::new(),
+            CatalogServiceOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..CatalogServiceOptions::default()
+            },
+        );
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+
+        for (label, payload) in [
+            (
+                "fetch",
+                json!({
+                    "_tag": "fetch",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                }),
+            ),
+            (
+                "pull",
+                json!({
+                    "_tag": "pull",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                    "requireClean": true,
+                }),
+            ),
+            (
+                "resumed-pull",
+                json!({
+                    "_tag": "pull",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "expectedDestination": "https://git.example.test/nested.git",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                    "requireClean": true,
+                }),
+            ),
+            (
+                "push",
+                json!({
+                    "_tag": "push",
+                    "cwd": nested,
+                    "projectId": "nested-1",
+                    "remote": "origin",
+                    "localBranch": "main",
+                    "remoteBranch": "main",
+                    "expectedBranch": "main",
+                    "expectedUpstream": "origin/main",
+                    "expectedRemoteBranch": "main",
+                }),
+            ),
+        ] {
+            let err = run_branch_or_sync_operation(
+                repository.clone(),
+                broadcaster.clone(),
+                catalog.clone(),
+                serde_json::from_value(payload).expect(label),
+                CredentialPrompt::Never,
+                ExecutionPlace::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code, "not-a-repository", "{label}");
+            assert!(
+                err.blocked.is_none(),
+                "{label}: must not invent blocked codes"
+            );
+        }
+
+        assert_eq!(
+            run_git(&parent, &["rev-parse", "HEAD"]),
+            parent_head_before,
+            "parent HEAD must remain untouched"
+        );
+        assert_eq!(
+            run_git(&parent, &["rev-parse", "refs/remotes/origin/main"]),
+            parent_origin_main_before,
+            "parent remote tracking ref must remain untouched"
+        );
+        assert_eq!(
+            run_git(&parent_bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before,
+            "parent bare remote must remain untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_and_push_validate_expected_remote_and_remote_ref_under_lock() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cwd = root.path().join("repo");
+        std::fs::create_dir(&cwd).expect("repo dir");
+        let bare = root.path().join("origin.git");
+        std::fs::create_dir(&bare).expect("bare dir");
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        run_git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&cwd, &["init", "-q", "-b", "main"]);
+        run_git(&cwd, &["config", "user.name", "Test User"]);
+        run_git(&cwd, &["config", "user.email", "user@example.test"]);
+        std::fs::write(cwd.join("README.md"), "base\n").expect("readme");
+        run_git(&cwd, &["add", "README.md"]);
+        run_git(&cwd, &["commit", "-q", "-m", "base"]);
+        run_git(
+            &cwd,
+            &["remote", "add", "origin", bare.to_str().expect("bare")],
+        );
+        run_git(&cwd, &["push", "-q", "-u", "origin", "main"]);
+
+        // Create a `release` branch on `origin` with a distinct commit.
+        let peer = root.path().join("peer");
+        run_git(
+            root.path(),
+            &[
+                "clone",
+                "-q",
+                bare.to_str().expect("bare"),
+                peer.to_str().expect("peer"),
+            ],
+        );
+        run_git(&peer, &["config", "user.name", "Test User"]);
+        run_git(&peer, &["config", "user.email", "user@example.test"]);
+        run_git(&peer, &["checkout", "-q", "-b", "release"]);
+        std::fs::write(peer.join("release.txt"), "release commit\n").expect("release file");
+        run_git(&peer, &["add", "release.txt"]);
+        run_git(&peer, &["commit", "-q", "-m", "release commit"]);
+        run_git(&peer, &["push", "-q", "origin", "release"]);
+        run_git(&cwd, &["fetch", "-q", "origin"]);
+
+        let repository = Arc::new(GitRepository::with_runner_for_test(Arc::new(ProcessRunner)));
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let catalog = WorktreeCatalogService::new_with_options_for_test(
+            Arc::new(Repositories::new(database)),
+            repository.clone(),
+            WorkspaceAvailabilityRegistry::new(),
+            CatalogServiceOptions {
+                poll_interval: Duration::from_secs(3_600),
+                ..CatalogServiceOptions::default()
+            },
+        );
+        let broadcaster = StatusBroadcaster::new(repository.clone(), Duration::from_secs(3_600), 8);
+
+        // (a) Retarget `main` upstream from `origin/main` to `origin/release` -> Pull expecting
+        // `origin/main` / `main` refuses with `head-moved` without advancing `main`.
+        let local_main_before = run_git(&cwd, &["rev-parse", "main"]);
+        run_git(
+            &cwd,
+            &["branch", "--set-upstream-to=origin/release", "main"],
+        );
+
+        for (label, extra_dest) in [
+            ("pull", None),
+            ("resumed-pull", Some("https://git.example.test/repo.git")),
+        ] {
+            let mut payload = json!({
+                "_tag": "pull",
+                "cwd": cwd,
+                "projectId": "project-retarget",
+                "remote": "origin",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+                "expectedRemoteBranch": "main",
+                "requireClean": true,
+            });
+            if let Some(dest) = extra_dest {
+                payload["expectedDestination"] = json!(dest);
+            }
+            let err = run_branch_or_sync_operation(
+                repository.clone(),
+                broadcaster.clone(),
+                catalog.clone(),
+                serde_json::from_value(payload).expect(label),
+                CredentialPrompt::Never,
+                ExecutionPlace::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code, "head-moved", "{label}");
+        }
+        assert_eq!(
+            run_git(&cwd, &["rev-parse", "main"]),
+            local_main_before,
+            "refused pull must not merge origin/release into main"
+        );
+
+        // (b) Remap custom fetch refspec under the SAME local tracking ref `refs/remotes/origin/main`
+        // so `%(upstream)` is STILL `origin/main`, while `%(upstream:remoteref)` is now `refs/heads/release`!
+        run_git(
+            &cwd,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/release:refs/remotes/origin/main",
+            ],
+        );
+        run_git(&cwd, &["config", "branch.main.remote", "origin"]);
+        run_git(&cwd, &["config", "branch.main.merge", "refs/heads/release"]);
+        std::fs::write(cwd.join("local.txt"), "local work\n").expect("local work");
+        run_git(&cwd, &["add", "local.txt"]);
+        run_git(&cwd, &["commit", "-q", "-m", "local work"]);
+
+        let bare_main_before = run_git(&bare, &["rev-parse", "refs/heads/main"]);
+        let bare_release_before = run_git(&bare, &["rev-parse", "refs/heads/release"]);
+
+        let remapped_push_err = run_branch_or_sync_operation(
+            repository.clone(),
+            broadcaster.clone(),
+            catalog.clone(),
+            serde_json::from_value(json!({
+                "_tag": "push",
+                "cwd": cwd,
+                "projectId": "project-retarget",
+                "remote": "origin",
+                "localBranch": "main",
+                "remoteBranch": "main",
+                "expectedBranch": "main",
+                "expectedUpstream": "origin/main",
+                "expectedRemoteBranch": "main",
+            }))
+            .expect("remapped custom refspec push"),
+            CredentialPrompt::Never,
+            ExecutionPlace::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("push must refuse when custom fetch refspec remaps %(upstream:remoteref)");
+        assert_eq!(remapped_push_err.code, "head-moved");
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/main"]),
+            bare_main_before,
+            "remapped push must not touch bare main"
+        );
+        assert_eq!(
+            run_git(&bare, &["rev-parse", "refs/heads/release"]),
+            bare_release_before,
+            "remapped push must not touch bare release"
+        );
+    }
+
+    #[test]
+    fn verify_expected_upstream_target_preserves_literal_refs_heads_branch_prefix() {
+        let snapshot = GitManagerRefsSnapshot {
+            generation: 1,
+            head_ref: Some("topic".to_owned()),
+            detached_sha: None,
+            is_dirty: false,
+            default_branch: Some("main".to_owned()),
+            remotes: vec!["origin".to_owned()],
+            local_branches: vec![crate::git::manager::refs::GitManagerRefEntry {
+                name: "topic".to_owned(),
+                full_name: Some("refs/heads/topic".to_owned()),
+                tip_sha: "1111111111111111111111111111111111111111".to_owned(),
+                upstream: Some("origin/refs/heads/release".to_owned()),
+                upstream_remote: Some("origin".to_owned()),
+                upstream_remote_branch: Some("refs/heads/release".to_owned()),
+                ahead: 1,
+                behind: 1,
+                current: true,
+                is_default: false,
+                worktree_path: Some("/repo".to_owned()),
+                blocked: Vec::new(),
+                last_commit_at: None,
+            }],
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
+            worktrees: Vec::new(),
+            in_progress_operation: None,
+            conflicted_paths: Vec::new(),
+        };
+
+        let matching_pull: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "pull",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "refs/heads/release",
+            "requireClean": true,
+        }))
+        .expect("matching pull request");
+        assert!(
+            refuse_stale_sync_preconditions(&snapshot, &matching_pull).is_none(),
+            "batch pull must accept normalized literal refs/heads/ branch names"
+        );
+
+        let matching_push: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "push",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "localBranch": "topic",
+            "remoteBranch": "refs/heads/release",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "refs/heads/release",
+        }))
+        .expect("matching push request");
+        assert!(
+            refuse_stale_sync_preconditions(&snapshot, &matching_push).is_none(),
+            "batch push must accept normalized literal refs/heads/ branch names"
+        );
+
+        let mismatched_push: GitManagerOperationRequest = serde_json::from_value(json!({
+            "_tag": "push",
+            "cwd": "/repo",
+            "projectId": "project-literal-prefix",
+            "remote": "origin",
+            "localBranch": "topic",
+            "remoteBranch": "release",
+            "expectedBranch": "topic",
+            "expectedUpstream": "origin/refs/heads/release",
+            "expectedRemoteBranch": "release",
+        }))
+        .expect("mismatched push request");
+        let err = refuse_stale_sync_preconditions(&snapshot, &mismatched_push)
+            .expect("stripped name must not match literal refs/heads/release");
+        assert_eq!(err.code, "head-moved");
     }
 }

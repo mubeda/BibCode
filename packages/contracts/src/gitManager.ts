@@ -41,19 +41,32 @@ export type GitManagerWorktreeEntry = typeof GitManagerWorktreeEntry.Type;
 
 export const GitManagerRefEntry = Schema.Struct({
   name: TrimmedNonEmptyStringSchema,
+  fullName: Schema.optional(TrimmedNonEmptyStringSchema),
   tipSha: TrimmedNonEmptyStringSchema,
   upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstreamRemote: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  upstreamRemoteBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
   ahead: NonNegativeInt,
   behind: NonNegativeInt,
   current: Schema.Boolean,
   isDefault: Schema.Boolean,
   worktreePath: Schema.NullOr(TrimmedNonEmptyStringSchema),
   blocked: Schema.Array(GitManagerBlockedReason),
+  lastCommitAt: Schema.optional(Schema.NullOr(NonNegativeInt)),
 });
 export type GitManagerRefEntry = typeof GitManagerRefEntry.Type;
 
+export const GitManagerInProgressKind = Schema.Literals([
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "revert",
+  "squash",
+]);
+export type GitManagerInProgressKind = typeof GitManagerInProgressKind.Type;
+
 export const GitManagerInProgressOperation = Schema.Struct({
-  kind: Schema.Literals(["merge", "rebase", "cherry-pick", "revert", "squash"]),
+  kind: GitManagerInProgressKind,
   current: Schema.NullOr(NonNegativeInt),
   total: Schema.NullOr(NonNegativeInt),
 });
@@ -117,6 +130,12 @@ export const GitManagerDiffSource = Schema.Union([
     sha: TrimmedNonEmptyStringSchema,
     path: TrimmedNonEmptyStringSchema,
   }),
+  Schema.TaggedStruct("range", {
+    baseRef: TrimmedNonEmptyStringSchema,
+    headRef: TrimmedNonEmptyStringSchema,
+    path: TrimmedNonEmptyStringSchema,
+    oldPath: Schema.optional(TrimmedNonEmptyStringSchema),
+  }),
 ]);
 export type GitManagerDiffSource = typeof GitManagerDiffSource.Type;
 
@@ -161,6 +180,7 @@ export type GitManagerChangedFileStatus = typeof GitManagerChangedFileStatus.Typ
 
 export const GitManagerChangedFile = Schema.Struct({
   path: TrimmedNonEmptyStringSchema,
+  oldPath: Schema.optional(TrimmedNonEmptyStringSchema),
   status: GitManagerChangedFileStatus,
   insertions: NonNegativeInt,
   deletions: NonNegativeInt,
@@ -243,6 +263,11 @@ export const GitManagerOperationRequest = Schema.Union([
     name: TrimmedNonEmptyStringSchema,
     newName: TrimmedNonEmptyStringSchema,
   }),
+  Schema.TaggedStruct("set-upstream", {
+    ...GitManagerOperationBase.fields,
+    branch: TrimmedNonEmptyStringSchema,
+    upstream: TrimmedNonEmptyStringSchema,
+  }),
   Schema.TaggedStruct("branch-delete", {
     ...GitManagerOperationBase.fields,
     name: TrimmedNonEmptyStringSchema,
@@ -270,8 +295,24 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     remote: TrimmedNonEmptyStringSchema,
     expectedDestination: ExpectedDestination,
+    /** Checked under the project mutation lock before pulling. Older callers omit it. */
+    expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pulling. Older callers omit it. */
+    expectedUpstream: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pulling. Older callers omit it. */
+    expectedRemoteBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Refuse to pull if the working tree has staged, unstaged, or untracked changes. Older callers omit it. */
+    requireClean: Schema.optional(Schema.Boolean),
   }),
-  Schema.TaggedStruct("push", GitManagerBranchPushBase),
+  Schema.TaggedStruct("push", {
+    ...GitManagerBranchPushBase,
+    /** Checked under the project mutation lock before pushing. Older callers omit it. */
+    expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pushing. Older callers omit it. */
+    expectedUpstream: Schema.optional(TrimmedNonEmptyStringSchema),
+    /** Checked under the project mutation lock before pushing. Older callers omit it. */
+    expectedRemoteBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  }),
   Schema.TaggedStruct("publish-branch", GitManagerBranchPushBase),
   Schema.TaggedStruct("force-push", GitManagerBranchPushBase),
   Schema.TaggedStruct("stash-push", {
@@ -284,6 +325,11 @@ export const GitManagerOperationRequest = Schema.Union([
      * instead of finishing. Older clients omit it.
      */
     includeUntracked: Schema.optional(Schema.Boolean),
+    /**
+     * Preserve staged entries in the index (`--keep-index`). Strictly gated behind
+     * `gitManagerStashKeepIndex` because older servers ignore unknown fields.
+     */
+    keepIndex: Schema.optional(Schema.Boolean),
   }),
   Schema.TaggedStruct("stash-apply", GitManagerStashSelectionBase),
   Schema.TaggedStruct("stash-pop", GitManagerStashSelectionBase),
@@ -309,6 +355,8 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     base: TrimmedNonEmptyStringSchema,
     target: TrimmedNonEmptyStringSchema,
+    expectedBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+    expectedHeadSha: Schema.optional(TrimmedNonEmptyStringSchema),
   }),
   Schema.TaggedStruct("cherry-pick", {
     ...GitManagerOperationBase.fields,
@@ -332,6 +380,9 @@ export const GitManagerOperationRequest = Schema.Union([
     ...GitManagerOperationBase.fields,
     sha: TrimmedNonEmptyStringSchema,
     mode: Schema.Literals(["hard", "soft", "mixed"]),
+    expectedHeadSha: Schema.optional(TrimmedNonEmptyStringSchema),
+    allowDirty: Schema.optional(Schema.Boolean),
+    allowPushed: Schema.optional(Schema.Boolean),
   }),
   Schema.TaggedStruct("continue", {
     ...GitManagerOperationBase.fields,
@@ -362,6 +413,15 @@ export const GitManagerOperationRequest = Schema.Union([
     name: TrimmedNonEmptyStringSchema,
     remote: TrimmedNonEmptyStringSchema,
     expectedDestination: ExpectedDestination,
+  }),
+  Schema.TaggedStruct("worktree-lock", {
+    ...GitManagerOperationBase.fields,
+    path: TrimmedNonEmptyStringSchema,
+    reason: Schema.optional(TrimmedNonEmptyStringSchema),
+  }),
+  Schema.TaggedStruct("worktree-unlock", {
+    ...GitManagerOperationBase.fields,
+    path: TrimmedNonEmptyStringSchema,
   }),
 ]);
 export type GitManagerOperationRequest = typeof GitManagerOperationRequest.Type;
@@ -425,9 +485,118 @@ export const GitManagerGetCommitsInput = Schema.Struct({
 });
 export type GitManagerGetCommitsInput = typeof GitManagerGetCommitsInput.Type;
 
+export const GitManagerSearchCommitsInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  query: TrimmedNonEmptyStringSchema,
+  pinnedTips: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),
+  cursor: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(100))),
+});
+export type GitManagerSearchCommitsInput = typeof GitManagerSearchCommitsInput.Type;
+
+export const GitManagerSearchCommitsResult = Schema.Struct({
+  commits: Schema.Array(GitManagerCommitEntry),
+  nextCursor: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  exhausted: Schema.Boolean,
+});
+export type GitManagerSearchCommitsResult = typeof GitManagerSearchCommitsResult.Type;
+
+export const GitManagerCompareBranchInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  baseBranch: TrimmedNonEmptyStringSchema,
+  targetBranch: TrimmedNonEmptyStringSchema,
+  commitLimit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(200))),
+});
+export type GitManagerCompareBranchInput = typeof GitManagerCompareBranchInput.Type;
+
+export const GitManagerCompareBranchResult = Schema.Struct({
+  status: Schema.Literals(["ok", "no-merge-base"]),
+  mergeBaseSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  baseTipSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  headTipSha: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  aheadCount: NonNegativeInt,
+  behindCount: NonNegativeInt,
+  aheadTruncated: Schema.Boolean,
+  behindTruncated: Schema.Boolean,
+  aheadCommits: Schema.Array(GitManagerCommitEntry),
+  behindCommits: Schema.Array(GitManagerCommitEntry),
+  files: Schema.Array(GitManagerChangedFile),
+});
+export type GitManagerCompareBranchResult = typeof GitManagerCompareBranchResult.Type;
+
+export const GitManagerGetProjectOverviewInput = Schema.Struct({
+  projectId: ProjectId,
+});
+export type GitManagerGetProjectOverviewInput = typeof GitManagerGetProjectOverviewInput.Type;
+
+export const GitManagerProjectOverviewHealth = Schema.Literals([
+  "needs-fixing",
+  "something-to-do",
+  "clean",
+]);
+export type GitManagerProjectOverviewHealth = typeof GitManagerProjectOverviewHealth.Type;
+
+export const GitManagerProjectOverview = Schema.Struct({
+  isRepo: Schema.Boolean,
+  branch: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  detached: Schema.Boolean,
+  remoteName: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstream: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  upstreamRemoteBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
+  isDirty: Schema.Boolean,
+  changedCount: NonNegativeInt,
+  ahead: NonNegativeInt,
+  behind: NonNegativeInt,
+  inProgressKind: Schema.NullOr(GitManagerInProgressKind),
+  hasConflicts: Schema.Boolean,
+  latestTag: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  health: GitManagerProjectOverviewHealth,
+  errorMessage: Schema.NullOr(Schema.String),
+});
+export type GitManagerProjectOverview = typeof GitManagerProjectOverview.Type;
+
+export const GitManagerGetReflogInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  limit: Schema.optional(PositiveInt.check(Schema.isLessThanOrEqualTo(200))),
+});
+export type GitManagerGetReflogInput = typeof GitManagerGetReflogInput.Type;
+
+export const GitManagerReflogEntryKind = Schema.Literals([
+  "commit",
+  "checkout",
+  "merge",
+  "rebase",
+  "reset",
+  "pull",
+  "cherry-pick",
+  "revert",
+  "branch",
+  "other",
+]);
+export type GitManagerReflogEntryKind = typeof GitManagerReflogEntryKind.Type;
+
+export const GitManagerReflogEntry = Schema.Struct({
+  sha: TrimmedNonEmptyStringSchema,
+  shortSha: TrimmedNonEmptyStringSchema,
+  previousHeadSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  selector: TrimmedNonEmptyStringSchema,
+  kind: GitManagerReflogEntryKind,
+  message: Schema.String,
+  timestamp: NonNegativeInt,
+  rewindsPushed: Schema.NullOr(Schema.Boolean),
+});
+export type GitManagerReflogEntry = typeof GitManagerReflogEntry.Type;
+
+export const GitManagerReflogSnapshot = Schema.Struct({
+  headSha: Schema.NullOr(TrimmedNonEmptyStringSchema),
+  entries: Schema.Array(GitManagerReflogEntry),
+});
+export type GitManagerReflogSnapshot = typeof GitManagerReflogSnapshot.Type;
+
 export const GitManagerGetDiffInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
   source: GitManagerDiffSource,
+  allowLargeText: Schema.optional(Schema.Boolean),
 });
 export type GitManagerGetDiffInput = typeof GitManagerGetDiffInput.Type;
 

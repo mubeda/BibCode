@@ -7,6 +7,8 @@ export type GitManagerAvailability =
   | { readonly kind: "disconnected"; readonly reason: string }
   | { readonly kind: "unsupported"; readonly missingCapability: "gitManagerReads" };
 
+export const GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON =
+  "This environment does not support Git Manager commit operations.";
 export const GIT_MANAGER_BRANCH_SYNC_DISABLED_REASON =
   "This environment does not support Git Manager branch and sync operations.";
 export const GIT_MANAGER_STASH_MERGE_DISABLED_REASON =
@@ -21,8 +23,16 @@ export const GIT_MANAGER_MERGE_INTO_DISABLED_REASON =
   "Merging into a branch that is not checked out needs Git 2.38 or later and a current server on this environment.";
 export const GIT_MANAGER_LIVE_SIGNAL_DISABLED_REASON =
   "This environment does not support Git Manager live updates. Use Refresh to load new repository data.";
+export const GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_REFLOG_DISABLED_REASON = "Requires a newer BiBCode server";
+export const GIT_MANAGER_REPO_OVERVIEW_DISABLED_REASON = "Requires a newer BiBCode server";
 
 export interface GitManagerCapabilityDisabledReasons {
+  readonly commitOperations: string | null;
   readonly branchSync: string | null;
   readonly stashMerge: string | null;
   readonly rewrite: string | null;
@@ -30,6 +40,13 @@ export interface GitManagerCapabilityDisabledReasons {
   readonly pullRequests: string | null;
   readonly liveSignal: string | null;
   readonly mergeInto: string | null;
+  readonly commitSearch: string | null;
+  readonly setUpstream: string | null;
+  readonly branchCompare: string | null;
+  readonly worktreeLifecycle: string | null;
+  readonly stashKeepIndex: string | null;
+  readonly reflog: string | null;
+  readonly repoOverview: string | null;
 }
 
 export function resolveGitManagerCapabilityDisabledReasons(
@@ -37,6 +54,10 @@ export function resolveGitManagerCapabilityDisabledReasons(
 ): GitManagerCapabilityDisabledReasons {
   const capabilities = serverConfig?.environment?.capabilities;
   return {
+    commitOperations:
+      capabilities?.gitManagerCommitOperations === true
+        ? null
+        : GIT_MANAGER_COMMIT_OPERATIONS_DISABLED_REASON,
     branchSync:
       capabilities?.gitManagerBranchSyncOperations === true
         ? null
@@ -60,6 +81,31 @@ export function resolveGitManagerCapabilityDisabledReasons(
       capabilities?.gitManagerMergeIntoOperations === true
         ? null
         : GIT_MANAGER_MERGE_INTO_DISABLED_REASON,
+    commitSearch:
+      capabilities?.gitManagerCommitSearch === true
+        ? null
+        : GIT_MANAGER_COMMIT_SEARCH_DISABLED_REASON,
+    setUpstream:
+      capabilities?.gitManagerSetUpstream === true
+        ? null
+        : GIT_MANAGER_SET_UPSTREAM_DISABLED_REASON,
+    branchCompare:
+      capabilities?.gitManagerBranchCompare === true
+        ? null
+        : GIT_MANAGER_BRANCH_COMPARE_DISABLED_REASON,
+    worktreeLifecycle:
+      capabilities?.gitManagerWorktreeLifecycle === true
+        ? null
+        : GIT_MANAGER_WORKTREE_LIFECYCLE_DISABLED_REASON,
+    stashKeepIndex:
+      capabilities?.gitManagerStashKeepIndex === true
+        ? null
+        : GIT_MANAGER_STASH_KEEP_INDEX_DISABLED_REASON,
+    reflog: capabilities?.gitManagerReflog === true ? null : GIT_MANAGER_REFLOG_DISABLED_REASON,
+    repoOverview:
+      capabilities?.gitManagerRepoOverview === true
+        ? null
+        : GIT_MANAGER_REPO_OVERVIEW_DISABLED_REASON,
   };
 }
 

@@ -1460,6 +1460,39 @@ describe("threadErrorAttribution", () => {
     ).toBe("BiBCode lost its connection to Codex");
   });
 
+  it.each([
+    ["antigravity", "Antigravity sent an update that was too large to display"],
+    ["cursor", "Cursor sent an update that was too large to display"],
+    ["grok", "Grok sent an update that was too large to display"],
+    [null, "The agent sent an update that was too large to display"],
+  ] as const)(
+    "attributes transport_error with line_too_long reason without saying lost its connection (%s)",
+    (providerName, expected) => {
+      const actual = threadErrorAttribution({
+        isBiBCodeAction: false,
+        errorClass: "transport_error",
+        errorReason: "line_too_long",
+        providerName,
+      });
+      expect(actual).toBe(expected);
+      expect(actual).not.toContain("lost its connection");
+      expect(actual).not.toContain("—");
+    },
+  );
+
+  it("keeps lost-connection attribution for other transport_error reasons or older servers", () => {
+    for (const errorReason of [undefined, null, "connection_closed", "read_failure"]) {
+      expect(
+        threadErrorAttribution({
+          isBiBCodeAction: false,
+          errorClass: "transport_error",
+          errorReason,
+          providerName: "antigravity",
+        }),
+      ).toBe("BiBCode lost its connection to Antigravity");
+    }
+  });
+
   it.each(["codex", "claudeAgent", null])(
     "describes an intentional session stop without claiming a lost connection (%s)",
     (providerName) => {

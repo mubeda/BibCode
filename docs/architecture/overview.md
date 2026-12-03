@@ -754,6 +754,12 @@ pending until the verified client persists local state and confirms the session.
 A refused pairing offer is logged at `warn` with its fixed reason text, and a
 refused pairing credential at `warn` with a fixed class only, never the offered
 input or the credential.
+E2EE authentication replies also include the session's `expiresAt` timestamp;
+when an eligible active bearer E2EE paired session has fewer than 15 days left,
+it can mint one `renews_session_id`-bound `pending-pairing` replacement via
+`auth.renewSession` (hidden from client lists and access streams until
+confirmed) and atomically promote the replacement while revoking the superseded
+session and closing the RPC socket via `auth.confirmSessionRenewal`.
 Desktop discovery advertises only usable IPv4 addresses until a dual-stack
 listener exists; public candidates are labeled, never defaulted, and require an
 explicit warning acknowledgement. Plain `/ws` caps individual frames at 16 MiB
@@ -2070,6 +2076,20 @@ it.
   repeats by type, code, route and component names: the packaged bundle
   minifies component names, so the route keeps crashes apart. The error screen
   runs its own collector, because it replaces the tree that ran the first one.
+- `client.storage_timeout` is emitted while the profiler is enabled for each
+  accepted content-free client IndexedDB deadline report received via
+  `diagnostics.reportStorageTimeout` (#448), carrying only `reportId`,
+  `operation`, `store`, `valueBytes`, `elapsedMs`, `visibilityState`,
+  `lateAnswer`, and `lateElapsedMs` (never keys, IDs, or values). Every
+  accepted report is also written as a structured warning in the server log so
+  diagnostics bundles collected after restart retain it even with the profiler
+  off.
+- `auth.e2ee_rejected` is emitted while the profiler is enabled for each
+  rejected pairing bootstrap or bearer authentication on `/ws-e2ee`, carrying
+  only the fixed non-secret rejection `class`, correlation `traceId`, `authKind`,
+  and `wireReasonDisclosed` (never tokens, pairing codes, signing keys, session
+  IDs, or IP addresses). Every E2EE rejection is also logged at `warn` with its
+  fixed class and `trace_id`.
 - `delivery.failing` (#273) is recorded once for a message delivery that fails
   for good without reaching its provider: the provider refused its own
   configuration (`provider-configuration`, also when restart recovery meets
@@ -2339,9 +2359,15 @@ it.
 
   Nothing is reported once BiBCode is terminating.
 
-- **Worktree audit.** Orphan directories have distinct findings keyed by hashes
-  of their managed parent and relative directory name, never a raw path. MCP evidence
-  keeps the file name for paths outside home. See
+- **Worktree audit.** Removal outcomes recorded via
+  `worktree_audit::record_removal_outcome` for `worktree.remove`,
+  `worktree.removeUnadopted`, `worktree.removeFromBibCode`, and failed creation
+  rollbacks emit `worktree.removal` events (and `worktree.removal-failed`
+  findings on unexpected errors) with mode `detach-only`, `delete-git-worktree`,
+  `cleanup-stale-registration`, `unadopted-git-manager`, or `create-rollback`.
+  Orphan directories have distinct findings keyed by hashes of their managed
+  parent and relative directory name, never a raw path. MCP evidence keeps the
+  file name for paths outside home. See
   [Worktree catalog: Audit](./worktree-catalog.md#audit).
 - **Git stacked actions (#158).** `git.runStackedAction` reports a failed
   commit, push, or request step as an `action_failed` item inside a stream that

@@ -485,6 +485,11 @@ export const OrchestrationSession = Schema.Struct({
    * this is what lets a surface attribute the error instead of guessing.
    */
   lastErrorClass: Schema.optional(Schema.NullOr(RuntimeErrorClass)),
+  /**
+   * Optional sanitized reason code explaining `lastError` within `lastErrorClass`
+   * (for example `"line_too_long"` when an ACP stdout line exceeded BiBCode's limit).
+   */
+  lastErrorReason: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   updatedAt: IsoDateTime,
 });
 export type OrchestrationSession = typeof OrchestrationSession.Type;

@@ -9,9 +9,17 @@ export const GIT_MANAGER_STORAGE_KEY = "bibcode:git-manager-state:v1";
 const GIT_MANAGER_STORAGE_VERSION = 1;
 const GIT_MANAGER_VIEW_STATE_LIMIT = 2;
 
-export type GitManagerTab = "changes" | "history" | "tags";
+export type GitManagerTab =
+  | "changes"
+  | "history"
+  | "worktrees"
+  | "stash"
+  | "reflog"
+  | "tags"
+  | "overview";
 export type GitManagerOpenDropdown = "branch" | "sync" | null;
 export type GitManagerImageDiffMode = "two-up" | "swipe" | "onion" | "difference";
+export type GitManagerDiffStyle = "unified" | "split";
 
 export interface SerializedGitManagerLineSelection {
   readonly type: "all" | "partial" | "none";
@@ -25,6 +33,8 @@ export interface SerializedGitManagerLineSelection {
 export interface GitManagerToolbarViewState {
   readonly branchFilterText: string;
   readonly openDropdown: GitManagerOpenDropdown;
+  readonly diffStyle: GitManagerDiffStyle;
+  readonly diffWrap: boolean;
 }
 
 export interface GitManagerViewState {
@@ -35,7 +45,6 @@ export interface GitManagerViewState {
   readonly multiCommitSelection: ReadonlyArray<string>;
   readonly selectedFilePath: string | null;
   readonly selectedStashSha: string | null;
-  readonly stashPaneOpen: boolean;
   /** Tags tab sections the user collapsed: `local` or `remote:<name>`. */
   readonly collapsedTagSections: ReadonlyArray<string>;
   readonly imageDiffMode: GitManagerImageDiffMode;
@@ -61,6 +70,8 @@ interface PersistedGitManagerState {
 export const DEFAULT_GIT_MANAGER_TOOLBAR_VIEW_STATE: GitManagerToolbarViewState = Object.freeze({
   branchFilterText: "",
   openDropdown: null,
+  diffStyle: "unified",
+  diffWrap: false,
 });
 
 export const DEFAULT_GIT_MANAGER_VIEW_STATE: GitManagerViewState = Object.freeze({
@@ -71,7 +82,6 @@ export const DEFAULT_GIT_MANAGER_VIEW_STATE: GitManagerViewState = Object.freeze
   multiCommitSelection: Object.freeze([]),
   selectedFilePath: null,
   selectedStashSha: null,
-  stashPaneOpen: false,
   collapsedTagSections: Object.freeze([]),
   imageDiffMode: "two-up",
   providerPaneOpen: false,
@@ -90,14 +100,13 @@ interface GitManagerStoreState {
   readonly selectViewState: (ref: ScopedProjectRef) => GitManagerViewState;
   readonly selectToolbarViewState: (ref: ScopedProjectRef) => GitManagerToolbarViewState;
   readonly touchProject: (ref: ScopedProjectRef) => void;
-  readonly setSelectedWorktree: (ref: ScopedProjectRef, cwd: string) => void;
+  readonly setSelectedWorktree: (ref: ScopedProjectRef, cwd: string | null) => void;
   readonly setActiveTab: (ref: ScopedProjectRef, tab: GitManagerTab) => void;
   readonly setSelectedRef: (ref: ScopedProjectRef, name: string | null) => void;
   readonly setSelectedCommit: (ref: ScopedProjectRef, sha: string | null) => void;
   readonly setMultiCommitSelection: (ref: ScopedProjectRef, shas: ReadonlyArray<string>) => void;
   readonly setSelectedFile: (ref: ScopedProjectRef, path: string | null) => void;
   readonly setSelectedStash: (ref: ScopedProjectRef, sha: string | null) => void;
-  readonly setStashPaneOpen: (ref: ScopedProjectRef, open: boolean) => void;
   readonly setTagSectionCollapsed: (
     ref: ScopedProjectRef,
     section: string,
@@ -117,6 +126,8 @@ interface GitManagerStoreState {
   readonly setCommitDraft: (ref: ScopedProjectRef, draft: string) => void;
   readonly setBranchFilterText: (ref: ScopedProjectRef, text: string) => void;
   readonly setOpenDropdown: (ref: ScopedProjectRef, value: GitManagerOpenDropdown) => void;
+  readonly setDiffStyle: (ref: ScopedProjectRef, style: GitManagerDiffStyle) => void;
+  readonly setDiffWrap: (ref: ScopedProjectRef, wrap: boolean) => void;
 }
 
 function nextLastUsedAt(byProjectKey: Record<string, GitManagerViewState>): number {
@@ -252,7 +263,6 @@ function sanitizeViewState(value: unknown): PersistedGitManagerViewState | null 
     multiCommitSelection: nonEmptyUniqueStringArray(candidate.multiCommitSelection),
     selectedFilePath: nullableString(candidate.selectedFilePath),
     selectedStashSha: nullableString(candidate.selectedStashSha),
-    stashPaneOpen: candidate.stashPaneOpen === true,
     collapsedTagSections: nonEmptyUniqueStringArray(candidate.collapsedTagSections),
     imageDiffMode:
       candidate.imageDiffMode === "swipe" ||
@@ -280,6 +290,8 @@ function sanitizeToolbarViewState(value: unknown): GitManagerToolbarViewState | 
       candidate.openDropdown === "branch" || candidate.openDropdown === "sync"
         ? candidate.openDropdown
         : null,
+    diffStyle: candidate.diffStyle === "split" ? "split" : "unified",
+    diffWrap: candidate.diffWrap === true,
   };
 }
 
@@ -373,10 +385,6 @@ export const useGitManagerStore = create<GitManagerStoreState>()(
         set((state) =>
           updateProject(state, ref, (current) => ({ ...current, selectedStashSha: sha })),
         ),
-      setStashPaneOpen: (ref, open) =>
-        set((state) =>
-          updateProject(state, ref, (current) => ({ ...current, stashPaneOpen: open })),
-        ),
       setTagSectionCollapsed: (ref, section, collapsed) =>
         set((state) =>
           updateProject(state, ref, (current) => {
@@ -440,6 +448,10 @@ export const useGitManagerStore = create<GitManagerStoreState>()(
         set((state) =>
           updateToolbarProject(state, ref, (current) => ({ ...current, openDropdown: value })),
         ),
+      setDiffStyle: (ref, diffStyle) =>
+        set((state) => updateToolbarProject(state, ref, (current) => ({ ...current, diffStyle }))),
+      setDiffWrap: (ref, diffWrap) =>
+        set((state) => updateToolbarProject(state, ref, (current) => ({ ...current, diffWrap }))),
     }),
     {
       name: GIT_MANAGER_STORAGE_KEY,

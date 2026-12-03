@@ -225,12 +225,15 @@ function expectReads(main: number, feature = 0): void {
 }
 
 async function selectTab(name: "Changes" | "History"): Promise<void> {
-  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(
-    (element) => element.textContent?.trim() === name,
+  const uiLabel = name === "Changes" ? "Commit" : "Graph";
+  const tab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((element) =>
+    element.textContent?.trim().startsWith(uiLabel),
   );
   expect(tab).toBeDefined();
   await act(async () => tab!.click());
-  expect(container.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(name);
+  expect(
+    container.querySelector('[role="tab"][aria-selected="true"]')?.textContent?.trim(),
+  ).toMatch(new RegExp(`^${uiLabel}(\\d+)?$`));
   expect(container.querySelector('section[aria-label="Changes"]') !== null).toBe(
     name === "Changes",
   );
@@ -238,22 +241,23 @@ async function selectTab(name: "Changes" | "History"): Promise<void> {
 
 async function openManagerOn(name: "Changes" | "History"): Promise<void> {
   await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
-  expect(container.querySelector('[data-testid="git-manager-project"]')?.textContent).toBe(
-    "Repository",
-  );
+  expect(container.querySelector('[data-testid="git-manager-environment"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="git-manager-project"]')).toBeNull();
   await selectTab(name);
 }
 
 async function selectCheckout(name: string): Promise<void> {
-  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Worktree"]');
-  expect(trigger).not.toBeNull();
-  await act(async () => trigger!.click());
-  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((element) =>
-    element.textContent?.includes(name),
+  const worktreesTab = [...container.querySelectorAll<HTMLElement>('[role="tab"]')].find((el) =>
+    el.textContent?.trim().startsWith("Worktrees"),
   );
-  expect(option).toBeDefined();
-  await act(async () => option!.click());
-  expect(trigger!.textContent).toContain(name);
+  expect(worktreesTab).toBeDefined();
+  await act(async () => worktreesTab!.click());
+  const normalizedLabel = name === "Main Checkout" ? "main" : name;
+  const viewHere = container.querySelector<HTMLButtonElement>(
+    `button[aria-label="View ${normalizedLabel} here"]`,
+  );
+  expect(viewHere).not.toBeNull();
+  await act(async () => viewHere!.click());
 }
 
 beforeEach(() => {

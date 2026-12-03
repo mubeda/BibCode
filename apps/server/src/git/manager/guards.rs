@@ -35,6 +35,7 @@ const MUTATING_OPERATIONS: &[&str] = &[
     "reset",
     "resolve-conflict",
     "revert",
+    "set-upstream",
     "squash",
     "squash-merge",
     "stage-partial",
@@ -47,6 +48,8 @@ const MUTATING_OPERATIONS: &[&str] = &[
     "tag-push",
     "undo-commit",
     "unstage-partial",
+    "worktree-lock",
+    "worktree-unlock",
 ];
 const RECOVERY_OPERATIONS: &[&str] = &["abort", "continue", "resolve-conflict"];
 
@@ -368,14 +371,18 @@ mod tests {
         GuardedRef {
             reference: GitManagerRefEntry {
                 name: name.into(),
+                full_name: None,
                 tip_sha: "0123456789012345678901234567890123456789".into(),
                 upstream: Some("origin/main".into()),
+                upstream_remote: None,
+                upstream_remote_branch: None,
                 ahead: 0,
                 behind: 0,
                 current: false,
                 is_default: false,
                 worktree_path: None,
                 blocked: Vec::new(),
+                last_commit_at: None,
             },
             occupancy,
             remote_configured: true,
@@ -691,6 +698,7 @@ mod tests {
             "reset",
             "resolve-conflict",
             "revert",
+            "set-upstream",
             "squash",
             "squash-merge",
             "stage-partial",
@@ -703,6 +711,8 @@ mod tests {
             "tag-push",
             "undo-commit",
             "unstage-partial",
+            "worktree-lock",
+            "worktree-unlock",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -742,6 +752,7 @@ mod tests {
             "reorder",
             "reset",
             "revert",
+            "set-upstream",
             "squash",
             "squash-merge",
             "stage-partial",
@@ -754,6 +765,8 @@ mod tests {
             "tag-push",
             "undo-commit",
             "unstage-partial",
+            "worktree-lock",
+            "worktree-unlock",
         ]
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -968,6 +981,29 @@ mod tests {
             reasons
                 .iter()
                 .all(|reason| reason.message.contains("/repo/wt-feature"))
+        );
+    }
+
+    #[test]
+    fn set_upstream_is_guarded_by_lock_and_in_progress_without_blocking_worktree_occupancy() {
+        assert!(MUTATING_OPERATIONS.contains(&"set-upstream"));
+
+        let occupied = evaluate_guards(&GuardInput {
+            refs: vec![branch(
+                "feature",
+                Occupancy::Worktree("/repo/wt-feature".into()),
+            )],
+            dirty: true,
+            default_branch: Some("main".into()),
+            current_branch: Some("main".into()),
+            in_progress: None,
+            lock_held: false,
+        });
+        assert!(
+            !occupied["feature"]
+                .iter()
+                .any(|reason| reason.operation == "set-upstream"),
+            "set-upstream only updates branch tracking config and should not be blocked by worktree occupancy"
         );
     }
 }

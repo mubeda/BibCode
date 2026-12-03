@@ -20,16 +20,16 @@
         "payload": {
           "threadId": "0",
           "session": {
-            "threadId": "%^N",
-            "status": "running",
-            "providerName": "8P<RX=^33{",
-            "providerInstanceId": "JDwPQo",
-            "runtimeMode": "auto-accept-edits",
-            "activeTurnId": "",
-            "lastError": "8",
-            "updatedAt": "bFM"
-          },
-          "compactionId": ""
+            "threadId": "^",
+            "status": "ready",
+            "providerName": "toString",
+            "providerInstanceId": "G",
+            "runtimeMode": "approval-required",
+            "activeTurnId": "4294967295",
+            "lastError": "^33{",
+            "lastErrorClass": null,
+            "updatedAt": ""
+          }
         }
       }
     }

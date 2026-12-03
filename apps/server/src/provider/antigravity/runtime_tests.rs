@@ -2306,6 +2306,7 @@ async fn transport_errors_log_sanitized_reason_variants_and_retire_runtime() {
             AcpConnectionConfig {
                 max_stdout_line_bytes: 2048,
                 max_stderr_line_bytes: 4096,
+                ..AcpConnectionConfig::default()
             },
         );
         let runtime = AntigravitySessionRuntime::new(options("full-access"), connection, incoming);
@@ -4284,4 +4285,468 @@ async fn elicitation_folds_companion_other_fields_and_routes_custom_answers() {
     peer.reply(&prompt, json!({ "stopReason": "end_turn" }))
         .await;
     receipt.completion.await.expect("receipt").expect("turn ok");
+}
+
+#[tokio::test]
+async fn antigravity_large_tool_update_under_8mib_completes_normally() {
+    let (runtime, mut peer) = started("full-access", "auto").await;
+    let receipt = runtime
+        .send_turn_with_receipt(Some("write big file"), Vec::new())
+        .await
+        .expect("prompt written");
+    let prompt = peer.expect("session/prompt").await;
+
+    let big_args = "A".repeat(2 * 1024 * 1024 + 64 * 1024);
+    let big_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"big-call-1\",\"kind\":\"edit\",\"title\":\"Write large file\",\"status\":\"completed\",\"args\":{{\"content\":\"{big_args}\"}}}}}}}}\n"
+    );
+    let reply_line = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"Done\"}}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"stopReason\":\"end_turn\"}}}}\n",
+        prompt["id"]
+    );
+    let mut output = peer.output;
+    let writer = tokio::spawn(async move {
+        output
+            .write_all(big_line.as_bytes())
+            .await
+            .expect("big line write");
+        output
+            .write_all(reply_line.as_bytes())
+            .await
+            .expect("reply write");
+        output
+    });
+
+    let events = events_until(&runtime, "turn.completed").await;
+    let _output = writer.await.expect("writer task");
+    receipt
+        .completion()
+        .await
+        .expect("turn should complete cleanly");
+    assert!(
+        events.iter().any(|(kind, payload)| {
+            kind == "item.completed"
+                && payload["itemId"] == "big-call-1"
+                && payload["itemType"] == "file_change"
+                && payload["status"] == "completed"
+        }),
+        "expected big tool_call_update to project cleanly: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(kind, payload)| kind == "content.delta" && payload["delta"] == "Done"),
+        "expected final answer delta: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_oversized_session_update_warns_filters_and_settles_open_tools_at_turn_end() {
+    let (stdout, output) = duplex(1 << 16);
+    let (requests, stdin) = duplex(1 << 16);
+    let (stderr_reader, stderr) = duplex(4096);
+    let (connection, incoming) = AcpJsonRpcConnection::spawn(
+        stdout,
+        stdin,
+        stderr_reader,
+        AcpConnectionConfig {
+            max_stdout_line_bytes: 2048,
+            max_stderr_line_bytes: 4096,
+            ..AcpConnectionConfig::default()
+        },
+    );
+    let runtime = AntigravitySessionRuntime::new(options("full-access"), connection, incoming);
+    let mut peer = Peer {
+        requests: BufReader::new(requests).lines(),
+        output,
+        stderr,
+    };
+    let start = spawn_start(&runtime);
+    let init = peer.expect("initialize").await;
+    peer.reply(&init, initialize_result("1.5.13", 1, all_capabilities()))
+        .await;
+    let new = peer.expect("session/new").await;
+    peer.reply(&new, session_result(SESSION, standard_options("default")))
+        .await;
+    answer_mode(&mut peer, "auto").await;
+    finish(start).await.expect("started");
+    assert_eq!(next_event(&runtime).await.event_type, "session.started");
+    assert_eq!(next_event(&runtime).await.event_type, "thread.started");
+
+    // Turn 1: recovered toolCallId, foreign-session skip ignored, real terminal update suppresses duplicate.
+    {
+        let receipt = runtime
+            .send_turn_with_receipt(Some("run tools"), Vec::new())
+            .await
+            .expect("prompt 1");
+        let prompt = peer.expect("session/prompt").await;
+        let _ = next_event(&runtime).await; // turn.started
+
+        // Open pending tool-1, in-progress tool-2, and in-progress tool-3 (which will finish normally later).
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-1",
+                "kind": "edit",
+                "title": "Edit notes.txt",
+                "status": "pending",
+            }),
+        )
+        .await;
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-2",
+                "kind": "execute",
+                "title": "Run build",
+                "status": "in_progress",
+            }),
+        )
+        .await;
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-3",
+                "kind": "read",
+                "title": "Read README",
+                "status": "in_progress",
+            }),
+        )
+        .await;
+        let _ = next_event(&runtime).await;
+        let _ = next_event(&runtime).await;
+        let _ = next_event(&runtime).await;
+
+        // Foreign session oversized update MUST be ignored completely (no warning, no settlement).
+        let foreign_skip = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"foreign-session\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-2\",\"args\":\"{}\"}}}}}}\n",
+            "x".repeat(3000)
+        );
+        peer.output
+            .write_all(foreign_skip.as_bytes())
+            .await
+            .expect("foreign skip write");
+
+        // Oversized update for tool-1 (toolCallId in prefix) and tool-3 (toolCallId in prefix).
+        let skip_tool_1 = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-1\",\"args\":\"{}\"}}}}}}\n",
+            "y".repeat(3000)
+        );
+        let skip_tool_3 = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-3\",\"args\":\"{}\"}}}}}}\n",
+            "z".repeat(3000)
+        );
+        peer.output
+            .write_all(skip_tool_1.as_bytes())
+            .await
+            .expect("skip tool-1 write");
+        peer.output
+            .write_all(skip_tool_3.as_bytes())
+            .await
+            .expect("skip tool-3 write");
+
+        // Warnings arrive without prematurely settling tool-1 or tool-3 mid-turn.
+        let warn1 = next_event(&runtime).await;
+        assert_eq!(warn1.event_type, "runtime.warning");
+        assert_eq!(
+            warn1.payload["message"],
+            "Skipped an oversized update; the turn continued."
+        );
+        assert_eq!(warn1.payload["toolCallId"], "tool-1");
+        let warn3 = next_event(&runtime).await;
+        assert_eq!(warn3.event_type, "runtime.warning");
+        assert_eq!(warn3.payload["toolCallId"], "tool-3");
+        assert!(
+            timeout(Duration::from_millis(80), runtime.next_event())
+                .await
+                .is_err(),
+            "tools must stay open mid-turn after a skipped oversized update"
+        );
+
+        // Real terminal update for tool-3 arrives later; turn-end settlement must NOT duplicate it.
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-3",
+                "kind": "read",
+                "title": "Read README",
+                "status": "completed",
+            }),
+        )
+        .await;
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Finished turn 1" },
+            }),
+        )
+        .await;
+        peer.reply(&prompt, json!({ "stopReason": "end_turn" }))
+            .await;
+
+        let tail = events_until(&runtime, "turn.completed").await;
+        receipt.completion().await.expect("turn 1 ok");
+
+        let completed_items: Vec<&Value> = tail
+            .iter()
+            .filter(|(kind, _)| kind == "item.completed")
+            .map(|(_, payload)| payload)
+            .collect();
+        // tool-3 completed once (real terminal update), tool-1 settled once at turn end,
+        // tool-2 was never skipped (only foreign session mentioned it) so it was not synthetically settled.
+        assert_eq!(
+            completed_items
+                .iter()
+                .filter(|p| p["itemId"] == "tool-1")
+                .count(),
+            1,
+            "expected tool-1 settled once at turn end: {tail:?}"
+        );
+        let settled_1 = completed_items
+            .iter()
+            .find(|p| p["itemId"] == "tool-1")
+            .unwrap();
+        assert_eq!(settled_1["itemType"], "file_change");
+        assert_eq!(settled_1["detail"], "Edit notes.txt");
+        assert_eq!(settled_1["status"], "completed");
+        assert_eq!(
+            completed_items
+                .iter()
+                .filter(|p| p["itemId"] == "tool-3")
+                .count(),
+            1,
+            "real terminal update for tool-3 must not be duplicated at turn end: {tail:?}"
+        );
+        assert_eq!(
+            completed_items
+                .iter()
+                .filter(|p| p["itemId"] == "tool-2")
+                .count(),
+            0,
+            "foreign-session skip must not settle tool-2: {tail:?}"
+        );
+    }
+
+    // Turn 2: toolCallId appears PAST the 4 KiB prefix cut -> warning omits toolCallId and
+    // ALL still-open tools on that turn settle once after barrier before turn.completed.
+    {
+        let receipt = runtime
+            .send_turn_with_receipt(Some("run unknown skip"), Vec::new())
+            .await
+            .expect("prompt 2");
+        let prompt = peer.expect("session/prompt").await;
+        let _ = next_event(&runtime).await; // turn.started
+
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "late-tool-a",
+                "kind": "edit",
+                "title": "Patch file A",
+                "status": "pending",
+            }),
+        )
+        .await;
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "late-tool-b",
+                "kind": "execute",
+                "title": "Run tests",
+                "status": "in_progress",
+            }),
+        )
+        .await;
+        let _ = next_event(&runtime).await;
+        let _ = next_event(&runtime).await;
+
+        let past_prefix = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"args\":\"{}\",\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"late-tool-b\"}}}}}}\n",
+            "p".repeat(5000)
+        );
+        peer.output
+            .write_all(past_prefix.as_bytes())
+            .await
+            .expect("past-prefix write");
+        peer.reply(&prompt, json!({ "stopReason": "end_turn" }))
+            .await;
+
+        let tail = events_until(&runtime, "turn.completed").await;
+        receipt.completion().await.expect("turn 2 ok");
+        let warning = tail
+            .iter()
+            .find(|(kind, _)| kind == "runtime.warning")
+            .expect("warning for past-4kib skip");
+        assert_eq!(
+            warning.1["message"],
+            "Skipped an oversized update; the turn continued."
+        );
+        assert!(
+            warning.1.get("toolCallId").is_none(),
+            "toolCallId past 4 KiB prefix must be omitted: {}",
+            warning.1
+        );
+        let settled_ids: Vec<&str> = tail
+            .iter()
+            .filter(|(kind, _)| kind == "item.completed")
+            .filter_map(|(_, payload)| payload["itemId"].as_str())
+            .collect();
+        assert_eq!(settled_ids, vec!["late-tool-a", "late-tool-b"]);
+    }
+
+    // Turn 3: cancelled turn ignores oversized notifications arriving after interrupt_turn.
+    {
+        let receipt = runtime
+            .send_turn_with_receipt(Some("cancel me"), Vec::new())
+            .await
+            .expect("prompt 3");
+        let prompt = peer.expect("session/prompt").await;
+        let _ = next_event(&runtime).await; // turn.started
+        peer.update(
+            SESSION,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cancel-tool",
+                "kind": "execute",
+                "title": "Long command",
+                "status": "in_progress",
+            }),
+        )
+        .await;
+        let _ = next_event(&runtime).await;
+
+        runtime.interrupt_turn(None).await.expect("interrupt");
+        let _cancel = peer.expect("session/cancel").await;
+        let late_skip = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"{SESSION}\",\"update\":{{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"cancel-tool\",\"args\":\"{}\"}}}}}}\n",
+            "c".repeat(3000)
+        );
+        peer.output
+            .write_all(late_skip.as_bytes())
+            .await
+            .expect("late skip write");
+        peer.reply(&prompt, json!({ "stopReason": "cancelled" }))
+            .await;
+        let tail = events_until(&runtime, "turn.completed").await;
+        receipt.completion().await.expect("cancelled turn");
+        assert!(
+            !tail
+                .iter()
+                .any(|(kind, _)| kind == "runtime.warning" || kind == "item.completed"),
+            "cancelled turn must ignore late oversized updates and not emit synthetic completion: {tail:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_fatal_line_too_long_emits_typed_reason_and_resumes_via_session_resume() {
+    let (stdout, output) = duplex(1 << 16);
+    let (requests, stdin) = duplex(1 << 16);
+    let (stderr_reader, stderr) = duplex(4096);
+    let (connection, incoming) = AcpJsonRpcConnection::spawn(
+        stdout,
+        stdin,
+        stderr_reader,
+        AcpConnectionConfig {
+            max_stdout_line_bytes: 2048,
+            max_stderr_line_bytes: 4096,
+            ..AcpConnectionConfig::default()
+        },
+    );
+    let runtime = AntigravitySessionRuntime::new(options("full-access"), connection, incoming);
+    let mut peer = Peer {
+        requests: BufReader::new(requests).lines(),
+        output,
+        stderr,
+    };
+    let start = spawn_start(&runtime);
+    let init = peer.expect("initialize").await;
+    peer.reply(&init, initialize_result("1.5.13", 1, all_capabilities()))
+        .await;
+    let new = peer.expect("session/new").await;
+    peer.reply(&new, session_result(SESSION, standard_options("default")))
+        .await;
+    answer_mode(&mut peer, "auto").await;
+    finish(start).await.expect("started");
+    assert_eq!(next_event(&runtime).await.event_type, "session.started");
+    assert_eq!(next_event(&runtime).await.event_type, "thread.started");
+
+    let receipt = runtime
+        .send_turn_with_receipt(Some("trigger fatal"), Vec::new())
+        .await
+        .expect("prompt written");
+    let prompt = peer.expect("session/prompt").await;
+    let oversized_response = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"blob\":\"{}\"}}}}\n",
+        prompt["id"],
+        "r".repeat(4096)
+    );
+    peer.output
+        .write_all(oversized_response.as_bytes())
+        .await
+        .expect("oversized response write");
+    let err = receipt
+        .completion()
+        .await
+        .expect_err("oversized response fails turn");
+    assert_eq!(err.class(), "transport_error");
+    assert_eq!(err.reason(), "line_too_long");
+
+    let mut seen_completed = None;
+    let mut seen_exited = None;
+    while seen_completed.is_none() || seen_exited.is_none() {
+        let event = next_event(&runtime).await;
+        match event.event_type.as_str() {
+            "turn.completed" => seen_completed = Some(event.payload),
+            "session.exited" => seen_exited = Some(event.payload),
+            _ => {}
+        }
+    }
+    let completed = seen_completed.unwrap();
+    let exited = seen_exited.unwrap();
+    let expected_body = "The agent sent a single update larger than BiBCode's 8 MiB limit, so this turn stopped. Send your next message to continue.";
+    assert_eq!(completed["errorReason"], "line_too_long");
+    assert_eq!(completed["errorClass"], "transport_error");
+    assert_eq!(completed["errorMessage"], expected_body);
+    assert!(
+        !completed["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("lost its connection")
+    );
+    assert_eq!(exited["errorReason"], "line_too_long");
+    assert_eq!(exited["reason"], expected_body);
+    assert!(
+        !exited["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lost its connection")
+    );
+
+    // Characterization: fresh Antigravity runtime resumes via `session/resume` (not `session/load`).
+    let mut resume_opts = options("full-access");
+    resume_opts.resume_session_id = Some(SESSION.to_owned());
+    let (resumed, mut peer2) = connect(resume_opts);
+    let start2 = spawn_start(&resumed);
+    let init2 = peer2.expect("initialize").await;
+    peer2
+        .reply(&init2, initialize_result("1.5.13", 1, all_capabilities()))
+        .await;
+    let resume_req = peer2.expect("session/resume").await;
+    assert_eq!(resume_req["params"]["sessionId"], SESSION);
+    peer2
+        .reply(
+            &resume_req,
+            session_result(SESSION, standard_options("default")),
+        )
+        .await;
+    answer_mode(&mut peer2, "auto").await;
+    finish(start2).await.expect("resumed via session/resume");
 }
