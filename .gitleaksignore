@@ -1,0 +1,12 @@
+# Synthetic fake test host keys and pairing tokens in earlier branch commits
+# of packages/client-runtime/src/connection/pairingAdd.test.ts (now also marked
+# inline with `gitleaks:allow` at HEAD).
+33701be3bf7f307f545054472f5ffd2235d969fc:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2848
+33701be3bf7f307f545054472f5ffd2235d969fc:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2852
+2785c9b8d65ece5bac4e5407ed21c270bcc15477:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2520
+2785c9b8d65ece5bac4e5407ed21c270bcc15477:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2521
+98442fca6b41d09d7ce042b05ac4fcbef03b4d4a:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2370
+98442fca6b41d09d7ce042b05ac4fcbef03b4d4a:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:2371
+9ef8272c3dd6dfbcf62ec52bd2549a3389131be9:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:1865
+154ccabb7377ea67dcda1ea231d4891f7ad728b5:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:1743
+154ccabb7377ea67dcda1ea231d4891f7ad728b5:packages/client-runtime/src/connection/pairingAdd.test.ts:generic-api-key:1744

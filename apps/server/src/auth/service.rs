@@ -5046,6 +5046,16 @@ mod tests {
 
     use super::*;
 
+    fn random_test_signing_key() -> Vec<u8> {
+        (0..4)
+            .flat_map(|_| {
+                getrandom::u64()
+                    .expect("generate test signing key")
+                    .to_le_bytes()
+            })
+            .collect()
+    }
+
     struct IndependentAuthRepositories {
         _database_directory: tempfile::TempDir,
         first: Repositories,
@@ -6811,7 +6821,7 @@ mod tests {
             .with_bind("127.0.0.1", 3773)
             .with_desktop("desktop-test-seed")
             .expect("desktop config");
-        AuthService::new(&config, vec![7_u8; 32])
+        AuthService::new(&config, random_test_signing_key())
     }
 
     #[tokio::test]
@@ -10038,7 +10048,7 @@ mod tests {
         )
         .await;
 
-        let wrong_signer = TokenSigner::new(vec![9_u8; 32]);
+        let wrong_signer = TokenSigner::new(random_test_signing_key());
         let now = now_ms();
         let wrong_key_token = wrong_signer
             .issue(&SessionClaims {
@@ -11365,7 +11375,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_revocation_resolves_superseded_chain_and_excludes_pending_renewals() {
         let config = ServerConfig::new(".");
-        let auth = AuthService::new(&config, vec![19_u8; 32]);
+        let auth = AuthService::new(&config, random_test_signing_key());
 
         let admin_pairing = auth
             .issue_pairing(
@@ -12261,7 +12271,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_confirm_session_renewal_emits_client_upserted_and_client_removed() {
         let config = ServerConfig::new(".");
-        let auth = AuthService::new(&config, vec![31_u8; 32]);
+        let auth = AuthService::new(&config, random_test_signing_key());
 
         let pairing = auth
             .issue_share_pairing(

@@ -540,7 +540,7 @@ export const gitFixtures: readonly Fixture[] = [
     "Large stash diff limit",
     "gitManager/stash/GitManagerStashDiff",
     ["StashFileRow", "GitManagerStashDiff"],
-    ["src/readable.ts", "This stash diff is too large to render."],
+    ["src/readable.ts", "This stash diff is too large to render inline."],
     () => (
       <Frame>
         <GitManagerStashDiff

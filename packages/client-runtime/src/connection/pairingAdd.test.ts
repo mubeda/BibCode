@@ -1801,8 +1801,8 @@ describe("rePairSavedBearerServer", () => {
     "refuses a stale concurrent legacy Pair again without overwriting the winner's identity, host key, or endpoints",
     () =>
       Effect.gen(function* () {
-        const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
-        const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+        const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA"; // gitleaks:allow
+        const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB"; // gitleaks:allow
         const storageA = "storage-host-a";
         const storageB = "storage-host-b";
         const legacyProfile = new BearerConnectionProfile({
@@ -1915,7 +1915,7 @@ describe("rePairSavedBearerServer", () => {
             savedEnvId,
             validPayload({
               endpoint: "http://host-b.example.test:3773",
-              hostKey: "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB",
+              hostKey: "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB", // gitleaks:allow
               storageInstanceId: storageB,
             }),
             { confirmIdentityChange: true },
@@ -2449,8 +2449,8 @@ describe("rePairSavedBearerServer", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
-          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA"; // gitleaks:allow
+          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB"; // gitleaks:allow
           const storageA = "storage-host-a";
           const storageB = "storage-host-b";
           const legacyProfile = new BearerConnectionProfile({
@@ -2568,8 +2568,8 @@ describe("rePairSavedBearerServer", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA";
-          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB";
+          const hostKeyA = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hA"; // gitleaks:allow
+          const hostKeyB = "HcMLXPPBHFNvcbHrCVMH-DMh49rd5AGCzSCqAVJ49hB"; // gitleaks:allow
           const storageA = "storage-host-a";
           const storageB = "storage-host-b";
           const legacyProfile = new BearerConnectionProfile({
@@ -2870,11 +2870,11 @@ describe("rePairSavedBearerServer", () => {
 
           const code1 = validPayload({
             endpoint: savedProfile.httpBaseUrl,
-            token: "BCDFGHJKMNP1",
+            token: "BCDFGHJKMNP1", // gitleaks:allow
           });
           const code2 = validPayload({
             endpoint: savedProfile.httpBaseUrl,
-            token: "BCDFGHJKMNP2",
+            token: "BCDFGHJKMNP2", // gitleaks:allow
           });
 
           const fiber2 = yield* tab2

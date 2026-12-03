@@ -76,7 +76,10 @@ pub use worktree::{
     git_worktree_prune_impact_digest, host_path_platform, normalize_worktree_path_key,
     parse_worktree_porcelain, resolved_worktree_keys, worktree_key, worktree_repository_key,
 };
-pub(crate) use worktree::{capture_worktree_checkout_identity, uses_foreign_posix_identity};
+pub(crate) use worktree::{
+    canonical_live_worktree_path_key, capture_worktree_checkout_identity,
+    uses_foreign_posix_identity,
+};
 
 /// Machine-parsed patches must not inherit Git's display prefixes. Command-local
 /// config also avoids Git 2.55's `stash show` corruption of explicit prefix options.

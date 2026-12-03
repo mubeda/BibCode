@@ -11,7 +11,10 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    git::{canonical_worktree_path_key, host_path_platform, normalize_worktree_path_key},
+    git::{
+        canonical_live_worktree_path_key, canonical_worktree_path_key, host_path_platform,
+        normalize_worktree_path_key,
+    },
     persistence::{CommitFence, CommitPermit},
 };
 
@@ -425,6 +428,19 @@ impl WorkspaceAvailabilityRegistry {
             .map_err(|error| WorkspaceIdentityError::new(path, &error))
     }
 
+    async fn live_physical_path_key(&self, path: &Path) -> Result<String, WorkspaceIdentityError> {
+        #[cfg(test)]
+        if let Some(kind) = *lock(&self.identity_resolution_error) {
+            return Err(WorkspaceIdentityError::new(
+                path,
+                &io::Error::new(kind, "injected physical identity failure"),
+            ));
+        }
+        canonical_live_worktree_path_key(path)
+            .await
+            .map_err(|error| WorkspaceIdentityError::new(path, &error))
+    }
+
     /// Every guarded workspace and how long it has held its state. Changes nothing.
     pub(crate) fn guarded(&self) -> Vec<(WorkspaceUnavailable, Duration)> {
         let state = lock(&self.inner);
@@ -462,7 +478,7 @@ impl WorkspaceAvailabilityRegistry {
     }
 
     pub async fn guard_path(&self, path: &Path) -> Result<(), WorkspaceAdmissionError> {
-        let physical = self.physical_path_key(path).await?;
+        let physical = self.live_physical_path_key(path).await?;
         let state = lock(&self.inner);
         if let Some(entry) = state
             .entries
@@ -502,7 +518,7 @@ impl WorkspaceAvailabilityRegistry {
     ) -> Result<WorkspaceAdmissionLease, WorkspaceAdmissionError> {
         let mut path_keys = HashSet::new();
         for path in paths {
-            path_keys.insert(self.physical_path_key(path).await?);
+            path_keys.insert(self.live_physical_path_key(path).await?);
         }
         let mut state = lock(&self.inner);
         if let Some(thread_id) = thread_id
@@ -626,7 +642,7 @@ impl WorkspaceAvailabilityRegistry {
         &self,
         path: &Path,
     ) -> Result<PathRemovalGuard, WorkspaceIdentityError> {
-        let path_key = self.physical_path_key(path).await?;
+        let path_key = self.live_physical_path_key(path).await?;
         let path_display = path.to_string_lossy().into_owned();
         let (removal_id, cancellations) = {
             let mut state = lock(&self.inner);

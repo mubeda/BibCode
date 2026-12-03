@@ -1776,6 +1776,16 @@ mod tests {
     use super::*;
     use crate::auth::{HostIdentity, SessionTransport};
 
+    fn random_test_signing_key() -> Vec<u8> {
+        (0..4)
+            .flat_map(|_| {
+                getrandom::u64()
+                    .expect("generate test signing key")
+                    .to_le_bytes()
+            })
+            .collect()
+    }
+
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct E2eeTransportConstantsFixture {
@@ -2084,7 +2094,7 @@ mod tests {
             .with_bind("127.0.0.1", 3773)
             .with_desktop("desktop-test-seed")
             .expect("desktop config");
-        let auth = AuthService::new(&config, vec![7_u8; 32]);
+        let auth = AuthService::new(&config, random_test_signing_key());
         let offer = auth
             .issue_share_pairing(
                 crate::auth::STANDARD_SCOPES
@@ -2446,7 +2456,7 @@ mod tests {
             .with_bind("127.0.0.1", 3773)
             .with_desktop("desktop-test-seed")
             .expect("config");
-        let auth = AuthService::new(&config, vec![7_u8; 32]);
+        let auth = AuthService::new(&config, random_test_signing_key());
         let issued = timeout(
             Duration::from_secs(1),
             auth.exchange_bootstrap(
@@ -3279,7 +3289,7 @@ mod tests {
             .with_bind("127.0.0.1", 3773)
             .with_desktop("desktop-test-seed")
             .expect("desktop config");
-        let auth = AuthService::new(&config, vec![7_u8; 32]);
+        let auth = AuthService::new(&config, random_test_signing_key());
         let issued = auth
             .exchange_bootstrap(
                 "desktop-test-seed",
@@ -3560,7 +3570,11 @@ mod tests {
         let secret_store = crate::auth::SecretStore::new(state_dir.join("secrets"))
             .await
             .expect("secret store");
-        let signing_secret = vec![7_u8; 32];
+        let signing_secret = random_test_signing_key();
+        let mut wrong_signing_secret = random_test_signing_key();
+        while wrong_signing_secret == signing_secret {
+            wrong_signing_secret = random_test_signing_key();
+        }
         let auth = AuthService::new_with_persistence(
             &config,
             signing_secret.clone(),
@@ -3658,7 +3672,7 @@ mod tests {
             }),
         );
         let wrong_key_token = test_sign_jwt_token(
-            &[9_u8; 32],
+            &wrong_signing_secret,
             &json!({
                 "v": 1,
                 "kind": "session",
@@ -4303,7 +4317,7 @@ mod tests {
 
         // Unauthenticated server omits expiresAt cleanly.
         let unauth_config = Arc::new(ServerConfig::new(".").with_unsafe_no_auth());
-        let unauth = AuthService::new(&unauth_config, vec![12_u8; 32]);
+        let unauth = AuthService::new(&unauth_config, random_test_signing_key());
         let unauth_host_key = unauth.host_identity().public_key_bytes().to_vec();
         let unauth_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unauth_address = unauth_listener.local_addr().unwrap();

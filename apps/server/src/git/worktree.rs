@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    ffi::OsString,
     io,
     path::{Component, Path, PathBuf},
 };
@@ -176,10 +177,24 @@ fn windows_ordinal_case_key(value: &str) -> String {
 
 /// Resolves a worktree path through existing host ancestors before normalizing it.
 ///
-/// The leaf may already have been removed. Resolving filesystem symlinks and `..` components
-/// before lexical normalization keeps symlink aliases (such as macOS `/var` and `/private/var` or
-/// `symlink/..`) on the exact OS-resolved identity key and fails closed on ambiguous traversals.
+/// The leaf may already have been removed. Resolving existing filesystem symlinks and `..`
+/// components before lexical normalization keeps symlink aliases (such as macOS `/var` and
+/// `/private/var` or `symlink/..`) on the OS-resolved identity key while still normalizing
+/// lexical `..` segments over confirmed non-existent tail components of persisted paths.
 pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
+    canonical_worktree_path_key_with_mode(path, false).await
+}
+
+/// Resolves a live filesystem worktree path for admission fencing, failing closed when `..`
+/// traverses past a missing component.
+pub(crate) async fn canonical_live_worktree_path_key(path: &Path) -> io::Result<String> {
+    canonical_worktree_path_key_with_mode(path, true).await
+}
+
+async fn canonical_worktree_path_key_with_mode(
+    path: &Path,
+    reject_missing_parent_traversal: bool,
+) -> io::Result<String> {
     let platform = host_path_platform();
     let source = path.to_string_lossy();
     if platform == HostPathPlatform::Posix && looks_like_windows_absolute_path(&source) {
@@ -206,7 +221,7 @@ pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
     }
 
     let mut current = PathBuf::new();
-    let mut missing_tail = false;
+    let mut missing_segments = Vec::<OsString>::new();
     for component in absolute.components() {
         match component {
             Component::Prefix(prefix) => {
@@ -217,18 +232,22 @@ pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if missing_tail {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "worktree path contains parent traversal after a missing component",
-                    ));
+                if !missing_segments.is_empty() {
+                    if reject_missing_parent_traversal {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "worktree path contains parent traversal after a missing component",
+                        ));
+                    }
+                    missing_segments.pop();
+                    continue;
                 }
                 current.push("..");
                 current = tokio::fs::canonicalize(&current).await?;
             }
             Component::Normal(segment) => {
-                if missing_tail {
-                    current.push(segment);
+                if !missing_segments.is_empty() {
+                    missing_segments.push(segment.to_os_string());
                     continue;
                 }
                 let candidate = current.join(segment);
@@ -248,8 +267,7 @@ pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
                                 return Err(error);
                             }
                             Err(meta_error) if meta_error.kind() == io::ErrorKind::NotFound => {
-                                missing_tail = true;
-                                current.push(segment);
+                                missing_segments.push(segment.to_os_string());
                             }
                             Err(meta_error) => return Err(meta_error),
                         }
@@ -258,6 +276,9 @@ pub async fn canonical_worktree_path_key(path: &Path) -> io::Result<String> {
                 }
             }
         }
+    }
+    for segment in missing_segments {
+        current.push(segment);
     }
     if current.as_os_str().is_empty() {
         return Err(io::Error::new(
@@ -1208,5 +1229,26 @@ mod tests {
             resolved_worktree_keys(invalid, present.path(), HostPathPlatform::Posix).await,
             Err(WorktreeIdentityError::CommonDir { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn canonical_path_key_normalizes_missing_lexical_parent_while_live_key_rejects_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("missing-leaf");
+        let lexical_alias = missing.join(".").join("alias").join("..");
+
+        assert_eq!(
+            canonical_worktree_path_key(&lexical_alias)
+                .await
+                .expect("persisted lexical alias normalizes"),
+            canonical_worktree_path_key(&missing)
+                .await
+                .expect("missing canonical path resolves"),
+        );
+
+        let err = super::canonical_live_worktree_path_key(&lexical_alias)
+            .await
+            .expect_err("live admission path key rejects .. after missing component");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
