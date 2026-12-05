@@ -45,8 +45,12 @@ export const assetEnvironment: Pick<typeof AssetPorts.assetEnvironment, "createU
 export const previewEnvironment: Pick<typeof PreviewPorts.previewEnvironment, "open"> = {
   open: refused("preview opening"),
 };
-export const projectEnvironment: Pick<typeof ProjectPorts.projectEnvironment, "writeFile"> = {
+export const projectEnvironment: Pick<
+  typeof ProjectPorts.projectEnvironment,
+  "writeFile" | "createDownloadUrl"
+> = {
   writeFile: refused("workspace file writes"),
+  createDownloadUrl: refused("workspace file downloads"),
 };
 type Projects = typeof ProjectPorts.environmentProjects;
 export const environmentProjects: Projects = {

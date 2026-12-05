@@ -3097,12 +3097,14 @@ mod tests {
             Err(AcpProtocolError::Closed { reason, .. }) if reason == "closed"
         ));
 
+        let (open_writer, _open_writer_rx) = mpsc::unbounded_channel();
+        let (_open_connection, open_inner) = connection_with_writer(open_writer);
         let (incoming, incoming_rx) = mpsc::channel(16);
         drop(incoming_rx);
         assert!(matches!(
             route_stdout_message(
                 json!({"id":"request","method":"approval"}),
-                &inner,
+                &open_inner,
                 &incoming,
             )
             .await,
@@ -3110,7 +3112,7 @@ mod tests {
         ));
 
         let (error_tx, _error_rx) = oneshot::channel();
-        inner.pending().insert(
+        open_inner.pending().insert(
             "2".to_owned(),
             PendingRequest {
                 method: "failure".to_owned(),
@@ -3120,7 +3122,7 @@ mod tests {
         assert!(matches!(
             route_stdout_message(
                 json!({"id":2,"error":{"code":"invalid"}}),
-                &inner,
+                &open_inner,
                 &incoming,
             )
             .await,

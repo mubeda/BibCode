@@ -16270,12 +16270,14 @@ mod tests {
                         json!({"requestId":"resolved-request"}),
                     ),
                 )?;
+                // A later approval.requested in sequence order reusing the same (thread_id, request_id)
+                // reopens the row to pending (#451, #456).
                 let status: String = transaction.query_row(
                     "SELECT status FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
                     params!["projector-thread", "resolved-request"],
                     |row| row.get(0),
                 )?;
-                assert_eq!(status, "resolved");
+                assert_eq!(status, "pending");
 
                 let missing_request_id = apply_pending_approvals_projector_tx(
                     &transaction,

@@ -111,6 +111,7 @@ export const vcsEnvironment: Pick<
   | "switchRef"
   | "init"
   | "generateCommitMessage"
+  | "generatePullRequestContent"
   | "stageFiles"
   | "unstageFiles"
   | "discardFiles"
@@ -135,6 +136,7 @@ export const vcsEnvironment: Pick<
   switchRef: refused("ref switching"),
   init: refused("repository initialization"),
   generateCommitMessage: refused("commit message generation"),
+  generatePullRequestContent: refused("pull request content generation"),
   stageFiles: refused("file staging"),
   unstageFiles: refused("file unstaging"),
   discardFiles: refused("file discard"),
