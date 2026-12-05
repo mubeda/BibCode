@@ -65,6 +65,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     sendRequests: false,
     sessionRenewal: false,
     usageAccess: false,
+    antigravityUsageAccess: false,
     ...overrides,
   };
 }

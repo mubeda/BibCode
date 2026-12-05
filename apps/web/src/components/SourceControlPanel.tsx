@@ -279,6 +279,8 @@ export default function SourceControlPanel({
   const discardAction = useVcsDiscardAction(scope);
   const generateAction = useVcsGenerateCommitMessageAction(scope);
   const generationTokenRef = useRef(0);
+  const generateAbortRef = useRef<AbortController | null>(null);
+  const draftRevisionRef = useRef(0);
   const vcsBusy = useSourceControlActionRunning(scope, RUNNING_ACTIONS);
   // Fetch and merge run as Git Manager operations, outside the vcs action manager.
   const [mergeOperationRunning, setMergeOperationRunning] = useState(false);
@@ -286,7 +288,17 @@ export default function SourceControlPanel({
   const runOperation = useRunGitManagerOperation();
   const recoveryHandleRef = useRef<GitManagerOperationHandle | null>(null);
   const [recoveryEvent, setRecoveryEvent] = useState<GitManagerOperationEvent | null>(null);
-  useEffect(() => () => recoveryHandleRef.current?.cancel(), []);
+  const scopeKey = `${environmentId}\u0000${gitCwd ?? ""}`;
+  const latestScopeKeyRef = useRef(scopeKey);
+  useEffect(
+    () => () => {
+      recoveryHandleRef.current?.cancel();
+      generationTokenRef.current += 1;
+      generateAbortRef.current?.abort();
+      generateAbortRef.current = null;
+    },
+    [],
+  );
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
   // Refs (with remotes) load only while the merge dialog is open.
   const refsQuery = useEnvironmentQuery(
@@ -392,9 +404,18 @@ export default function SourceControlPanel({
   );
   const activeSelectionMode = files.length > 0 && hasAreas && selectionMode;
   const generateFilePaths = useMemo(() => {
+    if (activeSelectionMode) return selectedPaths;
     const staged = files.filter((file) => file.area === "staged").map((file) => file.path);
     return staged.length > 0 ? staged : files.map((file) => file.path);
-  }, [files]);
+  }, [activeSelectionMode, files, selectedPaths]);
+  const generationScopeKey = `${scopeKey}\u0000${generateFilePaths.join("\u0000")}`;
+  useEffect(() => {
+    if (latestScopeKeyRef.current === generationScopeKey) return;
+    latestScopeKeyRef.current = generationScopeKey;
+    generationTokenRef.current += 1;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+  }, [generationScopeKey]);
   const summary = useMemo(() => summarizeChangeSelection(files), [files]);
   const presentation = useMemo(
     () => getSourceControlPresentation(status?.sourceControlProvider),
@@ -1055,9 +1076,20 @@ export default function SourceControlPanel({
   );
 
   const onGenerate = useCallback(async () => {
+    if (generateFilePaths.length === 0) return;
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
     const token = generationTokenRef.current + 1;
     generationTokenRef.current = token;
-    const result = await generateAction.run({ filePaths: generateFilePaths });
+    const capturedDraftRevision = draftRevisionRef.current;
+    const result = await generateAction.run({
+      filePaths: generateFilePaths,
+      signal: controller.signal,
+    });
+    if (generateAbortRef.current === controller) {
+      generateAbortRef.current = null;
+    }
     if (generationTokenRef.current !== token) return; // canceled/superseded
     if (result._tag === "Failure") {
       if (isAtomCommandInterrupted(result)) return;
@@ -1072,20 +1104,16 @@ export default function SourceControlPanel({
       );
       return;
     }
+    if (draftRevisionRef.current !== capturedDraftRevision) return;
     if (result.value.message.trim().length > 0) {
       setDraftMessage(result.value.message);
     }
   }, [generateAction, generateFilePaths, setDraftMessage, threadToastData]);
 
   const cancelGenerate = useCallback(() => {
-    // There is no clean client-side interrupt path for this RPC: unlike
-    // thread turns (which have a dedicated `thread.turn.interrupt` command
-    // the server honors), `vcs.generateCommitMessage` is a plain unary RPC
-    // run through createEnvironmentRpcCommand -> Effect.runPromiseExit, which
-    // doesn't expose a Fiber/AbortSignal handle back to the caller, and no
-    // interrupt RPC exists for it in the contract. So stop = ignore result;
-    // the RPC keeps running and completes server-side.
     generationTokenRef.current += 1;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
   }, []);
 
   const openPr = useCallback(() => {
@@ -1438,7 +1466,10 @@ export default function SourceControlPanel({
         <div className="relative">
           <Textarea
             value={draft.message}
-            onChange={(event) => draft.setMessage(event.target.value)}
+            onChange={(event) => {
+              draftRevisionRef.current += 1;
+              draft.setMessage(event.target.value);
+            }}
             placeholder="Message (leave empty to auto-generate)"
             size="sm"
             aria-label="Commit message"
@@ -1447,11 +1478,17 @@ export default function SourceControlPanel({
           <button
             type="button"
             onClick={() => (generateAction.isPending ? cancelGenerate() : void onGenerate())}
-            disabled={files.length === 0 && !generateAction.isPending}
+            disabled={generateFilePaths.length === 0 && !generateAction.isPending}
             aria-label={
               generateAction.isPending ? "Stop generating" : "Generate commit message with AI"
             }
-            title={generateAction.isPending ? "Stop" : "Generate commit message with AI"}
+            title={
+              generateAction.isPending
+                ? "Stop"
+                : generateFilePaths.length === 0
+                  ? "Select at least one changed file to generate a commit message."
+                  : "Generate commit message with AI"
+            }
             className="absolute right-1.5 top-1.5 grid size-6 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
           >
             {generateAction.isPending ? (

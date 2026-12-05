@@ -48,5 +48,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:get-thread-shells",
       tag: ORCHESTRATION_WS_METHODS.getThreadShells,
     }),
+    /** User-triggered one-shot thread title generation (#453). */
+    generateThreadTitle: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:orchestration:generate-thread-title",
+      tag: ORCHESTRATION_WS_METHODS.generateThreadTitle,
+    }),
   };
 }

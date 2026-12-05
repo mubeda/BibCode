@@ -973,10 +973,14 @@ screenshots:
    becomes an error and the held head shows **Waiting for you**; **Send now**
    must start it. Report unavailable attachment restoration after reload or
    from another client without losing text.
-8. On Antigravity, confirm **Show Antigravity usage** is absent from
-   **Settings -> Status bar**, the status bar shows no Antigravity usage meter
-   (Claude and Codex meters remain unchanged), and provider usage refreshes
-   never spawn `agy -p "/usage"` or a usage-only `agy --version` probe. When
+8. On Antigravity, confirm **Show Antigravity usage** in **Settings -> Status
+   bar** defaults to off (spawning zero `agy` usage processes while off or while
+   **Antigravity usage access** is `ask` or `deny`). Turning the toggle on and
+   granting consent runs `agy --settings '{"disableSlashCommands":false}' -p "/usage" --output-format json`
+   in an isolated scratch directory, registers the live child in
+   `ProcessAttributionRegistry`, enforces the five-minute server floor across
+   manual refreshes and client blur/refocus, and renders unavailable with zero
+   refresh RPCs against older servers lacking `antigravityUsageAccess`. When
    `agy acp` emits a single-line `⚠` quota notice or a quota `session/prompt`
    error, verify exactly one in-chat **Usage limit reached** notice with the
    formatted reset time (when present) and one failed turn transition appear

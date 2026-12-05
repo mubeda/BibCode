@@ -1,0 +1,21 @@
+{
+  "_tag": "Exit",
+  "requestId": "900719925474099312345",
+  "exit": {
+    "_tag": "Failure",
+    "cause": [
+      {
+        "_tag": "Fail",
+        "error": {
+          "_tag": "SourceControlProviderError",
+          "provider": "gitlab",
+          "operation": "E\"s&@YPmyd",
+          "cwd": " ",
+          "reference": "\u0000",
+          "detail": "",
+          "cause": null
+        }
+      }
+    ]
+  }
+}

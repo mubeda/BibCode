@@ -85,6 +85,7 @@ pub fn register_orchestration_rpc_with_delivery(
             attachments,
             turn_delivery,
             uploads,
+            attribution: None,
         }),
         None,
         None,
@@ -103,6 +104,7 @@ pub fn register_orchestration_rpc_with_delivery_and_availability(
     availability: WorkspaceAvailabilityRegistry,
     uploads: UploadRegistry,
     terminals: Option<TerminalManager>,
+    attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
 ) {
     let attachments = AttachmentMaterializer::new(settings_root.join("attachments"));
     register_orchestration_rpc_inner(
@@ -114,6 +116,7 @@ pub fn register_orchestration_rpc_with_delivery_and_availability(
             attachments,
             turn_delivery,
             uploads,
+            attribution,
         }),
         Some(availability),
         terminals,
@@ -127,6 +130,7 @@ struct ProviderRegistration {
     attachments: AttachmentMaterializer,
     turn_delivery: Arc<TurnDeliveryService>,
     uploads: UploadRegistry,
+    attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
 }
 
 fn register_orchestration_rpc_inner(
@@ -141,6 +145,8 @@ fn register_orchestration_rpc_inner(
         .map(|availability| WorkspaceAdmissionController::new(availability, engine.repositories()));
     let query_availability = availability.clone();
     let preview_provider = provider.clone();
+    let title_provider = provider.clone();
+    let title_engine = engine.clone();
     let dispatch = engine.clone();
     registry.register_unary_with_context(
         "orchestration.dispatchCommand",
@@ -204,6 +210,18 @@ fn register_orchestration_rpc_inner(
                     command_claim,
                 )
                 .await
+            }
+        },
+    );
+
+    registry.register_unary_with_context(
+        "orchestration.generateThreadTitle",
+        move |request, context, cancellation| {
+            let engine = title_engine.clone();
+            let provider = title_provider.clone();
+            async move {
+                handle_generate_thread_title(engine, provider, None, request, context, cancellation)
+                    .await
             }
         },
     );
@@ -433,6 +451,141 @@ pub(crate) fn server_command_dispatcher(
     })
 }
 
+async fn handle_generate_thread_title(
+    engine: OrchestrationEngine,
+    provider: Option<ProviderRegistration>,
+    preflight_override: Option<crate::text_generation::antigravity::PreflightEnv>,
+    request: RpcRequest,
+    context: crate::rpc::RpcSessionContext,
+    cancellation: CancellationToken,
+) -> Result<Value, Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct GenerateThreadTitleInput {
+        thread_id: String,
+    }
+    let input = decode::<GenerateThreadTitleInput>(request)?;
+    let thread_id = input.thread_id.trim();
+    if thread_id.is_empty() {
+        return Err(orchestration_error(
+            "OrchestrationDispatchCommandError",
+            "threadId is required.",
+        ));
+    }
+    let repositories = engine.repositories();
+    let Some(thread) = repositories
+        .get_thread(thread_id.to_owned())
+        .await
+        .map_err(|error| {
+            orchestration_error("OrchestrationDispatchCommandError", error.to_string())
+        })?
+    else {
+        return Err(orchestration_error(
+            "OrchestrationDispatchCommandError",
+            "Thread not found.",
+        ));
+    };
+    let project = repositories
+        .get_project(thread.project_id.clone())
+        .await
+        .map_err(|error| {
+            orchestration_error("OrchestrationDispatchCommandError", error.to_string())
+        })?;
+    let initial_messages = repositories
+        .list_initial_messages_by_thread(thread_id.to_owned(), 12)
+        .await
+        .map_err(|error| {
+            orchestration_error("OrchestrationDispatchCommandError", error.to_string())
+        })?;
+    let mut transcript = String::new();
+    let mut first_user_text: Option<String> = None;
+    for message in &initial_messages {
+        let body = message.text.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if first_user_text.is_none() && message.role == "user" {
+            first_user_text = Some(body.to_owned());
+        }
+        if transcript.len() >= crate::text_generation::antigravity::MAX_CONTEXT_BYTES {
+            break;
+        }
+        if !transcript.is_empty() {
+            transcript.push_str("\n\n");
+        }
+        let line = format!("{}: {}", message.role, body);
+        let remaining =
+            crate::text_generation::antigravity::MAX_CONTEXT_BYTES.saturating_sub(transcript.len());
+        transcript.push_str(crate::text_generation::truncate_utf8_bytes(
+            &line, remaining,
+        ));
+    }
+    if transcript.trim().is_empty() {
+        return Err(orchestration_error(
+            "OrchestrationDispatchCommandError",
+            "Thread has no messages to summarize.",
+        ));
+    }
+    let checkout_cwd = thread
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            project
+                .as_ref()
+                .map(|project| project.workspace_root.trim())
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        });
+    let is_mcp_caller = crate::mcp::activity::principal_actor(&context)
+        .await
+        .is_some();
+    if !is_mcp_caller && let Some(provider_reg) = provider.as_ref() {
+        let store = ProviderSettingsStore::new(&provider_reg.settings_root);
+        if let Some(target) =
+            crate::text_generation::antigravity::resolve_selected_antigravity_target(&store).await
+        {
+            let Some(verified_checkout) = checkout_cwd.as_deref() else {
+                return Err(orchestration_error(
+                    "OrchestrationDispatchCommandError",
+                    "Antigravity text generation cannot verify workspace isolation because this thread has no checkout path.",
+                ));
+            };
+            let title = if let Some(env) = preflight_override.as_ref() {
+                crate::text_generation::antigravity::generate_thread_title_with_env(
+                    &target,
+                    Some(verified_checkout),
+                    &transcript,
+                    provider_reg.attribution.as_ref(),
+                    &cancellation,
+                    env,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+            } else {
+                crate::text_generation::antigravity::generate_thread_title(
+                    &target,
+                    Some(verified_checkout),
+                    &transcript,
+                    provider_reg.attribution.as_ref(),
+                    &cancellation,
+                )
+                .await
+            }
+            .map_err(|error| {
+                orchestration_error("OrchestrationDispatchCommandError", error.detail)
+            })?;
+            return Ok(json!({ "title": title }));
+        }
+    }
+    let fallback_source = first_user_text.as_deref().unwrap_or(&transcript);
+    Ok(json!({
+        "title": crate::text_generation::sanitize_thread_title(fallback_source)
+    }))
+}
+
 fn server_dispatch_parts(
     engine: &OrchestrationEngine,
     provider: Arc<ProviderRuntimeSupervisor>,
@@ -448,6 +601,7 @@ fn server_dispatch_parts(
         attachments,
         turn_delivery,
         uploads,
+        attribution: None,
     };
     let availability = availability
         .map(|availability| WorkspaceAdmissionController::new(availability, engine.repositories()));
@@ -6511,6 +6665,7 @@ mod tests {
                 attachments: AttachmentMaterializer::new(settings_root.join("attachments")),
                 turn_delivery,
                 uploads: test_upload_registry(),
+                attribution: None,
             },
             provider,
         )
@@ -7425,6 +7580,7 @@ mod tests {
                 Arc::new(|_| Box::pin(async { Ok(()) })),
             )),
             uploads: test_upload_registry(),
+            attribution: None,
         };
 
         // Archiving an ordinary thread leaves its provider work alone.
@@ -7502,6 +7658,7 @@ mod tests {
                 state.path().to_path_buf(),
             )),
             uploads: test_upload_registry(),
+            attribution: None,
         };
         (engine, state, probe, registration)
     }
@@ -7756,6 +7913,7 @@ mod tests {
                 Arc::new(|_| Box::pin(async { Ok(()) })),
             )),
             uploads: test_upload_registry(),
+            attribution: None,
         };
         // Turn A settled; turn B asked for an approval.
         for (id, value) in [
@@ -7965,6 +8123,7 @@ mod tests {
             attachments: AttachmentMaterializer::new(state.path().join("attachments")),
             turn_delivery: delivery.clone(),
             uploads: test_upload_registry(),
+            attribution: None,
         };
         let command = decode_command(json!({
             "type":"thread.meta.update",
@@ -8351,6 +8510,7 @@ mod tests {
             delivery.clone(),
             availability.clone(),
             test_upload_registry(),
+            None,
             None,
         );
         let handle = ServerRuntime::start_with_registry(
@@ -12820,6 +12980,267 @@ mod tests {
         );
         assert!(fixture["pages"].as_array().unwrap().len() >= 2);
         engine.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generate_thread_title_loads_persisted_messages_and_rejects_unknown_fields() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let scratch_tmp = temp.path().join("scratch-tmp");
+        let checkout = home.join("checkout");
+        let settings_root = temp.path().join("settings");
+        std::fs::create_dir_all(&checkout).expect("checkout creates");
+        std::fs::create_dir_all(&scratch_tmp).expect("scratch creates");
+        std::fs::create_dir_all(&settings_root).expect("settings creates");
+
+        let captured_stdin = temp.path().join("title-stdin.ndjson");
+        let fake_agy = temp.path().join("fake-agy.sh");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"Fix flaky websocket reconnect\"}}\\n'\n",
+                captured_stdin.display()
+            ),
+        )
+        .expect("script writes");
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755))
+            .expect("script chmods");
+        std::fs::write(
+            settings_root.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "antigravity": {
+                        "enabled": true,
+                        "binaryPath": fake_agy.to_string_lossy()
+                    }
+                },
+                "textGenerationModelSelection": {
+                    "instanceId": "antigravity",
+                    "model": "gemini-2.5-flash"
+                }
+            }))
+            .expect("json"),
+        )
+        .expect("settings writes");
+
+        let database = Database::open_in_memory().await.expect("db opens");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let engine = OrchestrationEngine::start(database.clone(), EngineOptions::default())
+            .await
+            .expect("engine starts");
+        let created_at = "2026-12-04T00:00:00.000Z";
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "project.create",
+                    "commandId": "cmd-p-title",
+                    "projectId": "p-title",
+                    "title": "Sample",
+                    "workspaceRoot": checkout.to_string_lossy(),
+                    "createdAt": created_at
+                }))
+                .expect("project cmd"),
+            )
+            .await
+            .expect("project creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "thread.create",
+                    "commandId": "cmd-t-title",
+                    "threadId": "t-title",
+                    "projectId": "p-title",
+                    "title": "New thread",
+                    "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "branch": "main",
+                    "worktreePath": checkout.to_string_lossy(),
+                    "createdAt": created_at
+                }))
+                .expect("thread cmd"),
+            )
+            .await
+            .expect("thread creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "thread.turn.start",
+                    "commandId": "cmd-msg-title",
+                    "threadId": "t-title",
+                    "message": {
+                        "messageId": "m-1",
+                        "role": "user",
+                        "text": "PERSISTED_THREAD_CONTEXT_CANARY investigate websocket reconnect",
+                        "attachments": []
+                    },
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "createdAt": created_at
+                }))
+                .expect("turn start cmd"),
+            )
+            .await
+            .expect("message persisted");
+
+        let turn_delivery = Arc::new(TurnDeliveryService::start_with_router(
+            engine.clone(),
+            1,
+            Arc::new(|_| Box::pin(async { Ok(()) })),
+        ));
+        let (registration, _) =
+            provider_registration(database, &engine, settings_root, turn_delivery);
+        let preflight = crate::text_generation::antigravity::PreflightEnv {
+            home_dir: Some(home),
+            temp_dir: scratch_tmp,
+            tmpdir_env: None,
+            sandbox_available: true,
+            platform_is_windows: true,
+            linux_userns_probe_required: false,
+        };
+
+        // Unknown extra field (`prompt`) must be rejected with zero spawns.
+        let rejected = handle_generate_thread_title(
+            engine.clone(),
+            Some(registration.clone()),
+            Some(preflight.clone()),
+            RpcRequest {
+                id: crate::rpc::RequestId::try_from("1").expect("id"),
+                tag: "orchestration.generateThreadTitle".to_owned(),
+                payload: json!({ "threadId": "t-title", "prompt": "INJECTED_PROMPT" }),
+                headers: Vec::new(),
+                trace_id: None,
+                span_id: None,
+                sampled: None,
+            },
+            crate::rpc::RpcSessionContext::unauthenticated(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(rejected.is_err(), "unknown fields must be rejected");
+        assert!(
+            !captured_stdin.exists(),
+            "rejected request must not spawn agy"
+        );
+
+        // Valid `{ threadId }` loads persisted messages and calls isolated agy.
+        let result = handle_generate_thread_title(
+            engine.clone(),
+            Some(registration.clone()),
+            Some(preflight.clone()),
+            RpcRequest {
+                id: crate::rpc::RequestId::try_from("2").expect("id"),
+                tag: "orchestration.generateThreadTitle".to_owned(),
+                payload: json!({ "threadId": "t-title" }),
+                headers: Vec::new(),
+                trace_id: None,
+                span_id: None,
+                sampled: None,
+            },
+            crate::rpc::RpcSessionContext::unauthenticated(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("title generates");
+        assert_eq!(result["title"], "Fix flaky websocket reconnect");
+        let stdin_raw = std::fs::read_to_string(&captured_stdin).expect("stdin captured");
+        assert!(
+            stdin_raw.contains("PERSISTED_THREAD_CONTEXT_CANARY"),
+            "persisted thread message must reach isolated generator"
+        );
+
+        // Ordinary project thread (`worktreePath: null`) MUST still verify its owning project's
+        // `workspaceRoot` against sandbox isolation (never silently skip checkout checks).
+        let exposed_project_root = preflight.temp_dir.join("exposed-project");
+        std::fs::create_dir_all(&exposed_project_root).expect("exposed project creates");
+        std::fs::remove_file(&captured_stdin).ok();
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "project.create",
+                    "commandId": "cmd-p-exposed",
+                    "projectId": "p-exposed",
+                    "title": "Exposed",
+                    "workspaceRoot": exposed_project_root.to_string_lossy(),
+                    "createdAt": created_at
+                }))
+                .expect("exposed project cmd"),
+            )
+            .await
+            .expect("exposed project creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "thread.create",
+                    "commandId": "cmd-t-exposed",
+                    "threadId": "t-exposed",
+                    "projectId": "p-exposed",
+                    "title": "Ordinary thread",
+                    "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "branch": "main",
+                    "worktreePath": null,
+                    "createdAt": created_at
+                }))
+                .expect("exposed thread cmd"),
+            )
+            .await
+            .expect("exposed thread creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "thread.turn.start",
+                    "commandId": "cmd-msg-exposed",
+                    "threadId": "t-exposed",
+                    "message": {
+                        "messageId": "m-exp-1",
+                        "role": "user",
+                        "text": "Ordinary thread message",
+                        "attachments": []
+                    },
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "createdAt": created_at
+                }))
+                .expect("exposed msg cmd"),
+            )
+            .await
+            .expect("exposed msg persists");
+        let exposed_err = handle_generate_thread_title(
+            engine,
+            Some(registration),
+            Some(preflight),
+            RpcRequest {
+                id: crate::rpc::RequestId::try_from("3").expect("id"),
+                tag: "orchestration.generateThreadTitle".to_owned(),
+                payload: json!({ "threadId": "t-exposed" }),
+                headers: Vec::new(),
+                trace_id: None,
+                span_id: None,
+                sampled: None,
+            },
+            crate::rpc::RpcSessionContext::unauthenticated(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            exposed_err.is_err(),
+            "ordinary project thread with exposed workspaceRoot must fail closed"
+        );
+        assert!(
+            !captured_stdin.exists(),
+            "ordinary project thread failing checkout isolation must not spawn agy"
+        );
     }
 }
 

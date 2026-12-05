@@ -255,6 +255,10 @@ where
             .get("codex")
             .map(ProviderUsageAccess::parse_lossy)
             .unwrap_or_default(),
+        antigravity: object
+            .get("antigravity")
+            .map(ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
     })
 }
 
@@ -265,6 +269,8 @@ pub struct UsageAccessSettings {
     pub claude: ProviderUsageAccess,
     #[serde(deserialize_with = "deserialize_usage_access_or_ask")]
     pub codex: ProviderUsageAccess,
+    #[serde(deserialize_with = "deserialize_usage_access_or_ask")]
+    pub antigravity: ProviderUsageAccess,
 }
 
 impl UsageAccessSettings {
@@ -273,6 +279,7 @@ impl UsageAccessSettings {
         Self {
             claude: ProviderUsageAccess::Allow,
             codex: ProviderUsageAccess::Allow,
+            antigravity: ProviderUsageAccess::Allow,
         }
     }
 }
@@ -281,6 +288,7 @@ impl UsageAccessSettings {
 pub struct UsageAccessPatch {
     pub claude: Option<ProviderUsageAccess>,
     pub codex: Option<ProviderUsageAccess>,
+    pub antigravity: Option<ProviderUsageAccess>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -697,6 +705,9 @@ fn apply_patch(
         }
         if let Some(codex) = usage_access.codex {
             current.usage_access.codex = codex;
+        }
+        if let Some(antigravity) = usage_access.antigravity {
+            current.usage_access.antigravity = antigravity;
         }
     }
     current
@@ -1211,6 +1222,7 @@ mod tests {
             UsageAccessSettings {
                 claude: ProviderUsageAccess::Ask,
                 codex: ProviderUsageAccess::Ask,
+                antigravity: ProviderUsageAccess::Ask,
             }
         );
 
@@ -1221,7 +1233,8 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({
                 "usageAccess": {
                     "claude": "bogus",
-                    "codex": "deny"
+                    "codex": "deny",
+                    "antigravity": "allow"
                 }
             }))
             .expect("json"),
@@ -1232,12 +1245,14 @@ mod tests {
         let loaded = store.get().await.expect("corrupt usageAccess falls back");
         assert_eq!(loaded.usage_access.claude, ProviderUsageAccess::Ask);
         assert_eq!(loaded.usage_access.codex, ProviderUsageAccess::Deny);
+        assert_eq!(loaded.usage_access.antigravity, ProviderUsageAccess::Allow);
 
         let patched = store
             .update(ServerSettingsPatch {
                 usage_access: Some(UsageAccessPatch {
                     claude: Some(ProviderUsageAccess::Allow),
                     codex: None,
+                    antigravity: Some(ProviderUsageAccess::Deny),
                 }),
                 ..Default::default()
             })
@@ -1245,6 +1260,7 @@ mod tests {
             .expect("partial patch");
         assert_eq!(patched.usage_access.claude, ProviderUsageAccess::Allow);
         assert_eq!(patched.usage_access.codex, ProviderUsageAccess::Deny);
+        assert_eq!(patched.usage_access.antigravity, ProviderUsageAccess::Deny);
 
         let reloaded = ProviderSettingsStore::new(temp.path())
             .get()
@@ -1252,5 +1268,6 @@ mod tests {
             .expect("reload");
         assert_eq!(reloaded.usage_access.claude, ProviderUsageAccess::Allow);
         assert_eq!(reloaded.usage_access.codex, ProviderUsageAccess::Deny);
+        assert_eq!(reloaded.usage_access.antigravity, ProviderUsageAccess::Deny);
     }
 }

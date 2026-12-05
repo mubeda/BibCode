@@ -129,6 +129,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "uploads.get"
         | "uploads.cancel"
         | "orchestration.dispatchCommand"
+        | "orchestration.generateThreadTitle"
         // The revert preview runs `git add` into a temporary index, which runs the repository's
         // clean filters, so it needs the scope a revert itself needs (#279).
         | "orchestration.previewCheckpointRevert"
@@ -175,6 +176,7 @@ pub(crate) fn required_scope(method: &str) -> Option<&'static str> {
         | "vcs.createRef"
         | "vcs.discardFiles"
         | "vcs.generateCommitMessage"
+        | "vcs.generatePullRequestContent"
         | "vcs.init"
         | "vcs.pull"
         | "vcs.stageFiles"

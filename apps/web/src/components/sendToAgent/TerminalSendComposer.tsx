@@ -182,6 +182,13 @@ function LiveTerminalInputsReader(props: {
         serverSettings,
         fallbackConsent,
       ),
+      antigravity: resolveEffectiveUsageAccess(
+        environmentId,
+        "antigravity",
+        capabilities,
+        serverSettings,
+        fallbackConsent,
+      ),
     }),
     [capabilities, environmentId, fallbackConsent, serverSettings],
   );

@@ -140,6 +140,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sessionRenewal: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Per-environment consent setting controlling whether host provider usage metrics are readable (`server.getProviderUsage`). */
   usageAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Server supports opt-in Antigravity usage access with forced `--settings` slash-command override and 5-minute server floor (#452). */
+  antigravityUsageAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

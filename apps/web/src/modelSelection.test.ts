@@ -472,7 +472,7 @@ describe("instance-scoped model selection", () => {
     });
   });
 
-  it("skips a ready Antigravity entry with no models for text generation", () => {
+  it("uses the built-in Antigravity Flash default when ready with no catalog yet (#453)", () => {
     const antigravity = provider({
       provider: ProviderDriverKind.make("antigravity"),
       instanceId: "antigravity",
@@ -488,8 +488,8 @@ describe("instance-scoped model selection", () => {
     };
 
     expect(resolveAppModelSelectionState(settings, [antigravity, usable])).toMatchObject({
-      instanceId: "claudeAgent",
-      model: "claude-fallback",
+      instanceId: "antigravity",
+      model: "gemini-2.5-flash",
     });
     const withCatalog = provider({
       provider: ProviderDriverKind.make("antigravity"),
@@ -500,10 +500,9 @@ describe("instance-scoped model selection", () => {
       instanceId: "antigravity",
       model: "model-alpha",
     });
-    // Nothing usable: keep the saved selection rather than an empty Antigravity model.
-    expect(resolveAppModelSelectionState(settings, [antigravity])).toEqual({
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "gpt-selected",
+    expect(resolveAppModelSelectionState(settings, [antigravity])).toMatchObject({
+      instanceId: "antigravity",
+      model: "gemini-2.5-flash",
     });
     const withCustomModel = {
       ...settings,
@@ -538,7 +537,7 @@ describe("instance-scoped model selection", () => {
     });
   });
 
-  it("leaves a saved Antigravity selection whose catalog emptied for a usable provider", () => {
+  it("falls back to the built-in Antigravity Flash default when a saved selection's catalog empties", () => {
     const emptied = provider({
       provider: ProviderDriverKind.make("antigravity"),
       instanceId: "antigravity",
@@ -554,12 +553,12 @@ describe("instance-scoped model selection", () => {
     };
 
     expect(resolveAppModelSelectionState(settings, [emptied, usable])).toMatchObject({
-      instanceId: "claudeAgent",
-      model: "claude-fallback",
+      instanceId: "antigravity",
+      model: "gemini-2.5-flash",
     });
-    expect(resolveAppModelSelectionState(settings, [emptied])).toEqual({
-      instanceId: ProviderInstanceId.make("antigravity"),
-      model: "model-alpha",
+    expect(resolveAppModelSelectionState(settings, [emptied])).toMatchObject({
+      instanceId: "antigravity",
+      model: "gemini-2.5-flash",
     });
   });
 

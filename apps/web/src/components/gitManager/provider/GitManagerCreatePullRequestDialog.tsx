@@ -8,10 +8,13 @@ import type {
   SourceControlProviderKind,
   VcsStatusResult,
 } from "@bibcode/contracts";
-import { squashAtomCommandFailure } from "@bibcode/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@bibcode/client-runtime/state/runtime";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { AsyncResult } from "effect/reactivity";
-import { GitPullRequestIcon, TriangleAlertIcon } from "lucide-react";
+import { GitPullRequestIcon, SparklesIcon, SquareIcon, TriangleAlertIcon } from "lucide-react";
 import {
   memo,
   type ChangeEvent,
@@ -417,6 +420,71 @@ function CreatePullRequestReviewDialog({
   const stackedAction = useGitStackedAction(scope);
   const runStackedAction = stackedAction.run;
   const refreshStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
+  const generatePullRequestContent = useAtomCommand(vcsEnvironment.generatePullRequestContent, {
+    reportFailure: false,
+  });
+  const [isGeneratingContent, setIsGeneratingContent] = useState(false);
+  const [generateContentError, setGenerateContentError] = useState<string | null>(null);
+  const pendingCommitScope = useMemo(() => {
+    if (commitInput === undefined) return undefined;
+    if (commitInput.commitStagedIndexAsIs) {
+      if (status !== null) {
+        const hasAreas = status.workingTree.files.some((file) => file.area !== undefined);
+        const hasStaged = hasAreas
+          ? status.workingTree.files.some((file) => file.area === "staged")
+          : status.hasWorkingTreeChanges;
+        if (!hasStaged) return undefined;
+      }
+      return { mode: "stagedIndex" } as const;
+    }
+    if (commitInput.filePaths && commitInput.filePaths.length > 0) {
+      return { mode: "paths", filePaths: [...commitInput.filePaths] } as const;
+    }
+    if (
+      commitInput.filePaths === undefined &&
+      status !== null &&
+      status.workingTree.files.length > 0
+    ) {
+      const workingTreePaths = Array.from(
+        new Set(status.workingTree.files.map((file) => file.path)),
+      );
+      if (workingTreePaths.length > 0) {
+        return { mode: "paths", filePaths: workingTreePaths } as const;
+      }
+    }
+    return undefined;
+  }, [commitInput, status]);
+  const pendingCommitScopeKey =
+    pendingCommitScope === undefined
+      ? ""
+      : pendingCommitScope.mode === "stagedIndex"
+        ? "stagedIndex"
+        : `paths:${pendingCommitScope.filePaths.join("\u0000")}`;
+  const branchGenerationKey = `${reviewHead ?? ""}\u0000${sourceBranch ?? ""}\u0000${baseBranch ?? ""}\u0000${pendingCommitScopeKey}`;
+  const [trackedBranchGenerationKey, setTrackedBranchGenerationKey] = useState(branchGenerationKey);
+  if (trackedBranchGenerationKey !== branchGenerationKey) {
+    setTrackedBranchGenerationKey(branchGenerationKey);
+    setIsGeneratingContent(false);
+  }
+  const generateTokenRef = useRef(0);
+  const generateAbortRef = useRef<AbortController | null>(null);
+  const contentDraftRevisionRef = useRef(0);
+  const latestBranchGenerationKeyRef = useRef(branchGenerationKey);
+  useEffect(
+    () => () => {
+      generateTokenRef.current += 1;
+      generateAbortRef.current?.abort();
+      generateAbortRef.current = null;
+    },
+    [],
+  );
+  useEffect(() => {
+    if (latestBranchGenerationKeyRef.current === branchGenerationKey) return;
+    latestBranchGenerationKeyRef.current = branchGenerationKey;
+    generateTokenRef.current += 1;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+  }, [branchGenerationKey]);
   const presentation =
     review === null
       ? null
@@ -428,6 +496,150 @@ function CreatePullRequestReviewDialog({
   // From the request itself, so a status re-read after creation cannot unlock the form.
   const busy = running;
   const settled = progress.kind === "created" || progress.kind === "existing";
+  const baseTip =
+    baseBranch === null
+      ? null
+      : (snapshot?.remoteBranches.find((branch) => branch.name === `origin/${baseBranch}`)
+          ?.tipSha ??
+        snapshot?.localBranches.find((branch) => branch.name === baseBranch)?.tipSha ??
+        null);
+  const compareBaseRef =
+    baseTip ??
+    (baseBranch === null
+      ? null
+      : snapshot?.remoteBranches.some((branch) => branch.name === `origin/${baseBranch}`)
+        ? `origin/${baseBranch}`
+        : baseBranch);
+  const compareTargetRef =
+    sourceTip ??
+    (sourceBranch === null
+      ? null
+      : snapshot?.localBranches.some((branch) => branch.name === sourceBranch)
+        ? sourceBranch
+        : snapshot?.remoteBranches.some((branch) => branch.name === `origin/${sourceBranch}`)
+          ? `origin/${sourceBranch}`
+          : sourceBranch);
+  const compareBranchAtom = useMemo(
+    () =>
+      open &&
+      compareBaseRef !== null &&
+      compareTargetRef !== null &&
+      baseBranch !== sourceBranch &&
+      pendingCommitScope === undefined &&
+      gitManagerEnvironment.compareBranch !== undefined
+        ? gitManagerEnvironment.compareBranch({
+            environmentId,
+            input: {
+              cwd,
+              baseBranch: compareBaseRef,
+              targetBranch: compareTargetRef,
+              commitLimit: 1,
+            },
+          })
+        : null,
+    [
+      baseBranch,
+      compareBaseRef,
+      compareTargetRef,
+      cwd,
+      environmentId,
+      open,
+      pendingCommitScope,
+      sourceBranch,
+    ],
+  );
+  const compareBranchQuery = useEnvironmentQuery(compareBranchAtom);
+  const compareBranch = compareBranchQuery.data ?? null;
+  const branchDiffKnownEmpty =
+    (baseBranch !== null && sourceBranch !== null && baseBranch === sourceBranch) ||
+    (baseTip !== null && sourceTip !== undefined && baseTip === sourceTip) ||
+    (compareBranch !== null &&
+      compareBranch.status === "ok" &&
+      compareBranch.aheadCount === 0 &&
+      compareBranch.files.length === 0);
+  const generateContentDisabledReason =
+    vcsEnvironment.generatePullRequestContent === undefined
+      ? `Generating ${noun} content is unavailable in this environment.`
+      : busy
+        ? waitReason
+        : settled
+          ? `This ${noun} has already been created.`
+          : baseBranch === null
+            ? "Select a target branch first."
+            : !commitInput?.featureBranch && baseBranch === review?.head
+              ? "Select a target branch different from the source branch."
+              : branchDiffKnownEmpty && pendingCommitScope === undefined
+                ? `Add commits or pending changes before generating ${noun} content.`
+                : null;
+  const stopGenerateContent = useCallback(() => {
+    generateTokenRef.current += 1;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+    setIsGeneratingContent(false);
+  }, []);
+  const handleGenerateContent = useCallback(async () => {
+    if (generateContentDisabledReason !== null || baseBranch === null) return;
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
+    const token = generateTokenRef.current + 1;
+    generateTokenRef.current = token;
+    const capturedDraftRevision = contentDraftRevisionRef.current;
+    setGenerateContentError(null);
+    setIsGeneratingContent(true);
+    const result = await generatePullRequestContent(
+      {
+        environmentId,
+        input: {
+          cwd,
+          baseBranch,
+          ...(sourceBranch ? { headBranch: sourceBranch } : {}),
+          ...(pendingCommitScope !== undefined ? { pendingCommitScope } : {}),
+        },
+      },
+      { signal: controller.signal },
+    ).finally(() => {
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+      }
+      if (token === generateTokenRef.current) {
+        setIsGeneratingContent(false);
+      }
+    });
+    if (
+      token !== generateTokenRef.current ||
+      contentDraftRevisionRef.current !== capturedDraftRevision
+    ) {
+      return;
+    }
+    if (result._tag === "Failure") {
+      if (isAtomCommandInterrupted(result)) return;
+      const error = squashAtomCommandFailure(result);
+      setGenerateContentError(
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : `Could not generate ${noun} content.`,
+      );
+      return;
+    }
+    const nextTitle = result.value.title.trim();
+    const nextBody = result.value.body.trim();
+    updateDraft((current) => ({
+      ...current,
+      ...(nextTitle.length > 0 ? { editedTitle: nextTitle } : {}),
+      ...(nextBody.length > 0 ? { editedBody: nextBody } : {}),
+    }));
+  }, [
+    baseBranch,
+    cwd,
+    environmentId,
+    generateContentDisabledReason,
+    generatePullRequestContent,
+    noun,
+    pendingCommitScope,
+    sourceBranch,
+    updateDraft,
+  ]);
   const trimmedTitle = title.trim();
   const blockedReason = capabilityBlockedReason ?? review?.blockedReason ?? null;
   const primaryDisabledReason =
@@ -563,18 +775,23 @@ function CreatePullRequestReviewDialog({
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
       if (!nextOpen && running) return;
+      if (!nextOpen) {
+        stopGenerateContent();
+      }
       onOpenChange(nextOpen);
     },
-    [onOpenChange, running],
+    [onOpenChange, running, stopGenerateContent],
   );
   const changeTitle = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
+      contentDraftRevisionRef.current += 1;
       setTitle(event.target.value);
     },
     [setTitle],
   );
   const changeBody = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
+      contentDraftRevisionRef.current += 1;
       setBody(event.target.value);
     },
     [setBody],
@@ -729,7 +946,40 @@ function CreatePullRequestReviewDialog({
       )}
       <section aria-label={`${capitalize(noun)} content`} className="space-y-4">
         <div className="flex flex-col gap-1.5">
-          <Label htmlFor="git-manager-create-pr-title">Title</Label>
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="git-manager-create-pr-title">Title</Label>
+            {isGeneratingContent ? (
+              <Button
+                aria-label={`Stop generating ${noun} content`}
+                className="h-6 gap-1 px-2 text-xs sm:text-xs"
+                size="xs"
+                type="button"
+                variant="outline"
+                onClick={stopGenerateContent}
+              >
+                <SquareIcon aria-hidden="true" className="size-3" />
+                <span>Stop</span>
+              </Button>
+            ) : (
+              <GitManagerDisabledReasonButton
+                className="h-6 gap-1 px-2 text-xs sm:text-xs"
+                disabledReason={generateContentDisabledReason}
+                enabledTitle={`Generate ${noun} title and description`}
+                size="xs"
+                type="button"
+                variant="outline"
+                onClick={() => void handleGenerateContent()}
+              >
+                <SparklesIcon aria-hidden="true" className="size-3.5" />
+                <span>Generate with AI</span>
+              </GitManagerDisabledReasonButton>
+            )}
+          </div>
+          {generateContentError === null ? null : (
+            <p aria-live="polite" className="text-xs text-destructive" role="alert">
+              {generateContentError}
+            </p>
+          )}
           <Input
             aria-invalid={trimmedTitle.length === 0 && review !== null ? "true" : undefined}
             disabled={fieldsDisabled}

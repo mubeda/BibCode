@@ -269,9 +269,9 @@ export function useVcsDiscardAction(scope: SourceControlActionScope) {
 export function useVcsGenerateCommitMessageAction(scope: SourceControlActionScope) {
   const generate = useAtomCommand(vcsEnvironment.generateCommitMessage, { reportFailure: false });
   const action = useCallback(
-    async (input: { filePaths?: string[] }) => {
+    async (input: { filePaths?: string[]; signal?: AbortSignal }) => {
       const target = resolveScope(scope);
-      if (target === null) {
+      if (target === null || !input.filePaths || input.filePaths.length === 0) {
         return AsyncResult.failure<never, VcsActionUnavailableError>(
           Cause.fail(
             new VcsActionUnavailableError({
@@ -282,13 +282,16 @@ export function useVcsGenerateCommitMessageAction(scope: SourceControlActionScop
           ),
         );
       }
-      return generate({
-        environmentId: target.environmentId,
-        input: {
-          cwd: target.cwd,
-          ...(input.filePaths?.length ? { filePaths: input.filePaths } : {}),
+      return generate(
+        {
+          environmentId: target.environmentId,
+          input: {
+            cwd: target.cwd,
+            filePaths: input.filePaths,
+          },
         },
-      });
+        input.signal === undefined ? undefined : { signal: input.signal },
+      );
     },
     [generate, scope],
   );

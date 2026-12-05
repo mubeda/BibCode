@@ -21,7 +21,7 @@ const h = vi.hoisted(() => ({
     error: unknown;
     isRunning: boolean;
   },
-  commandCalls: [] as Array<{ command: unknown; input: unknown }>,
+  commandCalls: [] as Array<{ command: unknown; input: unknown; options?: unknown }>,
   nextCommandResult: undefined as unknown,
   trackCalls: [] as Array<{ scope: unknown; opts: unknown }>,
   resetErrorCalls: [] as Array<{ scope: unknown; operation: unknown }>,
@@ -51,8 +51,8 @@ vi.mock("@effect/atom-react", async (importOriginal) => {
 });
 
 vi.mock("./use-atom-command", () => ({
-  useAtomCommand: (command: unknown) => (input: unknown) => {
-    h.commandCalls.push({ command, input });
+  useAtomCommand: (command: unknown) => (input: unknown, options?: unknown) => {
+    h.commandCalls.push({ command, input, ...(options === undefined ? {} : { options }) });
     return Promise.resolve(h.nextCommandResult);
   },
 }));
@@ -242,16 +242,25 @@ describe("command dispatch on a complete scope", () => {
     expect(h.revalidate).toHaveBeenCalledTimes(1);
   });
 
-  it("generate commit message omits filePaths when empty and includes them otherwise", async () => {
-    await useVcsGenerateCommitMessageAction(fullScope).run({});
-    expect(h.commandCalls[0]!.input).toEqual({ environmentId, input: { cwd: "/repo" } });
+  it("generate commit message rejects omitted or empty filePaths with zero RPC calls and forwards explicit filePaths + signal", async () => {
+    const omitted = await useVcsGenerateCommitMessageAction(fullScope).run({});
+    expect(AsyncResult.isFailure(omitted)).toBe(true);
+    expect(h.commandCalls).toHaveLength(0);
 
-    h.commandCalls.length = 0;
-    await useVcsGenerateCommitMessageAction(fullScope).run({ filePaths: ["x.ts"] });
+    const empty = await useVcsGenerateCommitMessageAction(fullScope).run({ filePaths: [] });
+    expect(AsyncResult.isFailure(empty)).toBe(true);
+    expect(h.commandCalls).toHaveLength(0);
+
+    const controller = new AbortController();
+    await useVcsGenerateCommitMessageAction(fullScope).run({
+      filePaths: ["x.ts"],
+      signal: controller.signal,
+    });
     expect(h.commandCalls[0]!.input).toEqual({
       environmentId,
       input: { cwd: "/repo", filePaths: ["x.ts"] },
     });
+    expect(h.commandCalls[0]!.options).toEqual({ signal: controller.signal });
   });
 
   it("publish repository merges the provider input under the resolved scope", async () => {

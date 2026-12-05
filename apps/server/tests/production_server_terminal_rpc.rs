@@ -3528,6 +3528,7 @@ async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
         bibcode_server::server_settings::UsageAccessSettings {
             claude: bibcode_server::server_settings::ProviderUsageAccess::Ask,
             codex: bibcode_server::server_settings::ProviderUsageAccess::Deny,
+            antigravity: bibcode_server::server_settings::ProviderUsageAccess::Ask,
         },
     );
     let temp = TempDir::new().expect("temporary directory");

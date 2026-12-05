@@ -6,8 +6,8 @@ use std::{
     pin::Pin,
     process::Stdio,
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -22,6 +22,7 @@ use tokio::{
     process::Command,
     sync::Mutex,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     process::configure_background_command,
@@ -277,9 +278,61 @@ pub struct ProviderUsageService {
     fetchers: Arc<BTreeMap<ProviderUsageProvider, ProviderUsageFetcher>>,
     now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
     state: Arc<Mutex<ProviderUsageState>>,
+    monotonic_now: Arc<dyn Fn() -> Duration + Send + Sync>,
     codex_access_epoch: Arc<AtomicU64>,
     consume_codex_reset: ConsumeCodexReset,
     codex_reset_lock: Arc<Mutex<()>>,
+    /// Providers whose fetch runs as one attempt at a time with its own server-enforced floor
+    /// (Antigravity).
+    single_flights: Arc<BTreeMap<ProviderUsageProvider, Arc<StdMutex<SingleFlight>>>>,
+}
+
+/// One attempt at a time for a provider whose fetch is expensive. The attempt is a task of its
+/// own: a caller that goes away neither stops it nor loses its result for the others, and its
+/// result is committed once.
+#[derive(Default)]
+struct SingleFlight {
+    /// The running attempt; a caller that arrives meanwhile waits for its result.
+    running: Option<RunningAttempt>,
+    /// Monotonic admission timestamp when the last attempt that spawned the provider's command was
+    /// admitted. Recorded at admission using the monotonic clock so neither backward nor forward
+    /// wall-clock jumps can bypass the 5-minute server floor and a slow read never drifts past the
+    /// 300s schedule.
+    cooldown_monotonic: Option<Duration>,
+    /// Set at shutdown: no attempt starts after it.
+    closed: bool,
+}
+
+/// The service owns a running attempt: its result channel and the token that stops it on
+/// timeout, revocation, or shutdown.
+struct RunningAttempt {
+    receiver: tokio::sync::watch::Receiver<Option<ProviderUsageSnapshot>>,
+    cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+struct UsageAttempt {
+    cancel: CancellationToken,
+    spawned: Arc<AtomicBool>,
+}
+
+tokio::task_local! {
+    static USAGE_ATTEMPT: UsageAttempt;
+}
+
+/// Called by a fetch once its usage command was spawned.
+pub(super) fn note_usage_spawned() {
+    let _ = USAGE_ATTEMPT.try_with(|attempt| {
+        attempt.spawned.store(true, Ordering::SeqCst);
+    });
+}
+
+/// The token a fetch's processes must stop on: cancelled at the attempt's deadline, consent
+/// revocation, and service shutdown. Outside an attempt, a token nothing cancels.
+pub(super) fn attempt_cancellation() -> CancellationToken {
+    USAGE_ATTEMPT
+        .try_with(|attempt| attempt.cancel.child_token())
+        .unwrap_or_default()
 }
 
 struct CodexResetWorkerGuard {
@@ -340,6 +393,7 @@ impl ProviderUsageService {
         now: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
         initial_consent: crate::server_settings::UsageAccessSettings,
     ) -> Self {
+        let monotonic_epoch = std::time::Instant::now();
         Self {
             fetchers: Arc::new(
                 fetchers
@@ -352,9 +406,14 @@ impl ProviderUsageService {
                 usage_access: initial_consent,
                 ..ProviderUsageState::default()
             })),
+            monotonic_now: Arc::new(move || monotonic_epoch.elapsed()),
             codex_access_epoch: Arc::new(AtomicU64::new(0)),
             consume_codex_reset: production_codex_rate_limit_reset_consumer(),
             codex_reset_lock: Arc::new(Mutex::new(())),
+            single_flights: Arc::new(BTreeMap::from([(
+                ProviderUsageProvider::Antigravity,
+                Arc::default(),
+            )])),
         }
     }
 
@@ -365,6 +424,7 @@ impl ProviderUsageService {
         for (provider, access) in [
             (ProviderUsageProvider::Claude, next.claude),
             (ProviderUsageProvider::Codex, next.codex),
+            (ProviderUsageProvider::Antigravity, next.antigravity),
         ] {
             if access != crate::server_settings::ProviderUsageAccess::Allow {
                 if provider == ProviderUsageProvider::Codex
@@ -384,8 +444,28 @@ impl ProviderUsageService {
                         handle.abort();
                     }
                 }
+                // Cancel any in-flight single-flight attempt atomically while holding
+                // `self.state` (lock order is strictly `self.state` -> `flight`), preserving
+                // `cooldown_from_ms` / `cooldown_monotonic` so toggling consent cannot bypass
+                // the 5-minute server floor.
+                if let Some(flight) = self.single_flights.get(&provider) {
+                    let held = flight.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(running) = held.running.as_ref() {
+                        running.cancel.cancel();
+                    }
+                }
             }
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_monotonic_clock(
+        mut self,
+        monotonic_now: Arc<dyn Fn() -> Duration + Send + Sync>,
+    ) -> Self {
+        self.monotonic_now = monotonic_now;
+        self
     }
 
     #[cfg(test)]
@@ -437,12 +517,11 @@ impl ProviderUsageService {
                         }
                         Some(crate::server_settings::ProviderUsageAccess::Allow) | None => {
                             state.snapshots.get(&provider).cloned().unwrap_or_else(|| {
-                                let message = if provider == ProviderUsageProvider::Antigravity {
-                                    antigravity::MESSAGE_UNAVAILABLE
-                                } else {
-                                    "Provider usage has not been fetched yet."
-                                };
-                                unavailable_snapshot(provider, read_at, message)
+                                unavailable_snapshot(
+                                    provider,
+                                    read_at,
+                                    "Provider usage has not been fetched yet.",
+                                )
                             })
                         }
                     };
@@ -564,26 +643,202 @@ impl ProviderUsageService {
         if selected_providers.as_ref().is_some_and(Vec::is_empty) {
             return self.read_selected(Some(&[])).await;
         }
-        // Antigravity quota polling (`agy -p "/usage"`) has been removed (#429): never spawn a
-        // fetcher or consume the Claude/Codex refresh throttle for an Antigravity-only request.
-        if let Some(named) = selected_providers {
-            let pollable: Vec<_> = named
-                .iter()
-                .copied()
-                .filter(|provider| *provider != ProviderUsageProvider::Antigravity)
-                .collect();
-            if pollable.is_empty() {
-                return self.read_selected(Some(&named)).await;
-            }
+        let Some(named) = selected_providers else {
+            return self.refresh_legacy(None, None, policy).await;
+        };
+        if !named
+            .iter()
+            .any(|provider| self.single_flights.contains_key(provider))
+        {
             return self
-                .refresh_legacy(Some(pollable), Some(named), policy)
+                .refresh_legacy(Some(named.clone()), Some(named), policy)
                 .await;
         }
-        self.refresh_legacy(None, None, policy).await
+        let (flights, legacy): (Vec<_>, Vec<_>) = named
+            .iter()
+            .copied()
+            .partition(|provider| self.single_flights.contains_key(provider));
+        // The 30-second legacy slot only ever throttles Claude/Codex; Antigravity has its own
+        // server-enforced 5-minute floor.
+        let legacy_refresh = async {
+            if !legacy.is_empty() {
+                self.refresh_legacy(Some(legacy), Some(named.clone()), policy)
+                    .await;
+            }
+        };
+        let attempts =
+            futures_util::future::join_all(flights.into_iter().map(|provider| async move {
+                (provider, self.join_single_flight(provider).await)
+            }));
+        let ((), _) = tokio::join!(legacy_refresh, attempts);
+        self.read_selected(Some(&named)).await
     }
 
-    /// Runtime shutdown hook kept for teardown sequencing before process ownership freezes.
-    pub async fn shutdown(&self) {}
+    /// Waits for the running attempt, or starts one unless consent is not `Allow` or the
+    /// server-enforced 5-minute monotonic floor is still active (applies to BOTH automatic and
+    /// forced refreshes). Consent check and cancellable-attempt registration happen atomically
+    /// under `self.state` -> `flight` so concurrent revocation can never miss an admitted attempt.
+    /// `None` means "read the cache".
+    async fn join_single_flight(
+        &self,
+        provider: ProviderUsageProvider,
+    ) -> Option<ProviderUsageSnapshot> {
+        let flight = self.single_flights.get(&provider)?;
+        let mono_now = (self.monotonic_now)();
+        let mut receiver = {
+            let state = self.state.lock().await;
+            if usage_access_for_provider(state.usage_access, provider)
+                != Some(crate::server_settings::ProviderUsageAccess::Allow)
+            {
+                return None;
+            }
+            let mut held = flight.lock().unwrap_or_else(PoisonError::into_inner);
+            if held.closed {
+                return None;
+            }
+            // A closed channel is an attempt that died without answering: start another.
+            match held
+                .running
+                .as_ref()
+                .map(|running| running.receiver.clone())
+                .filter(|running| running.has_changed().is_ok())
+            {
+                Some(running) => running,
+                None => {
+                    if let Some(admitted) = held.cooldown_monotonic
+                        && mono_now.saturating_sub(admitted)
+                            < Duration::from_millis(antigravity::MIN_INTERVAL_MS as u64)
+                    {
+                        return None;
+                    }
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let cancel = CancellationToken::new();
+                    tokio::spawn(self.clone().run_single_flight(
+                        provider,
+                        sender,
+                        cancel.clone(),
+                        mono_now,
+                    ));
+                    held.running = Some(RunningAttempt {
+                        receiver: receiver.clone(),
+                        cancel,
+                    });
+                    receiver
+                }
+            }
+        };
+        receiver
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|snapshot| snapshot.clone())
+    }
+
+    /// Closes Antigravity admission, stops a running attempt through its token and waits for it,
+    /// processes reaped included. The runtime calls it before process ownership is frozen.
+    pub async fn shutdown(&self) {
+        let attempts: Vec<_> = self
+            .single_flights
+            .values()
+            .filter_map(|flight| {
+                let mut held = flight.lock().unwrap_or_else(PoisonError::into_inner);
+                held.closed = true;
+                let running = held.running.as_ref()?;
+                running.cancel.cancel();
+                Some(running.receiver.clone())
+            })
+            .collect();
+        for mut attempt in attempts {
+            while attempt.changed().await.is_ok() {}
+        }
+    }
+
+    /// One attempt: fetch under one deadline, commit once if consent is still `Allow`, release
+    /// the flight, then answer every waiter. The flight is released only after the fetch task has
+    /// stopped.
+    async fn run_single_flight(
+        self,
+        provider: ProviderUsageProvider,
+        sender: tokio::sync::watch::Sender<Option<ProviderUsageSnapshot>>,
+        cancel: CancellationToken,
+        admitted_monotonic: Duration,
+    ) {
+        let read_at = (self.now)();
+        {
+            let mut state = self.state.lock().await;
+            state.active_refreshes = state.active_refreshes.saturating_add(1);
+        }
+        let spawned = Arc::new(AtomicBool::new(false));
+        let snapshot = match self.fetchers.get(&provider).cloned() {
+            None => {
+                unavailable_snapshot(provider, read_at, "Provider usage fetcher is unavailable.")
+            }
+            Some(fetcher) => {
+                let attempt = UsageAttempt {
+                    cancel: cancel.clone(),
+                    spawned: spawned.clone(),
+                };
+                // The factory runs inside the task too: a panic anywhere ends only the task.
+                let mut fetch = tokio::spawn(
+                    USAGE_ATTEMPT.scope(attempt, async move { (fetcher.fetch)().await }),
+                );
+                // One deadline covers the settings read, probes, usage read, and cleanup.
+                let settled = tokio::select! {
+                    joined = &mut fetch => Some(joined),
+                    () = tokio::time::sleep(antigravity::ATTEMPT_DEADLINE) => None,
+                    () = cancel.cancelled() => None,
+                };
+                let joined = match settled {
+                    Some(joined) => joined,
+                    None => {
+                        // Stop the processes through the supervisor, let it reap them, and stop
+                        // a fetch that ignores the token: it never outlives the flight.
+                        cancel.cancel();
+                        match tokio::time::timeout(antigravity::CLEANUP_GRACE, &mut fetch).await {
+                            Ok(joined) => joined,
+                            Err(_) => {
+                                fetch.abort();
+                                fetch.await
+                            }
+                        }
+                    }
+                };
+                match joined {
+                    Ok(Ok(snapshot)) => snapshot,
+                    Ok(Err(error)) => error_snapshot(provider, read_at, error.message),
+                    Err(_) => {
+                        tracing::warn!(?provider, "provider usage attempt failed or was stopped");
+                        error_snapshot(provider, read_at, antigravity::MESSAGE_TRANSIENT.to_owned())
+                    }
+                }
+            }
+        };
+        let ran = spawned.load(Ordering::SeqCst);
+        let committed = {
+            let mut state = self.state.lock().await;
+            state.active_refreshes = state.active_refreshes.saturating_sub(1);
+            if usage_access_for_provider(state.usage_access, provider)
+                == Some(crate::server_settings::ProviderUsageAccess::Allow)
+                && !cancel.is_cancelled()
+            {
+                let snapshot = retain_last_good_usage(state.snapshots.get(&provider), snapshot);
+                state.snapshots.insert(provider, snapshot.clone());
+                Some(snapshot)
+            } else {
+                None
+            }
+        };
+        if let Some(flight) = self.single_flights.get(&provider) {
+            let mut held = flight.lock().unwrap_or_else(PoisonError::into_inner);
+            held.running = None;
+            if ran {
+                held.cooldown_monotonic = Some(admitted_monotonic);
+            }
+        }
+        if let Some(committed) = committed {
+            sender.send_replace(Some(committed));
+        }
+    }
 
     async fn refresh_legacy(
         &self,
@@ -835,10 +1090,14 @@ fn production_codex_rate_limit_reset_consumer() -> ConsumeCodexReset {
 
 #[must_use]
 pub fn production_fetchers(
-    _settings: crate::server_settings::ProviderSettingsStore,
-    _attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
+    settings: crate::server_settings::ProviderSettingsStore,
+    attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
 ) -> Vec<ProviderUsageFetcher> {
-    vec![claude_fetcher(), codex_fetcher()]
+    vec![
+        claude_fetcher(),
+        codex_fetcher(),
+        antigravity::fetcher(settings, attribution),
+    ]
 }
 
 fn claude_fetcher() -> ProviderUsageFetcher {
@@ -1489,7 +1748,7 @@ const fn usage_access_for_provider(
     match provider {
         ProviderUsageProvider::Claude => Some(settings.claude),
         ProviderUsageProvider::Codex => Some(settings.codex),
-        ProviderUsageProvider::Antigravity => None,
+        ProviderUsageProvider::Antigravity => Some(settings.antigravity),
     }
 }
 
@@ -2968,7 +3227,7 @@ done"#,
                 None
             )
             .len(),
-            2
+            3
         );
     }
 
@@ -3088,7 +3347,7 @@ done"#,
         );
         assert_eq!(
             antigravity_of(&named).error.as_deref(),
-            Some(antigravity::MESSAGE_UNAVAILABLE)
+            Some("Provider usage fetcher is unavailable.")
         );
 
         let fresh_codex = Arc::new(AtomicUsize::new(0));
@@ -3142,11 +3401,13 @@ done"#,
     }
 
     #[tokio::test]
-    async fn targeted_forced_antigravity_refresh_spawns_no_agy_cli_processes() {
+    async fn antigravity_usage_respects_consent_and_enforces_five_minute_floor_across_forced_refreshes()
+     {
         let temp = tempfile::tempdir().expect("tempdir");
         let state_dir = temp.path().join("state");
         std::fs::create_dir_all(&state_dir).expect("state dir");
         let invocations = temp.path().join("invocations.log");
+        let usage_json = r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2026-11-22T02:28:19Z"}]}]}}}"#;
         #[cfg(unix)]
         let fake_agy = {
             use std::os::unix::fs::PermissionsExt;
@@ -3154,8 +3415,9 @@ done"#,
             std::fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\necho '1.5.13'\n",
-                    invocations.display()
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--version\" ]; then printf '1.5.22'; exit 0; fi\nif [ \"$1\" = \"--help\" ]; then printf 'Usage: agy --settings <json>\\n'; exit 0; fi\nprintf '%s' '{}'\n",
+                    invocations.display(),
+                    usage_json,
                 ),
             )
             .expect("write fake agy");
@@ -3170,8 +3432,9 @@ done"#,
             std::fs::write(
                 &script,
                 format!(
-                    "@echo off\r\necho %*>>\"{}\"\r\necho 1.5.13\r\n",
-                    invocations.display()
+                    "@echo off\r\necho %*>>\"{}\"\r\nif \"%1\"==\"--version\" (echo 1.5.22& exit /b 0)\r\nif \"%1\"==\"--help\" (echo Usage: agy --settings ^<json^>& exit /b 0)\r\necho {}\r\n",
+                    invocations.display(),
+                    usage_json,
                 ),
             )
             .expect("write fake agy");
@@ -3193,25 +3456,131 @@ done"#,
         )
         .expect("write settings");
 
+        let clock = Arc::new(std::sync::Mutex::new(OffsetDateTime::now_utc()));
+        let mono = Arc::new(AtomicU64::new(1_000));
         let fetchers = production_fetchers(
             crate::server_settings::ProviderSettingsStore::new(&state_dir),
             None,
         );
-        let service = ProviderUsageService::new(fetchers, Arc::new(OffsetDateTime::now_utc));
-        let refreshed = service
+        // Default consent is Ask -> forced refresh MUST spawn zero processes.
+        let service = ProviderUsageService::with_usage_access_consent(
+            fetchers,
+            Arc::new({
+                let clock = clock.clone();
+                move || *clock.lock().expect("clock")
+            }),
+            crate::server_settings::UsageAccessSettings::default(),
+        )
+        .with_monotonic_clock({
+            let mono = mono.clone();
+            Arc::new(move || Duration::from_secs(mono.load(Ordering::SeqCst)))
+        });
+        let denied_by_ask = service
             .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
             .await;
-        let antigravity = refreshed
-            .providers
-            .iter()
-            .find(|snapshot| snapshot.provider == ProviderUsageProvider::Antigravity)
-            .expect("targeted refresh returns unavailable snapshot");
-        assert_eq!(antigravity.status, ProviderUsageStatus::Unavailable);
+        assert_eq!(
+            antigravity_of(&denied_by_ask).status,
+            ProviderUsageStatus::Unavailable
+        );
+        assert_eq!(
+            antigravity_of(&denied_by_ask).usage_access,
+            Some(crate::server_settings::ProviderUsageAccess::Ask)
+        );
         assert!(
             !invocations.exists(),
-            "targeted forced antigravity refresh must never spawn agy (--version or -p /usage); logged: {:?}",
-            std::fs::read_to_string(&invocations).ok()
+            "Ask consent must spawn zero agy processes"
         );
+
+        // Grant Antigravity usage access -> first refresh probes & fetches usage.
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Ask,
+                antigravity: crate::server_settings::ProviderUsageAccess::Allow,
+            })
+            .await;
+        let first = service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(antigravity_of(&first).status, ProviderUsageStatus::Ok);
+        let calls_after_first: Vec<String> = std::fs::read_to_string(&invocations)
+            .expect("invocations")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let usage_spawns =
+            |calls: &[String]| calls.iter().filter(|line| line.contains("/usage")).count();
+        assert_eq!(usage_spawns(&calls_after_first), 1);
+
+        // 30 seconds later, even a FORCED manual refresh respects the 5-minute server floor
+        // and spawns zero additional `agy` processes!
+        *clock.lock().expect("clock") += time::Duration::seconds(30);
+        mono.fetch_add(30, Ordering::SeqCst);
+        let throttled = service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(antigravity_of(&throttled).status, ProviderUsageStatus::Ok);
+        let calls_after_30s: Vec<String> = std::fs::read_to_string(&invocations)
+            .expect("invocations")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            usage_spawns(&calls_after_30s),
+            1,
+            "forced refresh 30s later must respect Antigravity 5-minute floor"
+        );
+
+        // Revoking and re-allowing inside 5 minutes clears cache on revoke and still enforces
+        // the 5-minute floor when re-allowed!
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Ask,
+                antigravity: crate::server_settings::ProviderUsageAccess::Deny,
+            })
+            .await;
+        let revoked = service
+            .read_selected(Some(&[ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(
+            antigravity_of(&revoked).status,
+            ProviderUsageStatus::Unavailable
+        );
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Ask,
+                antigravity: crate::server_settings::ProviderUsageAccess::Allow,
+            })
+            .await;
+        service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        let calls_after_toggle: Vec<String> = std::fs::read_to_string(&invocations)
+            .expect("invocations")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            usage_spawns(&calls_after_toggle),
+            1,
+            "toggling consent must not bypass Antigravity 5-minute floor"
+        );
+
+        // Once 5 minutes have elapsed since the first read, a refresh runs cleanly.
+        *clock.lock().expect("clock") += time::Duration::seconds(270);
+        mono.fetch_add(270, Ordering::SeqCst);
+        let second = service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(antigravity_of(&second).status, ProviderUsageStatus::Ok);
+        let calls_after_300s: Vec<String> = std::fs::read_to_string(&invocations)
+            .expect("invocations")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(usage_spawns(&calls_after_300s), 2);
     }
 
     #[test]
@@ -3283,6 +3652,7 @@ done"#,
             crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Ask,
                 codex: crate::server_settings::ProviderUsageAccess::Deny,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             },
         )
         .with_codex_rate_limit_reset_consumer({
@@ -3341,6 +3711,7 @@ done"#,
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Allow,
                 codex: crate::server_settings::ProviderUsageAccess::Deny,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             })
             .await;
 
@@ -3482,6 +3853,7 @@ done"#,
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Ask,
                 codex: crate::server_settings::ProviderUsageAccess::Allow,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             })
             .await;
 
@@ -3515,6 +3887,7 @@ done"#,
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Allow,
                 codex: crate::server_settings::ProviderUsageAccess::Allow,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             })
             .await;
         let _ = codex_release_tx.send(());
@@ -3612,6 +3985,7 @@ done"#,
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Ask,
                 codex: crate::server_settings::ProviderUsageAccess::Allow,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             })
             .await;
 
@@ -3699,6 +4073,7 @@ done"#,
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Allow,
                 codex: crate::server_settings::ProviderUsageAccess::Deny,
+                antigravity: crate::server_settings::ProviderUsageAccess::Ask,
             })
             .await;
 
@@ -4030,5 +4405,240 @@ done"#,
             Some(0)
         );
         assert_eq!(fetch_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn antigravity_usage_monotonic_floor_resists_clock_jumps_and_uses_admission_time() {
+        let base_ts = OffsetDateTime::now_utc().unix_timestamp();
+        let wall_clock = Arc::new(std::sync::atomic::AtomicI64::new(base_ts));
+        let mono_clock = Arc::new(AtomicU64::new(1_000));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let wall_for_fetch = wall_clock.clone();
+        let mono_for_fetch = mono_clock.clone();
+        let spawns_for_fetch = spawns.clone();
+
+        let service = ProviderUsageService::with_usage_access_consent(
+            vec![ProviderUsageFetcher {
+                provider: ProviderUsageProvider::Antigravity,
+                fetch: Arc::new(move || {
+                    let wall_clock = wall_for_fetch.clone();
+                    let mono_clock = mono_for_fetch.clone();
+                    let spawns = spawns_for_fetch.clone();
+                    Box::pin(async move {
+                        note_usage_spawned();
+                        spawns.fetch_add(1, Ordering::SeqCst);
+                        // Simulate a 2-second read where both clocks advance while running.
+                        wall_clock.fetch_add(2, Ordering::SeqCst);
+                        mono_clock.fetch_add(2, Ordering::SeqCst);
+                        let now =
+                            OffsetDateTime::from_unix_timestamp(wall_clock.load(Ordering::SeqCst))
+                                .unwrap();
+                        Ok(ProviderUsageSnapshot {
+                            provider: ProviderUsageProvider::Antigravity,
+                            status: ProviderUsageStatus::Ok,
+                            session: Some(ProviderUsageWindow {
+                                used_percent: 25,
+                                window_minutes: 300,
+                                resets_at: None,
+                                reset_description: None,
+                            }),
+                            weekly: None,
+                            fable_weekly: None,
+                            window_groups: Vec::new(),
+                            plan_type: None,
+                            rate_limit_reset_credits: None,
+                            updated_at: now,
+                            error: None,
+                            metadata: BTreeMap::new(),
+                            usage_access: Some(crate::server_settings::ProviderUsageAccess::Allow),
+                        })
+                    })
+                }),
+            }],
+            {
+                let wall_clock = wall_clock.clone();
+                Arc::new(move || {
+                    OffsetDateTime::from_unix_timestamp(wall_clock.load(Ordering::SeqCst)).unwrap()
+                })
+            },
+            crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Ask,
+                codex: crate::server_settings::ProviderUsageAccess::Ask,
+                antigravity: crate::server_settings::ProviderUsageAccess::Allow,
+            },
+        )
+        .with_monotonic_clock({
+            let mono_clock = mono_clock.clone();
+            Arc::new(move || Duration::from_secs(mono_clock.load(Ordering::SeqCst)))
+        });
+
+        // 1. Initial read admitted at mono=1000 (finishes at mono=1002).
+        service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 2. Wall clock jumps backward by 10 minutes: monotonic admission floor MUST still block.
+        wall_clock.store(base_ts - 600, Ordering::SeqCst);
+        service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "wall-clock rollback must never bypass the 5-minute server floor"
+        );
+
+        // 3. Wall clock jumps forward by 10 minutes while monotonic is still at 1002s:
+        // monotonic floor MUST still block!
+        wall_clock.store(base_ts + 600, Ordering::SeqCst);
+        service
+            .refresh_forced(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "forward wall-clock jump must never bypass the 5-minute monotonic server floor"
+        );
+
+        // 4. Exactly 300 seconds after ADMISSION (mono=1300, even though finish was mono=1002):
+        // next scheduled poll MUST be admitted (no 10-minute drift skip).
+        mono_clock.store(1_300, Ordering::SeqCst);
+        service
+            .refresh(Some(vec![ProviderUsageProvider::Antigravity]))
+            .await;
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "admission-time monotonic cooldown must admit the next refresh right at t0 + 300s"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_refresh_does_not_resurrect_revoked_and_reallowed_antigravity_snapshot() {
+        let now = OffsetDateTime::now_utc();
+        let agy_finished = Arc::new(tokio::sync::Notify::new());
+        let release_claude = Arc::new(tokio::sync::Notify::new());
+        let agy_finished_for_fetch = agy_finished.clone();
+        let release_claude_for_fetch = release_claude.clone();
+
+        let service = ProviderUsageService::with_usage_access_consent(
+            vec![
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Claude,
+                    fetch: Arc::new(move || {
+                        let release_claude = release_claude_for_fetch.clone();
+                        Box::pin(async move {
+                            release_claude.notified().await;
+                            Ok(ProviderUsageSnapshot {
+                                provider: ProviderUsageProvider::Claude,
+                                status: ProviderUsageStatus::Ok,
+                                session: None,
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: Some(
+                                    crate::server_settings::ProviderUsageAccess::Allow,
+                                ),
+                            })
+                        })
+                    }),
+                },
+                ProviderUsageFetcher {
+                    provider: ProviderUsageProvider::Antigravity,
+                    fetch: Arc::new(move || {
+                        let agy_finished = agy_finished_for_fetch.clone();
+                        Box::pin(async move {
+                            note_usage_spawned();
+                            agy_finished.notify_one();
+                            Ok(ProviderUsageSnapshot {
+                                provider: ProviderUsageProvider::Antigravity,
+                                status: ProviderUsageStatus::Ok,
+                                session: Some(ProviderUsageWindow {
+                                    used_percent: 42,
+                                    window_minutes: 300,
+                                    resets_at: None,
+                                    reset_description: None,
+                                }),
+                                weekly: None,
+                                fable_weekly: None,
+                                window_groups: Vec::new(),
+                                plan_type: None,
+                                rate_limit_reset_credits: None,
+                                updated_at: now,
+                                error: None,
+                                metadata: BTreeMap::new(),
+                                usage_access: Some(
+                                    crate::server_settings::ProviderUsageAccess::Allow,
+                                ),
+                            })
+                        })
+                    }),
+                },
+            ],
+            Arc::new(move || now),
+            crate::server_settings::UsageAccessSettings::all_allowed(),
+        );
+
+        let refresh_handle = tokio::spawn({
+            let service = service.clone();
+            async move {
+                service
+                    .refresh_forced(Some(vec![
+                        ProviderUsageProvider::Claude,
+                        ProviderUsageProvider::Antigravity,
+                    ]))
+                    .await
+            }
+        });
+
+        agy_finished.notified().await;
+        // Wait briefly for Antigravity single-flight to commit into state, then revoke & re-allow
+        // Antigravity while Claude is still finishing.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = service
+                    .read_selected(Some(&[ProviderUsageProvider::Antigravity]))
+                    .await;
+                if current.providers.iter().any(|p| {
+                    p.provider == ProviderUsageProvider::Antigravity
+                        && p.status == ProviderUsageStatus::Ok
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("antigravity committed");
+
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
+                claude: crate::server_settings::ProviderUsageAccess::Allow,
+                codex: crate::server_settings::ProviderUsageAccess::Allow,
+                antigravity: crate::server_settings::ProviderUsageAccess::Deny,
+            })
+            .await;
+        service
+            .on_usage_access_changed(crate::server_settings::UsageAccessSettings::all_allowed())
+            .await;
+        release_claude.notify_one();
+
+        let result = refresh_handle.await.expect("refresh completes");
+        let agy = result
+            .providers
+            .iter()
+            .find(|p| p.provider == ProviderUsageProvider::Antigravity)
+            .expect("antigravity slot");
+        assert_eq!(
+            agy.status,
+            ProviderUsageStatus::Unavailable,
+            "mixed refresh must not resurrect a pre-revocation Antigravity snapshot after revoke + re-allow"
+        );
     }
 }

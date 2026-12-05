@@ -3,7 +3,14 @@ import type {
   GitManagerCoAuthor,
   GitManagerUndoCommitResult,
 } from "@bibcode/contracts";
-import { BotIcon, Settings2Icon, SparklesIcon, UserPlusIcon, XIcon } from "lucide-react";
+import {
+  BotIcon,
+  Settings2Icon,
+  SparklesIcon,
+  SquareIcon,
+  UserPlusIcon,
+  XIcon,
+} from "lucide-react";
 import {
   memo,
   type ChangeEvent,
@@ -58,7 +65,9 @@ export interface GitManagerCommitBoxProps {
   } | null;
   readonly workingTreeDirty?: boolean;
   readonly onUndo?: () => Promise<GitManagerUndoCommitResult | null>;
-  readonly onGenerateCommitMessage?: (() => Promise<string | null>) | undefined;
+  readonly onGenerateCommitMessage?:
+    | ((options?: { signal?: AbortSignal }) => Promise<string | null>)
+    | undefined;
   readonly generateCommitMessageDisabledReason?: string | null | undefined;
   readonly reviewDisabledReason?: string | null | undefined;
   readonly reviewLauncher?: GitManagerReviewLauncher | null | undefined;
@@ -113,29 +122,35 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
   const [isAmending, setIsAmending] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const scopeKey = `${scope.environmentId}\u0000${scope.cwd}`;
-  const [trackedScopeKey, setTrackedScopeKey] = useState(scopeKey);
+  const generationScopeKey = `${scopeKey}\u0000${includedPaths.join("\u0000")}`;
+  const [trackedScopeKey, setTrackedScopeKey] = useState(generationScopeKey);
   const [isGeneratingMessage, setIsGeneratingMessage] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
-  if (trackedScopeKey !== scopeKey) {
-    setTrackedScopeKey(scopeKey);
+  if (trackedScopeKey !== generationScopeKey) {
+    setTrackedScopeKey(generationScopeKey);
     setIsGeneratingMessage(false);
     setGenerateError(null);
   }
   const submittingRef = useRef(false);
   const generateTokenRef = useRef(0);
+  const generateAbortRef = useRef<AbortController | null>(null);
   const draftRevisionRef = useRef(0);
-  const latestScopeKeyRef = useRef(scopeKey);
+  const latestScopeKeyRef = useRef(generationScopeKey);
   const latestMessageRef = useRef(message);
   useLayoutEffect(() => {
-    if (latestScopeKeyRef.current !== scopeKey) {
+    if (latestScopeKeyRef.current !== generationScopeKey) {
       generateTokenRef.current += 1;
+      generateAbortRef.current?.abort();
+      generateAbortRef.current = null;
     }
-    latestScopeKeyRef.current = scopeKey;
+    latestScopeKeyRef.current = generationScopeKey;
     latestMessageRef.current = message;
   });
   useEffect(() => {
     return () => {
       generateTokenRef.current += 1;
+      generateAbortRef.current?.abort();
+      generateAbortRef.current = null;
     };
   }, []);
   const { summary, description } = splitDraftMessage(message);
@@ -276,8 +291,17 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
       restored.coAuthors,
     );
   }, [onUndo, restoreUndo]);
+  const handleStopGenerateCommitMessage = useCallback(() => {
+    generateTokenRef.current += 1;
+    generateAbortRef.current?.abort();
+    generateAbortRef.current = null;
+    setIsGeneratingMessage(false);
+  }, []);
   const handleGenerateCommitMessage = useCallback(async () => {
     if (onGenerateCommitMessage === undefined || effectiveGenerateDisabledReason !== null) return;
+    generateAbortRef.current?.abort();
+    const controller = new AbortController();
+    generateAbortRef.current = controller;
     const requestToken = generateTokenRef.current + 1;
     generateTokenRef.current = requestToken;
     const capturedScopeKey = latestScopeKeyRef.current;
@@ -286,7 +310,7 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
     setGenerateError(null);
     setIsGeneratingMessage(true);
     try {
-      const generated = await onGenerateCommitMessage();
+      const generated = await onGenerateCommitMessage({ signal: controller.signal });
       if (
         requestToken !== generateTokenRef.current ||
         capturedScopeKey !== latestScopeKeyRef.current ||
@@ -300,6 +324,7 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
       }
     } catch (error) {
       if (
+        controller.signal.aborted ||
         requestToken !== generateTokenRef.current ||
         capturedScopeKey !== latestScopeKeyRef.current
       ) {
@@ -311,6 +336,9 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
           : "Could not generate a commit message.",
       );
     } finally {
+      if (generateAbortRef.current === controller) {
+        generateAbortRef.current = null;
+      }
       if (
         requestToken === generateTokenRef.current &&
         capturedScopeKey === latestScopeKeyRef.current
@@ -351,18 +379,32 @@ export const GitManagerCommitBox = memo(function GitManagerCommitBox({
               Summary
             </label>
             {onGenerateCommitMessage !== undefined ? (
-              <GitManagerDisabledReasonButton
-                className="h-6 gap-1 px-2 text-xs sm:text-xs"
-                disabledReason={effectiveGenerateDisabledReason}
-                enabledTitle="Generate commit message"
-                size="xs"
-                type="button"
-                variant="outline"
-                onClick={() => void handleGenerateCommitMessage()}
-              >
-                <SparklesIcon aria-hidden="true" className="size-3.5" />
-                <span>{isGeneratingMessage ? "Generating…" : "Generate commit message"}</span>
-              </GitManagerDisabledReasonButton>
+              isGeneratingMessage ? (
+                <Button
+                  aria-label="Stop generating commit message"
+                  className="h-6 gap-1 px-2 text-xs sm:text-xs"
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  onClick={handleStopGenerateCommitMessage}
+                >
+                  <SquareIcon aria-hidden="true" className="size-3" />
+                  <span>Stop</span>
+                </Button>
+              ) : (
+                <GitManagerDisabledReasonButton
+                  className="h-6 gap-1 px-2 text-xs sm:text-xs"
+                  disabledReason={effectiveGenerateDisabledReason}
+                  enabledTitle="Generate commit message"
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                  onClick={() => void handleGenerateCommitMessage()}
+                >
+                  <SparklesIcon aria-hidden="true" className="size-3.5" />
+                  <span>Generate commit message</span>
+                </GitManagerDisabledReasonButton>
+              )
             ) : null}
           </div>
           <Input

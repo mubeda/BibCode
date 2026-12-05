@@ -22,8 +22,10 @@ import * as Option from "effect/Option";
 import * as Random from "effect/Random";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import * as Socket from "effect/socket/Socket";
+import { Atom, AtomRegistry } from "effect/reactivity";
 
 import { splitIntoRecords } from "../e2ee/frame.ts";
 import { createNkResponder, derivePublicKey } from "../e2ee/noise.ts";
@@ -37,6 +39,8 @@ import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
 import * as ConnectionDriver from "../connection/driver.ts";
 import * as ConnectionProfileStore from "../connection/profileStore.ts";
 import * as ConnectionResolver from "../connection/resolver.ts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
 import {
   BearerConnectionTarget,
@@ -47,6 +51,8 @@ import {
 } from "../connection/model.ts";
 import * as RpcSession from "./session.ts";
 import { createOrderedTerminalInputBinding } from "../state/orderedTerminalInput.ts";
+import { isAtomCommandInterrupted, runAtomCommand } from "../state/runtime.ts";
+import { createVcsEnvironmentAtoms } from "../state/vcs.ts";
 
 type SocketEventType = "open" | "message" | "close" | "error";
 type SocketEvent = {
@@ -3134,5 +3140,82 @@ describe("RpcSessionFactory", () => {
           }
         }),
       ),
+  );
+
+  it.effect(
+    "aborting runAtomCommand on vcs.generateCommitMessage sends an Interrupt frame over the WebSocket",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { factory, sockets } = yield* makeFactory();
+          const session = yield* factory.connect(PREPARED);
+          const ready = yield* Effect.forkChild(session.ready);
+          const socket = yield* awaitSocket(sockets);
+          socket.open();
+          yield* completeInitialConfig(socket);
+          yield* Fiber.join(ready);
+
+          const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+            Option.some(session),
+          );
+          const supervisor = EnvironmentSupervisor.of({
+            target: { environmentId: TARGET.environmentId, label: TARGET.label },
+            session: sessionRef,
+          } as never);
+          const environmentRegistry = EnvironmentRegistry.of({
+            run: <A, E, R>(
+              _environmentId: EnvironmentId,
+              effect: Effect.Effect<A, E, R | EnvironmentSupervisor>,
+            ) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+          } as never);
+          const vcs = createVcsEnvironmentAtoms(
+            Atom.runtime(Layer.succeed(EnvironmentRegistry, environmentRegistry)),
+          );
+          const registry = AtomRegistry.make();
+          const controller = new AbortController();
+
+          const commandPromise = runAtomCommand(
+            registry,
+            vcs.generateCommitMessage,
+            {
+              environmentId: TARGET.environmentId,
+              input: { cwd: "/workspace/project", filePaths: ["src/a.ts"] },
+            },
+            { signal: controller.signal, reportFailure: false },
+          );
+
+          const inFlight = yield* awaitRequest(socket, 1);
+          expect(inFlight.tag).toBe(WS_METHODS.vcsGenerateCommitMessage);
+          expect(inFlight.payload).toEqual({
+            cwd: "/workspace/project",
+            filePaths: ["src/a.ts"],
+          });
+
+          controller.abort();
+          const result = yield* Effect.promise(() => commandPromise);
+          expect(isAtomCommandInterrupted(result)).toBe(true);
+
+          // Give the interrupted RPC fiber a turn to flush its Interrupt frame onto the socket.
+          let interruptFrame: { readonly _tag?: string; readonly requestId?: string } | undefined;
+          for (let attempt = 0; attempt < 50; attempt += 1) {
+            interruptFrame = socket.sent
+              .filter((frame): frame is string => typeof frame === "string")
+              .map(
+                (frame) =>
+                  decodeJson(frame) as { readonly _tag?: string; readonly requestId?: string },
+              )
+              .find((msg) => msg._tag === "Interrupt" && msg.requestId === inFlight.id);
+            if (interruptFrame !== undefined) {
+              break;
+            }
+            yield* Effect.yieldNow;
+          }
+          expect(interruptFrame).toEqual({
+            _tag: "Interrupt",
+            requestId: inFlight.id,
+          });
+          registry.dispose();
+        }),
+      ).pipe(withFixedRandom),
   );
 });

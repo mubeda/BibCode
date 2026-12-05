@@ -33,6 +33,7 @@ const CodeReviewPrompt = Schema.String.check(Schema.isMaxLength(CODE_REVIEW_PROM
 
 export const ORCHESTRATION_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
+  generateThreadTitle: "orchestration.generateThreadTitle",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
   replayEvents: "orchestration.replayEvents",
@@ -2175,10 +2176,26 @@ export const OrchestrationThreadHistoryPage = Schema.Struct({
 });
 export type OrchestrationThreadHistoryPage = typeof OrchestrationThreadHistoryPage.Type;
 
+export const OrchestrationGenerateThreadTitleInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestrationGenerateThreadTitleInput =
+  typeof OrchestrationGenerateThreadTitleInput.Type;
+
+export const OrchestrationGenerateThreadTitleResult = Schema.Struct({
+  title: Schema.String,
+});
+export type OrchestrationGenerateThreadTitleResult =
+  typeof OrchestrationGenerateThreadTitleResult.Type;
+
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
     output: DispatchResult,
+  },
+  generateThreadTitle: {
+    input: OrchestrationGenerateThreadTitleInput,
+    output: OrchestrationGenerateThreadTitleResult,
   },
   getTurnDiff: {
     input: OrchestrationGetTurnDiffInput,

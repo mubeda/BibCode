@@ -136,6 +136,7 @@ pub fn is_long_running(method: &str) -> bool {
             // Waits on a person signing in with Git Credential Manager, up to 10 minutes (#325).
             | "git.signIn"
             | "vcs.generateCommitMessage"
+            | "vcs.generatePullRequestContent"
             | "git.resolvePullRequest"
             | "git.preparePullRequestThread"
             | "gitManager.commit"
@@ -171,6 +172,7 @@ pub fn is_long_running(method: &str) -> bool {
             | "server.getProviderCapabilities"
             // A revert preview runs capture-sized Git reads and asks the supervisor (#279).
             | "orchestration.previewCheckpointRevert"
+            | "orchestration.generateThreadTitle"
             // Saving settings re-probes the providers, which runs OpenCode's `--version` (#115).
             | "server.updateSettings"
             | "worktree.createManaged"

@@ -206,6 +206,10 @@
       "mode": "unary"
     },
     {
+      "name": "orchestration.generateThreadTitle",
+      "mode": "unary"
+    },
+    {
       "name": "orchestration.getArchivedShellSnapshot",
       "mode": "unary"
     },
@@ -754,6 +758,10 @@
       "mode": "unary"
     },
     {
+      "name": "vcs.generatePullRequestContent",
+      "mode": "unary"
+    },
+    {
       "name": "vcs.init",
       "mode": "unary"
     },
@@ -1049,6 +1057,8 @@
     "typed-failures/orchestration__dispatchCommand-03.json",
     "typed-failures/orchestration__dispatchCommand-04.json",
     "typed-failures/orchestration__dispatchCommand-05.json",
+    "typed-failures/orchestration__generateThreadTitle-00.json",
+    "typed-failures/orchestration__generateThreadTitle-01.json",
     "typed-failures/orchestration__getArchivedShellSnapshot-00.json",
     "typed-failures/orchestration__getArchivedShellSnapshot-01.json",
     "typed-failures/orchestration__getFullThreadDiff-00.json",
@@ -1320,6 +1330,10 @@
     "typed-failures/vcs__generateCommitMessage-01.json",
     "typed-failures/vcs__generateCommitMessage-02.json",
     "typed-failures/vcs__generateCommitMessage-03.json",
+    "typed-failures/vcs__generatePullRequestContent-00.json",
+    "typed-failures/vcs__generatePullRequestContent-01.json",
+    "typed-failures/vcs__generatePullRequestContent-02.json",
+    "typed-failures/vcs__generatePullRequestContent-03.json",
     "typed-failures/vcs__init-00.json",
     "typed-failures/vcs__init-01.json",
     "typed-failures/vcs__init-02.json",
@@ -1507,6 +1521,8 @@
     "typed-failures/orchestration__dispatchCommand-03.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",
     "typed-failures/orchestration__dispatchCommand-04.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/orchestration__dispatchCommand-05.json": "ead588fe6f5d8bff3063c9cda70e93ea22583cc06b2b97f81819c7dc2fffff66",
+    "typed-failures/orchestration__generateThreadTitle-00.json": "0c437154dcbdaf633c1ea3130e4dad07dd1b4466d7529e9d3a08682052467e1f",
+    "typed-failures/orchestration__generateThreadTitle-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/orchestration__getArchivedShellSnapshot-00.json": "c82f04462da087ca93e3c0689d64191440e0cc76f8964a9831bf017855116e0e",
     "typed-failures/orchestration__getArchivedShellSnapshot-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/orchestration__getFullThreadDiff-00.json": "74d372a2a855ae6295420515b2d4280dcbeadff77ed5674d899aed651a23baa9",
@@ -1754,12 +1770,12 @@
     "stream-shapes/subscribePreviewEvents-04.json": "0e8bac1a898590398b306a6611fd4676d2c1d122d5029999c62a462fdf938ea5",
     "stream-shapes/subscribePreviewEvents-05.json": "e90b7e4ce2b85d04010ece2f05878ca18fcfc97a7e00e6675717aea37f63da1c",
     "stream-shapes/subscribeProjectEntries-00.json": "fb0eccee51b5c2656e762ae9e52783c5c9a78ef4b3f7c46a9a1dcdfa609c8670",
-    "stream-shapes/subscribeServerConfig-00.json": "ea6a3050351fc9f6888c35e444352848c8a6031a0e2b7da33f852dd9db831c7d",
+    "stream-shapes/subscribeServerConfig-00.json": "b3e088c2d2fcd3edbc60d74d28447cdcee6514e5ba8639f2c1f952d95b4bdfe3",
     "stream-shapes/subscribeServerConfig-01.json": "630aff37bb077d82770c10ac3fed259e867d2ba2da1a26fe833f7728e716dd20",
     "stream-shapes/subscribeServerConfig-02.json": "800e8403e4a6bdc41fdc2335d07080b0c0e39951013686421aceeefcf1f564f0",
-    "stream-shapes/subscribeServerConfig-03.json": "bc1f769189e6ff9643fab00d3d68e7d5cb25e6e3ea9ea9329aba8dfb09b79461",
-    "stream-shapes/subscribeServerLifecycle-00.json": "a44acd7b17b7942954b496498f233de1dd2efaee512c6369e159abcaeef13aef",
-    "stream-shapes/subscribeServerLifecycle-01.json": "e340f92b61b3c64e43e3bbe159dd9c4fca2a41f9e3d6d27eed59e4b6806b93be",
+    "stream-shapes/subscribeServerConfig-03.json": "aee282feaa006e66535498a8e1f4b7087fe457c79a75dce7272fb82e3ecadaad",
+    "stream-shapes/subscribeServerLifecycle-00.json": "564ef28e474c1f7998b48ac33f80076f3e6e5258a508a015a62fc677f46f1041",
+    "stream-shapes/subscribeServerLifecycle-01.json": "310fd68ee46ac6f3bfa668b0dba957137d218c7501d45bc5f820a33ae66eaf8b",
     "stream-shapes/subscribeTerminalEvents-00.json": "2994f80689f0cbc3ee9a446d35074c45ba83e09f140a7f1f702f3a700e311bf2",
     "stream-shapes/subscribeTerminalEvents-01.json": "c65433f5ba3ebe8e6f7017398c99dff865f351e8c3b9708f4be20b73f8bdff81",
     "stream-shapes/subscribeTerminalEvents-02.json": "aaff8e749312754dd2a469d963a51326ab310fa0ad3989ffa1afb24e0ef85336",
@@ -1863,6 +1879,10 @@
     "typed-failures/vcs__generateCommitMessage-01.json": "2ce5c89ac988f67153377ac2cfbabd6af7c67391e8d2c36af2304e1d7cd7caa2",
     "typed-failures/vcs__generateCommitMessage-02.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",
     "typed-failures/vcs__generateCommitMessage-03.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
+    "typed-failures/vcs__generatePullRequestContent-00.json": "5f247cb383f0fc60b7092f64337ae703e054841af2dd07551b1bcf5dbe705998",
+    "typed-failures/vcs__generatePullRequestContent-01.json": "2ce5c89ac988f67153377ac2cfbabd6af7c67391e8d2c36af2304e1d7cd7caa2",
+    "typed-failures/vcs__generatePullRequestContent-02.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",
+    "typed-failures/vcs__generatePullRequestContent-03.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/vcs__init-00.json": "fefe6dc04a44a76eabeec512c836cb5667122dfd9e0060221579b097f7cfc6f7",
     "typed-failures/vcs__init-01.json": "2ce5c89ac988f67153377ac2cfbabd6af7c67391e8d2c36af2304e1d7cd7caa2",
     "typed-failures/vcs__init-02.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",
@@ -2178,6 +2198,8 @@
     "typed-failures/orchestration__dispatchCommand-03.json",
     "typed-failures/orchestration__dispatchCommand-04.json",
     "typed-failures/orchestration__dispatchCommand-05.json",
+    "typed-failures/orchestration__generateThreadTitle-00.json",
+    "typed-failures/orchestration__generateThreadTitle-01.json",
     "typed-failures/orchestration__getArchivedShellSnapshot-00.json",
     "typed-failures/orchestration__getArchivedShellSnapshot-01.json",
     "typed-failures/orchestration__getFullThreadDiff-00.json",
@@ -2449,6 +2471,10 @@
     "typed-failures/vcs__generateCommitMessage-01.json",
     "typed-failures/vcs__generateCommitMessage-02.json",
     "typed-failures/vcs__generateCommitMessage-03.json",
+    "typed-failures/vcs__generatePullRequestContent-00.json",
+    "typed-failures/vcs__generatePullRequestContent-01.json",
+    "typed-failures/vcs__generatePullRequestContent-02.json",
+    "typed-failures/vcs__generatePullRequestContent-03.json",
     "typed-failures/vcs__init-00.json",
     "typed-failures/vcs__init-01.json",
     "typed-failures/vcs__init-02.json",

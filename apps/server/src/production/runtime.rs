@@ -649,7 +649,8 @@ impl ProductionRuntime {
         .with_availability_registry(workspace_availability.clone())
         .with_mcp_settings(control.mcp_server_signal())
         .with_interactive_git_sign_in(config.interactive_git_sign_in)
-        .with_execution_place(execution_place.clone());
+        .with_execution_place(execution_place.clone())
+        .with_text_generation(provider_settings.clone(), Some(process_attribution.clone()));
         let git_vcs = if let Some(dir) = &config.hosting_executable_dir_for_integration_test {
             git_vcs.with_hosting_executable_dir_for_integration_test(dir.clone())
         } else {
@@ -817,6 +818,7 @@ impl ProductionRuntime {
             workspace_availability.clone(),
             attachment_uploads.clone(),
             Some(shell_terminals),
+            Some(process_attribution.clone()),
         );
         crate::production::uploads_rpc::register_uploads_rpc(
             &mut registry,

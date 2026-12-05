@@ -12,6 +12,8 @@ import {
   PlusIcon,
   SearchIcon,
   SettingsIcon,
+  SparklesIcon,
+  SquareIcon,
   TriangleAlertIcon,
   WorkflowIcon,
 } from "lucide-react";
@@ -168,6 +170,7 @@ import {
   useEnvironmentShellSummary,
 } from "../state/shell";
 import { threadEnvironment, usePrewarmEnvironmentThread } from "../state/threads";
+import { orchestrationEnvironment } from "../state/orchestration";
 import { vcsEnvironment } from "../state/vcs";
 import {
   type EnvironmentPresentation,
@@ -765,6 +768,9 @@ interface SidebarThreadRowProps {
   renamingTitle: string;
   setRenamingTitle: (title: string) => void;
   startThreadRename: (threadKey: string, title: string) => void;
+  isGeneratingTitle?: boolean;
+  onGenerateTitle?: (threadRef: ScopedThreadRef) => void;
+  onStopGenerateTitle?: () => void;
   renamingInputRef: React.RefObject<HTMLInputElement | null>;
   renamingCommittedRef: React.RefObject<boolean>;
   confirmingArchiveThreadKey: string | null;
@@ -825,6 +831,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     renamingTitle,
     setRenamingTitle,
     startThreadRename,
+    isGeneratingTitle = false,
+    onGenerateTitle,
+    onStopGenerateTitle,
     renamingInputRef,
     renamingCommittedRef,
     confirmingArchiveThreadKey,
@@ -1095,11 +1104,46 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     },
     [cancelRename, commitRename, renamingCommittedRef, renamingTitle, thread.title, threadRef],
   );
-  const handleRenameInputBlur = useCallback(() => {
-    if (!renamingCommittedRef.current) {
-      void commitRename(threadRef, renamingTitle, thread.title);
-    }
-  }, [commitRename, renamingCommittedRef, renamingTitle, thread.title, threadRef]);
+  const handleRenameGroupBlur = useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      const nextTarget = (event?.relatedTarget ?? null) as Node | null;
+      if (nextTarget !== null && event?.currentTarget?.contains?.(nextTarget)) {
+        return;
+      }
+      if (!renamingCommittedRef.current) {
+        void commitRename(threadRef, renamingTitle, thread.title);
+      }
+    },
+    [commitRename, renamingCommittedRef, renamingTitle, thread.title, threadRef],
+  );
+  const handleRenameActionMouseDown = useCallback((event: React.MouseEvent<HTMLButtonElement>) => {
+    // Prevent WebKit/Safari focus loss (`relatedTarget: null`) when clicking rename action controls.
+    event.preventDefault();
+    event.stopPropagation();
+  }, []);
+  const handleRenameActionKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        renamingCommittedRef.current = true;
+        cancelRename();
+      }
+    },
+    [cancelRename, renamingCommittedRef],
+  );
+  const handleRenameGenerateClick = useCallback(
+    (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (isGeneratingTitle) {
+        onStopGenerateTitle?.();
+      } else {
+        onGenerateTitle?.(threadRef);
+      }
+    },
+    [isGeneratingTitle, onGenerateTitle, onStopGenerateTitle, threadRef],
+  );
   // Keep clicks and double-clicks inside the rename input from reaching the card.
   // Without stopping `dblclick`, selecting a word would restart the rename.
   const handleRenameInputClick = useCallback((event: React.MouseEvent<HTMLInputElement>) => {
@@ -1285,18 +1329,44 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         pinnedTestId={`thread-pinned-${thread.id}`}
         renameInput={
           renamingThreadKey === threadKey ? (
-            <input
-              ref={handleRenameInputRef}
-              data-card-control
-              aria-label={`Rename ${thread.title}`}
-              className="pointer-events-auto min-w-0 flex-1 truncate rounded border border-ring bg-transparent px-0.5 text-base outline-none sm:text-[13px]"
-              value={renamingTitle}
-              onChange={handleRenameInputChange}
-              onKeyDown={handleRenameInputKeyDown}
-              onBlur={handleRenameInputBlur}
-              onClick={handleRenameInputClick}
-              onDoubleClick={handleRenameInputClick}
-            />
+            <div
+              className="pointer-events-auto flex min-w-0 flex-1 items-center gap-1"
+              onBlur={handleRenameGroupBlur}
+            >
+              <input
+                ref={handleRenameInputRef}
+                data-card-control
+                aria-label={`Rename ${thread.title}`}
+                className="pointer-events-auto min-w-0 flex-1 truncate rounded border border-ring bg-transparent px-0.5 text-base outline-none sm:text-[13px]"
+                value={renamingTitle}
+                onChange={handleRenameInputChange}
+                onKeyDown={handleRenameInputKeyDown}
+                onClick={handleRenameInputClick}
+                onDoubleClick={handleRenameInputClick}
+              />
+              {onGenerateTitle !== undefined ? (
+                <button
+                  type="button"
+                  data-card-control
+                  aria-label={
+                    isGeneratingTitle
+                      ? "Stop generating thread title"
+                      : "Generate thread title with AI"
+                  }
+                  title={isGeneratingTitle ? "Stop" : "Generate title with AI"}
+                  className="pointer-events-auto grid size-5 shrink-0 place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onMouseDown={handleRenameActionMouseDown}
+                  onKeyDown={handleRenameActionKeyDown}
+                  onClick={handleRenameGenerateClick}
+                >
+                  {isGeneratingTitle ? (
+                    <SquareIcon aria-hidden="true" className="size-3" />
+                  ) : (
+                    <SparklesIcon aria-hidden="true" className="size-3" />
+                  )}
+                </button>
+              ) : null}
+            </div>
           ) : undefined
         }
         trailing={leadsWithBranch ? undefined : trailing}
@@ -1358,6 +1428,9 @@ interface SidebarProjectThreadListProps {
   renamingTitle: string;
   setRenamingTitle: (title: string) => void;
   startThreadRename: (threadKey: string, title: string) => void;
+  generatingTitleThreadKey?: string | null;
+  onGenerateTitle?: (threadRef: ScopedThreadRef) => void;
+  onStopGenerateTitle?: () => void;
   renamingInputRef: React.RefObject<HTMLInputElement | null>;
   renamingCommittedRef: React.RefObject<boolean>;
   confirmingArchiveThreadKey: string | null;
@@ -1660,6 +1733,9 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
     renamingTitle,
     setRenamingTitle,
     startThreadRename,
+    generatingTitleThreadKey = null,
+    onGenerateTitle,
+    onStopGenerateTitle,
     renamingInputRef,
     renamingCommittedRef,
     confirmingArchiveThreadKey,
@@ -1789,6 +1865,9 @@ const SidebarProjectThreadList = memo(function SidebarProjectThreadList(
               renamingTitle={renamingThreadKey === threadKey ? renamingTitle : ""}
               setRenamingTitle={setRenamingTitle}
               startThreadRename={startThreadRename}
+              isGeneratingTitle={generatingTitleThreadKey === threadKey}
+              {...(onGenerateTitle !== undefined ? { onGenerateTitle } : {})}
+              {...(onStopGenerateTitle !== undefined ? { onStopGenerateTitle } : {})}
               renamingInputRef={renamingInputRef}
               renamingCommittedRef={renamingCommittedRef}
               confirmingArchiveThreadKey={confirmingArchiveThreadKey}
@@ -1930,6 +2009,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     reportFailure: false,
   });
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
+    reportFailure: false,
+  });
+  const generateThreadTitle = useAtomCommand(orchestrationEnvironment.generateThreadTitle, {
     reportFailure: false,
   });
   const createDefaultThread = useAtomCommand(threadEnvironment.create, {
@@ -2089,7 +2171,23 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     ),
   );
   const [renamingThreadKey, setRenamingThreadKey] = useState<string | null>(null);
-  const [renamingTitle, setRenamingTitle] = useState("");
+  const [renamingTitle, setRenamingTitleState] = useState("");
+  const [generatingTitleThreadKey, setGeneratingTitleThreadKey] = useState<string | null>(null);
+  const renamingSessionRef = useRef(0);
+  const renamingDraftRevisionRef = useRef(0);
+  const renamingTitleAbortRef = useRef<AbortController | null>(null);
+  const setRenamingTitle = useCallback((nextTitle: string) => {
+    renamingDraftRevisionRef.current += 1;
+    setRenamingTitleState(nextTitle);
+  }, []);
+  useEffect(
+    () => () => {
+      renamingSessionRef.current += 1;
+      renamingTitleAbortRef.current?.abort();
+      renamingTitleAbortRef.current = null;
+    },
+    [],
+  );
   const [confirmingArchiveThreadKey, setConfirmingArchiveThreadKey] = useState<string | null>(null);
   const [projectRenameTarget, setProjectRenameTarget] = useState<SidebarProjectGroupMember | null>(
     null,
@@ -2832,19 +2930,83 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     [archiveThread],
   );
 
-  const cancelRename = useCallback(() => {
-    setRenamingThreadKey(null);
-    renamingInputRef.current = null;
+  const stopGenerateThreadTitle = useCallback(() => {
+    renamingSessionRef.current += 1;
+    renamingTitleAbortRef.current?.abort();
+    renamingTitleAbortRef.current = null;
+    setGeneratingTitleThreadKey(null);
   }, []);
 
-  const startThreadRename = useCallback((threadKey: string, title: string) => {
-    setRenamingThreadKey(threadKey);
-    setRenamingTitle(title);
-    renamingCommittedRef.current = false;
-  }, []);
+  const handleGenerateThreadTitle = useCallback(
+    async (threadRef: ScopedThreadRef) => {
+      const targetKey = scopedThreadKey(threadRef);
+      renamingTitleAbortRef.current?.abort();
+      const controller = new AbortController();
+      renamingTitleAbortRef.current = controller;
+      const session = renamingSessionRef.current + 1;
+      renamingSessionRef.current = session;
+      const capturedDraftRevision = renamingDraftRevisionRef.current;
+      setGeneratingTitleThreadKey(targetKey);
+      const result = await generateThreadTitle(
+        {
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId },
+        },
+        { signal: controller.signal },
+      ).finally(() => {
+        if (renamingTitleAbortRef.current === controller) {
+          renamingTitleAbortRef.current = null;
+        }
+        if (renamingSessionRef.current === session) {
+          setGeneratingTitleThreadKey((current) => (current === targetKey ? null : current));
+        }
+      });
+      if (
+        renamingSessionRef.current !== session ||
+        renamingDraftRevisionRef.current !== capturedDraftRevision
+      ) {
+        return;
+      }
+      if (result._tag === "Failure") {
+        if (isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "Could not generate thread title",
+            description: error instanceof Error ? error.message : "An error occurred.",
+          }),
+        );
+        return;
+      }
+      const generated = result.value.title.trim();
+      if (generated.length > 0) {
+        setRenamingTitleState(generated);
+      }
+    },
+    [generateThreadTitle],
+  );
+
+  const cancelRename = useCallback(() => {
+    stopGenerateThreadTitle();
+    setRenamingThreadKey(null);
+    renamingInputRef.current = null;
+  }, [stopGenerateThreadTitle]);
+
+  const startThreadRename = useCallback(
+    (threadKey: string, title: string) => {
+      stopGenerateThreadTitle();
+      renamingDraftRevisionRef.current += 1;
+      setRenamingThreadKey(threadKey);
+      setRenamingTitleState(title);
+      renamingCommittedRef.current = false;
+    },
+    [stopGenerateThreadTitle],
+  );
 
   const commitRename = useCallback(
     async (threadRef: ScopedThreadRef, newTitle: string, originalTitle: string) => {
+      stopGenerateThreadTitle();
       const threadKey = scopedThreadKey(threadRef);
       const finishRename = () => {
         setRenamingThreadKey((current) => {
@@ -2886,7 +3048,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       }
       finishRename();
     },
-    [updateThreadMetadata],
+    [stopGenerateThreadTitle, updateThreadMetadata],
   );
 
   const closeProjectRenameDialog = useCallback(() => {
@@ -3604,6 +3766,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         renamingTitle={renamingTitle}
         setRenamingTitle={setRenamingTitle}
         startThreadRename={startThreadRename}
+        generatingTitleThreadKey={generatingTitleThreadKey}
+        onGenerateTitle={handleGenerateThreadTitle}
+        onStopGenerateTitle={stopGenerateThreadTitle}
         renamingInputRef={renamingInputRef}
         renamingCommittedRef={renamingCommittedRef}
         confirmingArchiveThreadKey={confirmingArchiveThreadKey}

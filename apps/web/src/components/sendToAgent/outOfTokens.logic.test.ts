@@ -276,7 +276,7 @@ describe("outOfTokens.logic", () => {
       resolveOutOfTokensHint({
         row: claude,
         usage: claudeUsage,
-        effectiveUsageAccess: { claude: "allow", codex: "ask" },
+        effectiveUsageAccess: { claude: "allow", codex: "ask", antigravity: "ask" },
         ...OPTIONS,
       })?.text,
     ).toBe("Out of usage until 3:30 PM");
@@ -286,7 +286,7 @@ describe("outOfTokens.logic", () => {
         resolveOutOfTokensHint({
           row: claude,
           usage: claudeUsage,
-          effectiveUsageAccess: { claude: access, codex: "allow" },
+          effectiveUsageAccess: { claude: access, codex: "allow", antigravity: "ask" },
           ...OPTIONS,
         }),
       ).toBeNull();
@@ -297,7 +297,7 @@ describe("outOfTokens.logic", () => {
       resolveOutOfTokensHint({
         row: row("claudeAgent", { status: "error", lastErrorClass: "context_limit" }),
         usage: claudeUsage,
-        effectiveUsageAccess: { claude: "deny", codex: "deny" },
+        effectiveUsageAccess: { claude: "deny", codex: "deny", antigravity: "deny" },
         ...OPTIONS,
       }),
     ).toEqual({ kind: "context-full", text: "Context window full" });

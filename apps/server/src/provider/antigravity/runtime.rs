@@ -67,6 +67,8 @@ pub struct AntigravitySessionOptions {
     /// The thread's options (the thinking level), written during the start.
     pub initial_options: Vec<Value>,
     pub code_review: bool,
+    /// Built-in BiBCode HTTP MCP server entries forwarded when `agy acp` advertises HTTP MCP.
+    pub mcp_servers: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -820,7 +822,16 @@ impl AntigravitySessionRuntime {
             })
             .and_then(Value::as_bool)
             == Some(true);
-        let session_id = self.open(can_resume, can_load).await?;
+        let can_mcp_http = capabilities
+            .and_then(|capabilities| {
+                capabilities
+                    .get("mcpCapabilities")
+                    .or_else(|| capabilities.get("mcp_capabilities"))
+            })
+            .and_then(|mcp| mcp.get("http"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let session_id = self.open(can_resume, can_load, can_mcp_http).await?;
         // A resumed session is back at the CLI's defaults (measured), so every open writes the
         // model, the thinking level and, last, the mode again, all inside the start deadline.
         self.apply_model(self.inner.options.model.as_deref())
@@ -843,15 +854,27 @@ impl AntigravitySessionRuntime {
         &self,
         can_resume: bool,
         can_load: bool,
+        can_mcp_http: bool,
     ) -> Result<String, AntigravityRuntimeError> {
         let cwd = &self.inner.options.cwd;
-        let new_session = json!({ "cwd": cwd, "mcpServers": [] });
+        let mcp_servers = if can_mcp_http {
+            self.inner.options.mcp_servers.clone()
+        } else {
+            if !self.inner.options.mcp_servers.is_empty() {
+                tracing::debug!(
+                    thread_id = %self.inner.options.thread_id,
+                    "Antigravity ACP server did not advertise HTTP MCP capability; omitting mcpServers"
+                );
+            }
+            Vec::new()
+        };
+        let new_session = json!({ "cwd": cwd, "mcpServers": mcp_servers });
         let saved = self.inner.options.resume_session_id.clone();
         let (requested, response) = match saved {
             Some(saved) if can_resume => match self
                 .request(
                     "session/resume",
-                    json!({ "sessionId": saved, "cwd": cwd, "mcpServers": [] }),
+                    json!({ "sessionId": saved, "cwd": cwd, "mcpServers": mcp_servers }),
                 )
                 .await
             {
@@ -867,7 +890,7 @@ impl AntigravitySessionRuntime {
                 let response = self
                     .request(
                         "session/load",
-                        json!({ "sessionId": saved, "cwd": cwd, "mcpServers": [] }),
+                        json!({ "sessionId": saved, "cwd": cwd, "mcpServers": mcp_servers }),
                     )
                     .await?;
                 (Some(saved), response)

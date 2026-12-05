@@ -93,6 +93,7 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
     capabilities["gitManagerStashKeepIndex"] = serde_json::json!(true);
     capabilities["gitManagerReflog"] = serde_json::json!(true);
     capabilities["gitManagerRepoOverview"] = serde_json::json!(true);
+    capabilities["antigravityUsageAccess"] = serde_json::json!(true);
     serde_json::json!({
         "environmentId": config.environment_id,
         "label": config.environment_label,
@@ -1499,6 +1500,7 @@ mod tests {
         assert_eq!(descriptor["capabilities"]["cliSessionHistory"], true);
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
         assert_eq!(descriptor["capabilities"]["usageAccess"], true);
+        assert_eq!(descriptor["capabilities"]["antigravityUsageAccess"], true);
         for capability in [
             "gitManagerCommitSearch",
             "gitManagerSetUpstream",
@@ -1720,6 +1722,7 @@ mod tests {
         );
         assert_eq!(descriptor["capabilities"]["sessionRenewal"], true);
         assert_eq!(descriptor["capabilities"]["usageAccess"], true);
+        assert_eq!(descriptor["capabilities"]["antigravityUsageAccess"], true);
         let token = client
             .post(format!("http://{}/oauth/token", production.local_addr()))
             .form(&[

@@ -587,19 +587,20 @@ describe("ClientSettings usage status bar", () => {
     });
   });
 
-  it("ignores legacy showAntigravityUsage while preserving sibling non-default preferences (#429)", () => {
+  it("accepts opt-in antigravity statusBarItem while defaulting it off and recovering unknown literals (#452)", () => {
     expect("showAntigravityUsage" in DEFAULT_CLIENT_SETTINGS).toBe(false);
+    expect(DEFAULT_CLIENT_SETTINGS.statusBarItems).not.toContain("antigravity");
     const settings = decodeClientSettings({
       showAntigravityUsage: true,
       wordWrap: false,
-      statusBarItems: ["claude"],
+      statusBarItems: ["claude", "antigravity"],
     });
     expect("showAntigravityUsage" in settings).toBe(false);
     expect(settings.wordWrap).toBe(false);
-    expect(settings.statusBarItems).toEqual(["claude"]);
+    expect(settings.statusBarItems).toEqual(["claude", "antigravity"]);
     // An unknown item literal still recovers the status bar list safely.
     expect(
-      decodeClientSettings({ statusBarItems: ["claude", "antigravity"] }).statusBarItems,
+      decodeClientSettings({ statusBarItems: ["claude", "unknown-item"] }).statusBarItems,
     ).toEqual(["claude", "codex", "resource-usage"]);
   });
 
@@ -983,22 +984,35 @@ describe("ClientSettings browser link target", () => {
 });
 
 describe("ServerSettings usageAccess", () => {
-  it("defaults claude and codex usageAccess to ask and falls back safely on malformed values", () => {
-    expect(DEFAULT_SERVER_SETTINGS.usageAccess).toEqual({ claude: "ask", codex: "ask" });
-    expect(decodeServerSettings({}).usageAccess).toEqual({ claude: "ask", codex: "ask" });
+  it("defaults claude, codex, and antigravity usageAccess to ask and falls back safely on malformed values", () => {
+    expect(DEFAULT_SERVER_SETTINGS.usageAccess).toEqual({
+      claude: "ask",
+      codex: "ask",
+      antigravity: "ask",
+    });
+    expect(decodeServerSettings({}).usageAccess).toEqual({
+      claude: "ask",
+      codex: "ask",
+      antigravity: "ask",
+    });
     expect(decodeServerSettings({ usageAccess: { claude: "allow" } }).usageAccess).toEqual({
       claude: "allow",
       codex: "ask",
+      antigravity: "ask",
     });
     expect(
-      decodeServerSettings({ usageAccess: { claude: "always", codex: "deny" } }).usageAccess,
+      decodeServerSettings({
+        usageAccess: { claude: "always", codex: "deny", antigravity: "allow" },
+      }).usageAccess,
     ).toEqual({
       claude: "ask",
       codex: "deny",
+      antigravity: "allow",
     });
     expect(decodeServerSettings({ usageAccess: "invalid" }).usageAccess).toEqual({
       claude: "ask",
       codex: "ask",
+      antigravity: "ask",
     });
   });
 
@@ -1006,7 +1020,11 @@ describe("ServerSettings usageAccess", () => {
     expect(decodeServerSettingsPatch({ usageAccess: { claude: "allow" } })).toEqual({
       usageAccess: { claude: "allow" },
     });
+    expect(decodeServerSettingsPatch({ usageAccess: { antigravity: "deny" } })).toEqual({
+      usageAccess: { antigravity: "deny" },
+    });
     expect(() => decodeServerSettingsPatch({ usageAccess: { claude: "always" } })).toThrow();
+    expect(() => decodeServerSettingsPatch({ usageAccess: { antigravity: "always" } })).toThrow();
     expect(() => decodeServerSettingsPatch({ usageAccess: "allow" })).toThrow();
   });
 });

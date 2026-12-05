@@ -25,7 +25,12 @@ interface MockEnvironment {
   readonly label: string;
   readonly connection: { readonly phase: string; readonly error: null; readonly traceId: null };
   readonly serverConfig: {
-    readonly environment: { readonly capabilities: { readonly usageAccess: boolean } };
+    readonly environment: {
+      readonly capabilities: {
+        readonly usageAccess: boolean;
+        readonly antigravityUsageAccess?: boolean;
+      };
+    };
     readonly settings: UnifiedSettings;
   } | null;
 }
@@ -181,9 +186,11 @@ function makeEnv(
   label: string,
   options: {
     readonly usageAccessSupported?: boolean;
+    readonly antigravityUsageAccessSupported?: boolean;
     readonly usageAccess?: {
       readonly claude: "ask" | "allow" | "deny";
       readonly codex: "ask" | "allow" | "deny";
+      readonly antigravity?: "ask" | "allow" | "deny";
     };
     readonly phase?: string;
     readonly serverConfig?: MockEnvironment["serverConfig"];
@@ -191,7 +198,11 @@ function makeEnv(
 ): MockEnvironment {
   const settings: UnifiedSettings = {
     ...DEFAULT_UNIFIED_SETTINGS,
-    usageAccess: options.usageAccess ?? { claude: "ask", codex: "ask" },
+    usageAccess: {
+      claude: options.usageAccess?.claude ?? "ask",
+      codex: options.usageAccess?.codex ?? "ask",
+      antigravity: options.usageAccess?.antigravity ?? "ask",
+    },
   };
   h.envSettingsById.set(environmentId, settings);
   return {
@@ -202,7 +213,13 @@ function makeEnv(
       options.serverConfig !== undefined
         ? options.serverConfig
         : {
-            environment: { capabilities: { usageAccess: options.usageAccessSupported ?? true } },
+            environment: {
+              capabilities: {
+                usageAccess: options.usageAccessSupported ?? true,
+                antigravityUsageAccess:
+                  options.antigravityUsageAccessSupported ?? options.usageAccessSupported ?? true,
+              },
+            },
             settings,
           },
   };
@@ -278,15 +295,31 @@ describe("StatusBarSettingsSection", () => {
     expect(h.updateSettings).toHaveBeenCalledTimes(2);
   });
 
-  it("omits Show Antigravity usage while keeping Claude, Codex, and Resource Manager switches (#429)", () => {
+  it("renders opt-in Show Antigravity usage defaulting off and preserves it when other switches toggle (#452)", () => {
     const markup = render();
-    expect(markup).not.toContain("Show Antigravity usage");
-    expect(markup).not.toContain("Covers the default Antigravity provider only.");
-    expect(h.controls.some((entry) => entry.label === "Show Antigravity usage")).toBe(false);
+    expect(markup).toContain("Show Antigravity usage");
+    expect(markup).toContain("Covers the default Antigravity provider only.");
+    expect(control("switch", "Show Antigravity usage").props.checked).toBe(false);
     expect(control("switch", "Show Claude usage").props.checked).toBe(true);
     expect(control("switch", "Show Codex usage").props.checked).toBe(true);
     expect(control("switch", "Show Resource Manager").props.checked).toBe(true);
     expect(DEFAULT_UNIFIED_SETTINGS.statusBarItems).not.toContain("antigravity");
+
+    // Enabling Antigravity places it in canonical order.
+    invoke(control("switch", "Show Antigravity usage"), "onCheckedChange", true);
+    expect(h.updateSettings).toHaveBeenLastCalledWith({
+      statusBarItems: ["claude", "codex", "antigravity", "resource-usage"],
+    });
+
+    // Toggling another status bar switch preserves "antigravity".
+    render({
+      ...DEFAULT_UNIFIED_SETTINGS,
+      statusBarItems: ["claude", "codex", "antigravity", "resource-usage"],
+    });
+    invoke(control("switch", "Show Resource Manager"), "onCheckedChange", false);
+    expect(h.updateSettings).toHaveBeenLastCalledWith({
+      statusBarItems: ["claude", "codex", "antigravity"],
+    });
   });
 
   it("updates indicator visibility in canonical order regardless of interaction order", () => {
@@ -457,5 +490,75 @@ describe("StatusBarSettingsSection", () => {
     });
     expect(h.updateEnvSettingsCalls).toHaveLength(0);
     expect(localStorage.getItem(fallbackUsageAccessStorageKey(connectingId))).toBeNull();
+  });
+
+  it("renders capability-gated Antigravity usage access row supporting allow/deny/ask and disabling on older servers (#452)", async () => {
+    const olderServerId = EnvironmentId.make("older-usage-server");
+    const capableEnv = makeEnv(LOCAL_ENV_ID, "Local", {
+      usageAccessSupported: true,
+      antigravityUsageAccessSupported: true,
+      usageAccess: { claude: "ask", codex: "ask", antigravity: "deny" },
+    });
+    const olderEnv = makeEnv(olderServerId, "Older Host", {
+      usageAccessSupported: true,
+      antigravityUsageAccessSupported: false,
+      usageAccess: { claude: "allow", codex: "allow", antigravity: "allow" },
+    });
+    h.environments = [capableEnv, olderEnv];
+    h.primaryEnvironment = capableEnv;
+    h.activeEnvironmentId = LOCAL_ENV_ID;
+
+    await mountSection();
+
+    const agyAccess = control("toggle-group", "Antigravity usage access");
+    expect(agyAccess.props.disabled).toBe(false);
+    expect(agyAccess.props.value).toEqual(["deny"]);
+
+    // Deny -> Allow sends partial usageAccess patch.
+    await act(async () => {
+      invoke(agyAccess, "onValueChange", ["allow"]);
+      await Promise.resolve();
+    });
+    expect(h.updateEnvSettingsCalls).toEqual([
+      { environmentId: LOCAL_ENV_ID, patch: { usageAccess: { antigravity: "allow" } } },
+    ]);
+
+    // Update mock state to Allow and revoke Allow -> Ask: sends patch and invalidates usage cache.
+    const allowedEnv = makeEnv(LOCAL_ENV_ID, "Local", {
+      usageAccessSupported: true,
+      antigravityUsageAccessSupported: true,
+      usageAccess: { claude: "ask", codex: "ask", antigravity: "allow" },
+    });
+    h.environments = [allowedEnv, olderEnv];
+    await mountSection();
+    await act(async () => {
+      invoke(control("toggle-group", "Antigravity usage access"), "onValueChange", ["ask"]);
+      await Promise.resolve();
+    });
+    expect(h.updateEnvSettingsCalls.at(-1)).toEqual({
+      environmentId: LOCAL_ENV_ID,
+      patch: { usageAccess: { antigravity: "ask" } },
+    });
+    expect(h.registryRefresh).toHaveBeenCalledWith(h.providerUsageAtoms.get(LOCAL_ENV_ID));
+
+    // Switching to an older server lacking antigravityUsageAccess disables the Antigravity row
+    // with a clear reason and ignores changes.
+    h.updateEnvSettingsCalls.length = 0;
+    await act(async () => {
+      invoke(control("select", "Usage access environment"), "onValueChange", olderServerId);
+    });
+    const disabledAgy = control("toggle-group", "Antigravity usage access");
+    expect(disabledAgy.props.disabled).toBe(true);
+    expect(disabledAgy.props.value).toEqual([]);
+    expect(mountedContainer?.textContent).toContain(
+      "Older Host does not support Antigravity usage access. Update the server to enable it.",
+    );
+
+    await act(async () => {
+      invoke(disabledAgy, "onValueChange", ["allow"]);
+      await Promise.resolve();
+    });
+    expect(h.updateEnvSettingsCalls).toHaveLength(0);
+    expect(localStorage.getItem(fallbackUsageAccessStorageKey(olderServerId))).toBeNull();
   });
 });

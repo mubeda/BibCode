@@ -2554,35 +2554,68 @@ describe("SourceControlPanel", () => {
     );
     (generate!.props.onClick as () => void)();
     await flushPromises();
-    // Staged files exist, so generation scopes to them.
-    expect(testState.runGenerate).toHaveBeenCalledWith({ filePaths: [STAGED_FILE.path] });
+    // Staged files exist, so generation scopes to them and passes a real AbortSignal.
+    expect(testState.runGenerate).toHaveBeenCalledWith({
+      filePaths: [STAGED_FILE.path],
+      signal: expect.any(AbortSignal),
+    });
     expect(testState.setMessage).toHaveBeenLastCalledWith("Generated message");
   });
 
-  it("ignores canceled generations and surfaces generation failures", async () => {
+  it("aborts the in-flight RPC signal on Stop, preserves user edits, and surfaces generation failures", async () => {
     let resolveRun: (value: unknown) => void = () => {};
-    testState.runGenerate = vi.fn().mockReturnValue(
-      new Promise((resolve) => {
+    let capturedSignal: AbortSignal | undefined;
+    testState.runGenerate = vi.fn().mockImplementation((input: { signal?: AbortSignal }) => {
+      capturedSignal = input.signal;
+      return new Promise((resolve) => {
         resolveRun = resolve;
-      }),
-    );
+      });
+    });
     let tree = callPanel(buildProps());
     const generate = nativeButton(
       tree,
       (props) => props["aria-label"] === "Generate commit message with AI",
     );
     (generate!.props.onClick as () => void)();
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal?.aborted).toBe(false);
 
-    // While pending, the button becomes a stop control that bumps the token.
+    // While pending, clicking Stop aborts the RPC AbortSignal and preserves the draft.
     testState.generatePending = true;
     tree = callPanel();
     const stop = nativeButton(tree, (props) => props["aria-label"] === "Stop generating");
     expect(stop).toBeDefined();
     (stop!.props.onClick as () => void)();
+    expect(capturedSignal?.aborted).toBe(true);
 
     resolveRun(AsyncResult.success({ message: "Too late" }));
     await flushPromises();
     expect(testState.setMessage).not.toHaveBeenCalled();
+
+    // Typing while generating discards a late response without overwriting the user's draft.
+    testState.generatePending = false;
+    let resolveLate: (value: unknown) => void = () => {};
+    testState.runGenerate = vi.fn().mockReturnValue(
+      new Promise((resolve) => {
+        resolveLate = resolve;
+      }),
+    );
+    tree = callPanel();
+    const generateAgain = nativeButton(
+      tree,
+      (props) => props["aria-label"] === "Generate commit message with AI",
+    );
+    (generateAgain!.props.onClick as () => void)();
+    const textarea = collectElements(tree).find(
+      (element) => element.props["aria-label"] === "Commit message",
+    );
+    (textarea!.props.onChange as (event: { target: { value: string } }) => void)({
+      target: { value: "User typed draft" },
+    });
+    resolveLate(AsyncResult.success({ message: "Stale generated message" }));
+    await flushPromises();
+    expect(testState.setMessage).toHaveBeenLastCalledWith("User typed draft");
+    testState.setMessage.mockClear();
 
     // Failures surface a toast.
     testState.generatePending = false;

@@ -18842,9 +18842,21 @@ impl Drop for AntigravityDriver {
     }
 }
 
+/// Builds `agy acp` launch arguments. Antigravity only advertises HTTP MCP capability
+/// (`agentCapabilities.mcpCapabilities.http: true`) when started in `--process-per-session` mode;
+/// plain `agy acp` is used when no MCP server is configured.
+fn antigravity_acp_launch_args(mcp_servers: &[Value]) -> Vec<String> {
+    let mut args = vec!["acp".to_owned()];
+    if !mcp_servers.is_empty() {
+        args.push("--process-per-session".to_owned());
+    }
+    args
+}
+
 impl AntigravityDriver {
-    /// Spawns `<binary> acp` in the checkout with no flag of its own (D-A5, D-A8). A cancelled
-    /// turn the CLI never ends stops the process; that stop is requested, not a crash.
+    /// Spawns `<binary> acp` (adding `--process-per-session` when HTTP MCP servers are configured
+    /// so Antigravity exposes HTTP MCP capability). A cancelled turn the CLI never ends stops the
+    /// process; that stop is requested, not a crash.
     async fn spawn(
         request: ProviderLaunchRequest,
         attachments: AttachmentMaterializer,
@@ -18862,7 +18874,9 @@ impl AntigravityDriver {
     ) -> Result<Self, ProviderRuntimeError> {
         let started = std::time::Instant::now();
         let binary_path = request.binary_path.clone();
-        let mut child = spawn_child(&request, &["acp".to_owned()], true, attribution).await?;
+        let mcp_servers = acp_mcp_servers(request.mcp.as_ref());
+        let launch_args = antigravity_acp_launch_args(&mcp_servers);
+        let mut child = spawn_child(&request, &launch_args, true, attribution).await?;
         let stdout = child
             .stdout()
             .take()
@@ -18893,6 +18907,7 @@ impl AntigravityDriver {
                 control_timeout: ANTIGRAVITY_CONTROL_TIMEOUT,
                 initial_options: request.options,
                 code_review: request.code_review,
+                mcp_servers,
             },
             connection,
             incoming,
@@ -42675,10 +42690,18 @@ while IFS= read -r line; do
         printf '%s\n' "$!" > "$BIBCODE_TEST_DESCENDANT_PID"
         continue
       fi
+      has_pps=0
+      for arg in "$@"; do
+        [ "$arg" = "--process-per-session" ] && has_pps=1
+      done
+      mcp_caps=""
+      if [ "$has_pps" -eq 1 ] && [ -z "$BIBCODE_TEST_DISABLE_HTTP_MCP" ]; then
+        mcp_caps=',"mcpCapabilities":{"http":true}'
+      fi
       if [ -n "$BIBCODE_TEST_NO_RESUME" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true%s},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "$mcp_caps" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
       else
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}%s},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "$mcp_caps" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
       fi ;;
     *'"method":"session/new"'*)
       [ -z "$BIBCODE_TEST_SIGNED_OUT" ] || { printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"; continue; }
@@ -42801,6 +42824,76 @@ done
                 ["initialize", "session/new", "session/set_config_option"],
                 "{instance}: no authenticate, and the approval mode is written"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_chat_with_http_mcp_uses_process_per_session_and_respects_capability() {
+        for (disable_cap, expected_forwarded) in [(false, true), (true, false)] {
+            let temp = TempDir::new().expect("provider fixture directory");
+            let argv = temp.path().join("argv");
+            let requests = temp.path().join("requests.jsonl");
+            let factory = super::NativeProviderDriverFactory::new(temp.path().join("attachments"));
+            let mut request = native_launch(&temp, "antigravity");
+            request.binary_path = executable_fixture(&temp, "agy", ANTIGRAVITY_FIXTURE)
+                .to_string_lossy()
+                .into_owned();
+            request.mcp = Some(super::ProviderMcpConfig {
+                endpoint: "http://127.0.0.1:43210/mcp".to_owned(),
+                authorization_header: "Bearer test-token".to_owned(),
+                provider_session_id: "sess-1".to_owned(),
+            });
+            request.environment.insert(
+                "BIBCODE_TEST_ARGV_CAPTURE".to_owned(),
+                argv.to_string_lossy().into_owned(),
+            );
+            request.environment.insert(
+                "BIBCODE_TEST_REQUEST_CAPTURE".to_owned(),
+                requests.to_string_lossy().into_owned(),
+            );
+            if disable_cap {
+                request
+                    .environment
+                    .insert("BIBCODE_TEST_DISABLE_HTTP_MCP".to_owned(), "1".to_owned());
+            }
+            let driver = super::AntigravityDriver::spawn(
+                request,
+                factory.attachments.clone(),
+                factory.attribution.clone(),
+            )
+            .await
+            .expect("the Antigravity fixture spawns");
+            driver.start().await.expect("the chat starts");
+            driver.shutdown().await.expect("fixture shutdown");
+
+            let argv = std::fs::read_to_string(&argv).expect("argv captured");
+            let mut lines = argv.lines();
+            assert_eq!(
+                lines.next(),
+                Some("acp --process-per-session"),
+                "HTTP MCP launch must pass --process-per-session"
+            );
+            let session_new = std::fs::read_to_string(&requests)
+                .expect("requests captured")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|message| message["method"].as_str() == Some("session/new"))
+                .expect("session/new request captured");
+            let forwarded = session_new["params"]["mcpServers"]
+                .as_array()
+                .expect("mcpServers array");
+            if expected_forwarded {
+                assert_eq!(forwarded.len(), 1);
+                assert_eq!(forwarded[0]["name"], "bibcode");
+                assert_eq!(forwarded[0]["type"], "http");
+                assert_eq!(forwarded[0]["url"], "http://127.0.0.1:43210/mcp");
+            } else {
+                assert!(
+                    forwarded.is_empty(),
+                    "must still drop mcpServers when initialize omits mcpCapabilities.http"
+                );
+            }
         }
     }
 

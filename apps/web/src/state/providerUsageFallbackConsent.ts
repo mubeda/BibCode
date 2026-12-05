@@ -5,14 +5,15 @@ import type {
   ProviderUsageAccessSettings,
   ServerProviderUsageResult,
   ServerProviderUsageSnapshot,
-  ServerSettings,
 } from "@bibcode/contracts";
 import * as DateTime from "effect/DateTime";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
-export type UsageConsentProvider = "claude" | "codex";
+export type UsageConsentProvider = "claude" | "codex" | "antigravity";
+export type FallbackUsageConsentProvider = "claude" | "codex";
+export type FallbackUsageAccessSettings = Pick<ProviderUsageAccessSettings, "claude" | "codex">;
 
-export const DEFAULT_FALLBACK_USAGE_ACCESS: ProviderUsageAccessSettings = {
+export const DEFAULT_FALLBACK_USAGE_ACCESS: FallbackUsageAccessSettings = {
   claude: "ask",
   codex: "ask",
 };
@@ -20,8 +21,8 @@ export const DEFAULT_FALLBACK_USAGE_ACCESS: ProviderUsageAccessSettings = {
 const STORAGE_KEY_PREFIX = "bibcode:usage-access-fallback:v1:";
 
 const listenersByEnvironment = new Map<EnvironmentId, Set<() => void>>();
-const snapshotCache = new Map<EnvironmentId, ProviderUsageAccessSettings>();
-const memoryFallback = new Map<EnvironmentId, ProviderUsageAccessSettings>();
+const snapshotCache = new Map<EnvironmentId, FallbackUsageAccessSettings>();
+const memoryFallback = new Map<EnvironmentId, FallbackUsageAccessSettings>();
 const pendingForcedRefreshKeys = new Set<string>();
 const revokedUsageWatermarks = new Map<string, string>();
 const latestSeenUsageByEnvironment = new Map<EnvironmentId, ServerProviderUsageResult>();
@@ -76,7 +77,7 @@ function clearStaleRevokedWatermarks(
 ): void {
   if (currentUsage === null) return;
   let changed = false;
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of ["claude", "codex", "antigravity"] as const) {
     const key = providerConsentKey(environmentId, provider);
     const watermark = revokedUsageWatermarks.get(key);
     if (watermark === undefined) continue;
@@ -108,7 +109,9 @@ export function filterRevokedProviderUsage(
   for (let index = 0; index < usage.providers.length; index += 1) {
     const snapshot = usage.providers[index]!;
     if (
-      (snapshot.provider === "claude" || snapshot.provider === "codex") &&
+      (snapshot.provider === "claude" ||
+        snapshot.provider === "codex" ||
+        snapshot.provider === "antigravity") &&
       isRevokedUsageSnapshot(environmentId, snapshot.provider, snapshot)
     ) {
       if (filtered === null) {
@@ -160,7 +163,7 @@ function getSafeStorage(): Pick<Storage, "getItem" | "setItem"> | null {
   return null;
 }
 
-function parseStoredConsent(raw: string | null): ProviderUsageAccessSettings | null {
+function parseStoredConsent(raw: string | null): FallbackUsageAccessSettings | null {
   if (raw === null) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -215,10 +218,10 @@ function syncStorageListener(): void {
 
 export function getFallbackUsageAccess(
   environmentId: EnvironmentId | null,
-): ProviderUsageAccessSettings {
+): FallbackUsageAccessSettings {
   if (environmentId === null) return DEFAULT_FALLBACK_USAGE_ACCESS;
 
-  let resolved: ProviderUsageAccessSettings | null = memoryFallback.get(environmentId) ?? null;
+  let resolved: FallbackUsageAccessSettings | null = memoryFallback.get(environmentId) ?? null;
   if (resolved === null) {
     const storage = getSafeStorage();
     if (storage !== null) {
@@ -250,12 +253,12 @@ export function getFallbackUsageAccess(
 
 export function setFallbackUsageAccess(
   environmentId: EnvironmentId,
-  provider: UsageConsentProvider,
+  provider: FallbackUsageConsentProvider,
   value: ProviderUsageAccess,
 ): void {
   const current = getFallbackUsageAccess(environmentId);
   const nextValue = normalizeProviderUsageAccess(value);
-  const next: ProviderUsageAccessSettings = {
+  const next: FallbackUsageAccessSettings = {
     ...current,
     [provider]: nextValue,
   };
@@ -290,7 +293,7 @@ export function setFallbackUsageAccess(
 
 export function useFallbackUsageAccess(
   environmentId: EnvironmentId | null,
-): ProviderUsageAccessSettings {
+): FallbackUsageAccessSettings {
   const subscribe = useCallback(
     (listener: () => void) => {
       if (environmentId === null) return () => {};
@@ -322,11 +325,26 @@ export function useFallbackUsageAccess(
 export function resolveEffectiveUsageAccess(
   environmentId: EnvironmentId | null,
   provider: UsageConsentProvider,
-  capabilities: Pick<ExecutionEnvironmentCapabilities, "usageAccess"> | null | undefined,
-  serverSettings: Pick<ServerSettings, "usageAccess"> | null | undefined,
-  fallbackConsent: ProviderUsageAccessSettings,
+  capabilities:
+    | (Pick<ExecutionEnvironmentCapabilities, "usageAccess"> &
+        Partial<Pick<ExecutionEnvironmentCapabilities, "antigravityUsageAccess">>)
+    | null
+    | undefined,
+  serverSettings:
+    | { readonly usageAccess?: Partial<ProviderUsageAccessSettings> | undefined }
+    | null
+    | undefined,
+  fallbackConsent: Partial<ProviderUsageAccessSettings>,
 ): ProviderUsageAccess {
   if (environmentId === null) return "ask";
+  if (provider === "antigravity") {
+    // Mixed-version safety (#452): never allow Antigravity usage against an older server that
+    // does not advertise `antigravityUsageAccess`, even if local fallback consent says "allow".
+    if (capabilities?.antigravityUsageAccess !== true) {
+      return "deny";
+    }
+    return normalizeProviderUsageAccess(serverSettings?.usageAccess?.antigravity);
+  }
   if (capabilities?.usageAccess === true) {
     return normalizeProviderUsageAccess(serverSettings?.usageAccess?.[provider]);
   }
@@ -363,7 +381,8 @@ function useRevokedUsageWatermarkVersion(environmentId: EnvironmentId | null): n
 
 export function useInvalidateUsageOnConsentRevoke(
   environmentId: EnvironmentId | null,
-  access: ProviderUsageAccessSettings,
+  access: Pick<ProviderUsageAccessSettings, "claude" | "codex"> &
+    Partial<Pick<ProviderUsageAccessSettings, "antigravity">>,
   invalidate: (() => void) | undefined,
   currentUsage: ServerProviderUsageResult | null = null,
 ): number {
@@ -372,12 +391,14 @@ export function useInvalidateUsageOnConsentRevoke(
     readonly environmentId: EnvironmentId;
     readonly claude: ProviderUsageAccess;
     readonly codex: ProviderUsageAccess;
+    readonly antigravity: ProviderUsageAccess;
   } | null>(null);
   const invalidateRef = useRef(invalidate);
   const currentUsageRef = useRef(currentUsage);
 
   const nextClaude = access.claude;
   const nextCodex = access.codex;
+  const nextAntigravity = access.antigravity ?? "ask";
 
   useEffect(() => {
     invalidateRef.current = invalidate;
@@ -404,6 +425,7 @@ export function useInvalidateUsageOnConsentRevoke(
       environmentId,
       claude: nextClaude,
       codex: nextCodex,
+      antigravity: nextAntigravity,
     };
     if (previous === null || previous.environmentId !== environmentId) {
       return;
@@ -414,6 +436,9 @@ export function useInvalidateUsageOnConsentRevoke(
     }
     if (previous.codex === "allow" && nextCodex !== "allow") {
       revokedProviders.push("codex");
+    }
+    if (previous.antigravity === "allow" && nextAntigravity !== "allow") {
+      revokedProviders.push("antigravity");
     }
     if (revokedProviders.length > 0) {
       const latestUsage = currentUsageRef.current;
@@ -427,7 +452,7 @@ export function useInvalidateUsageOnConsentRevoke(
       }
       invalidateRef.current?.();
     }
-  }, [environmentId, nextClaude, nextCodex]);
+  }, [environmentId, nextAntigravity, nextClaude, nextCodex]);
 
   return watermarkVersion;
 }

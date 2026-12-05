@@ -3007,7 +3007,7 @@ fn validate_settings_document(settings: &Value) -> Result<(), String> {
         let usage_access = usage_access
             .as_object()
             .ok_or_else(|| "usageAccess must be an object".to_owned())?;
-        for provider in ["claude", "codex"] {
+        for provider in ["claude", "codex", "antigravity"] {
             if let Some(value) = usage_access.get(provider) {
                 match value.as_str() {
                     Some("ask" | "allow" | "deny") => {}
@@ -3414,6 +3414,10 @@ fn usage_access_settings_from_document(
             .get("codex")
             .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
             .unwrap_or_default(),
+        antigravity: usage_access
+            .get("antigravity")
+            .map(crate::server_settings::ProviderUsageAccess::parse_lossy)
+            .unwrap_or_default(),
     }
 }
 
@@ -3428,7 +3432,7 @@ fn sanitize_persisted_usage_access(settings: &mut Value) {
         *usage_access = json!({});
         return;
     };
-    for provider in ["claude", "codex"] {
+    for provider in ["claude", "codex", "antigravity"] {
         if let Some(value) = usage_access_obj.get_mut(provider)
             && !matches!(value.as_str(), Some("ask" | "allow" | "deny"))
         {
@@ -3477,7 +3481,7 @@ fn apply_settings_defaults(settings: &mut Value) {
             "providerSessionDefaults": {},
             "terminal": { "webglEnabled": true },
             "agentMessaging": { "enabled": false },
-            "usageAccess": { "claude": "ask", "codex": "ask" },
+            "usageAccess": { "claude": "ask", "codex": "ask", "antigravity": "ask" },
         }),
     );
     // A blank path reads as the default, as the settings contract decodes it.
@@ -3750,6 +3754,7 @@ fn environment_descriptor(
     capabilities["terminalSizeHandOver"] = json!(true);
     capabilities["sessionRenewal"] = json!(true);
     capabilities["usageAccess"] = json!(true);
+    capabilities["antigravityUsageAccess"] = json!(true);
     // A flag is advertised only when every method it promises is registered.
     capabilities["pipelinesReads"] =
         json!(crate::production::pipelines_rpc::pipelines_reads_registered());
@@ -10938,16 +10943,20 @@ done
             .expect("getSettings");
         assert_eq!(
             upgraded_settings["usageAccess"],
-            json!({ "claude": "ask", "codex": "ask" })
+            json!({ "claude": "ask", "codex": "ask", "antigravity": "ask" })
         );
         assert_eq!(upgraded.environment()["capabilities"]["usageAccess"], true);
+        assert_eq!(
+            upgraded.environment()["capabilities"]["antigravityUsageAccess"],
+            true
+        );
 
         // Corrupt usageAccess on disk falls back to ask without settings_load_error.
         let corrupt_temp = tempfile::tempdir().expect("tempdir");
         let corrupt_config = ServerConfig::new(corrupt_temp.path());
         hermetic_providers::write_hermetic_settings(
             &corrupt_config.state_dir(),
-            json!({ "usageAccess": { "claude": "always", "codex": 42 } }),
+            json!({ "usageAccess": { "claude": "always", "codex": 42, "antigravity": "never" } }),
         );
         let corrupt = NativeServerControl::new(corrupt_config, json!({})).await;
         assert!(
@@ -10957,7 +10966,7 @@ done
         );
         assert_eq!(
             corrupt.settings.read().await["usageAccess"],
-            json!({ "claude": "ask", "codex": "ask" })
+            json!({ "claude": "ask", "codex": "ask", "antigravity": "ask" })
         );
 
         // Non-object usageAccess on disk also falls back cleanly.
@@ -10971,7 +10980,7 @@ done
         assert!(non_obj.settings_load_error.is_none());
         assert_eq!(
             non_obj.settings.read().await["usageAccess"],
-            json!({ "claude": "ask", "codex": "ask" })
+            json!({ "claude": "ask", "codex": "ask", "antigravity": "ask" })
         );
 
         // Incoming server.updateSettings patch with invalid literal is rejected.
@@ -10980,6 +10989,16 @@ done
                 .call(
                     "server.updateSettings",
                     json!({ "patch": { "usageAccess": { "claude": "always" } } }),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            upgraded
+                .call(
+                    "server.updateSettings",
+                    json!({ "patch": { "usageAccess": { "antigravity": "always" } } }),
                     CancellationToken::new(),
                 )
                 .await
@@ -11005,6 +11024,14 @@ done
             )
             .await
             .expect("set codex deny");
+        upgraded
+            .call(
+                "server.updateSettings",
+                json!({ "patch": { "usageAccess": { "antigravity": "allow" } } }),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("set antigravity allow");
         let updated = upgraded
             .call(
                 "server.updateSettings",
@@ -11015,7 +11042,7 @@ done
             .expect("set claude allow");
         assert_eq!(
             updated["usageAccess"],
-            json!({ "claude": "allow", "codex": "deny" })
+            json!({ "claude": "allow", "codex": "deny", "antigravity": "allow" })
         );
 
         let restarted =
@@ -11027,7 +11054,11 @@ done
             .expect("getSettings after restart");
         assert_eq!(
             reloaded["usageAccess"],
-            json!({ "claude": "allow", "codex": "deny" })
+            json!({ "claude": "allow", "codex": "deny", "antigravity": "allow" })
+        );
+        assert_eq!(
+            restarted.usage_access_settings().await.antigravity,
+            crate::server_settings::ProviderUsageAccess::Allow
         );
     }
 

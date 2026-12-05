@@ -5631,15 +5631,24 @@ boolean `force`. Omitting `force`, or sending `false`, uses the normal refresh
 throttle; `force: true` starts an explicit fetch even inside that interval.
 The default preserves compatibility for older clients.
 
-Antigravity does not poll account quota via `agy -p "/usage"` or a usage-only
-`agy --version` probe (#429). `server.getProviderUsage` and
-`server.refreshProviderUsage` answer an omitted provider list with Claude and
-Codex alone. If an older client explicitly names `antigravity` in `providers`
-(including with `force: true`), the server returns an `unavailable` snapshot for
-Antigravity without spawning `agy` and without consuming the 30-second
-Claude/Codex refresh throttle when no other provider was requested. Antigravity
-quota limits and reset times are classified in-band from the active `agy acp`
-chat session (`session/update` `agent_message_chunk` notices and
+Antigravity account quota polling is opt-in and capability-gated (#452).
+`server.getProviderUsage` and `server.refreshProviderUsage` answer an omitted
+provider list with Claude and Codex alone so older clients never trigger
+Antigravity reads. Servers advertise `antigravityUsageAccess: true` in their
+environment descriptor (`GET /api/environment`, lifecycle descriptor, and
+`server.getConfig`). When a request explicitly names `antigravity` and
+`usageAccess.antigravity` is `"allow"`, the server probes `agy --version`
+(1.1.11+) and `agy --help` for `--settings` support, runs
+`agy --settings '{"disableSlashCommands":false}' -p "/usage" --output-format json`
+inside a scratch directory with `ProcessAttributionRegistry` attribution, and
+enforces a per-provider five-minute floor across both automatic and forced
+refreshes without consuming the 30-second Claude/Codex refresh throttle.
+Revoking consent cancels any in-flight attempt and clears the cached snapshot
+without resetting the five-minute floor. Clients connected to servers lacking
+`antigravityUsageAccess` render Antigravity usage as unavailable with no
+consent prompt and send zero Antigravity refresh RPCs. Antigravity quota limits
+and reset times also continue to be classified in-band from active `agy acp`
+chat sessions (`session/update` `agent_message_chunk` notices and
 `session/prompt` quota errors) and surfaced as a single in-chat usage-limit
 notice per turn.
 

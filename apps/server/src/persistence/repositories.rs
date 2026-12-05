@@ -1653,6 +1653,25 @@ impl Repositories {
             })
             .await
     }
+    /// Reads at most the first `limit` persisted messages of a thread in chronological order,
+    /// avoiding loading full history/activities/reasoning when only initial messages are needed.
+    pub async fn list_initial_messages_by_thread(
+        &self,
+        thread_id: String,
+        limit: usize,
+    ) -> Result<Vec<ProjectionThreadMessage>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.database
+            .call(move |connection| {
+                collect(
+                    connection,
+                    &format!("{MESSAGE_SELECT} WHERE thread_id = ?1{MESSAGE_LIST_ORDER} LIMIT ?2"),
+                    rusqlite::params![thread_id, limit],
+                    decode_message,
+                )
+            })
+            .await
+    }
     /// The threads with a started turn still running. A message's marker row, admitted but not
     /// started, has no turn id and does not count.
     pub async fn list_thread_ids_with_running_turns(&self) -> Result<Vec<String>> {

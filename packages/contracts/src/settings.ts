@@ -26,7 +26,7 @@ export const StatusBarUsageMode = Schema.Literals(["detailed", "compact"]);
 export type StatusBarUsageMode = typeof StatusBarUsageMode.Type;
 export const DEFAULT_STATUS_BAR_USAGE_MODE: StatusBarUsageMode = "detailed";
 
-export const StatusBarItem = Schema.Literals(["claude", "codex", "resource-usage"]);
+export const StatusBarItem = Schema.Literals(["claude", "codex", "antigravity", "resource-usage"]);
 export type StatusBarItem = typeof StatusBarItem.Type;
 export const DEFAULT_STATUS_BAR_ITEMS: readonly StatusBarItem[] = [
   "claude",
@@ -287,12 +287,14 @@ const LossyProviderUsageAccess = ProviderUsageAccess.pipe(
 export const ProviderUsageAccessSettings = Schema.Struct({
   claude: LossyProviderUsageAccess,
   codex: LossyProviderUsageAccess,
+  antigravity: LossyProviderUsageAccess,
 });
 export type ProviderUsageAccessSettings = typeof ProviderUsageAccessSettings.Type;
 
 export const ProviderUsageAccessPatch = Schema.Struct({
   claude: Schema.optionalKey(ProviderUsageAccess),
   codex: Schema.optionalKey(ProviderUsageAccess),
+  antigravity: Schema.optionalKey(ProviderUsageAccess),
 });
 export type ProviderUsageAccessPatch = typeof ProviderUsageAccessPatch.Type;
 
@@ -722,12 +724,14 @@ export const ServerSettings = Schema.Struct({
       Effect.succeedSome({
         claude: DEFAULT_PROVIDER_USAGE_ACCESS,
         codex: DEFAULT_PROVIDER_USAGE_ACCESS,
+        antigravity: DEFAULT_PROVIDER_USAGE_ACCESS,
       }),
     ),
     Schema.withDecodingDefaultType(
       Effect.succeed({
         claude: DEFAULT_PROVIDER_USAGE_ACCESS,
         codex: DEFAULT_PROVIDER_USAGE_ACCESS,
+        antigravity: DEFAULT_PROVIDER_USAGE_ACCESS,
       }),
     ),
   ),

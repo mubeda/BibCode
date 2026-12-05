@@ -1790,6 +1790,7 @@ mod tests {
                 crate::server_settings::UsageAccessSettings {
                     claude: crate::server_settings::ProviderUsageAccess::Ask,
                     codex: consent,
+                    antigravity: crate::server_settings::ProviderUsageAccess::Ask,
                 },
             )
             .with_codex_rate_limit_reset_consumer({
@@ -2035,6 +2036,7 @@ mod tests {
             .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                 claude: crate::server_settings::ProviderUsageAccess::Allow,
                 codex: crate::server_settings::ProviderUsageAccess::Deny,
+                antigravity: crate::server_settings::ProviderUsageAccess::Allow,
             })
             .await;
 
@@ -2164,6 +2166,7 @@ mod tests {
                 .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                     claude: crate::server_settings::ProviderUsageAccess::Allow,
                     codex: crate::server_settings::ProviderUsageAccess::Deny,
+                    antigravity: crate::server_settings::ProviderUsageAccess::Allow,
                 })
                 .await;
 
@@ -2299,6 +2302,7 @@ mod tests {
                 .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                     claude: crate::server_settings::ProviderUsageAccess::Allow,
                     codex: crate::server_settings::ProviderUsageAccess::Deny,
+                    antigravity: crate::server_settings::ProviderUsageAccess::Allow,
                 })
                 .await;
 
@@ -2486,6 +2490,7 @@ mod tests {
                 .on_usage_access_changed(crate::server_settings::UsageAccessSettings {
                     claude: crate::server_settings::ProviderUsageAccess::Allow,
                     codex: crate::server_settings::ProviderUsageAccess::Deny,
+                    antigravity: crate::server_settings::ProviderUsageAccess::Allow,
                 })
                 .await;
 
