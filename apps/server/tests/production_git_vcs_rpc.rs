@@ -206,6 +206,7 @@ fn registrar_owns_the_complete_git_vcs_rpc_surface() {
             "vcs.unstageFiles",
             "vcs.discardFiles",
             "vcs.generateCommitMessage",
+            "vcs.generatePullRequestContent",
             "git.resolvePullRequest",
             "git.preparePullRequestThread",
             "server.discoverSourceControl",
