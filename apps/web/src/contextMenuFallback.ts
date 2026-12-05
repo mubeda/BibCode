@@ -1,4 +1,4 @@
-import type { ContextMenuEntry, ContextMenuItem } from "@bibcode/contracts";
+import type { ContextMenuEntry, ContextMenuItem, ContextMenuShowOptions } from "@bibcode/contracts";
 
 import {
   consumeKeyboardContextMenuOpenedAt,
@@ -169,6 +169,7 @@ function readFocusedElement(): HTMLElement | null {
 export function showContextMenuFallback<T extends string>(
   items: readonly ContextMenuEntry<T>[],
   position?: { x: number; y: number },
+  options?: ContextMenuShowOptions<T>,
 ): Promise<T | null> {
   return new Promise<T | null>((resolve) => {
     const menuStack: HTMLDivElement[] = [];
@@ -199,6 +200,14 @@ export function showContextMenuFallback<T extends string>(
         focusElement(returnFocusTo);
       }
       resolve(result);
+    };
+
+    const selectItem = (id: T) => {
+      if (isDisposed) {
+        return;
+      }
+      options?.onSelect?.(id);
+      cleanup(id, { restoreFocus: true });
     };
 
     // Every item, disabled ones included, takes part in the roving focus.
@@ -310,7 +319,7 @@ export function showContextMenuFallback<T extends string>(
           if (position.record.hasChildren) {
             openSubmenu(position.record, position.level, true);
           } else {
-            cleanup(position.record.item.id, { restoreFocus: true });
+            selectItem(position.record.item.id);
           }
           return;
         }
@@ -576,7 +585,7 @@ export function showContextMenuFallback<T extends string>(
             button.addEventListener("mouseenter", () => {
               closeMenusFromLevel(level + 1);
             });
-            button.addEventListener("click", () => cleanup(item.id, { restoreFocus: true }));
+            button.addEventListener("click", () => selectItem(item.id));
           }
         }
 

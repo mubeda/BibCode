@@ -842,11 +842,11 @@ describe("ChatMarkdown", () => {
 
       installClipboard(vi.fn(async () => Promise.reject(failure)));
       await chooseMarkdown();
-      expect(consoleError).toHaveBeenCalledWith(
-        "[chat-markdown] action failed",
-        { operation: "copy-table", format: "markdown" },
-        failure,
-      );
+      expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+        operation: "copy-table",
+        format: "markdown",
+        code: "Error",
+      });
     });
 
     it("toggles details content through the rendered summary", async () => {
@@ -1010,15 +1010,11 @@ describe("ChatMarkdown", () => {
       const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
       await click(container.querySelector<HTMLButtonElement>('button[aria-label="Copy code"]')!);
       await act(async () => Promise.resolve());
-      expect(consoleError).toHaveBeenCalledWith(
-        "[chat-markdown] action failed",
-        {
-          operation: "copy-code-block",
-          language: "ts",
-          fenceTitle: "sample.ts",
-        },
-        failure,
-      );
+      expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+        operation: "copy-code-block",
+        language: "ts",
+        code: "Error",
+      });
     });
   });
 

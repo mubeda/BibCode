@@ -50,6 +50,7 @@ import {
 } from "react";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Button } from "~/components/ui/button";
+import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { type TerminalContextSelection } from "~/lib/terminalContext";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
 import { useOpenInPreferredEditor } from "../editorPreferences";
@@ -57,14 +58,21 @@ import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
   fileUrlToPath,
+  findTerminalPathLinkAtCell,
   isNetworkPath,
   isTerminalLinkActivation,
   resolvePathLinkTarget,
   resolveWrappedTerminalLinkRange,
+  type TerminalPathLinkCellHit,
   terminalLinkLabelShowsUri,
   terminalPreviewFilePath,
   wrappedTerminalLinkRangeIntersectsBufferLine,
 } from "../terminal-links";
+import { resolveWorkspaceRelativeFilePath } from "./files/fileContextMenu.logic";
+import {
+  isContextMenuKeyboardShortcut,
+  useWorkspaceFileContextMenu,
+} from "./files/useWorkspaceFileContextMenu";
 import {
   isDiffToggleShortcut,
   isTerminalClearShortcut,
@@ -82,6 +90,7 @@ import { MAX_TERMINALS_PER_GROUP, type ThreadTerminalGroup } from "../types";
 import { readLocalApi } from "~/localApi";
 import { useAttachedTerminalSession } from "../state/terminalSessions";
 import { serverEnvironment } from "../state/server";
+import { usePrimaryEnvironmentId } from "../state/environments";
 import { previewEnvironment } from "../state/preview";
 import { terminalEnvironment } from "../state/terminal";
 import { assetEnvironment } from "../state/assets";
@@ -999,6 +1008,8 @@ interface TerminalViewportProps {
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
   /** False when no chat owns the terminal: no Add to chat, and links open without one. */
   chatThread?: boolean;
+  /** False when the terminal has no project workspace (e.g. standalone ServerTerminalPanel). */
+  hasWorkspace?: boolean;
   /** The session exists already: attach to it and never start one (no working directory). */
   attachOnly?: boolean;
   focusRequestId: number;
@@ -1051,6 +1062,7 @@ export function TerminalViewport({
   onSessionExited,
   onAddTerminalContext,
   chatThread = true,
+  hasWorkspace = chatThread,
   attachOnly = false,
   focusRequestId,
   autoFocus,
@@ -1166,6 +1178,27 @@ export function TerminalViewport({
   const readWorkspaceUnavailable = useEffectEvent(() => workspaceUnavailable);
   const readHasThread = useEffectEvent(() => chatThread && threadRef.threadId.length > 0);
   const readChatThread = useEffectEvent(() => chatThread);
+  const readHasWorkspace = useEffectEvent(() => hasWorkspace && workspaceUnavailable === null);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryEnvironment =
+    typeof primaryEnvironmentId === "string" && primaryEnvironmentId === environmentId;
+  const canUsePrimaryExternalActions = isPrimaryEnvironment && workspaceUnavailable === null;
+  const readIsPrimaryEnvironment = useEffectEvent(() => canUsePrimaryExternalActions);
+  const {
+    showWorkspaceFileContextMenu,
+    openFromKeyboard: openWorkspaceFileContextMenuFromKeyboard,
+  } = useWorkspaceFileContextMenu({
+    environmentId,
+    threadRef: chatThread ? threadRef : null,
+    workspaceRoot: hasWorkspace && workspaceUnavailable === null ? cwd : null,
+    hasWorkspace: hasWorkspace && workspaceUnavailable === null,
+    isPrimaryEnvironment: canUsePrimaryExternalActions,
+    availableEditors: serverConfig?.availableEditors ?? [],
+  });
+  const runTerminalFileContextMenu = useEffectEvent(showWorkspaceFileContextMenu);
+  const runTerminalFileContextMenuFromKeyboard = useEffectEvent(
+    openWorkspaceFileContextMenuFromKeyboard,
+  );
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
@@ -2545,12 +2578,169 @@ export function TerminalViewport({
       clearSelectionAction();
     });
 
+    const lastHoveredViewportCellRef: { current: { col: number; viewportRow: number } | null } = {
+      current: null,
+    };
+
+    const pointerToViewportCell = (
+      event: MouseEvent,
+    ): { col: number; viewportRow: number } | null => {
+      const screen =
+        mount.querySelector<HTMLElement>(".xterm-screen") ??
+        (terminal.element as HTMLElement | null) ??
+        mount;
+      const rect = screen.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || terminal.cols <= 0 || terminal.rows <= 0) {
+        return null;
+      }
+      const xtermCore = (
+        terminal as unknown as {
+          _core?: {
+            _renderService?: {
+              dimensions?: {
+                css?: { cell?: { width?: number; height?: number } };
+              };
+            };
+          };
+        }
+      )._core;
+      // On a scaled mirror (`mirrorScale < 1`), `screen.getBoundingClientRect()` is already
+      // CSS-transformed while `_renderService.dimensions.css.cell` holds unscaled cell dimensions.
+      const useMeasuredCssCell = mirrorScale >= 1;
+      const cellWidth =
+        useMeasuredCssCell &&
+        xtermCore?._renderService?.dimensions?.css?.cell?.width &&
+        xtermCore._renderService.dimensions.css.cell.width > 0
+          ? xtermCore._renderService.dimensions.css.cell.width
+          : rect.width / terminal.cols;
+      const cellHeight =
+        useMeasuredCssCell &&
+        xtermCore?._renderService?.dimensions?.css?.cell?.height &&
+        xtermCore._renderService.dimensions.css.cell.height > 0
+          ? xtermCore._renderService.dimensions.css.cell.height
+          : rect.height / terminal.rows;
+      const relX = event.clientX - rect.left;
+      const relY = event.clientY - rect.top;
+      if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) {
+        return null;
+      }
+      const col = Math.max(1, Math.min(terminal.cols, Math.floor(relX / cellWidth) + 1));
+      const viewportRow = Math.max(0, Math.min(terminal.rows - 1, Math.floor(relY / cellHeight)));
+      return { col, viewportRow };
+    };
+
+    const viewportCellToBufferRow = (viewportRow: number): number =>
+      terminal.buffer.active.viewportY + viewportRow + 1;
+
+    const findPathLinkAtCell = (col: number, row: number): TerminalPathLinkCellHit | null =>
+      findTerminalPathLinkAtCell({
+        col,
+        row,
+        cwd: terminalLaunch.cwd,
+        getLine: (bufferLineIndex) => terminal.buffer.active.getLine(bufferLineIndex),
+      });
+
+    const buildTerminalPathMenuRequest = (hitLink: TerminalPathLinkCellHit) => {
+      const workspaceAllowed = readHasWorkspace();
+      const relativePath =
+        workspaceAllowed && !hitLink.isNetworkPath
+          ? resolveWorkspaceRelativeFilePath(hitLink.filePath, terminalLaunch.cwd)
+          : null;
+      const previewFile =
+        workspaceAllowed && !hitLink.isNetworkPath
+          ? terminalPreviewFilePath(hitLink.rawPath, terminalLaunch.cwd)
+          : null;
+      const hasSelection = terminal.hasSelection();
+      const selectionText = hasSelection ? terminal.getSelection() : "";
+      const requestId = ++selectionActionRequestIdRef.current;
+
+      return {
+        target: {
+          fullPath: hitLink.fullPath,
+          relativePath,
+          ...(hitLink.line !== undefined ? { line: hitLink.line } : {}),
+          ...(hitLink.column !== undefined ? { column: hitLink.column } : {}),
+          isNetworkPath: hitLink.isNetworkPath,
+        },
+        includeCopySelection: hasSelection && selectionText.length > 0,
+        onCopySelection: () => {
+          const isCurrent = () => requestId === selectionActionRequestIdRef.current;
+          void copySelectionText(selectionText, isCurrent).then(() => {
+            if (isCurrent()) terminal.focus();
+          });
+        },
+        onOpenExternalEditor: () => {
+          if (readWorkspaceUnavailable() !== null || !readIsPrimaryEnvironment()) return;
+          openEditorPath(hitLink.fullPath);
+        },
+        ...(previewFile !== null && readHasThread() && canPreviewAnyUrlInRuntime()
+          ? {
+              onOpenPreview: () => {
+                if (readWorkspaceUnavailable() !== null) return;
+                void (async () => {
+                  const outcome = await openPreviewFile(previewFile);
+                  if (outcome.ok) return;
+                  if (readIsPrimaryEnvironment()) {
+                    const onOpenInEditor = () => openEditorPath(hitLink.fullPath);
+                    if (outcome.outside) showFileOutsideWorkspaceNotice({ onOpenInEditor });
+                    else showPreviewFailedNotice({ onOpenInEditor });
+                  } else {
+                    toastManager.add(
+                      stackedThreadToast({
+                        type: "warning",
+                        title: outcome.outside
+                          ? "This file is outside the workspace"
+                          : "Couldn't preview this file",
+                        description: outcome.outside
+                          ? "Only files inside the thread's workspace can open in the browser."
+                          : "Preview failed for this remote file.",
+                      }),
+                    );
+                  }
+                })();
+              },
+            }
+          : {}),
+      };
+    };
+
     const handleContextMenu = (event: MouseEvent) => {
-      if (!localApi || !terminal.hasSelection()) return;
+      if (!localApi) return;
+      const viewportCell = pointerToViewportCell(event);
+      const hitLink = viewportCell
+        ? findPathLinkAtCell(viewportCell.col, viewportCellToBufferRow(viewportCell.viewportRow))
+        : null;
+      if (hitLink !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        lastHoveredViewportCellRef.current = viewportCell;
+        void runTerminalFileContextMenu({
+          ...buildTerminalPathMenuRequest(hitLink),
+          position: { x: event.clientX, y: event.clientY },
+        });
+        return;
+      }
+      if (!terminal.hasSelection()) return;
       event.preventDefault();
       event.stopPropagation();
       selectionPointerRef.current = { x: event.clientX, y: event.clientY };
       void showSelectionAction();
+    };
+
+    const handleContextMenuKeyDown = (event: KeyboardEvent) => {
+      if (!localApi || !isContextMenuKeyboardShortcut(event)) return;
+      const cursorRow = terminal.buffer.active.baseY + terminal.buffer.active.cursorY + 1;
+      const cursorCol = terminal.buffer.active.cursorX + 1;
+      const hovered = lastHoveredViewportCellRef.current;
+      // Add current `viewportY` at shortcut time so scrolling updates the targeted buffer row.
+      const hitLink =
+        (hovered
+          ? findPathLinkAtCell(hovered.col, viewportCellToBufferRow(hovered.viewportRow))
+          : null) ?? findPathLinkAtCell(cursorCol, cursorRow);
+      if (!hitLink) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void runTerminalFileContextMenuFromKeyboard(mount, buildTerminalPathMenuRequest(hitLink));
     };
     const handlePointerDown = () => {
       handleSizeTrigger("pointer");
@@ -2801,9 +2991,22 @@ export function TerminalViewport({
       if (!(event.target instanceof Node && terminal.element?.contains(event.target)))
         event.preventDefault();
       const tracking = terminal.modes.mouseTrackingMode !== "none";
-      if (tracking && event.button === 2 && terminal.hasSelection()) {
-        Object.defineProperty(event, forceSelectionKey, { value: true });
-        return;
+      if (tracking && event.button === 2) {
+        const viewportCell = pointerToViewportCell(event);
+        const hitLink = viewportCell
+          ? findPathLinkAtCell(viewportCell.col, viewportCellToBufferRow(viewportCell.viewportRow))
+          : null;
+        if (hitLink !== null) {
+          // Intercept before xterm forwards button 2 to a mouse-tracking TUI.
+          event.preventDefault();
+          event.stopPropagation();
+          lastHoveredViewportCellRef.current = viewportCell;
+          return;
+        }
+        if (terminal.hasSelection()) {
+          Object.defineProperty(event, forceSelectionKey, { value: true });
+          return;
+        }
       }
       if (event.button !== 0 || !tracking) {
         invertingGesture = false;
@@ -2813,6 +3016,9 @@ export function TerminalViewport({
       invertForceSelectionKey(event);
     };
     const handleHover = (event: MouseEvent) => {
+      if (event.buttons === 0) {
+        lastHoveredViewportCellRef.current = pointerToViewportCell(event);
+      }
       if (
         event.buttons === 0 &&
         terminal.modes.mouseTrackingMode === "any" &&
@@ -3019,7 +3225,8 @@ export function TerminalViewport({
     screenElement?.addEventListener("mousemove", handleHover);
     ownerDocument.addEventListener("mousemove", handleGestureMouse, true);
     ownerDocument.addEventListener("mouseup", handleGestureMouse, true);
-    mount.addEventListener("contextmenu", handleContextMenu);
+    mount.addEventListener("contextmenu", handleContextMenu, true);
+    mount.addEventListener("keydown", handleContextMenuKeyDown, true);
     mount.addEventListener("pointerdown", handlePointerDown);
     mount.addEventListener("wheel", handleWheel, { passive: false });
     const handleFocus = () => handleSizeTrigger("focus");
@@ -3086,7 +3293,8 @@ export function TerminalViewport({
       screenElement?.removeEventListener("mousemove", handleHover);
       ownerDocument.removeEventListener("mousemove", handleGestureMouse, true);
       ownerDocument.removeEventListener("mouseup", handleGestureMouse, true);
-      mount.removeEventListener("contextmenu", handleContextMenu);
+      mount.removeEventListener("contextmenu", handleContextMenu, true);
+      mount.removeEventListener("keydown", handleContextMenuKeyDown, true);
       mount.removeEventListener("pointerdown", handlePointerDown);
       mount.removeEventListener("wheel", handleWheel);
       mount.removeEventListener("focusin", handleFocus);
@@ -3697,6 +3905,8 @@ interface ThreadTerminalPanelProps {
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
   /** False when no chat owns the terminal; see `TerminalViewport`. */
   chatThread?: boolean;
+  /** False when the terminal has no project workspace (e.g. standalone ServerTerminalPanel). */
+  hasWorkspace?: boolean;
   /** See `TerminalViewport`. */
   attachOnly?: boolean;
   keybindings: ResolvedKeybindingsConfig;
@@ -3787,6 +3997,7 @@ export default function ThreadTerminalPanel({
   onCloseTerminal,
   onAddTerminalContext,
   chatThread = true,
+  hasWorkspace = chatThread,
   attachOnly = false,
   keybindings,
   terminalLabelsById,
@@ -4169,6 +4380,7 @@ export default function ThreadTerminalPanel({
                           onSessionExited={() => onCloseTerminal(terminalId)}
                           onAddTerminalContext={onAddTerminalContext}
                           chatThread={chatThread}
+                          hasWorkspace={hasWorkspace}
                           attachOnly={attachOnly}
                           focusRequestId={focusRequestId}
                           autoFocus={focusEligible && terminalId === resolvedActiveTerminalId}
@@ -4210,6 +4422,7 @@ export default function ThreadTerminalPanel({
                   onSessionExited={() => onCloseTerminal(resolvedActiveTerminalId)}
                   onAddTerminalContext={onAddTerminalContext}
                   chatThread={chatThread}
+                  hasWorkspace={hasWorkspace}
                   attachOnly={attachOnly}
                   focusRequestId={focusRequestId}
                   autoFocus={focusEligible}
