@@ -2584,7 +2584,8 @@ export function TerminalViewport({
     const clearHoveredViewportCell = () => {
       lastHoveredViewportCellRef.current = null;
     };
-    const hoverScrollDisposable = terminal.onScroll(clearHoveredViewportCell);
+    const hoverScrollDisposable =
+      typeof terminal.onScroll === "function" ? terminal.onScroll(clearHoveredViewportCell) : null;
 
     const pointerToViewportCell = (
       event: MouseEvent,
@@ -3291,7 +3292,7 @@ export function TerminalViewport({
       inputDisposable.dispose();
       binaryInputDisposable.dispose();
       selectionDisposable.dispose();
-      hoverScrollDisposable.dispose();
+      hoverScrollDisposable?.dispose();
       terminalLinksDisposable.dispose();
       clearSelectionAction();
       cancelImagePastesRef.current();

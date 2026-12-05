@@ -421,6 +421,7 @@ vi.mock("@xterm/xterm", () => ({
     readonly inputDisposable = { dispose: vi.fn() };
     readonly binaryInputDisposable = { dispose: vi.fn() };
     readonly selectionDisposable = { dispose: vi.fn() };
+    readonly scrollDisposable = { dispose: vi.fn() };
     readonly linkDisposable = { dispose: vi.fn() };
     readonly bufferLines: Array<FakeTerminalBufferLine | undefined> = [];
     readonly buffer = {
@@ -440,6 +441,7 @@ vi.mock("@xterm/xterm", () => ({
     binaryHandler: ((data: string) => void) | null = null;
     linkProvider: FakeTerminalLinkProvider | null = null;
     selectionHandler: (() => void) | null = null;
+    scrollHandler: ((newPosition: number) => void) | null = null;
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     hasActiveSelection = false;
     modes: {
@@ -481,6 +483,11 @@ vi.mock("@xterm/xterm", () => ({
     onSelectionChange(handler: () => void) {
       this.selectionHandler = handler;
       return this.selectionDisposable;
+    }
+
+    onScroll(handler: (newPosition: number) => void) {
+      this.scrollHandler = handler;
+      return this.scrollDisposable;
     }
 
     hasSelection() {
