@@ -373,6 +373,10 @@ pub(crate) fn build_main_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result
         }
     });
     let window = builder.build()?;
+    crate::native_context_menu::attach_to_webview_window(
+        &window,
+        crate::native_context_menu_policy::NativeContextMenuPolicy::for_current_build(),
+    );
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     watch_web_content_process(&window);
     let guard_app = app.clone();

@@ -465,6 +465,9 @@ mod linux_text_rendering;
 mod linux_theme;
 #[cfg(target_os = "macos")]
 mod macos_webview;
+#[doc(hidden)]
+pub mod native_context_menu;
+mod native_context_menu_policy;
 mod network_interfaces;
 mod preview;
 mod relaunch;

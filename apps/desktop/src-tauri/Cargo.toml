@@ -11,6 +11,10 @@ build = "build.rs"
 name = "bibcode_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[test]]
+name = "macos_native_context_menu"
+harness = false
+
 [features]
 desktop-e2e = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 
@@ -63,7 +67,14 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation.workspace = true
-objc2-app-kit.workspace = true
+objc2-app-kit = { workspace = true, features = [
+  "NSEvent",
+  "NSMenu",
+  "NSMenuItem",
+  "NSResponder",
+  "NSUserInterfaceItemIdentification",
+  "NSView",
+] }
 objc2-web-kit = { workspace = true, features = [
   "WKWebView",
   "WKWebViewConfiguration",
