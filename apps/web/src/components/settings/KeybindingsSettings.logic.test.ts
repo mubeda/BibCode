@@ -147,6 +147,11 @@ describe("KeybindingsSettings.logic", () => {
     expect(commandLabel("chat.find")).toBe("Chat: Find");
   });
 
+  it("offers files.find, which has no shipped rule, as a bindable command", () => {
+    expect(buildKeybindingCommandOptions([])).toContain("files.find");
+    expect(commandLabel("files.find")).toBe("Files: Find");
+  });
+
   it("offers sourceControl.review, whose key is built in, as a bindable command", () => {
     expect(buildKeybindingCommandOptions([])).toContain("sourceControl.review");
     expect(commandLabel("sourceControl.review")).toBe("Source Control: Review");

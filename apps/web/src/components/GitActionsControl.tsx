@@ -40,6 +40,7 @@ import { cn } from "~/lib/utils";
 import {
   buildGitActionProgressStages,
   buildMenuItems,
+  canShowPullRequestInPanel,
   type GitActionIconName,
   type GitActionMenuItem,
   type GitQuickAction,
@@ -76,6 +77,8 @@ import { Textarea } from "~/components/ui/textarea";
 import { stackedThreadToast, toastManager, type ThreadToastData } from "~/components/ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useOpenInPreferredEditor } from "~/editorPreferences";
+import { getClientSettings } from "~/hooks/useSettings";
+import { useRightPanelStore } from "~/rightPanelStore";
 import {
   useGitStackedAction,
   useSourceControlActionRunning,
@@ -2074,6 +2077,22 @@ export default function GitActionsControl({
           }}
           onSettled={(result) => {
             void syncThreadBranchAfterGitAction(result);
+          }}
+          onDone={(request) => {
+            if (!activeThreadRef) return;
+            if (
+              canShowPullRequestInPanel({
+                enabled: getClientSettings().pullRequestsEnabled,
+                pullRequestsReads:
+                  serverConfig?.environment.capabilities.pullRequestsReads === true,
+                providerKind: request.provider,
+              })
+            ) {
+              useRightPanelStore.getState().openPullRequest(activeThreadRef, {
+                ...request,
+                ...(gitCwd ? { cwd: gitCwd } : {}),
+              });
+            }
           }}
         />
       ) : null}

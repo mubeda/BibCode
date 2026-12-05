@@ -174,6 +174,8 @@ import {
   VcsDiscardFilesInput,
   VcsGenerateCommitMessageInput,
   VcsGenerateCommitMessageResult,
+  VcsGeneratePullRequestContentInput,
+  VcsGeneratePullRequestContentResult,
   VcsInitInput,
   VcsListCommitsInput,
   VcsListCommitsResult,
@@ -252,6 +254,7 @@ import {
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   OrchestrationThreadInUseError,
+  OrchestrationGenerateThreadTitleInput,
   OrchestrationGetFullThreadDiffError,
   OrchestrationGetFullThreadDiffInput,
   OrchestrationPreviewCheckpointRevertError,
@@ -621,6 +624,7 @@ export const WS_METHODS = {
   vcsUnstageFiles: "vcs.unstageFiles",
   vcsDiscardFiles: "vcs.discardFiles",
   vcsGenerateCommitMessage: "vcs.generateCommitMessage",
+  vcsGeneratePullRequestContent: "vcs.generatePullRequestContent",
   vcsRefreshWorktreeCatalog: "vcs.refreshWorktreeCatalog",
   worktreeUpdateDiscoveryPolicy: "worktree.updateDiscoveryPolicy",
   worktreeAdopt: "worktree.adopt",
@@ -1594,6 +1598,20 @@ export const WsVcsGenerateCommitMessageRpc = Rpc.make(WS_METHODS.vcsGenerateComm
   ]),
 });
 
+export const WsVcsGeneratePullRequestContentRpc = Rpc.make(
+  WS_METHODS.vcsGeneratePullRequestContent,
+  {
+    payload: VcsGeneratePullRequestContentInput,
+    success: VcsGeneratePullRequestContentResult,
+    error: Schema.Union([
+      GitManagerServiceError,
+      WorkspaceUnavailableError,
+      WorkspaceIdentityError,
+      EnvironmentRpcError,
+    ]),
+  },
+);
+
 export const WsSubscribeWorktreeCatalogRpc = Rpc.make(WS_METHODS.subscribeWorktreeCatalog, {
   payload: WorktreeCatalogInput,
   success: VcsWorktreeCatalogSnapshot,
@@ -2226,6 +2244,15 @@ export const WsOrchestrationDispatchCommandRpc = Rpc.make(
   },
 );
 
+export const WsOrchestrationGenerateThreadTitleRpc = Rpc.make(
+  ORCHESTRATION_WS_METHODS.generateThreadTitle,
+  {
+    payload: OrchestrationGenerateThreadTitleInput,
+    success: OrchestrationRpcSchemas.generateThreadTitle.output,
+    error: Schema.Union([OrchestrationDispatchCommandError, EnvironmentRpcError]),
+  },
+);
+
 export const WsOrchestrationGetTurnDiffRpc = Rpc.make(ORCHESTRATION_WS_METHODS.getTurnDiff, {
   payload: OrchestrationGetTurnDiffInput,
   success: OrchestrationRpcSchemas.getTurnDiff.output,
@@ -2657,6 +2684,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsVcsUnstageFilesRpc,
   WsVcsDiscardFilesRpc,
   WsVcsGenerateCommitMessageRpc,
+  WsVcsGeneratePullRequestContentRpc,
   WsSubscribeWorktreeCatalogRpc,
   WsVcsRefreshWorktreeCatalogRpc,
   WsWorktreeUpdateDiscoveryPolicyRpc,
@@ -2779,6 +2807,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivityRetrySubtreeCancellationRpc,
   WsSubscribeActivityRpc,
   WsOrchestrationDispatchCommandRpc,
+  WsOrchestrationGenerateThreadTitleRpc,
   WsOrchestrationGetTurnDiffRpc,
   WsOrchestrationGetFullThreadDiffRpc,
   WsOrchestrationPreviewCheckpointRevertRpc,

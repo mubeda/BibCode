@@ -409,7 +409,7 @@ export function PullRequestsDetailView({
           <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-2">
             {navigation.back !== null ? (
               <Button size="sm" variant="link" onClick={navigation.back}>
-                Back to {presentation.pluralLongName}
+                {navigation.backLabel ?? `Back to ${presentation.pluralLongName}`}
               </Button>
             ) : (
               <span />

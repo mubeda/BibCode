@@ -681,6 +681,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration::new(77, "UserInputActivityPartialIndex", migration_077),
     Migration::new(78, "ProjectionThreadSessionLastErrorReason", migration_078),
     Migration::new(79, "AuthSessionRenewalBinding", migration_079),
+    Migration::new(80, "ProjectionPendingApprovalsCompositeKey", migration_080),
 ];
 
 impl Migration {
@@ -3175,6 +3176,420 @@ fn migration_079(transaction: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn migration_080(transaction: &Transaction<'_>) -> Result<()> {
+    if !table_exists(transaction, "projection_pending_approvals")? {
+        return Ok(());
+    }
+    transaction.execute_batch(
+        r#"
+        CREATE TABLE projection_pending_approvals_v2 (
+          request_id TEXT NOT NULL,
+          thread_id TEXT NOT NULL,
+          turn_id TEXT,
+          status TEXT NOT NULL,
+          decision TEXT,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          PRIMARY KEY (thread_id, request_id)
+        );
+        INSERT OR IGNORE INTO projection_pending_approvals_v2 (
+          request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+        )
+        SELECT request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+        FROM projection_pending_approvals;
+        "#,
+    )?;
+
+    if table_exists(transaction, "orchestration_events")? {
+        let mut statement = transaction.prepare(
+            "SELECT stream_id, payload_json, metadata_json, occurred_at
+             FROM orchestration_events
+             WHERE aggregate_kind = 'thread'
+               AND event_type = 'thread.activity-appended'
+               AND json_extract(payload_json, '$.activity.kind') IN (
+                 'approval.requested',
+                 'approval.resolved',
+                 'approval.expired',
+                 'provider.approval.respond.failed',
+                 'user-input.requested',
+                 'user-input.resolved',
+                 'user-input.expired',
+                 'provider.user-input.respond.failed'
+               )
+             ORDER BY sequence ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+
+        let has_activities = table_exists(transaction, "projection_thread_activities")?;
+        for (stream_id, payload_json, metadata_json, occurred_at) in rows {
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            let metadata = serde_json::from_str::<serde_json::Value>(&metadata_json)
+                .unwrap_or(serde_json::Value::Null);
+            let Some(activity) = payload.get("activity") else {
+                continue;
+            };
+            let Some(kind) = activity.get("kind").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let thread_id = payload
+                .get("threadId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&stream_id);
+            let payload_request_id = activity
+                .pointer("/payload/requestId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty());
+            let metadata_request_id = metadata
+                .get("requestId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty());
+            let Some(request_id) = payload_request_id.or(metadata_request_id) else {
+                continue;
+            };
+            let created_at = activity
+                .get("createdAt")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&occurred_at);
+            let turn_id = activity.get("turnId").and_then(serde_json::Value::as_str);
+
+            if has_activities
+                && let Some(activity_id) = activity.get("id").and_then(serde_json::Value::as_str)
+                && let Some(existing_json) = transaction
+                    .query_row(
+                        "SELECT payload_json FROM projection_thread_activities WHERE activity_id = ?1",
+                        [activity_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+            {
+                let mut merged = serde_json::from_str::<serde_json::Value>(&existing_json)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                if crate::persistence::merge_pending_request_activity_metadata(
+                    &mut merged,
+                    &metadata,
+                ) && let Ok(serialized) = serde_json::to_string(&merged)
+                {
+                    transaction.execute(
+                        "UPDATE projection_thread_activities SET payload_json = ?1 WHERE activity_id = ?2",
+                        rusqlite::params![serialized, activity_id],
+                    )?;
+                }
+            }
+
+            match kind {
+                "approval.requested" => {
+                    transaction.execute(
+                        "INSERT INTO projection_pending_approvals_v2 (
+                           request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+                         ) VALUES (?1, ?2, ?3, 'pending', NULL, ?4, NULL)
+                         ON CONFLICT (thread_id, request_id) DO UPDATE SET
+                           turn_id = excluded.turn_id,
+                           status = 'pending',
+                           decision = NULL,
+                           created_at = excluded.created_at,
+                           resolved_at = NULL",
+                        rusqlite::params![request_id, thread_id, turn_id, created_at],
+                    )?;
+                }
+                "approval.resolved" => {
+                    let decision = activity
+                        .pointer("/payload/decision")
+                        .and_then(serde_json::Value::as_str);
+                    transaction.execute(
+                        "INSERT INTO projection_pending_approvals_v2 (
+                           request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+                         ) VALUES (?1, ?2, ?3, 'resolved', ?4, ?5, ?5)
+                         ON CONFLICT (thread_id, request_id) DO UPDATE SET
+                           turn_id = COALESCE(projection_pending_approvals_v2.turn_id, excluded.turn_id),
+                           status = 'resolved',
+                           decision = excluded.decision,
+                           resolved_at = excluded.resolved_at",
+                        rusqlite::params![request_id, thread_id, turn_id, decision, created_at],
+                    )?;
+                }
+                "approval.expired" => {
+                    transaction.execute(
+                        "UPDATE projection_pending_approvals_v2
+                         SET status = 'expired', resolved_at = ?1
+                         WHERE thread_id = ?2 AND request_id = ?3 AND status = 'pending'",
+                        rusqlite::params![created_at, thread_id, request_id],
+                    )?;
+                }
+                "provider.approval.respond.failed" => {
+                    let is_stale = activity
+                        .pointer("/payload/detail")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(crate::persistence::is_stale_pending_request_failure_detail);
+                    if is_stale {
+                        transaction.execute(
+                            "UPDATE projection_pending_approvals_v2
+                             SET status = 'resolved', decision = COALESCE('stale', decision), resolved_at = ?1
+                             WHERE thread_id = ?2 AND request_id = ?3 AND status = 'pending'",
+                            rusqlite::params![created_at, thread_id, request_id],
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    transaction.execute_batch(
+        r#"
+        DROP TABLE projection_pending_approvals;
+        ALTER TABLE projection_pending_approvals_v2 RENAME TO projection_pending_approvals;
+        CREATE INDEX IF NOT EXISTS idx_projection_pending_approvals_thread_status
+        ON projection_pending_approvals(thread_id, status);
+        "#,
+    )?;
+
+    if table_exists(transaction, "projection_threads")?
+        && table_has_column(transaction, "projection_threads", "pending_approval_count")?
+    {
+        transaction.execute_batch(
+            r#"
+            UPDATE projection_threads
+            SET pending_approval_count = COALESCE((
+              SELECT COUNT(*)
+              FROM projection_pending_approvals
+              WHERE projection_pending_approvals.thread_id = projection_threads.thread_id
+                AND projection_pending_approvals.status = 'pending'
+            ), 0);
+            "#,
+        )?;
+    }
+    if table_exists(transaction, "projection_threads")?
+        && table_has_column(
+            transaction,
+            "projection_threads",
+            "pending_user_input_count",
+        )?
+        && table_exists(transaction, "projection_thread_activities")?
+    {
+        let open = crate::persistence::open_blocking_user_input_requests_sql(
+            "projection_threads.thread_id",
+        );
+        transaction.execute_batch(&format!(
+            "UPDATE projection_threads
+             SET pending_user_input_count = (SELECT COUNT(*) FROM ({open}));"
+        ))?;
+    }
+    if table_exists(transaction, "orchestration_command_receipts")?
+        && table_exists(transaction, "orchestration_events")?
+    {
+        // Pre-upgrade reply receipts wrote `status = 'accepted'` before provider routing, so a
+        // failed pre-upgrade approval/question reply could replay as `answered: true` after
+        // upgrade. Keep a legacy reply receipt as `'accepted'` ONLY when an unambiguous matching
+        // resolution (`approval.resolved` / `user-input.resolved`) followed it in the same
+        // opening (no reopening, no earlier resolution, no provider respond failure, matching
+        // approval decision, and no competing reply attempt for that opening); reclassify all
+        // unconfirmed or ambiguous legacy reply receipts as `provider_failed` (#451, #456).
+        let legacy_uncertain_error = serde_json::json!({
+            "_tag": "OrchestrationDispatchCommandError",
+            "message": "Pre-upgrade provider delivery for this request was not confirmed. Refresh and retry if the request is still open."
+        })
+        .to_string();
+        transaction.execute(
+            r#"
+            UPDATE orchestration_command_receipts
+            SET status = 'provider_failed', error = ?1
+            WHERE status = 'accepted'
+              AND EXISTS (
+                SELECT 1
+                FROM orchestration_events AS req
+                WHERE req.command_id = orchestration_command_receipts.command_id
+                  AND req.event_type IN (
+                    'thread.approval-response-requested',
+                    'thread.user-input-response-requested'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM orchestration_events AS res
+                    WHERE res.aggregate_kind = 'thread'
+                      AND res.stream_id = req.stream_id
+                      AND res.sequence > req.sequence
+                      AND res.event_type = 'thread.activity-appended'
+                      AND json_extract(res.payload_json, '$.activity.kind') = CASE req.event_type
+                        WHEN 'thread.approval-response-requested' THEN 'approval.resolved'
+                        ELSE 'user-input.resolved'
+                      END
+                      AND COALESCE(
+                        NULLIF(json_extract(res.payload_json, '$.activity.payload.requestId'), ''),
+                        json_extract(res.metadata_json, '$.requestId')
+                      ) = COALESCE(
+                        NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                        json_extract(req.metadata_json, '$.requestId')
+                      )
+                      AND (
+                        (
+                          req.event_type = 'thread.approval-response-requested'
+                          AND NULLIF(json_extract(res.payload_json, '$.activity.payload.decision'), '') IS NOT NULL
+                          AND json_extract(res.payload_json, '$.activity.payload.decision')
+                              = json_extract(req.payload_json, '$.decision')
+                        )
+                        OR (
+                          req.event_type = 'thread.user-input-response-requested'
+                          AND json_extract(res.payload_json, '$.activity.payload.answers') IS NOT NULL
+                          AND json(json_extract(res.payload_json, '$.activity.payload.answers'))
+                              = json(COALESCE(json_extract(req.payload_json, '$.answers'), '{}'))
+                          AND (
+                            json(json_extract(res.payload_json, '$.activity.payload.answers')) != '{}'
+                            OR NULLIF(json_extract(res.payload_json, '$.activity.payload.disposition'), '') IS NOT NULL
+                          )
+                          AND COALESCE(
+                            NULLIF(json_extract(res.payload_json, '$.activity.payload.disposition'), ''),
+                            'answered'
+                          ) = COALESCE(
+                            NULLIF(json_extract(req.payload_json, '$.disposition'), ''),
+                            'answered'
+                          )
+                        )
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM orchestration_events AS prev_close
+                        WHERE prev_close.aggregate_kind = 'thread'
+                          AND prev_close.stream_id = req.stream_id
+                          AND prev_close.sequence < req.sequence
+                          AND prev_close.event_type = 'thread.activity-appended'
+                          AND json_extract(prev_close.payload_json, '$.activity.kind') IN (
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'approval.resolved'
+                              ELSE 'user-input.resolved'
+                            END,
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'approval.expired'
+                              ELSE 'user-input.expired'
+                            END
+                          )
+                          AND COALESCE(
+                            NULLIF(json_extract(prev_close.payload_json, '$.activity.payload.requestId'), ''),
+                            json_extract(prev_close.metadata_json, '$.requestId')
+                          ) = COALESCE(
+                            NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                            json_extract(req.metadata_json, '$.requestId')
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM orchestration_events AS reopened
+                            WHERE reopened.aggregate_kind = 'thread'
+                              AND reopened.stream_id = req.stream_id
+                              AND reopened.sequence > prev_close.sequence
+                              AND reopened.sequence < req.sequence
+                              AND reopened.event_type = 'thread.activity-appended'
+                              AND json_extract(reopened.payload_json, '$.activity.kind') = CASE req.event_type
+                                WHEN 'thread.approval-response-requested' THEN 'approval.requested'
+                                ELSE 'user-input.requested'
+                              END
+                              AND COALESCE(
+                                NULLIF(json_extract(reopened.payload_json, '$.activity.payload.requestId'), ''),
+                                json_extract(reopened.metadata_json, '$.requestId')
+                              ) = COALESCE(
+                                NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                                json_extract(req.metadata_json, '$.requestId')
+                              )
+                          )
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM orchestration_events AS mid
+                        WHERE mid.aggregate_kind = 'thread'
+                          AND mid.stream_id = req.stream_id
+                          AND mid.sequence > req.sequence
+                          AND mid.sequence < res.sequence
+                          AND mid.event_type = 'thread.activity-appended'
+                          AND json_extract(mid.payload_json, '$.activity.kind') IN (
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'approval.requested'
+                              ELSE 'user-input.requested'
+                            END,
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'approval.resolved'
+                              ELSE 'user-input.resolved'
+                            END,
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'approval.expired'
+                              ELSE 'user-input.expired'
+                            END,
+                            CASE req.event_type
+                              WHEN 'thread.approval-response-requested' THEN 'provider.approval.respond.failed'
+                              ELSE 'provider.user-input.respond.failed'
+                            END
+                          )
+                          AND COALESCE(
+                            NULLIF(json_extract(mid.payload_json, '$.activity.payload.requestId'), ''),
+                            json_extract(mid.metadata_json, '$.requestId')
+                          ) = COALESCE(
+                            NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                            json_extract(req.metadata_json, '$.requestId')
+                          )
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM orchestration_events AS other
+                        WHERE other.aggregate_kind = 'thread'
+                          AND other.stream_id = req.stream_id
+                          AND other.event_type = req.event_type
+                          AND other.sequence != req.sequence
+                          AND other.sequence < res.sequence
+                          AND COALESCE(
+                            NULLIF(json_extract(other.payload_json, '$.requestId'), ''),
+                            json_extract(other.metadata_json, '$.requestId')
+                          ) = COALESCE(
+                            NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                            json_extract(req.metadata_json, '$.requestId')
+                          )
+                          AND other.sequence > COALESCE((
+                            SELECT MAX(boundary.sequence)
+                            FROM orchestration_events AS boundary
+                            WHERE boundary.aggregate_kind = 'thread'
+                              AND boundary.stream_id = req.stream_id
+                              AND boundary.sequence < res.sequence
+                              AND boundary.event_type = 'thread.activity-appended'
+                              AND json_extract(boundary.payload_json, '$.activity.kind') IN (
+                                CASE req.event_type
+                                  WHEN 'thread.approval-response-requested' THEN 'approval.requested'
+                                  ELSE 'user-input.requested'
+                                END,
+                                CASE req.event_type
+                                  WHEN 'thread.approval-response-requested' THEN 'approval.resolved'
+                                  ELSE 'user-input.resolved'
+                                END,
+                                CASE req.event_type
+                                  WHEN 'thread.approval-response-requested' THEN 'approval.expired'
+                                  ELSE 'user-input.expired'
+                                END
+                              )
+                              AND COALESCE(
+                                NULLIF(json_extract(boundary.payload_json, '$.activity.payload.requestId'), ''),
+                                json_extract(boundary.metadata_json, '$.requestId')
+                              ) = COALESCE(
+                                NULLIF(json_extract(req.payload_json, '$.requestId'), ''),
+                                json_extract(req.metadata_json, '$.requestId')
+                              )
+                          ), 0)
+                      )
+                  )
+              )
+            "#,
+            [legacy_uncertain_error],
+        )?;
+    }
+    Ok(())
+}
+
 fn migration_075(transaction: &Transaction<'_>) -> Result<()> {
     // A person's request to an agent: one row per request id. It keeps the sizes of the note
     // and attachments, never their text, and only the target's answer text. Guarded like the
@@ -3494,7 +3909,8 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+                80
             ]
         );
         let (state, outcome) = connection.query_row(
@@ -3528,7 +3944,9 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [
+                65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
+            ]
         );
         let claimed: i64 = connection.query_row(
             "SELECT claimed_once FROM provider_turn_outbox WHERE command_id = 'retried'",
@@ -3565,7 +3983,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         connection.execute(
@@ -3608,7 +4026,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let bearer: Option<String> = connection.query_row(
             "SELECT bearer_secret FROM webhook_endpoints WHERE endpoint_id = 'w'",
@@ -3639,7 +4057,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let index_sql: String = connection.query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_projection_thread_messages_queued'",
@@ -3684,7 +4102,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let unnamed: (Option<String>, Option<String>) = connection.query_row(
             "SELECT (SELECT mcp_named_client_id FROM auth_pairing_links WHERE id = 'l'), (SELECT mcp_named_client_id FROM auth_sessions WHERE session_id = 's')",
@@ -3733,7 +4151,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let taken_over: Option<String> = connection.query_row(
             "SELECT taken_over_at FROM mcp_named_clients WHERE client_id = 'nc_1'",
@@ -3761,7 +4179,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [73, 74, 75, 76, 77, 78, 79]
+            [73, 74, 75, 76, 77, 78, 79, 80]
         );
         let prompt: String = connection.query_row(
             "SELECT code_review_prompt FROM projection_projects WHERE project_id = 'p'",
@@ -3790,7 +4208,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [74, 75, 76, 77, 78, 79]
+            [74, 75, 76, 77, 78, 79, 80]
         );
         let code_review: i64 = connection.query_row(
             "SELECT code_review FROM projection_threads WHERE thread_id = 't'",
@@ -3820,7 +4238,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [75, 76, 77, 78, 79]
+            [75, 76, 77, 78, 79, 80]
         );
         let columns = connection
             .prepare("PRAGMA table_info(send_requests)")?
@@ -3896,7 +4314,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [77, 78, 79]
+            [77, 78, 79, 80]
         );
         let index_sql: String = connection.query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_projection_thread_activities_user_input_thread'",
@@ -3922,7 +4340,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [76, 77, 78, 79]
+            [76, 77, 78, 79, 80]
         );
         let columns = connection
             .prepare("PRAGMA table_info(agent_messages)")?
@@ -4040,7 +4458,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [72, 73, 74, 75, 76, 77, 78, 79]
+            [72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let columns = connection
             .prepare("PRAGMA table_info(worktree_creation_records)")?
@@ -4098,7 +4516,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let kinds: Option<String> = connection.query_row(
             "SELECT status_kinds_json FROM webhook_endpoints WHERE endpoint_id = 'w'",
@@ -4126,7 +4544,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
-            [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79]
+            [67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
         );
         let side_chat: i64 = connection.query_row(
             "SELECT side_chat FROM projection_threads WHERE thread_id = 't'",
@@ -4153,7 +4571,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         for table in [
@@ -4210,7 +4628,7 @@ mod tests {
                 .map(|migration| migration.id)
                 .collect::<Vec<_>>(),
             [
-                60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         for (table, column) in [
@@ -4258,7 +4676,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
-                76, 77, 78, 79
+                76, 77, 78, 79, 80
             ]
         );
         connection.execute(
@@ -4301,7 +4719,7 @@ mod tests {
 
         let applied = run_migrations(&mut connection, None)?;
 
-        assert_eq!(applied.last().map(|migration| migration.id), Some(79));
+        assert_eq!(applied.last().map(|migration| migration.id), Some(80));
         for table in [
             "projection_thread_messages",
             "projection_thread_activities",
@@ -5033,7 +5451,7 @@ mod tests {
             .map(|migration| migration.id)
             .collect::<Vec<_>>();
 
-        assert_eq!(ids, (1..=79).collect::<Vec<_>>());
+        assert_eq!(ids, (1..=80).collect::<Vec<_>>());
         assert_eq!(MIGRATIONS[0].name, "OrchestrationEvents");
         assert_eq!(MIGRATIONS[33].name, "ActivityProjection");
         assert_eq!(MIGRATIONS[34].name, "ActivityJournalEventKeyNamespace");
@@ -5119,6 +5537,7 @@ mod tests {
                 (77, "UserInputActivityPartialIndex"),
                 (78, "ProjectionThreadSessionLastErrorReason"),
                 (79, "AuthSessionRenewalBinding"),
+                (80, "ProjectionPendingApprovalsCompositeKey"),
             ],
         );
         assert_eq!(
@@ -5269,7 +5688,7 @@ mod tests {
         assert_eq!(first[15].id, 16);
 
         let second = run_migrations(&mut connection, None)?;
-        assert_eq!(second.len(), 63);
+        assert_eq!(second.len(), 64);
         assert_eq!(second[0].id, 17);
         assert_eq!(second[35].id, 52);
         assert_eq!(second[36].id, 53);
@@ -5389,7 +5808,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
-                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         let policy = connection.query_row(
@@ -5429,7 +5848,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         let pin = connection.query_row(
@@ -5460,7 +5879,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
-                63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         let pin = connection.query_row(
@@ -5603,7 +6022,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68,
-                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79
+                69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80
             ]
         );
         assert_eq!(
@@ -5633,7 +6052,7 @@ mod tests {
         )?;
 
         let applied = run_migrations(&mut connection, None)?;
-        assert_eq!(applied.len(), 46);
+        assert_eq!(applied.len(), 47);
         assert_eq!(applied[0].id, 34);
         assert_eq!(applied[1].id, 35);
         assert_eq!(applied[2].id, 36);
@@ -5800,7 +6219,7 @@ mod tests {
         let applied = run_migrations(&mut connection, None)?;
         assert_eq!(
             applied.iter().map(|m| m.id).collect::<Vec<_>>(),
-            vec![78, 79]
+            vec![78, 79, 80]
         );
         let has_col: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projection_thread_sessions') WHERE name = 'last_error_reason')",
@@ -5832,7 +6251,7 @@ mod tests {
         let applied_bare = run_migrations(&mut bare, None)?;
         assert_eq!(
             applied_bare.iter().map(|m| m.id).collect::<Vec<_>>(),
-            vec![78, 79]
+            vec![78, 79, 80]
         );
         Ok(())
     }
@@ -5852,7 +6271,10 @@ mod tests {
         )?;
 
         let applied = run_migrations(&mut connection, None)?;
-        assert_eq!(applied.iter().map(|m| m.id).collect::<Vec<_>>(), vec![79]);
+        assert_eq!(
+            applied.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![79, 80]
+        );
         let has_col: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('auth_sessions') WHERE name = 'renews_session_id')",
             [],
@@ -5890,7 +6312,267 @@ mod tests {
         let applied_bare = run_migrations(&mut bare, None)?;
         assert_eq!(
             applied_bare.iter().map(|m| m.id).collect::<Vec<_>>(),
-            vec![79]
+            vec![79, 80]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_80_rebuilds_pending_approvals_composite_pk_and_recovers_metadata_only_collisions()
+    -> rusqlite::Result<()> {
+        use rusqlite::params;
+        let mut connection = rusqlite::Connection::open_in_memory()?;
+        run_migrations(&mut connection, Some(79))?;
+        let at = "2026-12-04T00:00:00Z";
+        for (thread_id, model) in [
+            ("thread-a", r#"{"provider":"codex","model":"gpt-5"}"#),
+            ("thread-b", r#"{"provider":"claudeAgent","model":"sonnet"}"#),
+            ("thread-c", r#"{"provider":"opencode","model":"model"}"#),
+        ] {
+            connection.execute(
+                "INSERT INTO projection_threads (
+                   thread_id, project_id, title, model_selection_json, runtime_mode,
+                   interaction_mode, branch, worktree_path, latest_turn_id, created_at, updated_at,
+                   deleted_at, pending_approval_count, pending_user_input_count
+                 ) VALUES (?1, 'proj-1', ?1, ?2, 'approval-required', 'default', NULL, NULL, NULL, ?3, ?3, NULL, 0, 0)",
+                params![thread_id, model, at],
+            )?;
+        }
+        for (seq, thread_id, activity_id) in
+            [(1_i64, "thread-a", "act-a"), (2_i64, "thread-b", "act-b")]
+        {
+            let payload = serde_json::json!({
+                "threadId": thread_id,
+                "activity": {
+                    "id": activity_id,
+                    "tone": "approval",
+                    "kind": "approval.requested",
+                    "summary": "Approval needed",
+                    "payload": {},
+                    "turnId": "turn-1",
+                    "createdAt": at
+                }
+            })
+            .to_string();
+            let metadata = serde_json::json!({ "requestId": "req-1" }).to_string();
+            connection.execute(
+                "INSERT INTO orchestration_events (
+                   sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+                   occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
+                   payload_json, metadata_json
+                 ) VALUES (?1, ?2, 'thread', ?3, 1, 'thread.activity-appended', ?4, ?2, NULL, NULL, 'provider', ?5, ?6)",
+                params![seq, format!("evt-{seq}"), thread_id, at, payload, metadata],
+            )?;
+            connection.execute(
+                "INSERT INTO projection_thread_activities (
+                   activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, written_sequence
+                 ) VALUES (?1, ?2, 'turn-1', 'approval', 'approval.requested', 'Approval needed', '{}', ?3, ?4, ?3)",
+                params![activity_id, thread_id, seq, at],
+            )?;
+        }
+        connection.execute(
+            "INSERT INTO projection_pending_approvals (
+               request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+             ) VALUES ('req-1', 'thread-a', 'turn-1', 'pending', NULL, ?1, NULL)",
+            [at],
+        )?;
+        let payload_c = serde_json::json!({
+            "threadId": "thread-c",
+            "activity": {
+                "id": "act-c",
+                "tone": "approval",
+                "kind": "approval.requested",
+                "summary": "Approval needed",
+                "payload": { "requestId": "req-c", "requestKind": "command" },
+                "turnId": "turn-c",
+                "createdAt": at
+            }
+        })
+        .to_string();
+        connection.execute(
+            "INSERT INTO orchestration_events (
+               sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+               occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
+               payload_json, metadata_json
+             ) VALUES (3, 'evt-3', 'thread', 'thread-c', 1, 'thread.activity-appended', ?1, 'evt-3', NULL, NULL, 'provider', ?2, '{}')",
+            params![at, payload_c],
+        )?;
+        connection.execute(
+            "INSERT INTO projection_thread_activities (
+               activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, written_sequence
+             ) VALUES ('act-c', 'thread-c', 'turn-c', 'approval', 'approval.requested', 'Approval needed', '{\"requestId\":\"req-c\",\"requestKind\":\"command\"}', 3, ?1, 3)",
+            [at],
+        )?;
+        connection.execute(
+            "INSERT INTO projection_pending_approvals (
+               request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+             ) VALUES ('req-c', 'thread-c', 'turn-c', 'resolved', 'accept', ?1, ?1)",
+            [at],
+        )?;
+        // Metadata-only user-input question on thread-a must also be backfilled and counted.
+        connection.execute(
+            "INSERT INTO orchestration_events (
+               sequence, event_id, aggregate_kind, stream_id, stream_version, event_type,
+               occurred_at, command_id, causation_event_id, correlation_id, actor_kind,
+               payload_json, metadata_json
+             ) VALUES (
+               4, 'ev-q-a', 'thread', 'thread-a', 2, 'thread.activity-appended',
+               ?1, 'cmd-q-a', NULL, NULL, 'provider',
+               '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-q-a\",\"turnId\":\"turn-a\",\"tone\":\"info\",\"kind\":\"user-input.requested\",\"summary\":\"Question\",\"payload\":{\"questions\":[{\"id\":\"k\",\"header\":\"H\",\"question\":\"Q?\",\"options\":[]}]},\"createdAt\":\"2026-12-04T00:00:00Z\"}}',
+               '{\"requestId\":\"q-meta-1\"}'
+             )",
+            [at],
+        )?;
+        connection.execute(
+            "INSERT INTO projection_thread_activities (
+               activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, written_sequence
+             ) VALUES ('act-q-a', 'thread-a', 'turn-a', 'info', 'user-input.requested', 'Question', '{\"requestId\":null,\"questions\":[{\"id\":\"k\",\"header\":\"H\",\"question\":\"Q?\",\"options\":[]}]}', 2, ?1, 4)",
+            [at],
+        )?;
+        // Non-blocking (isBlocking: false) question on thread-b must count as 0 in pending_user_input_count.
+        connection.execute(
+            "INSERT INTO projection_thread_activities (
+               activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at, written_sequence
+             ) VALUES ('act-q-nb', 'thread-b', 'turn-1', 'info', 'user-input.requested', 'Optional', '{\"requestId\":\"q-nb\",\"isBlocking\":false,\"questions\":[{\"id\":\"k\",\"header\":\"H\",\"question\":\"Q?\",\"options\":[]}]}', 3, ?1, 5)",
+            [at],
+        )?;
+
+        // Pre-upgrade reply receipts:
+        // - unambiguous confirmed reply (single reply + matching approval.resolved in same opening) stays `accepted`
+        // - unconfirmed reply becomes `provider_failed`
+        // - competing replies (accept + decline) sharing one approval.resolved(decline) BOTH become `provider_failed`
+        // - failed reply on opening 1 before opening 2 reuses the same requestId becomes `provider_failed`,
+        //   while opening 2's unambiguous confirmed reply stays `accepted`
+        connection.execute(
+            "INSERT INTO orchestration_events (
+               sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+               command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json
+             ) VALUES
+             (10, 'evt-rep-ok', 'thread', 'thread-a', 10, 'thread.approval-response-requested', ?1, 'cmd-rep-ok', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"confirmed-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"confirmed-1\"}'),
+             (11, 'evt-res-ok', 'thread', 'thread-a', 11, 'thread.activity-appended', ?1, 'cmd-res-ok', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-res-ok\",\"tone\":\"approval\",\"kind\":\"approval.resolved\",\"summary\":\"Approved\",\"payload\":{\"requestId\":\"confirmed-1\",\"decision\":\"accept\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"confirmed-1\"}'),
+             (12, 'evt-rep-fail', 'thread', 'thread-a', 12, 'thread.approval-response-requested', ?1, 'cmd-rep-fail', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"failed-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"failed-1\"}'),
+             (20, 'evt-amb-open', 'thread', 'thread-a', 20, 'thread.activity-appended', ?1, 'cmd-amb-open', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-amb-open\",\"tone\":\"approval\",\"kind\":\"approval.requested\",\"summary\":\"Approve\",\"payload\":{\"requestId\":\"amb-1\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"amb-1\"}'),
+             (21, 'evt-amb-accept', 'thread', 'thread-a', 21, 'thread.approval-response-requested', ?1, 'cmd-amb-accept', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"amb-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"amb-1\"}'),
+             (22, 'evt-amb-decline', 'thread', 'thread-a', 22, 'thread.approval-response-requested', ?1, 'cmd-amb-decline', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"amb-1\",\"decision\":\"decline\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"amb-1\"}'),
+             (23, 'evt-amb-res', 'thread', 'thread-a', 23, 'thread.activity-appended', ?1, 'cmd-amb-res', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-amb-res\",\"tone\":\"approval\",\"kind\":\"approval.resolved\",\"summary\":\"Declined\",\"payload\":{\"requestId\":\"amb-1\",\"decision\":\"decline\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"amb-1\"}'),
+             (30, 'evt-reuse-open1', 'thread', 'thread-a', 30, 'thread.activity-appended', ?1, 'cmd-reuse-open1', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-reuse-open1\",\"tone\":\"approval\",\"kind\":\"approval.requested\",\"summary\":\"Approve 1\",\"payload\":{\"requestId\":\"reuse-1\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"reuse-1\"}'),
+             (31, 'evt-reuse-rep1', 'thread', 'thread-a', 31, 'thread.approval-response-requested', ?1, 'cmd-reuse-rep1', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"reuse-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"reuse-1\"}'),
+             (32, 'evt-reuse-open2', 'thread', 'thread-a', 32, 'thread.activity-appended', ?1, 'cmd-reuse-open2', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-reuse-open2\",\"tone\":\"approval\",\"kind\":\"approval.requested\",\"summary\":\"Approve 2\",\"payload\":{\"requestId\":\"reuse-1\"},\"createdAt\":\"2026-12-04T00:00:01Z\"}}', '{\"requestId\":\"reuse-1\"}'),
+             (33, 'evt-reuse-rep2', 'thread', 'thread-a', 33, 'thread.approval-response-requested', ?1, 'cmd-reuse-rep2', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"reuse-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:01Z\"}', '{\"requestId\":\"reuse-1\"}'),
+             (34, 'evt-reuse-res2', 'thread', 'thread-a', 34, 'thread.activity-appended', ?1, 'cmd-reuse-res2', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-reuse-res2\",\"tone\":\"approval\",\"kind\":\"approval.resolved\",\"summary\":\"Approved 2\",\"payload\":{\"requestId\":\"reuse-1\",\"decision\":\"accept\"},\"createdAt\":\"2026-12-04T00:00:01Z\"}}', '{\"requestId\":\"reuse-1\"}'),
+             (40, 'evt-exp-open', 'thread', 'thread-a', 40, 'thread.activity-appended', ?1, 'cmd-exp-open', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-exp-open\",\"tone\":\"approval\",\"kind\":\"approval.requested\",\"summary\":\"Approve exp\",\"payload\":{\"requestId\":\"exp-1\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"exp-1\"}'),
+             (41, 'evt-exp-rep', 'thread', 'thread-a', 41, 'thread.approval-response-requested', ?1, 'cmd-exp-rep', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"exp-1\",\"decision\":\"accept\",\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"exp-1\"}'),
+             (42, 'evt-exp-mid', 'thread', 'thread-a', 42, 'thread.activity-appended', ?1, 'cmd-exp-mid', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-exp-mid\",\"tone\":\"approval\",\"kind\":\"approval.expired\",\"summary\":\"Expired\",\"payload\":{\"requestId\":\"exp-1\"},\"createdAt\":\"2026-12-04T00:00:01Z\"}}', '{\"requestId\":\"exp-1\"}'),
+             (43, 'evt-exp-res', 'thread', 'thread-a', 43, 'thread.activity-appended', ?1, 'cmd-exp-res', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-exp-res\",\"tone\":\"approval\",\"kind\":\"approval.resolved\",\"summary\":\"Approved later\",\"payload\":{\"requestId\":\"exp-1\",\"decision\":\"accept\"},\"createdAt\":\"2026-12-04T00:00:02Z\"}}', '{\"requestId\":\"exp-1\"}'),
+             (50, 'evt-ui-open-ok', 'thread', 'thread-a', 50, 'thread.activity-appended', ?1, 'cmd-ui-open-ok', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-open-ok\",\"tone\":\"info\",\"kind\":\"user-input.requested\",\"summary\":\"Q\",\"payload\":{\"requestId\":\"ui-ok\",\"questions\":[]},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-ok\"}'),
+             (51, 'evt-ui-rep-ok', 'thread', 'thread-a', 51, 'thread.user-input-response-requested', ?1, 'cmd-ui-ok', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"ui-ok\",\"answers\":{\"k\":\"yes\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"ui-ok\"}'),
+             (52, 'evt-ui-res-ok', 'thread', 'thread-a', 52, 'thread.activity-appended', ?1, 'cmd-ui-res-ok', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-res-ok\",\"tone\":\"approval\",\"kind\":\"user-input.resolved\",\"summary\":\"Answered\",\"payload\":{\"requestId\":\"ui-ok\",\"answers\":{\"k\":\"yes\"}},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-ok\"}'),
+             (53, 'evt-ui-open-bad', 'thread', 'thread-a', 53, 'thread.activity-appended', ?1, 'cmd-ui-open-bad', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-open-bad\",\"tone\":\"info\",\"kind\":\"user-input.requested\",\"summary\":\"Q2\",\"payload\":{\"requestId\":\"ui-bad\",\"questions\":[]},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-bad\"}'),
+             (54, 'evt-ui-rep-bad', 'thread', 'thread-a', 54, 'thread.user-input-response-requested', ?1, 'cmd-ui-bad', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"ui-bad\",\"answers\":{\"k\":\"yes\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"ui-bad\"}'),
+             (55, 'evt-ui-res-bad', 'thread', 'thread-a', 55, 'thread.activity-appended', ?1, 'cmd-ui-res-bad', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-res-bad\",\"tone\":\"approval\",\"kind\":\"user-input.resolved\",\"summary\":\"Cancelled\",\"payload\":{\"requestId\":\"ui-bad\",\"answers\":{},\"disposition\":\"cancelled\"},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-bad\"}'),
+             (56, 'evt-ui-open-empty', 'thread', 'thread-a', 56, 'thread.activity-appended', ?1, 'cmd-ui-open-empty', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-open-empty\",\"tone\":\"info\",\"kind\":\"user-input.requested\",\"summary\":\"Q3\",\"payload\":{\"requestId\":\"ui-empty\",\"questions\":[]},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-empty\"}'),
+             (57, 'evt-ui-rep-empty', 'thread', 'thread-a', 57, 'thread.user-input-response-requested', ?1, 'cmd-ui-empty', NULL, NULL, 'client', '{\"threadId\":\"thread-a\",\"requestId\":\"ui-empty\",\"answers\":{},\"createdAt\":\"2026-12-04T00:00:00Z\"}', '{\"requestId\":\"ui-empty\"}'),
+             (58, 'evt-ui-res-empty', 'thread', 'thread-a', 58, 'thread.activity-appended', ?1, 'cmd-ui-res-empty', NULL, NULL, 'provider', '{\"threadId\":\"thread-a\",\"activity\":{\"id\":\"act-ui-res-empty\",\"tone\":\"approval\",\"kind\":\"user-input.resolved\",\"summary\":\"Disappeared\",\"payload\":{\"requestId\":\"ui-empty\",\"answers\":{}},\"createdAt\":\"2026-12-04T00:00:00Z\"}}', '{\"requestId\":\"ui-empty\"}')",
+            [at],
+        )?;
+        connection.execute(
+            "INSERT INTO orchestration_command_receipts (
+               command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, payload_digest
+             ) VALUES
+             ('cmd-rep-ok', 'thread', 'thread-a', ?1, 10, 'accepted', NULL, 'dig-ok'),
+             ('cmd-rep-fail', 'thread', 'thread-a', ?1, 12, 'accepted', NULL, 'dig-fail'),
+             ('cmd-amb-accept', 'thread', 'thread-a', ?1, 21, 'accepted', NULL, 'dig-amb-1'),
+             ('cmd-amb-decline', 'thread', 'thread-a', ?1, 22, 'accepted', NULL, 'dig-amb-2'),
+             ('cmd-reuse-rep1', 'thread', 'thread-a', ?1, 31, 'accepted', NULL, 'dig-r1'),
+             ('cmd-reuse-rep2', 'thread', 'thread-a', ?1, 33, 'accepted', NULL, 'dig-r2'),
+             ('cmd-exp-rep', 'thread', 'thread-a', ?1, 41, 'accepted', NULL, 'dig-exp'),
+             ('cmd-ui-ok', 'thread', 'thread-a', ?1, 51, 'accepted', NULL, 'dig-ui-ok'),
+             ('cmd-ui-bad', 'thread', 'thread-a', ?1, 54, 'accepted', NULL, 'dig-ui-bad'),
+             ('cmd-ui-empty', 'thread', 'thread-a', ?1, 57, 'accepted', NULL, 'dig-ui-empty')",
+            [at],
+        )?;
+
+        let applied = run_migrations(&mut connection, None)?;
+        assert_eq!(applied.iter().map(|m| m.id).collect::<Vec<_>>(), vec![80]);
+        for (command_id, expected_status) in [
+            ("cmd-rep-ok", "accepted"),
+            ("cmd-rep-fail", "provider_failed"),
+            ("cmd-amb-accept", "provider_failed"),
+            ("cmd-amb-decline", "provider_failed"),
+            ("cmd-reuse-rep1", "provider_failed"),
+            ("cmd-reuse-rep2", "accepted"),
+            ("cmd-exp-rep", "provider_failed"),
+            ("cmd-ui-ok", "accepted"),
+            ("cmd-ui-bad", "provider_failed"),
+            ("cmd-ui-empty", "provider_failed"),
+        ] {
+            let status: String = connection.query_row(
+                "SELECT status FROM orchestration_command_receipts WHERE command_id = ?1",
+                [command_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                status, expected_status,
+                "unexpected migration 80 status for {command_id}"
+            );
+        }
+
+        for (thread_id, request_id) in [
+            ("thread-a", "req-1"),
+            ("thread-b", "req-1"),
+            ("thread-c", "req-c"),
+        ] {
+            let status: String = connection.query_row(
+                "SELECT status FROM projection_pending_approvals WHERE thread_id = ?1 AND request_id = ?2",
+                params![thread_id, request_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                status, "pending",
+                "expected pending for ({thread_id}, {request_id})"
+            );
+            let count: i64 = connection.query_row(
+                "SELECT pending_approval_count FROM projection_threads WHERE thread_id = ?1",
+                [thread_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 1, "expected count 1 for {thread_id}");
+        }
+        for activity_id in ["act-a", "act-b"] {
+            let backfilled: Option<String> = connection.query_row(
+                "SELECT json_extract(payload_json, '$.requestId') FROM projection_thread_activities WHERE activity_id = ?1",
+                [activity_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(backfilled.as_deref(), Some("req-1"));
+        }
+        let backfilled_q: Option<String> = connection.query_row(
+            "SELECT json_extract(payload_json, '$.requestId') FROM projection_thread_activities WHERE activity_id = 'act-q-a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(backfilled_q.as_deref(), Some("q-meta-1"));
+        let q_count: i64 = connection.query_row(
+            "SELECT pending_user_input_count FROM projection_threads WHERE thread_id = 'thread-a'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(q_count, 1);
+        let nb_count: i64 = connection.query_row(
+            "SELECT pending_user_input_count FROM projection_threads WHERE thread_id = 'thread-b'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(nb_count, 0, "non-blocking question must count as 0");
+
+        // Trusted-ledger restore without projection_pending_approvals succeeds cleanly.
+        let mut bare = rusqlite::Connection::open_in_memory()?;
+        run_migrations(&mut bare, Some(79))?;
+        bare.execute_batch("DROP TABLE projection_pending_approvals;")?;
+        let applied_bare = run_migrations(&mut bare, None)?;
+        assert_eq!(
+            applied_bare.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![80]
         );
         Ok(())
     }

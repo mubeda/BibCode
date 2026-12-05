@@ -1,9 +1,11 @@
 import { type ApprovalRequestId, type ProviderApprovalDecision } from "@bibcode/contracts";
 import { memo } from "react";
+import { type PendingApproval } from "../../session-logic";
 import { Button } from "../ui/button";
 
 interface ComposerPendingApprovalActionsProps {
   requestId: ApprovalRequestId;
+  requestKind?: PendingApproval["requestKind"];
   isResponding: boolean;
   onRespondToApproval: (
     requestId: ApprovalRequestId,
@@ -13,9 +15,32 @@ interface ComposerPendingApprovalActionsProps {
 
 export const ComposerPendingApprovalActions = memo(function ComposerPendingApprovalActions({
   requestId,
+  requestKind,
   isResponding,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
+  if (requestKind === "unknown") {
+    return (
+      <>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={isResponding}
+          onClick={() => void onRespondToApproval(requestId, "cancel")}
+        >
+          Stop turn
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={isResponding}
+          onClick={() => void onRespondToApproval(requestId, "decline")}
+        >
+          Reconcile / Decline
+        </Button>
+      </>
+    );
+  }
   return (
     <>
       <Button

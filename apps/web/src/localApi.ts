@@ -43,11 +43,18 @@ function createBrowserLocalApi(): LocalApi {
       show: async <T extends string>(
         items: readonly ContextMenuEntry<T>[],
         position?: { x: number; y: number },
+        options?: { readonly onSelect?: (id: T) => void },
       ): Promise<T | null> => {
         if (window.desktopBridge) {
-          return window.desktopBridge.showContextMenu(items, position) as Promise<T | null>;
+          return (
+            options === undefined
+              ? window.desktopBridge.showContextMenu(items, position)
+              : window.desktopBridge.showContextMenu(items, position, options)
+          ) as Promise<T | null>;
         }
-        return showContextMenuFallback(items, position);
+        return options === undefined
+          ? showContextMenuFallback(items, position)
+          : showContextMenuFallback(items, position, options);
       },
     },
     persistence: {

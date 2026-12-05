@@ -86,11 +86,15 @@ describe("execution environment contracts", () => {
     expect(decodeTerminalCapabilities({}).sendRequests).toBe(false);
     expect(decodeTerminalCapabilities({ sendRequests: true }).sendRequests).toBe(true);
   });
-  it("defaults sessionRenewal and usageAccess off and preserves advertised support", () => {
+  it("defaults sessionRenewal, usageAccess, and antigravityUsageAccess off and preserves advertised support", () => {
     expect(decodeTerminalCapabilities({}).sessionRenewal).toBe(false);
     expect(decodeTerminalCapabilities({ sessionRenewal: true }).sessionRenewal).toBe(true);
     expect(decodeTerminalCapabilities({}).usageAccess).toBe(false);
     expect(decodeTerminalCapabilities({ usageAccess: true }).usageAccess).toBe(true);
+    expect(decodeTerminalCapabilities({}).antigravityUsageAccess).toBe(false);
+    expect(
+      decodeTerminalCapabilities({ antigravityUsageAccess: true }).antigravityUsageAccess,
+    ).toBe(true);
   });
   it("reads host metrics as off for an older server and keeps advertised support", () => {
     expect(decodeTerminalCapabilities({}).hostMetrics).toBe(false);
@@ -175,6 +179,10 @@ describe("execution environment contracts", () => {
     expect(decodeTerminalCapabilities({}).terminalOrderedInput).toBe(false);
     expect(decodeTerminalCapabilities({}).terminalPasteAssembly).toBe(false);
     expect(decodeTerminalCapabilities({ terminalPasteAssembly: true }).terminalPasteAssembly).toBe(
+      true,
+    );
+    expect(decodeTerminalCapabilities({}).terminalBinaryInput).toBe(false);
+    expect(decodeTerminalCapabilities({ terminalBinaryInput: true }).terminalBinaryInput).toBe(
       true,
     );
   });

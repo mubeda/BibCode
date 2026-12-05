@@ -285,6 +285,53 @@ describe("GitManagerCommitBox", () => {
       }),
     );
   });
+
+  it("offers Stop while generating, aborts the signal, preserves the draft, and discards late responses", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let resolveGenerate: (value: string | null) => void = () => undefined;
+    const onGenerateCommitMessage = vi.fn((options?: { signal?: AbortSignal }) => {
+      capturedSignal = options?.signal;
+      return new Promise<string | null>((resolve) => {
+        resolveGenerate = resolve;
+      });
+    });
+
+    await act(async () =>
+      root?.render(
+        <GitManagerCommitBox
+          branch="main"
+          disabledReason={null}
+          includedPaths={["src/a.ts"]}
+          isBusy={false}
+          scope={{ environmentId: "environment-1" as never, cwd: "/repo/stop-test" }}
+          onCommit={vi.fn(() => Promise.resolve())}
+          onGenerateCommitMessage={onGenerateCommitMessage}
+        />,
+      ),
+    );
+
+    const summaryInput = container.querySelector<HTMLInputElement>("#git-manager-summary")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(summaryInput, "My existing draft");
+      summaryInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => buttonWithText("Generate commit message").click());
+    expect(onGenerateCommitMessage).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+    expect(capturedSignal?.aborted).toBe(false);
+
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop generating commit message"]',
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveGenerate("Late AI subject");
+    await act(async () => Promise.resolve());
+    expect(summaryInput.value).toBe("My existing draft");
+  });
 });
 
 describe("GitManagerUndoCommitStrip", () => {

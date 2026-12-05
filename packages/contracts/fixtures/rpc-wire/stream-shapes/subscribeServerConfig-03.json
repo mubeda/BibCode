@@ -92,7 +92,8 @@
           },
           "usageAccess": {
             "claude": "ask",
-            "codex": "ask"
+            "codex": "ask",
+            "antigravity": "ask"
           }
         }
       }

@@ -138,6 +138,7 @@ async fn headless_server_answers_manual_update_surface() {
     .expect("descriptor JSON");
     assert_eq!(descriptor["capabilities"]["remoteUpdateControl"], true);
     assert_eq!(descriptor["capabilities"]["terminalOrderedInput"], true);
+    assert_eq!(descriptor["capabilities"]["terminalBinaryInput"], true);
     assert_eq!(
         descriptor["remoteUpdateSupport"],
         json!({

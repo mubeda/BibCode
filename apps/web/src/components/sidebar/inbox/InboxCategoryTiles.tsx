@@ -17,7 +17,7 @@ export interface InboxCategoryTilesProps {
   readonly counts: InboxCategoryCounts;
   /** Before any environment reports, counts show a placeholder rather than 0. */
   readonly loading: boolean;
-  readonly selected: InboxCategory;
+  readonly selected: InboxCategory | null;
   readonly onSelect: (category: InboxCategory) => void;
 }
 

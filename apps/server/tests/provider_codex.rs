@@ -2901,11 +2901,15 @@ async fn session_runtime_matches_text_tool_and_approval_traces() {
     let approval_request_id = approval_events[1].request_id.clone().expect("approval id");
     assert!(approval_request_id.starts_with("approval:"));
     assert!(approval_request_id.ends_with(":1001"));
-    let scope = approval_request_id
+    let scope_and_seq = approval_request_id
         .strip_prefix("approval:")
         .and_then(|id| id.strip_suffix(":1001"))
         .expect("scoped approval id");
+    let (scope, seq) = scope_and_seq
+        .split_once(':')
+        .expect("scoped approval id includes per-scope sequence");
     uuid::Uuid::parse_str(scope).expect("connection scope UUID");
+    seq.parse::<u64>().expect("monotonic per-scope sequence");
     normalize_request_id(&mut approval_events, &approval_request_id, "approval:1001");
     assert_eq!(
         &approval_events[..2],

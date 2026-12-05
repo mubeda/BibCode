@@ -323,6 +323,25 @@ export const VcsGenerateCommitMessageInput = Schema.Struct({
 });
 export type VcsGenerateCommitMessageInput = typeof VcsGenerateCommitMessageInput.Type;
 
+export const VcsPendingCommitScope = Schema.Union([
+  Schema.Struct({
+    mode: Schema.Literal("stagedIndex"),
+  }),
+  Schema.Struct({
+    mode: Schema.Literal("paths"),
+    filePaths: Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
+  }),
+]);
+export type VcsPendingCommitScope = typeof VcsPendingCommitScope.Type;
+
+export const VcsGeneratePullRequestContentInput = Schema.Struct({
+  cwd: TrimmedNonEmptyStringSchema,
+  baseBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  headBranch: Schema.optional(TrimmedNonEmptyStringSchema),
+  pendingCommitScope: Schema.optional(VcsPendingCommitScope),
+});
+export type VcsGeneratePullRequestContentInput = typeof VcsGeneratePullRequestContentInput.Type;
+
 // RPC Results
 
 const VcsStatusChangeRequest = Schema.Struct({
@@ -496,6 +515,12 @@ export const VcsGenerateCommitMessageResult = Schema.Struct({
   message: Schema.String,
 });
 export type VcsGenerateCommitMessageResult = typeof VcsGenerateCommitMessageResult.Type;
+
+export const VcsGeneratePullRequestContentResult = Schema.Struct({
+  title: Schema.String,
+  body: Schema.String,
+});
+export type VcsGeneratePullRequestContentResult = typeof VcsGeneratePullRequestContentResult.Type;
 
 // RPC / domain errors
 export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitCommandError", {

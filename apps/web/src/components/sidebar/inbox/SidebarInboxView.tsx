@@ -1,6 +1,6 @@
 import { parseScopedThreadKey, scopedThreadKey } from "@bibcode/client-runtime/environment";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { usePanelThreadOpener } from "../../../centerPanelActions";
 import {
@@ -28,6 +28,8 @@ import {
   resolveInboxOpenTarget,
   resolveInboxSelection,
   selectInboxRows,
+  selectInboxUnknownRows,
+  summarizeInboxUnknownRows,
 } from "./inbox.logic";
 import { useInboxAgentRows } from "./useInboxAgentRows";
 
@@ -90,6 +92,8 @@ export const SidebarInboxView = memo(function SidebarInboxView({
   });
 
   const counts = useMemo(() => countInboxCategories(rows), [rows]);
+  const unknownSummary = useMemo(() => summarizeInboxUnknownRows(rows), [rows]);
+  const [showUnknownOnly, setShowUnknownOnly] = useState(false);
   const { category, settle } = resolveInboxSelection({
     persisted: persistedCategory,
     counts,
@@ -99,7 +103,25 @@ export const SidebarInboxView = memo(function SidebarInboxView({
     if (settle !== null) setInboxCategory(settle);
   }, [setInboxCategory, settle]);
 
-  const visibleRows = useMemo(() => selectInboxRows(rows, category), [category, rows]);
+  const handleSelectCategory = useCallback(
+    (next: InboxCategory) => {
+      setShowUnknownOnly(false);
+      setInboxCategory(next);
+    },
+    [setInboxCategory],
+  );
+  const filteringUnknown = showUnknownOnly && unknownSummary !== null;
+  const toggleShowUnknown = useCallback(() => {
+    if (filteringUnknown) {
+      handleSelectCategory("all");
+      return;
+    }
+    setShowUnknownOnly(true);
+  }, [filteringUnknown, handleSelectCategory]);
+  const visibleRows = useMemo(
+    () => (filteringUnknown ? selectInboxUnknownRows(rows) : selectInboxRows(rows, category)),
+    [category, filteringUnknown, rows],
+  );
   // Rows change on every agent event; reading them through a ref keeps `openAgent`
   // stable, so the memoized cards re-render only when their own row changes.
   const rowsRef = useRef(rows);
@@ -149,7 +171,9 @@ export const SidebarInboxView = memo(function SidebarInboxView({
     [isMobile, markRead, navigate, openPanelThread, setOpenMobile],
   );
 
-  const label = INBOX_CATEGORIES.find((entry) => entry.id === category)?.label ?? "";
+  const label = filteringUnknown
+    ? "Unknown status"
+    : (INBOX_CATEGORIES.find((entry) => entry.id === category)?.label ?? "");
   const empty =
     category === "attention" && dataState === "partial"
       ? PARTIAL_ATTENTION_EMPTY_STATE
@@ -180,9 +204,26 @@ export const SidebarInboxView = memo(function SidebarInboxView({
           <InboxCategoryTiles
             counts={counts}
             loading={dataState === "loading"}
-            selected={category}
-            onSelect={setInboxCategory}
+            selected={filteringUnknown ? null : category}
+            onSelect={handleSelectCategory}
           />
+          {dataState !== "loading" && unknownSummary !== null ? (
+            <div
+              className="mt-1.5 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5 text-xs text-muted-foreground"
+              data-testid="inbox-unknown-summary"
+            >
+              <span className="min-w-0 leading-snug">{unknownSummary.message}</span>
+              <Button
+                size="xs"
+                variant={filteringUnknown ? "secondary" : "ghost"}
+                aria-pressed={filteringUnknown}
+                onClick={toggleShowUnknown}
+                data-testid="inbox-unknown-filter"
+              >
+                {filteringUnknown ? "Show all" : "View"}
+              </Button>
+            </div>
+          ) : null}
         </SidebarGroup>
       )}
       <SidebarGroup className="px-2 py-1">
@@ -226,7 +267,10 @@ export const SidebarInboxView = memo(function SidebarInboxView({
               ))}
             </SidebarMenu>
           )}
-          {category === "done" && dataState !== "loading" && dataState !== "failed" ? (
+          {!filteringUnknown &&
+          category === "done" &&
+          dataState !== "loading" &&
+          dataState !== "failed" ? (
             <AgentsShowOlder />
           ) : null}
         </div>

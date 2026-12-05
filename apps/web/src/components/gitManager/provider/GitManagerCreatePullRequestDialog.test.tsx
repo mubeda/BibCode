@@ -38,7 +38,9 @@ const h = vi.hoisted(() => ({
   refsError: null as string | null,
   refPages: null as Array<string[]> | null,
   defaultBranch: null as string | null,
+  compareBranch: null as unknown,
   refreshStatus: vi.fn(),
+  generatePullRequestContent: vi.fn(),
   runs: [] as Array<RunInput>,
   script: [] as Array<
     | { readonly events: ReadonlyArray<GitActionProgressEvent>; readonly outcome: "success" }
@@ -58,11 +60,15 @@ vi.mock("~/state/vcs", () => ({
       kind: "refs",
       cursor: input.cursor,
     })),
-    refreshStatus: {},
+    refreshStatus: "cmd:refresh-status",
+    generatePullRequestContent: "cmd:generate-pr-content",
   },
 }));
 
-vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => h.refreshStatus }));
+vi.mock("~/state/use-atom-command", () => ({
+  useAtomCommand: (command: unknown) =>
+    command === "cmd:generate-pr-content" ? h.generatePullRequestContent : h.refreshStatus,
+}));
 
 vi.mock("~/state/entities", () => ({
   useServerConfigs: () =>
@@ -88,6 +94,7 @@ vi.mock("~/state/gitManager", () => ({
       kind: "commits",
       tip: input.pinnedTips?.[0],
     })),
+    compareBranch: vi.fn((args: unknown) => ({ kind: "compareBranch", args })),
   },
 }));
 
@@ -110,64 +117,69 @@ vi.mock("~/state/query", () => ({
           h.createDefaults === null
           ? null
           : deliveredCreateDefaults(h.createDefaults as object)
-        : atom?.kind === "status"
-          ? h.status
-          : atom?.kind === "commits"
-            ? {
-                commits:
-                  atom.tip === "b".repeat(40)
-                    ? h.latestCommit === null
-                      ? []
-                      : [h.latestCommit]
-                    : atom.tip === "c".repeat(40)
-                      ? [h.otherCommit]
-                      : [commit("Wrong branch title", "Wrong branch description")],
-              }
-            : atom?.kind === "snapshot"
+        : atom?.kind === "compareBranch"
+          ? h.compareBranch
+          : atom?.kind === "status"
+            ? h.status
+            : atom?.kind === "commits"
               ? {
-                  defaultBranch: h.defaultBranch,
-                  localBranches: [
-                    { name: (h.status as VcsStatusResult | null)?.refName, tipSha: "b".repeat(40) },
-                    { name: "feature/other", tipSha: "c".repeat(40) },
-                  ],
-                  remoteBranches: [
-                    ...(h.currentSourceRemote
-                      ? [
-                          {
-                            name: `origin/${(h.status as VcsStatusResult | null)?.refName}`,
-                            tipSha: "b".repeat(40),
-                          },
-                        ]
-                      : []),
-                    { name: "origin/feature/other", tipSha: "c".repeat(40) },
-                  ],
+                  commits:
+                    atom.tip === "b".repeat(40)
+                      ? h.latestCommit === null
+                        ? []
+                        : [h.latestCommit]
+                      : atom.tip === "c".repeat(40)
+                        ? [h.otherCommit]
+                        : [commit("Wrong branch title", "Wrong branch description")],
                 }
-              : atom?.kind === "refs"
+              : atom?.kind === "snapshot"
                 ? {
-                    refs: (
-                      h.refPages?.[(atom.cursor ?? 0) / 100] ?? [
-                        "main",
-                        "release/next",
-                        "origin/main",
-                        "origin/release/next",
-                        "feature/reviewed",
-                        "feature/other",
-                        "origin/feature/reviewed",
-                        "origin/feature/other",
-                        "origin/remote-only",
-                        "other/hidden",
-                      ]
-                    ).map((name) => ({
-                      name,
-                      isRemote: name.startsWith("origin/") || name.startsWith("other/"),
-                      remoteName: name.startsWith("origin/") ? "origin" : "other",
-                    })),
-                    nextCursor:
-                      h.refPages && (atom.cursor ?? 0) / 100 < h.refPages.length - 1
-                        ? (atom.cursor ?? 0) + 100
-                        : null,
+                    defaultBranch: h.defaultBranch,
+                    localBranches: [
+                      {
+                        name: (h.status as VcsStatusResult | null)?.refName,
+                        tipSha: "b".repeat(40),
+                      },
+                      { name: "feature/other", tipSha: "c".repeat(40) },
+                    ],
+                    remoteBranches: [
+                      ...(h.currentSourceRemote
+                        ? [
+                            {
+                              name: `origin/${(h.status as VcsStatusResult | null)?.refName}`,
+                              tipSha: "b".repeat(40),
+                            },
+                          ]
+                        : []),
+                      { name: "origin/feature/other", tipSha: "c".repeat(40) },
+                    ],
                   }
-                : null,
+                : atom?.kind === "refs"
+                  ? {
+                      refs: (
+                        h.refPages?.[(atom.cursor ?? 0) / 100] ?? [
+                          "main",
+                          "release/next",
+                          "origin/main",
+                          "origin/release/next",
+                          "feature/reviewed",
+                          "feature/other",
+                          "origin/feature/reviewed",
+                          "origin/feature/other",
+                          "origin/remote-only",
+                          "other/hidden",
+                        ]
+                      ).map((name) => ({
+                        name,
+                        isRemote: name.startsWith("origin/") || name.startsWith("other/"),
+                        remoteName: name.startsWith("origin/") ? "origin" : "other",
+                      })),
+                      nextCursor:
+                        h.refPages && (atom.cursor ?? 0) / 100 < h.refPages.length - 1
+                          ? (atom.cursor ?? 0) + 100
+                          : null,
+                    }
+                  : null,
     emission: { _tag: "Initial", waiting: false },
     error:
       atom?.kind === "refs"
@@ -1452,5 +1464,404 @@ describe("GitManagerCreatePullRequestDialog", () => {
     h.script = [{ outcome: "success", events: [finished("created")] }];
     await act(async () => button("Publish and create pull request").click());
     expect(h.runs.at(-1)?.pullRequestHeadBranch).toBe("feature/other");
+  });
+
+  it("preserves edited title, body, and target branch across inline tab unmount and remount (#450)", async () => {
+    const { useRightPanelStore } = await import("~/rightPanelStore");
+    const { scopeThreadRef, scopedThreadKey } = await import("@bibcode/client-runtime/environment");
+    const inlineScope = { environmentId: "env-a" as never, cwd: "/repo" };
+    const threadRef = scopeThreadRef(inlineScope.environmentId, "thread-inline" as never);
+    const threadKey = scopedThreadKey(threadRef);
+    useRightPanelStore.setState({
+      byThreadKey: {},
+      pendingCreatePullRequestByThreadKey: {},
+      pullRequestReturnSurfaceByThreadKey: {},
+    });
+    useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+      scope: inlineScope,
+      returnTo: "sourceControl",
+    });
+
+    function InlineHost({ onSettled }: { readonly onSettled: () => void }) {
+      const pending = useRightPanelStore(
+        (state) => state.pendingCreatePullRequestByThreadKey[threadKey] ?? null,
+      );
+      if (pending === null) return null;
+      return (
+        <GitManagerCreatePullRequestDialog
+          open
+          presentation="inline"
+          scope={pending.scope}
+          draftState={pending.draft}
+          onDraftStateChange={(updater) =>
+            useRightPanelStore.getState().updatePendingCreatePullRequest(threadRef, updater)
+          }
+          onOpenChange={vi.fn()}
+          onSettled={onSettled}
+        />
+      );
+    }
+
+    await act(async () => {
+      root.render(<InlineHost onSettled={vi.fn()} />);
+    });
+    await chooseTarget("main");
+    await setValue("git-manager-create-pr-title", "Draft survives tab switch");
+    await setValue("git-manager-create-pr-body", "Keep this description intact");
+
+    // Simulate switching away to the Diff tab (unmounts PullRequestPanelSurface) and back.
+    await act(async () => {
+      root.render(<div data-testid="other-tab">Diff</div>);
+    });
+    await act(async () => {
+      root.render(<InlineHost onSettled={vi.fn()} />);
+    });
+
+    expect(input("git-manager-create-pr-base").value).toBe("main");
+    expect(input("git-manager-create-pr-title").value).toBe("Draft survives tab switch");
+    expect(input("git-manager-create-pr-body").value).toBe("Keep this description intact");
+
+    // Switching checkout A -> B -> A permanently revokes the target branch in inline mode.
+    h.status = status({ refName: "feature/other" });
+    await act(async () => {
+      root.render(<InlineHost onSettled={vi.fn()} />);
+    });
+    expect(input("git-manager-create-pr-base").value).toBe("");
+
+    h.status = status({ refName: "feature/reviewed" });
+    await act(async () => {
+      root.render(<InlineHost onSettled={vi.fn()} />);
+    });
+    expect(input("git-manager-create-pr-base").value).toBe("");
+    expect(button("Publish and create pull request").disabled).toBe(true);
+  });
+
+  it("does not restore a revoked target branch after an A -> B -> A checkout round trip in modal mode", async () => {
+    await renderDialog();
+    await chooseTarget("main");
+    expect(input("git-manager-create-pr-base").value).toBe("main");
+
+    h.status = status({ refName: "feature/other" });
+    await renderDialog();
+    expect(input("git-manager-create-pr-base").value).toBe("");
+
+    h.status = status({ refName: "feature/reviewed" });
+    await renderDialog();
+    expect(input("git-manager-create-pr-base").value).toBe("");
+    expect(button("Publish and create pull request").disabled).toBe(true);
+  });
+
+  it("generates PR content with pendingCommitScope (stagedIndex and paths), disables on empty branch + empty pending scope, aborts on Stop, and discards late responses after typing", async () => {
+    h.generatePullRequestContent.mockReset();
+    h.generatePullRequestContent.mockResolvedValueOnce(
+      AsyncResult.success({
+        title: "Generated PR title",
+        body: "- Summarized staged work",
+      }),
+    );
+
+    // 1. commitStagedIndexAsIs sends pendingCommitScope: { mode: "stagedIndex" } when staged files exist.
+    h.status = status({
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/staged.ts",
+            insertions: 2,
+            deletions: 0,
+            area: "staged",
+            status: "modified",
+          },
+        ],
+        insertions: 2,
+        deletions: 0,
+      },
+    });
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      commitInput: {
+        commitMessage: "feat: staged",
+        commitStagedIndexAsIs: true,
+      },
+    });
+    await chooseTarget("main");
+    await act(async () => {
+      button("Generate with AI").click();
+    });
+    expect(h.generatePullRequestContent).toHaveBeenCalledWith(
+      {
+        environmentId: "env-a",
+        input: {
+          cwd: "/repo",
+          baseBranch: "main",
+          headBranch: "feature/reviewed",
+          pendingCommitScope: { mode: "stagedIndex" },
+        },
+      },
+      { signal: expect.any(AbortSignal) },
+    );
+    await vi.waitFor(() => {
+      expect(input("git-manager-create-pr-title").value).toBe("Generated PR title");
+      expect(input("git-manager-create-pr-body").value).toBe("- Summarized staged work");
+    });
+
+    // 2. Explicit filePaths sends pendingCommitScope: { mode: "paths", filePaths }.
+    h.generatePullRequestContent.mockReset();
+    let capturedSignal: AbortSignal | undefined;
+    let resolvePending: (value: unknown) => void = () => undefined;
+    h.generatePullRequestContent.mockImplementationOnce(
+      (_input: unknown, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal;
+        return new Promise((resolve) => {
+          resolvePending = resolve;
+        });
+      },
+    );
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "paths-attempt",
+      commitInput: {
+        filePaths: ["src/a.ts", "src/b.ts"],
+      },
+    });
+    await chooseTarget("main");
+    await setValue("git-manager-create-pr-title", "My manual title");
+    await act(async () => {
+      button("Generate with AI").click();
+    });
+    expect(h.generatePullRequestContent).toHaveBeenCalledWith(
+      {
+        environmentId: "env-a",
+        input: {
+          cwd: "/repo",
+          baseBranch: "main",
+          headBranch: "feature/reviewed",
+          pendingCommitScope: { mode: "paths", filePaths: ["src/a.ts", "src/b.ts"] },
+        },
+      },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Clicking Stop aborts the RPC signal and discards late responses.
+    const stopButton = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop generating pull request content"]',
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(capturedSignal?.aborted).toBe(true);
+    resolvePending(AsyncResult.success({ title: "Too late", body: "Too late body" }));
+    await act(async () => Promise.resolve());
+    expect(input("git-manager-create-pr-title").value).toBe("My manual title");
+
+    // 3. Typing while generating discards late responses.
+    h.generatePullRequestContent.mockReset();
+    let resolveTyped: (value: unknown) => void = () => undefined;
+    h.generatePullRequestContent.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveTyped = resolve;
+        }),
+    );
+    await act(async () => {
+      button("Generate with AI").click();
+    });
+    await setValue("git-manager-create-pr-title", "Edited mid-flight");
+    resolveTyped(AsyncResult.success({ title: "Stale title", body: "Stale body" }));
+    await act(async () => Promise.resolve());
+    expect(input("git-manager-create-pr-title").value).toBe("Edited mid-flight");
+
+    // 4. Empty branch diff (same tipSha as target) + empty pending commit disables Generate.
+    h.generatePullRequestContent.mockReset();
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "empty-diff-attempt",
+      sharedRefsSnapshot: {
+        defaultBranch: "main",
+        currentBranch: "feature/reviewed",
+        headSha: "same-sha",
+        detached: false,
+        conflictedPaths: [],
+        localBranches: [
+          { name: "main", tipSha: "same-sha", current: false, upstream: "origin/main" },
+          { name: "feature/reviewed", tipSha: "same-sha", current: true, upstream: null },
+        ],
+        remoteBranches: [{ name: "origin/main", tipSha: "same-sha", remote: "origin" }],
+      } as never,
+    });
+    await chooseTarget("main");
+    expect(button("Generate with AI").disabled).toBe(true);
+
+    // 5. Emptied staged index (`commitStagedIndexAsIs: true` with 0 staged files) + same tip also disables Generate.
+    h.status = status({
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/unstaged.ts",
+            insertions: 1,
+            deletions: 0,
+            area: "unstaged",
+            status: "modified",
+          },
+        ],
+        insertions: 1,
+        deletions: 0,
+      },
+    });
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "empty-staged-attempt",
+      commitInput: { commitStagedIndexAsIs: true },
+      sharedRefsSnapshot: {
+        defaultBranch: "main",
+        currentBranch: "feature/reviewed",
+        headSha: "same-sha",
+        detached: false,
+        conflictedPaths: [],
+        localBranches: [
+          { name: "main", tipSha: "same-sha", current: false, upstream: "origin/main" },
+          { name: "feature/reviewed", tipSha: "same-sha", current: true, upstream: null },
+        ],
+        remoteBranches: [{ name: "origin/main", tipSha: "same-sha", remote: "origin" }],
+      } as never,
+    });
+    await chooseTarget("main");
+    expect(button("Generate with AI").disabled).toBe(true);
+
+    // 6. Branch strictly behind its target (different SHAs, aheadCount === 0, files === []) disables Generate.
+    h.status = status();
+    h.compareBranch = {
+      status: "ok",
+      mergeBaseSha: "head-sha",
+      aheadCount: 0,
+      behindCount: 3,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [],
+      behindCommits: [],
+      files: [],
+    };
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "behind-branch-attempt",
+      sharedRefsSnapshot: {
+        defaultBranch: "main",
+        currentBranch: "feature/reviewed",
+        headSha: "head-sha",
+        detached: false,
+        conflictedPaths: [],
+        localBranches: [
+          { name: "main", tipSha: "newer-main-sha", current: false, upstream: "origin/main" },
+          { name: "feature/reviewed", tipSha: "head-sha", current: true, upstream: null },
+        ],
+        remoteBranches: [{ name: "origin/main", tipSha: "newer-main-sha", remote: "origin" }],
+      } as never,
+    });
+    await chooseTarget("main");
+    expect(button("Generate with AI").disabled).toBe(true);
+    h.compareBranch = null;
+
+    // 7. Chat-header "Commit, push & PR" (`commitInput: {}` with omitted filePaths) derives
+    // pendingCommitScope from live working-tree files even when branch tip matches target.
+    h.status = status({
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/dirty.ts",
+            insertions: 4,
+            deletions: 1,
+            area: "unstaged",
+            status: "modified",
+          },
+        ],
+        insertions: 4,
+        deletions: 1,
+      },
+    });
+    h.generatePullRequestContent.mockReset();
+    h.generatePullRequestContent.mockResolvedValueOnce(
+      AsyncResult.success({ title: "Commit dirty change", body: "Includes dirty.ts" }),
+    );
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "commit-all-pr-attempt",
+      commitInput: {},
+      sharedRefsSnapshot: {
+        defaultBranch: "main",
+        currentBranch: "feature/reviewed",
+        headSha: "same-sha",
+        detached: false,
+        conflictedPaths: [],
+        localBranches: [
+          { name: "main", tipSha: "same-sha", current: false, upstream: "origin/main" },
+          { name: "feature/reviewed", tipSha: "same-sha", current: true, upstream: null },
+        ],
+        remoteBranches: [{ name: "origin/main", tipSha: "same-sha", remote: "origin" }],
+      } as never,
+    });
+    await chooseTarget("main");
+    expect(button("Generate with AI").disabled).toBe(false);
+    await act(async () => {
+      button("Generate with AI").click();
+    });
+    expect(h.generatePullRequestContent).toHaveBeenCalledWith(
+      {
+        environmentId: "env-a",
+        input: {
+          cwd: "/repo",
+          baseBranch: "main",
+          headBranch: "feature/reviewed",
+          pendingCommitScope: { mode: "paths", filePaths: ["src/dirty.ts"] },
+        },
+      },
+      { signal: expect.any(AbortSignal) },
+    );
+
+    // 8. Remote-only source branch passes resolved tip SHAs to compareBranch so strictly-behind
+    // remote-only sources disable Generate accurately.
+    h.status = status();
+    h.compareBranch = {
+      status: "ok",
+      mergeBaseSha: "remote-only-sha",
+      aheadCount: 0,
+      behindCount: 2,
+      aheadTruncated: false,
+      behindTruncated: false,
+      aheadCommits: [],
+      behindCommits: [],
+      files: [],
+    };
+    const { gitManagerEnvironment } = await import("~/state/gitManager");
+    vi.mocked(gitManagerEnvironment.compareBranch).mockClear();
+    await renderDialog(vi.fn(), vi.fn(), null, {
+      attemptId: "remote-only-source-attempt",
+      initialSourceBranch: "remote-only-feature",
+      sharedRefsSnapshot: {
+        defaultBranch: "main",
+        currentBranch: "main",
+        headSha: "newer-main-sha",
+        detached: false,
+        conflictedPaths: [],
+        localBranches: [
+          { name: "main", tipSha: "newer-main-sha", current: true, upstream: "origin/main" },
+        ],
+        remoteBranches: [
+          { name: "origin/main", tipSha: "newer-main-sha", remote: "origin" },
+          {
+            name: "origin/remote-only-feature",
+            tipSha: "remote-only-sha",
+            remote: "origin",
+          },
+        ],
+      } as never,
+    });
+    await chooseTarget("main");
+    expect(gitManagerEnvironment.compareBranch).toHaveBeenCalledWith({
+      environmentId: "env-a",
+      input: {
+        cwd: "/repo",
+        baseBranch: "newer-main-sha",
+        targetBranch: "remote-only-sha",
+        commitLimit: 1,
+      },
+    });
+    expect(button("Generate with AI").disabled).toBe(true);
+    h.compareBranch = null;
   });
 });

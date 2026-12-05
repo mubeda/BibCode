@@ -269,6 +269,12 @@ export function createVcsEnvironmentAtoms<R, E>(
       scheduler: vcsGenerateScheduler,
       concurrency: vcsCommandConcurrency,
     }),
+    generatePullRequestContent: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:vcs:generate-pull-request-content",
+      tag: WS_METHODS.vcsGeneratePullRequestContent,
+      scheduler: vcsGenerateScheduler,
+      concurrency: vcsCommandConcurrency,
+    }),
     stageFiles: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:vcs:stage-files",
       tag: WS_METHODS.vcsStageFiles,

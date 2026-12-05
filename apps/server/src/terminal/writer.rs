@@ -26,8 +26,23 @@ pub(crate) const MOST_QUEUED_INPUT_BYTES: usize = 1 << 20;
 /// How long an idle writer thread waits for input before it retires.
 const IDLE: Duration = Duration::from_secs(30);
 
+/// Payload queued on [`TerminalWriter`]: UTF-8 text or raw binary bytes (#461).
+pub(crate) enum WritePayload {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl WritePayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Bytes(bytes) => bytes.len(),
+        }
+    }
+}
+
 struct Job {
-    data: String,
+    data: WritePayload,
     cancel: CancellationToken,
     done: oneshot::Sender<Result<(), TerminalError>>,
     guard: Option<WriteGuard>,
@@ -109,8 +124,31 @@ impl TerminalWriter {
         data: &str,
         cancel_on_drop: bool,
     ) -> Result<PendingWrite, TerminalError> {
-        self.push(process, data, cancel_on_drop, false, None)
-            .map(|pending| pending.expect("an unguarded write always queues"))
+        self.push(
+            process,
+            WritePayload::Text(data.to_owned()),
+            cancel_on_drop,
+            false,
+            None,
+        )
+        .map(|pending| pending.expect("an unguarded write always queues"))
+    }
+
+    /// Queues raw `data` bytes for `process` without waiting (#461).
+    pub(crate) fn enqueue_bytes(
+        &self,
+        process: &Arc<dyn PtyProcess>,
+        data: Vec<u8>,
+        cancel_on_drop: bool,
+    ) -> Result<PendingWrite, TerminalError> {
+        self.push(
+            process,
+            WritePayload::Bytes(data),
+            cancel_on_drop,
+            false,
+            None,
+        )
+        .map(|pending| pending.expect("an unguarded write always queues"))
     }
 
     /// Queues `data` for `process` without waiting, checking `guard` on the writer's thread
@@ -123,8 +161,32 @@ impl TerminalWriter {
         cancel_on_drop: bool,
         guard: WriteGuard,
     ) -> Result<PendingWrite, TerminalError> {
-        self.push(process, data, cancel_on_drop, false, Some(guard))
-            .map(|pending| pending.expect("a non-exclusive write always queues"))
+        self.push(
+            process,
+            WritePayload::Text(data.to_owned()),
+            cancel_on_drop,
+            false,
+            Some(guard),
+        )
+        .map(|pending| pending.expect("a non-exclusive write always queues"))
+    }
+
+    /// Queues raw `data` bytes for `process` with a pre-write cancellation guard (#461).
+    pub(crate) fn enqueue_bytes_guarded(
+        &self,
+        process: &Arc<dyn PtyProcess>,
+        data: Vec<u8>,
+        cancel_on_drop: bool,
+        guard: WriteGuard,
+    ) -> Result<PendingWrite, TerminalError> {
+        self.push(
+            process,
+            WritePayload::Bytes(data),
+            cancel_on_drop,
+            false,
+            Some(guard),
+        )
+        .map(|pending| pending.expect("a non-exclusive write always queues"))
     }
 
     /// Queues `data` only when no input is queued or being written before it, and writes it only
@@ -136,13 +198,19 @@ impl TerminalWriter {
         data: &str,
         guard: WriteGuard,
     ) -> Result<Option<PendingWrite>, TerminalError> {
-        self.push(process, data, true, true, Some(guard))
+        self.push(
+            process,
+            WritePayload::Text(data.to_owned()),
+            true,
+            true,
+            Some(guard),
+        )
     }
 
     fn push(
         &self,
         process: &Arc<dyn PtyProcess>,
-        data: &str,
+        data: WritePayload,
         cancel_on_drop: bool,
         alone: bool,
         guard: Option<WriteGuard>,
@@ -167,7 +235,7 @@ impl TerminalWriter {
         let (done, receiver) = oneshot::channel();
         let cancel = CancellationToken::new();
         let job = Job {
-            data: data.to_owned(),
+            data,
             cancel: cancel.clone(),
             done,
             guard,
@@ -261,12 +329,16 @@ fn drain(
         } = job;
         let refused = || cancel.is_cancelled() || stopped.load(Ordering::Acquire);
         // The guard may wait for a lock: a write given up meanwhile is not made after it.
+        let data_len = data.len();
         let result = if refused() || !guard.is_none_or(|guard| guard()) || refused() {
             Err(TerminalError::PublicationCancelled)
         } else {
-            process.write(&data).map_err(TerminalError::Io)
+            match &data {
+                WritePayload::Text(text) => process.write(text).map_err(TerminalError::Io),
+                WritePayload::Bytes(bytes) => process.write_bytes(bytes).map_err(TerminalError::Io),
+            }
         };
-        queued.fetch_sub(data.len(), Ordering::AcqRel);
+        queued.fetch_sub(data_len, Ordering::AcqRel);
         let _ = done.send(result);
     }
 }

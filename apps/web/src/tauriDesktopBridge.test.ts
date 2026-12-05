@@ -151,6 +151,8 @@ function installTauriHarness(options?: {
           return Promise.reject(options?.rejectContextMenu);
         }
         return Promise.resolve(options?.contextMenuResult ?? null);
+      case "desktop_bridge_write_clipboard_image":
+        return Promise.resolve(undefined);
       case "desktop_bridge_get_local_environment_bootstraps":
         return Promise.resolve(
           typeof options?.localEnvironmentBootstraps === "function"
@@ -1186,6 +1188,19 @@ describe("tauriDesktopBridge", () => {
 
     await expect(bridge.showContextMenu([{ id: "open", label: "Open" }])).rejects.toBe(hostError);
     expect(showContextMenuFallbackMock).not.toHaveBeenCalled();
+  });
+
+  it("writes clipboard images through the boxed desktop bridge command", async () => {
+    const harness = installTauriHarness();
+    const bridge = await installBridge();
+
+    await expect(
+      bridge.writeClipboardImage?.({ dataBase64: "iVBORw0KGgo=", mimeType: "image/png" }),
+    ).resolves.toBeUndefined();
+
+    expect(harness.invoke).toHaveBeenCalledWith("desktop_bridge_write_clipboard_image", {
+      input: { dataBase64: "iVBORw0KGgo=", mimeType: "image/png" },
+    });
   });
 
   it("returns disabled updater results through Tauri commands", async () => {

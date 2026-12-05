@@ -33,6 +33,7 @@ const CodeReviewPrompt = Schema.String.check(Schema.isMaxLength(CODE_REVIEW_PROM
 
 export const ORCHESTRATION_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
+  generateThreadTitle: "orchestration.generateThreadTitle",
   getTurnDiff: "orchestration.getTurnDiff",
   getFullThreadDiff: "orchestration.getFullThreadDiff",
   replayEvents: "orchestration.replayEvents",
@@ -1245,6 +1246,7 @@ const ThreadApprovalRespondCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   requestId: ApprovalRequestId,
+  openingActivityId: Schema.optionalKey(Schema.String),
   decision: ProviderApprovalDecision,
   createdAt: IsoDateTime,
 });
@@ -1254,6 +1256,7 @@ const ThreadUserInputRespondCommand = Schema.Struct({
   commandId: CommandId,
   threadId: ThreadId,
   requestId: ApprovalRequestId,
+  openingActivityId: Schema.optionalKey(Schema.String),
   answers: ProviderUserInputAnswers,
   disposition: Schema.optionalKey(UserInputResponseDisposition),
   createdAt: IsoDateTime,
@@ -2173,10 +2176,26 @@ export const OrchestrationThreadHistoryPage = Schema.Struct({
 });
 export type OrchestrationThreadHistoryPage = typeof OrchestrationThreadHistoryPage.Type;
 
+export const OrchestrationGenerateThreadTitleInput = Schema.Struct({
+  threadId: ThreadId,
+});
+export type OrchestrationGenerateThreadTitleInput =
+  typeof OrchestrationGenerateThreadTitleInput.Type;
+
+export const OrchestrationGenerateThreadTitleResult = Schema.Struct({
+  title: Schema.String,
+});
+export type OrchestrationGenerateThreadTitleResult =
+  typeof OrchestrationGenerateThreadTitleResult.Type;
+
 export const OrchestrationRpcSchemas = {
   dispatchCommand: {
     input: ClientOrchestrationCommand,
     output: DispatchResult,
+  },
+  generateThreadTitle: {
+    input: OrchestrationGenerateThreadTitleInput,
+    output: OrchestrationGenerateThreadTitleResult,
   },
   getTurnDiff: {
     input: OrchestrationGetTurnDiffInput,
@@ -2236,10 +2255,17 @@ export class OrchestrationListOlderThreadsError extends Schema.TaggedError<Orche
   },
 ) {}
 
+export const PendingRequestDisposition = Schema.Literals([
+  "staleRequestSettled",
+  "responseInFlight",
+]);
+export type PendingRequestDisposition = typeof PendingRequestDisposition.Type;
+
 export class OrchestrationDispatchCommandError extends Schema.TaggedError<OrchestrationDispatchCommandError>()(
   "OrchestrationDispatchCommandError",
   {
     message: TrimmedNonEmptyString,
+    pendingRequestDisposition: Schema.optional(PendingRequestDisposition),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

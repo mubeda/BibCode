@@ -11,15 +11,22 @@
 import { parseScopedThreadKey, scopedThreadKey } from "@bibcode/client-runtime/environment";
 import {
   type DevicePlatform,
+  type EnvironmentId,
+  type GitManagerCoAuthor,
+  type GitRunStackedActionInput,
   type ScopedThreadRef,
   SourceControlProviderKind,
   ThreadId,
 } from "@bibcode/contracts";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
+import { persist, type PersistStorage } from "zustand/middleware";
 
-import { resolveStorage } from "./lib/storage";
+import {
+  type CreatePullRequestDraftState,
+  createInitialCreatePullRequestDraftState,
+} from "./components/gitManager/provider/GitManagerPullRequestPanel.logic";
+import { createMemoryStorage, isStateStorage, type StateStorage } from "./lib/storage";
 import type { PullRequestsDetailTab } from "./pullRequestsStore";
 import { MAX_TERMINALS_PER_GROUP } from "./types";
 
@@ -74,6 +81,24 @@ export interface PullRequestSelection {
   readonly provider: SourceControlProviderKind;
   readonly tab: PullRequestsDetailTab;
   readonly cwd?: string;
+}
+
+export type PullRequestReturnSurface = "pipelines" | "sourceControl";
+
+export interface PendingCreatePullRequest {
+  /** Stable per-open attempt id so late async callbacks never settle a replacement draft. */
+  readonly attemptId?: string | undefined;
+  readonly scope: { readonly environmentId: EnvironmentId; readonly cwd: string };
+  readonly commitInput?:
+    | Pick<
+        GitRunStackedActionInput,
+        "commitMessage" | "featureBranch" | "filePaths" | "commitStagedIndexAsIs"
+      >
+    | undefined;
+  readonly submittedDraft?: string | undefined;
+  readonly submittedCoAuthors?: ReadonlyArray<GitManagerCoAuthor> | undefined;
+  readonly returnTo: PullRequestReturnSurface;
+  readonly draft?: CreatePullRequestDraftState | undefined;
 }
 
 export interface EmbeddedPipelineViewState {
@@ -159,7 +184,9 @@ interface RightPanelStoreState {
   /** Transient per-thread embedded Pipelines view state so switching to MR and back restores it. */
   embeddedPipelineByThreadKey: Record<string, EmbeddedPipelineViewState | null>;
   /** Transient return surface when an embedded MR was opened from another right-panel surface. */
-  pullRequestReturnSurfaceByThreadKey: Record<string, "pipelines">;
+  pullRequestReturnSurfaceByThreadKey: Record<string, PullRequestReturnSurface>;
+  /** Transient lifted Create MR/PR state rendered in the Pull Request tab so Source Control can unmount cleanly. */
+  pendingCreatePullRequestByThreadKey: Record<string, PendingCreatePullRequest>;
   /** Returns and clears any v11 -> v12 overflow terminal ids queued for cleanup on `ref`. */
   consumeMigratedOverflowTerminalIds: (ref: ScopedThreadRef) => string[];
   /** Acknowledges retired v11 -> v12 overflow terminal ids after cleanup succeeds. */
@@ -168,7 +195,14 @@ interface RightPanelStoreState {
     terminalIds: readonly string[],
   ) => void;
   setEmbeddedPipeline: (ref: ScopedThreadRef, next: EmbeddedPipelineViewState | null) => void;
-  consumePullRequestReturnSurface: (ref: ScopedThreadRef) => "pipelines" | null;
+  consumePullRequestReturnSurface: (ref: ScopedThreadRef) => PullRequestReturnSurface | null;
+  openCreatePullRequest: (ref: ScopedThreadRef, pending: PendingCreatePullRequest) => void;
+  updatePendingCreatePullRequest: (
+    ref: ScopedThreadRef,
+    updater: (draft: CreatePullRequestDraftState) => CreatePullRequestDraftState,
+    expectedAttemptId?: string,
+  ) => void;
+  clearPendingCreatePullRequest: (ref: ScopedThreadRef) => void;
   /** Opens (or reopens) the Files tab and asks its tree to select `relativePath`. */
   revealInFiles: (ref: ScopedThreadRef, relativePath: string) => void;
   /** Drops the request once handled; a newer request for the same thread is kept. */
@@ -182,11 +216,14 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     request: { number: number; provider: SourceControlProviderKind; cwd?: string },
     tab?: PullRequestsDetailTab,
-    options?: { readonly returnTo?: "pipelines" },
+    options?: { readonly returnTo?: PullRequestReturnSurface },
   ) => void;
   clearPullRequestSelection: (
     ref: ScopedThreadRef,
-    options?: { readonly preserveFocus?: boolean },
+    options?: {
+      readonly preserveFocus?: boolean;
+      readonly preserveReturnSurface?: boolean;
+    },
   ) => void;
   setPullRequestTab: (ref: ScopedThreadRef, number: number, tab: PullRequestsDetailTab) => void;
   /** Remembers the image the thread's Device pane shows; a thread without one keeps nothing. */
@@ -869,16 +906,141 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
 // Never reused, even after a request is cleared: a mounted Files tree remembers the last ID it
 // refreshed for. Not persisted, like the requests themselves.
 let lastFilesRevealId = 0;
+let lastPendingCreateAttemptId = 0;
+
+function samePendingCommitInput(
+  left: PendingCreatePullRequest["commitInput"],
+  right: PendingCreatePullRequest["commitInput"],
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  if (
+    left.commitMessage !== right.commitMessage ||
+    left.featureBranch !== right.featureBranch ||
+    left.commitStagedIndexAsIs !== right.commitStagedIndexAsIs
+  ) {
+    return false;
+  }
+  const leftPaths = left.filePaths;
+  const rightPaths = right.filePaths;
+  if (leftPaths === rightPaths) return true;
+  if (
+    leftPaths === undefined ||
+    rightPaths === undefined ||
+    leftPaths.length !== rightPaths.length
+  ) {
+    return false;
+  }
+  return leftPaths.every((path, index) => path === rightPaths[index]);
+}
+
+interface PersistedRightPanelSlice {
+  readonly byThreadKey: Record<string, ThreadRightPanelState>;
+  readonly migratedOverflowTerminalIdsByThreadKey?: Record<string, string[]>;
+}
+
+const INITIAL_BY_THREAD_KEY: Record<string, ThreadRightPanelState> = {};
+
+let lastPersistedRightPanelSlice: {
+  readonly byThreadKey: Record<string, ThreadRightPanelState>;
+  readonly overflow: Record<string, string[]> | undefined;
+} | null = {
+  byThreadKey: INITIAL_BY_THREAD_KEY,
+  overflow: undefined,
+};
+let lastReadRightPanelRaw: string | null = null;
+let rightPanelMigrationTriggered = false;
+let pendingRightPanelMigrationWrite: {
+  readonly sourceRaw: string;
+  readonly byThreadKey: Record<string, ThreadRightPanelState>;
+  readonly overflow: Record<string, string[]> | undefined;
+} | null = null;
+const fallbackRightPanelMemoryStorage = createMemoryStorage();
+
+function resolveRightPanelStorage(fallbackStorage: StateStorage): StateStorage {
+  if (typeof window === "undefined" || !("localStorage" in window)) {
+    return fallbackStorage;
+  }
+  try {
+    const candidate = window.localStorage;
+    return isStateStorage(candidate) ? candidate : fallbackRightPanelMemoryStorage;
+  } catch {
+    return fallbackRightPanelMemoryStorage;
+  }
+}
+
+export function createRightPanelPersistStorage(): PersistStorage<PersistedRightPanelSlice> {
+  const initialStorage = resolveRightPanelStorage(fallbackRightPanelMemoryStorage);
+  return {
+    getItem: (name) => {
+      const raw = resolveRightPanelStorage(initialStorage).getItem(name);
+      if (typeof raw !== "string") {
+        lastReadRightPanelRaw = null;
+        return null;
+      }
+      lastReadRightPanelRaw = raw;
+      try {
+        return JSON.parse(raw) as { state: PersistedRightPanelSlice; version?: number };
+      } catch {
+        return null;
+      }
+    },
+    setItem: (name, value) => {
+      const nextByThreadKey = value.state.byThreadKey;
+      const nextOverflow = value.state.migratedOverflowTerminalIdsByThreadKey;
+      const storage = resolveRightPanelStorage(initialStorage);
+      if (pendingRightPanelMigrationWrite !== null) {
+        const isMigrationOnlyWrite =
+          pendingRightPanelMigrationWrite.byThreadKey === nextByThreadKey &&
+          pendingRightPanelMigrationWrite.overflow === nextOverflow;
+        if (isMigrationOnlyWrite) {
+          const currentOnDisk = storage.getItem(name);
+          if (currentOnDisk !== pendingRightPanelMigrationWrite.sourceRaw) {
+            // Another window already replaced the legacy payload on disk; do not clobber it.
+            pendingRightPanelMigrationWrite = null;
+            lastPersistedRightPanelSlice = {
+              byThreadKey: nextByThreadKey,
+              overflow: nextOverflow,
+            };
+            return;
+          }
+        }
+      } else if (
+        lastPersistedRightPanelSlice !== null &&
+        lastPersistedRightPanelSlice.byThreadKey === nextByThreadKey &&
+        lastPersistedRightPanelSlice.overflow === nextOverflow
+      ) {
+        // Transient-only updates (e.g. Create PR draft edits) must not rewrite shared storage
+        // and clobber another window's newer panel layout.
+        return;
+      }
+      storage.setItem(name, JSON.stringify(value));
+      pendingRightPanelMigrationWrite = null;
+      lastPersistedRightPanelSlice = {
+        byThreadKey: nextByThreadKey,
+        overflow: nextOverflow,
+      };
+    },
+    removeItem: (name) => {
+      resolveRightPanelStorage(initialStorage).removeItem(name);
+      lastReadRightPanelRaw = null;
+      rightPanelMigrationTriggered = false;
+      pendingRightPanelMigrationWrite = null;
+      lastPersistedRightPanelSlice = null;
+    },
+  };
+}
 
 export const useRightPanelStore = create<RightPanelStoreState>()(
   persist(
     (set, get) => ({
-      byThreadKey: {},
+      byThreadKey: INITIAL_BY_THREAD_KEY,
       filesReveal: {},
       recentActiveSurfaceIdsByThreadKey: {},
       migratedOverflowTerminalIdsByThreadKey: {},
       embeddedPipelineByThreadKey: {},
       pullRequestReturnSurfaceByThreadKey: {},
+      pendingCreatePullRequestByThreadKey: {},
       consumeMigratedOverflowTerminalIds: (ref) => {
         const key = scopedThreadKey(ref);
         const ids = get().migratedOverflowTerminalIdsByThreadKey[key];
@@ -937,6 +1099,80 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         });
         return target;
       },
+      openCreatePullRequest: (ref, pending) =>
+        set((state) => {
+          const key = scopedThreadKey(ref);
+          const existing = state.pendingCreatePullRequestByThreadKey[key];
+          const updated = updateThreadWithHistory(state, key, (current) =>
+            replaceSurface(current, { id: "pullRequest", kind: "pullRequest" }),
+          );
+          const sameScope =
+            existing !== undefined &&
+            existing.scope.environmentId === pending.scope.environmentId &&
+            existing.scope.cwd === pending.scope.cwd;
+          const keepRunning = sameScope && existing.draft?.progress.kind === "running";
+          const resumeExistingDraft =
+            pending.draft === undefined &&
+            sameScope &&
+            existing.draft !== undefined &&
+            existing.draft.progress.kind !== "created" &&
+            existing.draft.progress.kind !== "existing" &&
+            samePendingCommitInput(existing.commitInput, pending.commitInput);
+          const nextPending: PendingCreatePullRequest = keepRunning
+            ? { ...existing, returnTo: pending.returnTo }
+            : {
+                ...pending,
+                attemptId:
+                  pending.attemptId ??
+                  (resumeExistingDraft && existing.attemptId !== undefined
+                    ? existing.attemptId
+                    : `create-pr-${++lastPendingCreateAttemptId}`),
+                draft:
+                  pending.draft ??
+                  (resumeExistingDraft
+                    ? existing.draft
+                    : createInitialCreatePullRequestDraftState()),
+              };
+          return {
+            ...updated,
+            pendingCreatePullRequestByThreadKey: {
+              ...state.pendingCreatePullRequestByThreadKey,
+              [key]: nextPending,
+            },
+            pullRequestReturnSurfaceByThreadKey: {
+              ...state.pullRequestReturnSurfaceByThreadKey,
+              [key]: pending.returnTo,
+            },
+          };
+        }),
+      updatePendingCreatePullRequest: (ref, updater, expectedAttemptId) =>
+        set((state) => {
+          const key = scopedThreadKey(ref);
+          const existing = state.pendingCreatePullRequestByThreadKey[key];
+          if (existing === undefined) return state;
+          if (expectedAttemptId !== undefined && existing.attemptId !== expectedAttemptId) {
+            return state;
+          }
+          const currentDraft = existing.draft ?? createInitialCreatePullRequestDraftState();
+          const nextDraft = updater(currentDraft);
+          if (nextDraft === currentDraft) return state;
+          return {
+            pendingCreatePullRequestByThreadKey: {
+              ...state.pendingCreatePullRequestByThreadKey,
+              [key]: {
+                ...existing,
+                draft: nextDraft,
+              },
+            },
+          };
+        }),
+      clearPendingCreatePullRequest: (ref) =>
+        set((state) => {
+          const key = scopedThreadKey(ref);
+          if (!(key in state.pendingCreatePullRequestByThreadKey)) return state;
+          const { [key]: _removed, ...rest } = state.pendingCreatePullRequestByThreadKey;
+          return { pendingCreatePullRequestByThreadKey: rest };
+        }),
       revealInFiles: (ref, relativePath) =>
         set((state) => {
           const key = scopedThreadKey(ref);
@@ -1016,9 +1252,18 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             };
             return replaceSurface(current, nextSurface);
           });
+          const pendingPatch =
+            key in state.pendingCreatePullRequestByThreadKey
+              ? (() => {
+                  const { [key]: _removedPending, ...restPending } =
+                    state.pendingCreatePullRequestByThreadKey;
+                  return { pendingCreatePullRequestByThreadKey: restPending };
+                })()
+              : {};
           if (options?.returnTo !== undefined) {
             return {
               ...updated,
+              ...pendingPatch,
               pullRequestReturnSurfaceByThreadKey: {
                 ...state.pullRequestReturnSurfaceByThreadKey,
                 [key]: options.returnTo,
@@ -1027,9 +1272,9 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           }
           if (key in state.pullRequestReturnSurfaceByThreadKey) {
             const { [key]: _removed, ...rest } = state.pullRequestReturnSurfaceByThreadKey;
-            return { ...updated, pullRequestReturnSurfaceByThreadKey: rest };
+            return { ...updated, ...pendingPatch, pullRequestReturnSurfaceByThreadKey: rest };
           }
-          return updated;
+          return { ...updated, ...pendingPatch };
         }),
       clearPullRequestSelection: (ref, options) =>
         set((state) => {
@@ -1055,11 +1300,19 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             }
             return replaceSurface(current, { id: "pullRequest", kind: "pullRequest" });
           });
-          if (key in state.pullRequestReturnSurfaceByThreadKey) {
+          const pendingPatch =
+            key in state.pendingCreatePullRequestByThreadKey
+              ? (() => {
+                  const { [key]: _removedPending, ...restPending } =
+                    state.pendingCreatePullRequestByThreadKey;
+                  return { pendingCreatePullRequestByThreadKey: restPending };
+                })()
+              : {};
+          if (!options?.preserveReturnSurface && key in state.pullRequestReturnSurfaceByThreadKey) {
             const { [key]: _removed, ...rest } = state.pullRequestReturnSurfaceByThreadKey;
-            return { ...updated, pullRequestReturnSurfaceByThreadKey: rest };
+            return { ...updated, ...pendingPatch, pullRequestReturnSurfaceByThreadKey: rest };
           }
-          return updated;
+          return { ...updated, ...pendingPatch };
         }),
       setPullRequestTab: (ref, number, tab) =>
         set((state) =>
@@ -1604,13 +1857,16 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             state.embeddedPipelineByThreadKey;
           const { [threadKey]: _removedReturn, ...restReturn } =
             state.pullRequestReturnSurfaceByThreadKey;
+          const { [threadKey]: _removedPendingCreate, ...restPendingCreate } =
+            state.pendingCreatePullRequestByThreadKey;
           // A host's Diff on this (chat panel) thread goes back to the host's own diff.
           let changed =
             threadKey in state.byThreadKey ||
             threadKey in state.recentActiveSurfaceIdsByThreadKey ||
             threadKey in state.migratedOverflowTerminalIdsByThreadKey ||
             threadKey in state.embeddedPipelineByThreadKey ||
-            threadKey in state.pullRequestReturnSurfaceByThreadKey;
+            threadKey in state.pullRequestReturnSurfaceByThreadKey ||
+            threadKey in state.pendingCreatePullRequestByThreadKey;
           for (const [key, thread] of Object.entries(rest)) {
             if (parseScopedThreadKey(key)?.environmentId !== ref.environmentId) continue;
             if (!thread.surfaces.some((s) => s.kind === "diff" && s.threadId === ref.threadId)) {
@@ -1631,6 +1887,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 migratedOverflowTerminalIdsByThreadKey: restOverflow,
                 embeddedPipelineByThreadKey: restPipeline,
                 pullRequestReturnSurfaceByThreadKey: restReturn,
+                pendingCreatePullRequestByThreadKey: restPendingCreate,
               }
             : state;
         }),
@@ -1638,10 +1895,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
     {
       name: RIGHT_PANEL_STORAGE_KEY,
       version: RIGHT_PANEL_STORAGE_VERSION,
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
-      partialize: (state) => ({
+      storage: createRightPanelPersistStorage(),
+      partialize: (state): PersistedRightPanelSlice => ({
         byThreadKey: state.byThreadKey,
         ...(Object.keys(state.migratedOverflowTerminalIdsByThreadKey).length > 0
           ? {
@@ -1650,6 +1905,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           : {}),
       }),
       migrate: (persistedState) => {
+        rightPanelMigrationTriggered = true;
         const migrated = migratePersistedRightPanelStateWithOverflow(persistedState);
         const overflow = { ...migrated.overflowTerminalIdsByThreadKey };
         if (
@@ -1689,6 +1945,28 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         mergeOverflowRecord(sanitized.overflowTerminalIdsByThreadKey);
         if (isRecord(persistedState)) {
           mergeOverflowRecord(persistedState.migratedOverflowTerminalIdsByThreadKey);
+        }
+        const nextOverflow =
+          Object.keys(migratedOverflow).length > 0 ? migratedOverflow : undefined;
+        if (!rightPanelMigrationTriggered) {
+          pendingRightPanelMigrationWrite = null;
+          lastPersistedRightPanelSlice = {
+            byThreadKey: sanitized.byThreadKey,
+            overflow: nextOverflow,
+          };
+        } else {
+          rightPanelMigrationTriggered = false;
+          // Track the legacy raw payload so Zustand's post-migration write (and any retry after a
+          // write error) writes v12 only if disk still holds the legacy payload we read.
+          pendingRightPanelMigrationWrite =
+            lastReadRightPanelRaw !== null
+              ? {
+                  sourceRaw: lastReadRightPanelRaw,
+                  byThreadKey: sanitized.byThreadKey,
+                  overflow: nextOverflow,
+                }
+              : null;
+          lastPersistedRightPanelSlice = null;
         }
         return {
           ...currentState,

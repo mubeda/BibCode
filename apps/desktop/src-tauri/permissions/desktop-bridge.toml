@@ -55,4 +55,5 @@ commands.allow = [
   "desktop_bridge_confirm",
   "desktop_bridge_open_external",
   "desktop_bridge_open_in_file_manager",
+  "desktop_bridge_write_clipboard_image",
 ]

@@ -52,6 +52,20 @@ pub(crate) enum TerminalPasteStage {
     Commit,
 }
 
+/// Optional payload encoding for `terminal.write` and `terminal.writeInput` (#461).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TerminalInputEncoding {
+    #[default]
+    Utf8,
+    Base64,
+}
+
+enum PreparedInputData<'a> {
+    Text(&'a str),
+    Bytes(Vec<u8>),
+}
+
 #[derive(Clone, Debug, thiserror::Error, Serialize)]
 #[error("{message}")]
 pub struct TerminalInputError {
@@ -487,7 +501,28 @@ impl TerminalInputRegistry {
             frame,
             input_id,
             sequence,
-            data,
+            data: PreparedInputData::Text(data),
+            origin: TerminalInputOrigin::Unmarked,
+            paste_stage: None,
+        })
+    }
+
+    pub(super) fn prepare_write_bytes<'a>(
+        &self,
+        connection_id: Uuid,
+        thread_id: &str,
+        terminal_id: &str,
+        input_id: &'a str,
+        sequence: u64,
+        data: Vec<u8>,
+    ) -> Result<PreparedTerminalInput<'a>, TerminalError> {
+        let lease = self.get(connection_id, thread_id, terminal_id, input_id)?;
+        let frame = lease.admit(sequence, data.len())?;
+        Ok(PreparedTerminalInput {
+            frame,
+            input_id,
+            sequence,
+            data: PreparedInputData::Bytes(data),
             origin: TerminalInputOrigin::Unmarked,
             paste_stage: None,
         })
@@ -512,7 +547,7 @@ pub(crate) struct PreparedTerminalInput<'a> {
     frame: InputFrame,
     input_id: &'a str,
     sequence: u64,
-    data: &'a str,
+    data: PreparedInputData<'a>,
     origin: TerminalInputOrigin<'a>,
     paste_stage: Option<TerminalPasteStage>,
 }
@@ -539,119 +574,20 @@ impl<'a> PreparedTerminalInput<'a> {
     pub(crate) async fn write(mut self) -> Result<TerminalInputAcknowledgement, TerminalError> {
         let lease = self.frame.lease.clone();
         let sequence = self.sequence;
-        let data = self.data;
         let origin = self.origin;
         let paste_stage = self.paste_stage;
         lease.wait_turn(sequence).await?;
 
-        let payload_to_write: std::borrow::Cow<'a, str> = match paste_stage {
-            Some(TerminalPasteStage::Chunk) => {
-                let outcome = {
-                    let mut state = lease.state.lock().expect("terminal input sequence");
-                    if let Some(error) = lease.failure(&state) {
-                        Err(error)
-                    } else if state
-                        .staged_paste
-                        .as_ref()
-                        .is_some_and(|staged| staged.deadline <= Instant::now())
-                    {
-                        state.staged_paste = None;
-                        Err(TerminalInputError::new(
-                            "sequence",
-                            "Terminal paste did not finish in time. Reconnect the terminal before typing again.",
-                        ))
-                    } else {
-                        let existing_len = state
-                            .staged_paste
-                            .as_ref()
-                            .map_or(0, |staged| staged.buffer.len());
-                        if state.staged_paste.is_none() && !data.starts_with(BRACKETED_PASTE_START)
-                        {
-                            Err(TerminalInputError::new(
-                                "sequence",
-                                "Terminal paste envelope is malformed. Reconnect the terminal before typing again.",
-                            ))
-                        } else if existing_len.saturating_add(data.len()) > MAX_STAGED_PASTE_BYTES {
-                            state.staged_paste = None;
-                            Err(TerminalInputError::new(
-                                "capacity",
-                                "Terminal paste exceeded the 1 MiB limit. Reconnect the terminal before typing again.",
-                            ))
-                        } else {
-                            let deadline = Instant::now() + STAGED_PASTE_TIMEOUT;
-                            let staged = state.staged_paste.get_or_insert_with(|| StagedPaste {
-                                buffer: String::new(),
-                                deadline,
-                            });
-                            staged.buffer.push_str(data);
-                            staged.deadline = deadline;
-                            state.pending.remove(&sequence);
-                            state.next += 1;
-                            state.writing = false;
-                            state.update_gap();
-                            Ok(())
-                        }
-                    }
-                };
-                if let Err(error) = outcome {
+        let raw_bytes: Option<Vec<u8>> = match &mut self.data {
+            PreparedInputData::Bytes(bytes) => {
+                if paste_stage.is_some() {
+                    let error = TerminalInputError::new(
+                        "sequence",
+                        "Binary terminal input cannot use paste staging.",
+                    );
                     lease.fail(error.clone());
                     return Err(error.into());
                 }
-                self.frame.settled = true;
-                lease.changed.notify_waiters();
-                return Ok(TerminalInputAcknowledgement {
-                    input_id: self.input_id.to_owned(),
-                    sequence,
-                });
-            }
-            Some(TerminalPasteStage::Commit) => {
-                let assembled = {
-                    let mut state = lease.state.lock().expect("terminal input sequence");
-                    if let Some(error) = lease.failure(&state) {
-                        Err(error)
-                    } else if state
-                        .staged_paste
-                        .as_ref()
-                        .is_some_and(|staged| staged.deadline <= Instant::now())
-                    {
-                        state.staged_paste = None;
-                        Err(TerminalInputError::new(
-                            "sequence",
-                            "Terminal paste did not finish in time. Reconnect the terminal before typing again.",
-                        ))
-                    } else if let Some(mut paste) = state.staged_paste.take() {
-                        if paste.buffer.len().saturating_add(data.len()) > MAX_STAGED_PASTE_BYTES {
-                            Err(TerminalInputError::new(
-                                "capacity",
-                                "Terminal paste exceeded the 1 MiB limit. Reconnect the terminal before typing again.",
-                            ))
-                        } else {
-                            paste.buffer.push_str(data);
-                            if !is_valid_bracketed_paste_envelope(&paste.buffer) {
-                                Err(TerminalInputError::new(
-                                    "sequence",
-                                    "Terminal paste envelope is malformed. Reconnect the terminal before typing again.",
-                                ))
-                            } else {
-                                Ok(std::borrow::Cow::Owned(paste.buffer))
-                            }
-                        }
-                    } else {
-                        Err(TerminalInputError::new(
-                            "sequence",
-                            "Terminal paste commit arrived without a staged prefix. Reconnect the terminal before typing again.",
-                        ))
-                    }
-                };
-                match assembled {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        lease.fail(error.clone());
-                        return Err(error.into());
-                    }
-                }
-            }
-            None => {
                 let interrupted = {
                     let mut state = lease.state.lock().expect("terminal input sequence");
                     if state.staged_paste.is_some() {
@@ -669,8 +605,147 @@ impl<'a> PreparedTerminalInput<'a> {
                     lease.fail(error.clone());
                     return Err(error.into());
                 }
-                std::borrow::Cow::Borrowed(data)
+                Some(std::mem::take(bytes))
             }
+            PreparedInputData::Text(_) => None,
+        };
+
+        let payload_to_write: Option<std::borrow::Cow<'a, str>> = match self.data {
+            PreparedInputData::Bytes(_) => None,
+            PreparedInputData::Text(data) => Some(match paste_stage {
+                Some(TerminalPasteStage::Chunk) => {
+                    let outcome = {
+                        let mut state = lease.state.lock().expect("terminal input sequence");
+                        if let Some(error) = lease.failure(&state) {
+                            Err(error)
+                        } else if state
+                            .staged_paste
+                            .as_ref()
+                            .is_some_and(|staged| staged.deadline <= Instant::now())
+                        {
+                            state.staged_paste = None;
+                            Err(TerminalInputError::new(
+                                "sequence",
+                                "Terminal paste did not finish in time. Reconnect the terminal before typing again.",
+                            ))
+                        } else {
+                            let existing_len = state
+                                .staged_paste
+                                .as_ref()
+                                .map_or(0, |staged| staged.buffer.len());
+                            if state.staged_paste.is_none()
+                                && !data.starts_with(BRACKETED_PASTE_START)
+                            {
+                                Err(TerminalInputError::new(
+                                    "sequence",
+                                    "Terminal paste envelope is malformed. Reconnect the terminal before typing again.",
+                                ))
+                            } else if existing_len.saturating_add(data.len())
+                                > MAX_STAGED_PASTE_BYTES
+                            {
+                                state.staged_paste = None;
+                                Err(TerminalInputError::new(
+                                    "capacity",
+                                    "Terminal paste exceeded the 1 MiB limit. Reconnect the terminal before typing again.",
+                                ))
+                            } else {
+                                let deadline = Instant::now() + STAGED_PASTE_TIMEOUT;
+                                let staged =
+                                    state.staged_paste.get_or_insert_with(|| StagedPaste {
+                                        buffer: String::new(),
+                                        deadline,
+                                    });
+                                staged.buffer.push_str(data);
+                                staged.deadline = deadline;
+                                state.pending.remove(&sequence);
+                                state.next += 1;
+                                state.writing = false;
+                                state.update_gap();
+                                Ok(())
+                            }
+                        }
+                    };
+                    if let Err(error) = outcome {
+                        lease.fail(error.clone());
+                        return Err(error.into());
+                    }
+                    self.frame.settled = true;
+                    lease.changed.notify_waiters();
+                    return Ok(TerminalInputAcknowledgement {
+                        input_id: self.input_id.to_owned(),
+                        sequence,
+                    });
+                }
+                Some(TerminalPasteStage::Commit) => {
+                    let assembled = {
+                        let mut state = lease.state.lock().expect("terminal input sequence");
+                        if let Some(error) = lease.failure(&state) {
+                            Err(error)
+                        } else if state
+                            .staged_paste
+                            .as_ref()
+                            .is_some_and(|staged| staged.deadline <= Instant::now())
+                        {
+                            state.staged_paste = None;
+                            Err(TerminalInputError::new(
+                                "sequence",
+                                "Terminal paste did not finish in time. Reconnect the terminal before typing again.",
+                            ))
+                        } else if let Some(mut paste) = state.staged_paste.take() {
+                            if paste.buffer.len().saturating_add(data.len())
+                                > MAX_STAGED_PASTE_BYTES
+                            {
+                                Err(TerminalInputError::new(
+                                    "capacity",
+                                    "Terminal paste exceeded the 1 MiB limit. Reconnect the terminal before typing again.",
+                                ))
+                            } else {
+                                paste.buffer.push_str(data);
+                                if !is_valid_bracketed_paste_envelope(&paste.buffer) {
+                                    Err(TerminalInputError::new(
+                                        "sequence",
+                                        "Terminal paste envelope is malformed. Reconnect the terminal before typing again.",
+                                    ))
+                                } else {
+                                    Ok(std::borrow::Cow::Owned(paste.buffer))
+                                }
+                            }
+                        } else {
+                            Err(TerminalInputError::new(
+                                "sequence",
+                                "Terminal paste commit arrived without a staged prefix. Reconnect the terminal before typing again.",
+                            ))
+                        }
+                    };
+                    match assembled {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            lease.fail(error.clone());
+                            return Err(error.into());
+                        }
+                    }
+                }
+                None => {
+                    let interrupted = {
+                        let mut state = lease.state.lock().expect("terminal input sequence");
+                        if state.staged_paste.is_some() {
+                            state.staged_paste = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if interrupted {
+                        let error = TerminalInputError::new(
+                            "sequence",
+                            "Terminal paste was interrupted before completion. Reconnect the terminal before typing again.",
+                        );
+                        lease.fail(error.clone());
+                        return Err(error.into());
+                    }
+                    std::borrow::Cow::Borrowed(data)
+                }
+            }),
         };
 
         // Loss of the current admission stops the write at once, without waiting for the
@@ -682,14 +757,34 @@ impl<'a> PreparedTerminalInput<'a> {
             tokio::pin!(replaced);
             replaced.as_mut().enable();
             let lost = lease.admission_lost();
-            let enqueue = lease.identity.enqueue_input(
-                payload_to_write.as_ref(),
-                origin,
-                &lease.input_id,
-                paste_stage.is_none(),
-                &lease.closed,
-                &lease.connection_closed,
-            );
+            let enqueue = async {
+                if let Some(bytes) = raw_bytes.as_deref() {
+                    lease
+                        .identity
+                        .enqueue_input_bytes(
+                            bytes,
+                            origin,
+                            &lease.input_id,
+                            &lease.closed,
+                            &lease.connection_closed,
+                        )
+                        .await
+                } else {
+                    lease
+                        .identity
+                        .enqueue_input(
+                            payload_to_write
+                                .as_deref()
+                                .expect("text payload present when raw_bytes is None"),
+                            origin,
+                            &lease.input_id,
+                            paste_stage.is_none(),
+                            &lease.closed,
+                            &lease.connection_closed,
+                        )
+                        .await
+                }
+            };
             tokio::select! {
                 biased;
                 () = async { if let Some(lost) = &lost { lost.cancelled().await } else { std::future::pending().await } } => {

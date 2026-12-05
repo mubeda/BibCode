@@ -112,7 +112,6 @@ async fn approvals_are_listed_with_their_tool_and_answered_by_decision() {
     let (thread_id, _) = start(&harness, &agent, basic_start()).await;
     harness.provider_turn(&thread_id, "turn-1", "", false).await;
     ask_approval(&harness, &thread_id, "a1").await;
-    ask_approval(&harness, &thread_id, "a2").await;
     ask_question(&harness, &thread_id, "q1").await;
 
     let pending = harness
@@ -142,10 +141,16 @@ async fn approvals_are_listed_with_their_tool_and_answered_by_decision() {
         )
         .await;
     reached_the_engine(&accepted);
+    // The faked provider has no live session, so stale settlement resolves the row instead of
+    // prematurely stamping `accept` before provider confirmation (#451, #456).
     assert_eq!(
         approval_state(&harness, "a1").await,
-        ("resolved".to_owned(), Some("accept".to_owned()))
+        ("resolved".to_owned(), Some("stale".to_owned()))
     );
+    assert_eq!(approval_answers(&harness, "a1").await, 1);
+    // Settling a1 on the faked lost session also settled the lost session and expired prior asks;
+    // seed a fresh a2 for the decline decision assertion.
+    ask_approval(&harness, &thread_id, "a2").await;
     let declined = harness
         .call(
             &agent,
@@ -156,15 +161,18 @@ async fn approvals_are_listed_with_their_tool_and_answered_by_decision() {
     reached_the_engine(&declined);
     assert_eq!(
         approval_state(&harness, "a2").await,
-        ("resolved".to_owned(), Some("decline".to_owned()))
+        ("resolved".to_owned(), Some("stale".to_owned()))
     );
+    assert_eq!(approval_answers(&harness, "a2").await, 1);
 
     // A question is answered with answer_question, an approval with answer_approval.
+    // Seed q2 after a2 settled the faked lost session (which also expires sibling open asks).
+    ask_question(&harness, &thread_id, "q2").await;
     let wrong = harness
         .call(
             &agent,
             "answer_approval",
-            json!({ "threadId": thread_id, "requestId": "q1", "decision": "accept" }),
+            json!({ "threadId": thread_id, "requestId": "q2", "decision": "accept" }),
         )
         .await;
     assert_eq!(error_tag(&wrong), "McpRequestKindError");
@@ -215,7 +223,6 @@ async fn accepting_above_the_ceiling_is_refused_and_declining_is_not() {
     full["runtimeMode"] = json!("full-access");
     let (thread_id, _) = start(&harness, &agent, full).await;
     harness.provider_turn(&thread_id, "turn-1", "", false).await;
-    ask_approval(&harness, &thread_id, "a1").await;
     ask_approval(&harness, &thread_id, "a2").await;
     let declined_once = json!({ "threadId": thread_id, "requestId": "a2", "decision": "cancel", "clientRequestId": "cancel-a2" });
     reached_the_engine(
@@ -223,6 +230,7 @@ async fn accepting_above_the_ceiling_is_refused_and_declining_is_not() {
             .call(&agent, "answer_approval", declined_once.clone())
             .await,
     );
+    ask_approval(&harness, &thread_id, "a1").await;
     lower_ceiling(&harness, McpAccess::ApprovalRequired);
 
     for decision in ["accept", "acceptForSession"] {
@@ -246,16 +254,18 @@ async fn accepting_above_the_ceiling_is_refused_and_declining_is_not() {
     reached_the_engine(&declined);
     assert_eq!(
         approval_state(&harness, "a1").await,
-        ("resolved".to_owned(), Some("decline".to_owned()))
+        ("resolved".to_owned(), Some("stale".to_owned()))
     );
+    assert_eq!(approval_answers(&harness, "a1").await, 1);
     // The retried cancel is judged as its first call was, after the ceiling fell.
     reached_the_engine(&harness.call(&agent, "answer_approval", declined_once).await);
     assert_eq!(approval_answers(&harness, "a2").await, 1);
     harness.shutdown().await;
 }
 
-/// A retry whose first answer was lost replays the engine's receipt, although the approval is
-/// no longer pending: it never answers twice.
+/// A retry whose first answer failed at the provider replays the original provider failure
+/// disposition (never falsely reporting `answered: true`) and never answers twice, while a
+/// conflicting decision with the same `clientRequestId` still returns `idempotency_conflict`.
 #[tokio::test]
 async fn a_retry_after_the_approval_resolved_replays_its_receipt() {
     let harness = Harness::new().await;
@@ -264,16 +274,21 @@ async fn a_retry_after_the_approval_resolved_replays_its_receipt() {
     harness.provider_turn(&thread_id, "turn-1", "", false).await;
     ask_approval(&harness, &thread_id, "a1").await;
     let arguments = json!({ "threadId": thread_id, "requestId": "a1", "decision": "accept", "clientRequestId": "approve-a1" });
-    reached_the_engine(
-        &harness
-            .call(&agent, "answer_approval", arguments.clone())
-            .await,
-    );
+    let first = harness
+        .call(&agent, "answer_approval", arguments.clone())
+        .await;
+    reached_the_engine(&first);
+    assert_eq!(first["isError"], true, "{first}");
     assert_eq!(approval_state(&harness, "a1").await.0, "resolved");
     let retried = harness.call(&agent, "answer_approval", arguments).await;
     assert_eq!(
-        structured(&retried),
-        &json!({ "threadId": thread_id, "requestId": "a1", "decision": "accept", "answered": true })
+        retried["isError"], true,
+        "retrying a failed provider approval must replay the failure, not answered=true: {retried}"
+    );
+    assert_eq!(
+        error_tag(&retried),
+        error_tag(&first),
+        "retry must preserve original failure tag: {retried}"
     );
     assert_eq!(approval_answers(&harness, "a1").await, 1);
     let other = json!({ "threadId": thread_id, "requestId": "a1", "decision": "decline", "clientRequestId": "approve-a1" });

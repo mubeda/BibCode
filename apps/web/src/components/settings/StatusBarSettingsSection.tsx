@@ -32,6 +32,7 @@ import { SettingsRow, SettingsSection } from "./settingsLayout";
 const STATUS_BAR_ITEM_ORDER = [
   "claude",
   "codex",
+  "antigravity",
   "resource-usage",
 ] as const satisfies readonly StatusBarItem[];
 
@@ -136,6 +137,22 @@ export function StatusBarSettingsSection() {
     environmentSettings,
     fallbackConsent,
   );
+  const antigravityUsageSupported =
+    capabilityState === "server" && capabilities?.antigravityUsageAccess === true;
+  const antigravityUsageAccess = resolveEffectiveUsageAccess(
+    selectedEnvironment?.environmentId ?? null,
+    "antigravity",
+    capabilities,
+    environmentSettings,
+    fallbackConsent,
+  );
+  const antigravityControlsDisabled = controlsDisabled || !antigravityUsageSupported;
+  const environmentLabel = selectedEnvironment?.label ?? "this environment";
+  const antigravityDisabledReason =
+    disabledReason ??
+    (!antigravityUsageSupported
+      ? `${environmentLabel} does not support Antigravity usage access. Update the server to enable it.`
+      : undefined);
   const accessValueKnown = capabilityState === "server" || capabilityState === "fallback";
 
   const handleUsageAccessChange = async (
@@ -143,7 +160,13 @@ export function StatusBarSettingsSection() {
     next: ProviderUsageAccess,
   ) => {
     if (selectedEnvironment === null || controlsDisabled || !accessValueKnown) return;
-    const previous = provider === "claude" ? claudeUsageAccess : codexUsageAccess;
+    if (provider === "antigravity" && !antigravityUsageSupported) return;
+    const previous =
+      provider === "claude"
+        ? claudeUsageAccess
+        : provider === "codex"
+          ? codexUsageAccess
+          : antigravityUsageAccess;
     if (previous === next) return;
 
     const shouldForceOnAllow =
@@ -162,7 +185,7 @@ export function StatusBarSettingsSection() {
         }
         return;
       }
-    } else if (capabilityState === "fallback") {
+    } else if (capabilityState === "fallback" && provider !== "antigravity") {
       setFallbackUsageAccess(selectedEnvironment.environmentId, provider, next);
     } else {
       return;
@@ -175,6 +198,14 @@ export function StatusBarSettingsSection() {
           input: {},
         }),
       );
+      if (provider === "antigravity" || settings.statusBarItems.includes("antigravity")) {
+        appAtomRegistry.refresh(
+          serverEnvironment.providerUsage({
+            environmentId: selectedEnvironment.environmentId,
+            input: { providers: ["claude", "codex", "antigravity"] },
+          }),
+        );
+      }
     }
   };
 
@@ -198,8 +229,6 @@ export function StatusBarSettingsSection() {
         </SelectPopup>
       </Select>
     );
-
-  const environmentLabel = selectedEnvironment?.label ?? "this environment";
 
   return (
     <>
@@ -285,6 +314,25 @@ export function StatusBarSettingsSection() {
           }
         />
         <SettingsRow
+          title="Show Antigravity usage"
+          description="Show Antigravity usage in the status bar. Covers the default Antigravity provider only."
+          control={
+            <Switch
+              checked={settings.statusBarItems.includes("antigravity")}
+              onCheckedChange={(checked) =>
+                updateSettings({
+                  statusBarItems: setStatusBarItemVisible(
+                    settings.statusBarItems,
+                    "antigravity",
+                    Boolean(checked),
+                  ),
+                })
+              }
+              aria-label="Show Antigravity usage"
+            />
+          }
+        />
+        <SettingsRow
           title="Show Resource Manager"
           description="Show Resource Manager usage in the status bar."
           control={
@@ -345,6 +393,30 @@ export function StatusBarSettingsSection() {
                 const next = value[0];
                 if (isProviderUsageAccess(next)) {
                   void handleUsageAccessChange("codex", next);
+                }
+              }}
+            >
+              <Toggle value="ask">Ask</Toggle>
+              <Toggle value="allow">Allow</Toggle>
+              <Toggle value="deny">Deny</Toggle>
+            </ToggleGroup>
+          }
+        />
+        <SettingsRow
+          title="Antigravity usage access"
+          description={`Allow BiBCode to run the Antigravity CLI usage check on ${environmentLabel} for status-bar meters.`}
+          status={antigravityDisabledReason}
+          control={
+            <ToggleGroup
+              aria-label="Antigravity usage access"
+              disabled={antigravityControlsDisabled}
+              variant="outline"
+              size="xs"
+              value={antigravityUsageSupported ? [antigravityUsageAccess] : []}
+              onValueChange={(value) => {
+                const next = value[0];
+                if (isProviderUsageAccess(next)) {
+                  void handleUsageAccessChange("antigravity", next);
                 }
               }}
             >

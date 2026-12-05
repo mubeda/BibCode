@@ -4,7 +4,7 @@ import { EnvironmentId, ThreadId } from "@bibcode/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { HOST_SURFACE_ID } from "../../../centerPanelStore";
-import type { AgentGroupId } from "../agentsSection.logic";
+import { buildAgentRows, type AgentGroupId } from "../agentsSection.logic";
 import {
   INBOX_CATEGORIES,
   countInboxCategories,
@@ -17,6 +17,8 @@ import {
   resolveInboxOpenTarget,
   resolveInboxSelection,
   selectInboxRows,
+  selectInboxUnknownRows,
+  summarizeInboxUnknownRows,
 } from "./inbox.logic";
 
 const ENV = EnvironmentId.make("env-1");
@@ -32,6 +34,7 @@ function row(
     key: overrides.key ?? scopedThreadKey(ref),
     ref,
     group,
+    unknownReason: overrides.unknownReason ?? null,
     terminalId: overrides.terminalId ?? null,
     shell: overrides.shell ?? {
       kind: "workspace",
@@ -99,6 +102,57 @@ describe("inbox category mapping", () => {
       "done",
     );
     expect(ordered.map((entry) => entry.shell.title)).toEqual(["a", "b", "old"]);
+  });
+
+  it("reconciles 20 agents (18 Done, 1 Offline cached working, 1 stale No update) via the Unknown summary", () => {
+    const doneRows = Array.from({ length: 18 }, (_, index) => row(`done-${index}`, "done"));
+    const offlineWorking = row("offline-worker", "unknown", {
+      unknownReason: "offline",
+      shell: {
+        kind: "workspace",
+        title: "Offline Worker",
+        updatedAt: "2026-10-27T10:05:00.000Z",
+        session: { status: "running" },
+      },
+    });
+    const staleRow = row("stale-worker", "unknown", {
+      unknownReason: "stale",
+      updatedAt: "2026-10-27T09:00:00.000Z",
+    });
+    const allRows = [...doneRows, offlineWorking, staleRow];
+
+    const counts = countInboxCategories(allRows);
+    const unknown = summarizeInboxUnknownRows(allRows);
+    expect(counts).toEqual({ all: 20, attention: 0, working: 0, done: 18 });
+    expect(unknown).not.toBeNull();
+    expect(counts.attention + counts.working + counts.done + unknown!.total).toBe(counts.all);
+    expect(unknown).toEqual({
+      total: 2,
+      offline: 1,
+      offlineLastWorking: 1,
+      stale: 1,
+      unavailable: 0,
+      message: "2 agents have unknown status (1 offline, last known: working; 1 no update)",
+    });
+    expect(selectInboxUnknownRows(allRows).map((entry) => entry.shell.title)).toEqual([
+      "Offline Worker",
+      "stale-worker",
+    ]);
+  });
+
+  it("keeps live remote running agents in Working while another environment is storage-changed", () => {
+    const remoteWorking1 = row("remote-1", "working", {
+      ref: scopeThreadRef(REMOTE, ThreadId.make("remote-1")),
+    });
+    const remoteWorking2 = row("remote-2", "working", {
+      ref: scopeThreadRef(REMOTE, ThreadId.make("remote-2")),
+    });
+    const rows = [remoteWorking1, remoteWorking2];
+    expect(countInboxCategories(rows)).toEqual({ all: 2, attention: 0, working: 2, done: 0 });
+    expect(selectInboxRows(rows, "working").map((entry) => entry.shell.title)).toEqual([
+      "remote-1",
+      "remote-2",
+    ]);
   });
 });
 
@@ -222,7 +276,258 @@ describe("inbox partial-data reason", () => {
     );
   });
 
-  it("puts an environment that needs attention before a disconnected one", () => {
+  it("classifies transport-disconnected degraded as offline, reconnecting degraded as reconnecting, and sync-error degraded as needs-attention", () => {
+    const disconnected = summary({
+      desiredEnvironmentCount: 2,
+      canShowEmptyProjects: false,
+      statuses: [
+        { environmentId: ENV, status: "live", hasSnapshot: true, error: null },
+        {
+          environmentId: REMOTE,
+          status: "degraded",
+          degradedCause: "disconnected",
+          hasSnapshot: true,
+          error: null,
+        },
+      ],
+    });
+    const disconnectedReason = resolveInboxPartialReason(disconnected, environments);
+    expect(disconnectedReason).toEqual({
+      kind: "offline",
+      labels: ["Remote Box"],
+      allRemote: true,
+    });
+    expect(describeInboxPartialReason(disconnectedReason!)).toEqual({
+      message: "Remote Box is not connected, so its agents may be missing or out of date.",
+      action: { to: "remote-servers", label: "Open Remote Servers" },
+    });
+
+    const reconnecting = summary({
+      desiredEnvironmentCount: 2,
+      canShowEmptyProjects: false,
+      statuses: [
+        { environmentId: ENV, status: "live", hasSnapshot: true, error: null },
+        {
+          environmentId: REMOTE,
+          status: "degraded",
+          degradedCause: "reconnecting",
+          hasSnapshot: true,
+          error: null,
+        },
+      ],
+    });
+    expect(resolveInboxPartialReason(reconnecting, environments)).toEqual({
+      kind: "reconnecting",
+      labels: ["Remote Box"],
+    });
+
+    const syncError = summary({
+      desiredEnvironmentCount: 2,
+      canShowEmptyProjects: false,
+      statuses: [
+        { environmentId: ENV, status: "live", hasSnapshot: true, error: null },
+        {
+          environmentId: REMOTE,
+          status: "degraded",
+          degradedCause: "sync-error",
+          hasSnapshot: true,
+          error: "Could not synchronize environment data.",
+        },
+      ],
+    });
+    const syncErrorReason = resolveInboxPartialReason(syncError, environments);
+    expect(syncErrorReason).toEqual({
+      kind: "needs-attention",
+      labels: ["Remote Box"],
+      environmentId: REMOTE,
+    });
+    expect(describeInboxPartialReason(syncErrorReason!)).toEqual({
+      message: "Remote Box needs attention, so its agents may be missing or out of date.",
+      action: { to: "environment", environmentId: REMOTE, label: "Show in Environments" },
+    });
+
+    // Connected server whose first shell subscription failed (no prior snapshot -> status: unavailable, degradedCause: sync-error).
+    const firstSyncError = summary({
+      desiredEnvironmentCount: 2,
+      canShowEmptyProjects: false,
+      statuses: [
+        { environmentId: ENV, status: "live", hasSnapshot: true, error: null },
+        {
+          environmentId: REMOTE,
+          status: "unavailable",
+          degradedCause: "sync-error",
+          hasSnapshot: false,
+          error: "Could not synchronize environment data.",
+        },
+      ],
+    });
+    expect(resolveInboxPartialReason(firstSyncError, environments)).toEqual({
+      kind: "needs-attention",
+      labels: ["Remote Box"],
+      environmentId: REMOTE,
+    });
+  });
+
+  it("attributes offline last-known working to each agent's own status rather than the host chat", () => {
+    const projectId = "proj-1" as Parameters<
+      typeof buildAgentRows
+    >[0]["shells"][number]["projectId"];
+    const baseThread = {
+      environmentId: REMOTE,
+      projectId,
+      kind: "workspace" as const,
+      hostThreadId: null,
+      archivedAt: null,
+      branch: null,
+      updatedAt: "2026-10-27T10:00:00.000Z",
+      lastActivityAt: "2026-10-27T10:00:00.000Z",
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      interactionMode: "default" as const,
+      latestTurn: null,
+      conversationPreview: null,
+      codeReview: false,
+    };
+    const rows = buildAgentRows({
+      shells: [
+        // 1. Running chat hosting a finished AI terminal: chat is working, terminal is done (NOT working).
+        {
+          ...baseThread,
+          id: ThreadId.make("chat-running"),
+          title: "Running chat",
+          session: { status: "running", providerName: "codex" } as never,
+        } as never,
+        // 2. Starting chat: counts as last known working.
+        {
+          ...baseThread,
+          id: ThreadId.make("chat-starting"),
+          title: "Starting chat",
+          session: { status: "starting", providerName: "codex" } as never,
+        } as never,
+        // 3. Running chat awaiting approval: pending approval takes precedence, NOT working.
+        {
+          ...baseThread,
+          id: ThreadId.make("chat-approval"),
+          title: "Approval chat",
+          hasPendingApprovals: true,
+          session: { status: "running", providerName: "codex" } as never,
+        } as never,
+      ],
+      terminals: [
+        {
+          environmentId: REMOTE,
+          rows: [
+            {
+              threadId: "chat-running",
+              terminalId: "term-done",
+              label: "Codex CLI",
+              command: { label: "codex", activity: { driverKind: "codex" } },
+              agentStatus: {
+                state: "done",
+                observedAt: "2026-10-27T10:00:00.000Z",
+                ageMs: 1_000,
+              },
+            } as never,
+          ],
+        },
+      ],
+      projectTitleById: new Map([[projectId, "Repo"]]),
+      environmentLabelById: new Map([[REMOTE, "Remote Box"]]),
+      availabilityByEnvironmentId: new Map([[REMOTE, "degraded"]]),
+      freshness: {
+        now: Date.parse("2026-10-27T10:05:00.000Z"),
+        evidenceAt: () => Date.parse("2026-10-27T10:00:00.000Z"),
+      },
+    });
+    expect(rows).toHaveLength(4);
+    expect(rows.find((entry) => entry.terminalId === "term-done")?.lastKnownGroup).toBe("done");
+    expect(rows.find((entry) => entry.shell.id === "chat-approval")?.lastKnownGroup).toBe(
+      "blocked",
+    );
+    expect(rows.find((entry) => entry.shell.id === "chat-starting")?.lastKnownGroup).toBe(
+      "working",
+    );
+    expect(
+      rows.find((entry) => entry.shell.id === "chat-running" && entry.terminalId === null)
+        ?.lastKnownGroup,
+    ).toBe("working");
+
+    const unknown = summarizeInboxUnknownRows(rows);
+    expect(unknown).toMatchObject({
+      total: 4,
+      offline: 4,
+      offlineLastWorking: 2,
+      message: "4 agents have unknown status (4 offline (2 last known: working))",
+    });
+
+    // A connected environment experiencing a shell sync error labels cached rows "unavailable"
+    // ("status unavailable"), never "offline", so the Inbox banner and unknown summary agree.
+    const syncErrorRows = buildAgentRows({
+      shells: [
+        {
+          ...baseThread,
+          id: ThreadId.make("chat-sync-error"),
+          title: "Sync error chat",
+          session: { status: "running", providerName: "codex" } as never,
+        } as never,
+      ],
+      projectTitleById: new Map([[projectId, "Repo"]]),
+      environmentLabelById: new Map([[REMOTE, "Remote Box"]]),
+      availabilityByEnvironmentId: new Map([[REMOTE, "degraded"]]),
+      degradedCauseByEnvironmentId: new Map([[REMOTE, "sync-error"]]),
+      freshness: {
+        now: Date.parse("2026-10-27T10:05:00.000Z"),
+        evidenceAt: () => Date.parse("2026-10-27T10:00:00.000Z"),
+      },
+    });
+    expect(syncErrorRows[0]?.unknownReason).toBe("unavailable");
+    expect(summarizeInboxUnknownRows(syncErrorRows)).toMatchObject({
+      total: 1,
+      offline: 0,
+      unavailable: 1,
+      message: "1 agent has unknown status (1 status unavailable)",
+    });
+  });
+
+  it("includes every non-live environment across needs-attention, offline, and reconnecting while keeping the highest-priority action", () => {
+    const STAGING = EnvironmentId.make("env-3");
+    const allEnvs = new Map([
+      [ENV, { label: "Local", remote: false }],
+      [REMOTE, { label: "Remote Box", remote: true }],
+      [STAGING, { label: "Staging", remote: true }],
+    ]);
+    const reason = resolveInboxPartialReason(
+      summary({
+        desiredEnvironmentCount: 3,
+        canShowEmptyProjects: false,
+        statuses: [
+          { environmentId: ENV, status: "unavailable", hasSnapshot: false, error: null },
+          { environmentId: REMOTE, status: "storage-changed", hasSnapshot: true, error: null },
+          { environmentId: STAGING, status: "synchronizing", hasSnapshot: true, error: null },
+        ],
+      }),
+      allEnvs,
+    );
+    expect(reason).toEqual({
+      kind: "needs-attention",
+      labels: ["Remote Box"],
+      environmentId: REMOTE,
+      offlineLabels: ["Local"],
+      reconnectingLabels: ["Staging"],
+    });
+    const notice = describeInboxPartialReason(reason!);
+    expect(notice.action).toEqual({
+      to: "environment",
+      environmentId: REMOTE,
+      label: "Show in Environments",
+    });
+    expect(notice.message).toContain("Remote Box");
+    expect(notice.message).toContain("Local");
+    expect(notice.message).toContain("Staging");
+  });
+
+  it("puts an environment that needs attention before a disconnected one and names every affected server", () => {
     const reason = resolveInboxPartialReason(
       summary({
         desiredEnvironmentCount: 2,
@@ -235,20 +540,23 @@ describe("inbox partial-data reason", () => {
       environments,
     );
     expect(reason?.kind).toBe("needs-attention");
+    expect(reason?.kind === "needs-attention" ? reason.offlineLabels : undefined).toEqual([
+      "Local",
+    ]);
     expect(
       describeInboxPartialReason({
         kind: "needs-attention",
         labels: ["Local", "Remote Box"],
         environmentId: ENV,
       }).message,
-    ).toBe("2 servers need attention, so their agents may be missing or out of date.");
+    ).toBe("Local and Remote Box need attention, so their agents may be missing or out of date.");
   });
 
-  it("sends an offline local environment to Diagnostics and counts several servers", () => {
+  it("sends an offline local environment to Diagnostics and names several servers", () => {
     expect(
       describeInboxPartialReason({ kind: "offline", labels: ["Local", "WSL"], allRemote: false }),
     ).toEqual({
-      message: "2 servers are not connected, so their agents may be missing or out of date.",
+      message: "Local and WSL are not connected, so their agents may be missing or out of date.",
       action: { to: "diagnostics", label: "Diagnostics" },
     });
   });

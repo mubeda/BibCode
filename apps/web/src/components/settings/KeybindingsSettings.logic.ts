@@ -41,6 +41,7 @@ const CORE_WHEN_VARIABLES = [
 /** Commands with no shipped rule that a user can still bind. */
 const BINDABLE_COMMANDS_WITHOUT_DEFAULTS: ReadonlyArray<KeybindingCommand> = [
   "chat.find",
+  "files.find",
   "diff.nextChange",
   "diff.previousChange",
   "sourceControl.review",

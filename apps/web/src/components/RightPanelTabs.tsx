@@ -4,8 +4,8 @@ import {
   FileDiff,
   Files,
   GitBranch,
+  GitCommitHorizontal,
   GitPullRequest,
-  GitPullRequestArrow,
   Globe2,
   Smartphone,
   TerminalSquare,
@@ -202,7 +202,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       {
         key: "sourceControl",
         label: "Source Control",
-        icon: GitPullRequestArrow,
+        icon: GitCommitHorizontal,
         active: activeKind === "sourceControl",
         available: props.sourceControlAvailable,
         disabledReason: SURFACE_DISABLED_REASONS.sourceControl,

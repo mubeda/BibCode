@@ -4,6 +4,7 @@ import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
   fileUrlToPath,
+  findTerminalPathLinkAtCell,
   isNetworkPath,
   isTerminalLinkActivation,
   resolvePathLinkTarget,
@@ -596,5 +597,75 @@ describe("isNetworkPath", () => {
   it("keeps ordinary paths", () => {
     expect(isNetworkPath("C:\\repo\\index.html")).toBe(false);
     expect(isNetworkPath("/repo/index.html")).toBe(false);
+  });
+});
+
+describe("findTerminalPathLinkAtCell", () => {
+  function makeXtermLineWithWideCells(text: string) {
+    const cells: Array<{ width: number; chars: string }> = [];
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) ?? 0;
+      const isWide = cp >= 0x4e00 && cp <= 0x9fff;
+      cells.push({ width: isWide ? 2 : 1, chars: ch });
+      if (isWide) {
+        cells.push({ width: 0, chars: "" });
+      }
+    }
+    return {
+      isWrapped: false,
+      length: cells.length,
+      translateToString: () => text,
+      getCell: (x: number) => {
+        const c = cells[x];
+        return c ? { getWidth: () => c.width, getChars: () => c.chars } : undefined;
+      },
+    };
+  }
+
+  it("maps wide characters (界界界 src/a.ts) by display columns rather than UTF-16 indices", () => {
+    const lineText = "界界界 src/a.ts:12:3";
+    // `界界界` occupies display columns 1..6, space is col 7, `src/a.ts:12:3` starts at col 8 (c is col 10).
+    for (const line of [
+      makeXtermLineWithWideCells(lineText),
+      { isWrapped: false, translateToString: () => lineText },
+    ]) {
+      const getLine = (idx: number) => (idx === 0 ? line : undefined);
+      // Column 5 is on the third `界`, NOT `src/a.ts` (even though UTF-16 index 4 is `s`!).
+      expect(findTerminalPathLinkAtCell({ col: 5, row: 1, getLine, cwd: "/repo" })).toBeNull();
+      // Column 10 is inside `src/a.ts`.
+      const hit = findTerminalPathLinkAtCell({ col: 10, row: 1, getLine, cwd: "/repo" });
+      expect(hit).not.toBeNull();
+      expect(hit?.fullPath).toBe("/repo/src/a.ts:12:3");
+      expect(hit?.filePath).toBe("/repo/src/a.ts");
+      expect(hit?.line).toBe(12);
+      expect(hit?.column).toBe(3);
+      expect(hit?.isNetworkPath).toBe(false);
+    }
+  });
+
+  it("flags UNC and remote-host file:// links as network paths", () => {
+    const uncLine = {
+      isWrapped: false,
+      translateToString: () => "see \\\\fileserver\\share\\shot.png",
+    };
+    const uncHit = findTerminalPathLinkAtCell({
+      col: 12,
+      row: 1,
+      getLine: (idx) => (idx === 0 ? uncLine : undefined),
+      cwd: "/repo",
+    });
+    expect(uncHit?.isNetworkPath).toBe(true);
+
+    const remoteFileUrlLine = {
+      isWrapped: false,
+      translateToString: () => "file://evil.example/share/a.txt",
+    };
+    const urlHit = findTerminalPathLinkAtCell({
+      col: 10,
+      row: 1,
+      getLine: (idx) => (idx === 0 ? remoteFileUrlLine : undefined),
+      cwd: "/repo",
+    });
+    expect(urlHit?.isNetworkPath).toBe(true);
   });
 });

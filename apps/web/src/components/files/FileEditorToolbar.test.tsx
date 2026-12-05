@@ -331,4 +331,33 @@ describe("FileEditorToolbar", () => {
 
     expect(container.querySelector("[role='group']")).toBeNull();
   });
+
+  it("renders a Find in file button on text and Markdown files and invokes onFind", () => {
+    const onFind = vi.fn();
+    act(() => {
+      root.render(
+        <FileEditorToolbar
+          savePhase="clean"
+          confirmedRevision={0}
+          canSave={false}
+          canUndo={false}
+          canRedo={false}
+          cleanStatus={null}
+          onSave={vi.fn()}
+          onUndo={vi.fn()}
+          onRedo={vi.fn()}
+          onFind={onFind}
+          findShortcutLabel="⌘F"
+        />,
+      );
+    });
+
+    const findButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Find in file"]',
+    );
+    expect(findButton).not.toBeNull();
+    expect(findButton!.disabled).toBe(false);
+    findButton!.click();
+    expect(onFind).toHaveBeenCalledTimes(1);
+  });
 });

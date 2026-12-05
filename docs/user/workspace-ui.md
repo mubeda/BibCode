@@ -4,13 +4,14 @@ BiBCode is split into left, center, and right work areas. The left panel
 navigates agents and project/worktree threads, the center panel runs chats and
 terminals, and the right panel hosts project tools.
 
-The bottom status bar shows Claude and Codex usage for the environment selected
-in the left rail (both are on by default; toggle either in status bar settings;
-Antigravity quota limits appear in chat instead, see
-[Antigravity](../providers/antigravity.md)). Selecting a remote server changes
-both the displayed account usage and the target of refresh or usage-reset
-actions. A server that has not returned usage does not borrow the local server's
-values.
+The bottom status bar shows Claude and Codex usage by default for the
+environment selected in the left rail, and also supports an opt-in Antigravity
+usage meter (off by default; toggle any provider in **Settings → Status bar**
+and manage per-environment **Usage access** consent there; Antigravity quota
+limits also appear in chat, see [Antigravity](../providers/antigravity.md)).
+Selecting a remote server changes both the displayed account usage and the
+target of refresh or usage-reset actions. A server that has not returned usage
+does not borrow the local server's values.
 
 When a request has waited more than 15 seconds for a response, the status bar
 shows a warning such as **2 slow requests**. Click it to see each request's name,
@@ -719,9 +720,12 @@ the window you last used sizes it: clicking in it, typing in it, or choosing
 **Fit to this window**. The other window shows the program at that size. If it
 has less room, it shows the whole terminal scaled down to fit, down to half
 size, with a note that it is **Sized for another window** and the scale; below
-half size it keeps the bottom rows in view and scrolls for the rest. Scrolling
-it with the wheel or touchpad keeps it scaled, but pressing its scroll bar
-counts as a click and takes the size. If it has
+half size it enters scrolled to the bottom rows and preserves your scroll
+position so you can reach both the top and bottom rows. Scrolling normal
+scrollback with the wheel or touchpad keeps it scaled (handing off to the
+overflowing container once scrollback reaches its boundary), while wheeling
+inside a wheel-capable mouse-tracking TUI forwards the gesture and takes the
+size, and pressing its scroll bar counts as a click and takes the size. If it has
 more room, it shows the terminal at normal size with empty space around it.
 The first click in a scaled window takes the size and returns it to normal
 size; it is not passed to the program. After that click, or after **Fit to this
@@ -1989,26 +1993,36 @@ A pull or merge request can open as a right-panel tab beside a thread, with its
 Conversation, Commits, Checks/Pipelines and Files changed/Changes and every
 action, against the thread's checkout:
 
-- **Done** in the Source Control panel's create dialog opens the request it
-  created or found.
+- Creating a request from Source Control opens the Create PR/MR review surface
+  inline inside the **Pull Request** tab (with **Back to Source Control** and
+  draft edits preserved across tab switches) whenever Pull Requests is enabled,
+  the server supports Pull Requests (`pullRequestsReads`), and the host is
+  supported, falling back to the modal dialog otherwise.
+- **Done** after creating or finding a request from Source Control or the chat
+  Git actions opens that request in the **Pull Request** panel when the Pull
+  Requests setting is on, the server supports Pull Requests, and the host is
+  supported.
 - **View MR** (**View PR** on GitHub) in the Source Control panel opens the
-  branch's open request in the panel. **Open MR in browser** (**Open PR in
-  browser**) in the same menu opens it on the hosting service instead. When the
-  panel cannot show the request (the Pull Requests setting is off, the provider
-  is unsupported, or the server is too old), **View MR** opens the browser.
+  branch's open request in the panel with **Back to Source Control**. **Open MR
+  in browser** (**Open PR in browser**) in the same menu opens it on the hosting
+  service instead. When the panel cannot show the request (the Pull Requests
+  setting is off, the provider is unsupported, or the server is too old),
+  **View MR** opens the browser.
 - **Open beside a thread…** on the full Pull Requests page lists the project's
   threads, those on the request's branch first, and opens the request in the
   one you choose. With no thread to choose, it is disabled and says why.
 
-**Done** only closes the dialog when it was opened from the chat Git actions,
-the Pull Requests page or the Git Manager. Nothing opens in the panel while
-**Settings → Source Control → Pull requests** is off, or for a Bitbucket or
-Azure DevOps repository, which Pull Requests does not support.
+**Done** only closes the dialog when it was opened from the Pull Requests page
+or the Git Manager, or when **Settings → Source Control → Pull requests** is off,
+the server does not support Pull Requests, or the host is Bitbucket or Azure
+DevOps (which Pull Requests does not support).
 
 Each thread has one **Pull Request** surface in its fixed top icon bar showing
-either the embedded Pull Requests list or a selected request; opening a request
+either the embedded Pull Requests list, the inline Create PR/MR review surface
+(when opened from Source Control), or a selected request; opening a request
 replaces the current selection inside that surface, and Back returns to the
-list (or to Pipelines when opened from a pipeline's merge request link). The
+list (or to Pipelines when opened from a pipeline's merge request link, or to
+Source Control when opened from Source Control). The
 selected request and section survive a reload. **Open full page** shows the
 request on the Pull Requests page for the selected checkout, and switches that
 page's **Worktree** picker to it. Deleting the selected request returns the
@@ -2483,7 +2497,11 @@ The Source Control panel is Orca-parity for the shipped local Git workflow:
   only unstaged or untracked files it becomes Stage All Changes. Clean-tree
   states then move through pull, push, and PR actions when available. **Push &
   create MR/PR** and **Create MR/PR** publish a branch that is not on the remote
-  yet, then open the shared review dialog with that branch as the source. Publish is
+  yet, then open the Create MR/PR review surface inline inside the **Pull
+  Request** tab (with **Back to Source Control**) whenever Pull Requests is
+  enabled, the server supports Pull Requests (`pullRequestsReads`), and the host
+  is supported, falling back to the shared review dialog otherwise, with that
+  branch as the source. Publish is
   currently shown disabled in this right-panel surface; the separate GitHub
   publish flow lives in the chat-header Git actions control.
 - The dropdown is always rendered and disables unavailable actions instead of
@@ -2740,13 +2758,23 @@ The Files surface is a full file manager for the active workspace:
   parent folder rebuilds it.
 - Expanded folders stay expanded. Refreshing, and creating, renaming, deleting,
   duplicating, or moving an entry, does not collapse the tree.
-- Every selected file shows a Save, Undo, and Redo toolbar below its
-  breadcrumbs. Markdown files also show their rendered/source toggle in this
-  toolbar. While a file is active, edits remain pending until Save or
+- Every selected file shows a Save, Undo, Redo, and **Find in file** toolbar
+  below its breadcrumbs. Markdown files also show their rendered/source toggle
+  in this toolbar. While a file is active, edits remain pending until Save or
   Ctrl/Cmd+S is used. Switching to any other right-panel surface or hiding the
   panel saves pending edits in the background. Undo and Redo use independent
   native history for each open source file. Read-only views keep unavailable
   actions visible but disabled.
+- **Find in file** searches the open text or Markdown file (in editable rendered
+  Markdown, read-only rendered Markdown, and virtualized source view). Open it
+  from the toolbar's Find button, with **Cmd+F** / **Ctrl+F** while focus is
+  inside the file editor (customizable via the `files.find` command in
+  **Settings → Keybindings**), or from the Command Palette (**Find in file**).
+  Press **Enter** / **Cmd+G** / **F3** for the next match, **Shift+Enter** /
+  **Shift+Cmd+G** / **Shift+F3** for the previous match, and **Esc** to close
+  and return focus. Switching between rendered and source view keeps the find
+  bar open with your query. On files larger than 1 MB, the find bar shows a
+  **Partial preview** badge to note that search covers the loaded 1 MB prefix.
 - The rendered Markdown view shows source edits that are not saved yet, and
   ticking a task there changes that text, so the edits are kept. Once they are
   saved, it shows the file as last read from disk, so a task toggle also keeps

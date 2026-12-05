@@ -714,6 +714,99 @@ impl TerminalSessionIdentity {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(pending)
     }
+
+    /// Queues raw binary input bytes on the same ordered publication lock and writer queue (#461).
+    pub(super) async fn enqueue_input_bytes(
+        &self,
+        data: &[u8],
+        origin: TerminalInputOrigin<'_>,
+        owner: &str,
+        cancelled: &CancellationToken,
+        connection_closed: &CancellationToken,
+    ) -> Result<super::writer::PendingWrite, TerminalError> {
+        let _publication = loop {
+            let publication = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => return Err(TerminalError::PublicationCancelled),
+                () = connection_closed.cancelled() => return Err(TerminalError::PublicationCancelled),
+                () = self.generation.cancellation.cancelled() => return Err(TerminalError::PublicationCancelled),
+                guard = self.generation.publication.lock() => guard,
+            };
+            let notified = self.generation.legacy_delimiter_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let wait_until = {
+                let mut fence = self
+                    .generation
+                    .legacy_delimiter_fence
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if fence
+                    .as_ref()
+                    .is_some_and(|current| current.deadline <= tokio::time::Instant::now())
+                {
+                    *fence = None;
+                }
+                match fence.as_ref() {
+                    Some(current) if current.owner != owner => Some(current.deadline),
+                    _ => None,
+                }
+            };
+            let Some(deadline) = wait_until else {
+                break publication;
+            };
+            drop(publication);
+            tokio::select! {
+                biased;
+                () = cancelled.cancelled() => return Err(TerminalError::PublicationCancelled),
+                () = connection_closed.cancelled() => return Err(TerminalError::PublicationCancelled),
+                () = self.generation.cancellation.cancelled() => return Err(TerminalError::PublicationCancelled),
+                () = &mut notified => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        };
+        let mut session = self.session.lock().await;
+        if cancelled.is_cancelled()
+            || connection_closed.is_cancelled()
+            || self.generation.is_invalidated()
+            || self
+                .generation
+                .closing
+                .load(std::sync::atomic::Ordering::Acquire)
+            || !Arc::ptr_eq(&session.generation, &self.generation)
+            || session.status != TerminalStatus::Running
+            || !session
+                .process
+                .as_ref()
+                .is_some_and(|process| Arc::ptr_eq(process, &self.process))
+        {
+            return Err(TerminalError::NotRunning {
+                thread_id: self.key.0.clone(),
+                terminal_id: self.key.1.clone(),
+            });
+        }
+        session.note_input(origin);
+        drop(session);
+        let guard_cancelled = cancelled.clone();
+        let guard_connection = connection_closed.clone();
+        let guard_generation = self.generation.cancellation.clone();
+        let guard: super::writer::WriteGuard = Box::new(move || {
+            !guard_cancelled.is_cancelled()
+                && !guard_connection.is_cancelled()
+                && !guard_generation.is_cancelled()
+        });
+        let pending = self.generation.writer.enqueue_bytes_guarded(
+            &self.process,
+            data.to_vec(),
+            true,
+            guard,
+        )?;
+        self.release_delimiter_fence(owner);
+        self.generation
+            .activity_wake
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(pending)
+    }
 }
 
 #[derive(Clone)]
@@ -4155,6 +4248,25 @@ impl TerminalManager {
         )
     }
 
+    pub(crate) fn prepare_input_write_bytes<'a>(
+        &self,
+        connection_id: uuid::Uuid,
+        thread_id: &str,
+        terminal_id: &str,
+        input_id: &'a str,
+        sequence: u64,
+        data: Vec<u8>,
+    ) -> Result<super::input::PreparedTerminalInput<'a>, TerminalError> {
+        self.inner.input.prepare_write_bytes(
+            connection_id,
+            thread_id,
+            terminal_id,
+            input_id,
+            sequence,
+            data,
+        )
+    }
+
     pub(crate) fn cancel_input(
         &self,
         connection_id: uuid::Uuid,
@@ -4218,6 +4330,48 @@ impl TerminalManager {
                 generation
                     .writer
                     .enqueue(&process.ok_or_else(not_running)?, data, false)?;
+            generation
+                .activity_wake
+                .store(true, std::sync::atomic::Ordering::Release);
+            pending
+        };
+        pending.wait().await
+    }
+
+    /// Raw byte-preserving counterpart to [`Self::write_from`] (#461).
+    pub async fn write_bytes_from(
+        &self,
+        thread_id: &str,
+        terminal_id: &str,
+        data: Vec<u8>,
+        origin: TerminalInputOrigin<'_>,
+    ) -> Result<(), TerminalError> {
+        let not_running = || TerminalError::NotRunning {
+            thread_id: thread_id.to_owned(),
+            terminal_id: terminal_id.to_owned(),
+        };
+        let session = self.require_session(thread_id, terminal_id).await?;
+        let generation = session.lock().await.generation.clone();
+        let mut pending = {
+            let _publication = generation.publication.lock().await;
+            let (process, status) = {
+                let mut session = session.lock().await;
+                session.note_input(origin);
+                (session.process.clone(), session.status)
+            };
+            if matches!(status, TerminalStatus::Exited | TerminalStatus::Error) {
+                return Err(not_running());
+            }
+            if generation.is_invalidated() {
+                return Err(TerminalError::NotFound {
+                    thread_id: thread_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                });
+            }
+            let pending =
+                generation
+                    .writer
+                    .enqueue_bytes(&process.ok_or_else(not_running)?, data, false)?;
             generation
                 .activity_wake
                 .store(true, std::sync::atomic::Ordering::Release);

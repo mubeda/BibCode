@@ -1,4 +1,4 @@
-import { Code2, Eye, LoaderCircle, Redo2, Save, Undo2 } from "lucide-react";
+import { Code2, Eye, LoaderCircle, Redo2, Save, Search, Undo2 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 
 import { isMacPlatform } from "../../lib/platform";
@@ -46,6 +46,9 @@ export interface FileEditorToolbarProps {
   readonly onSave: () => void;
   readonly onUndo: () => void;
   readonly onRedo: () => void;
+  readonly onFind?: (() => void) | undefined;
+  readonly findShortcutLabel?: string | null | undefined;
+  readonly findOpen?: boolean | undefined;
 }
 
 function ToolbarAction({
@@ -103,6 +106,9 @@ export function FileEditorToolbar({
   onSave,
   onUndo,
   onRedo,
+  onFind,
+  findShortcutLabel,
+  findOpen = false,
 }: FileEditorToolbarProps) {
   const [observedSave, setObservedSave] = useState({ confirmedRevision, savePhase });
   // The revision whose save the notice shows; each newer save restarts its countdown.
@@ -150,6 +156,11 @@ export function FileEditorToolbar({
       ? "text-foreground hover:text-foreground"
       : "text-muted-foreground hover:text-muted-foreground";
 
+  const isMac = isMacPlatform(navigator.platform);
+  const findTooltip = findShortcutLabel
+    ? `Find in file (${findShortcutLabel})`
+    : `Find in file (${isMac ? "Cmd+F" : "Ctrl+F"})`;
+
   return (
     <div
       className="flex h-9 min-h-9 shrink-0 items-center gap-1 border-b border-panel-separator bg-background px-3"
@@ -189,10 +200,7 @@ export function FileEditorToolbar({
         }
         disabled={!canRedo}
         label="Redo"
-        tooltip={redoShortcutLabel(
-          isMacPlatform(navigator.platform),
-          markdownView?.rendered ?? false,
-        )}
+        tooltip={redoShortcutLabel(isMac, markdownView?.rendered ?? false)}
         onClick={onRedo}
       >
         <Redo2 className="text-current" />
@@ -234,6 +242,28 @@ export function FileEditorToolbar({
             />
             <TooltipPopup>{viewLabel}</TooltipPopup>
           </Tooltip>
+        </>
+      ) : null}
+      {onFind ? (
+        <>
+          <span
+            aria-orientation="vertical"
+            className="mx-1 h-4 w-px bg-border/60"
+            role="separator"
+          />
+          <ToolbarAction
+            className={
+              findOpen
+                ? "bg-accent text-foreground hover:text-foreground"
+                : "text-foreground hover:text-foreground"
+            }
+            disabled={false}
+            label="Find in file"
+            tooltip={findTooltip}
+            onClick={onFind}
+          >
+            <Search className="text-current" />
+          </ToolbarAction>
         </>
       ) : null}
       <span className={statusClassName} aria-live="polite">

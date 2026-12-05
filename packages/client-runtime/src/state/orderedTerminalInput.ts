@@ -2,6 +2,7 @@ import {
   TerminalInputError,
   WS_METHODS,
   type TerminalBeginInput,
+  type TerminalInputEncoding,
   type TerminalPasteStage,
   type TerminalWriteInputFrame,
 } from "@bibcode/contracts";
@@ -17,7 +18,11 @@ import {
 import { TerminalInputAdmissionSignal } from "../rpc/inputAdmission.ts";
 import type { RpcSession } from "../rpc/session.ts";
 
-import { partitionTerminalInputSegments, sliceDelimiterSafeFrames } from "./terminalInput.ts";
+import {
+  decodeBinaryTerminalInputBase64,
+  partitionTerminalInputSegments,
+  sliceDelimiterSafeFrames,
+} from "./terminalInput.ts";
 
 export type TerminalInputTarget = Omit<TerminalBeginInput, "attachmentSequence">;
 /** Who produced input (`userInputClaim`); `undefined` leaves it unmarked, as older clients do. */
@@ -79,12 +84,24 @@ export function splitTerminalInputFrames(data: string): string[] {
   return splitTerminalInputPasteFrames(data, false).map((frame) => frame.data);
 }
 
+/** Splits standard base64 strictly on 4-char quantum boundaries so every frame decodes cleanly. */
+function sliceBase64Frames(data: string, maxChars: number): string[] {
+  const step = Math.max(4, Math.floor(maxChars / 4) * 4);
+  if (data.length <= step) return [data];
+  const frames: string[] = [];
+  for (let offset = 0; offset < data.length; offset += step) {
+    frames.push(data.slice(offset, offset + step));
+  }
+  return frames;
+}
+
 export interface OrderedTerminalInputBinding {
   readonly session: RpcSession;
   readonly prepare: Effect.Effect<void, TerminalInputError>;
   readonly write: (
     data: string,
     origin?: TerminalInputOrigin,
+    encoding?: TerminalInputEncoding,
   ) => Effect.Effect<void, TerminalInputError>;
   /** Synchronously fences all work; cancellation of the captured lease runs independently. */
   readonly dispose: () => void;
@@ -112,6 +129,7 @@ export function createOrderedTerminalInputBinding(
   let stopped = false;
   let ordered = false;
   let pasteAssembly = false;
+  let binaryInput = false;
   let inputId: string | undefined;
   let sequence = 0;
   let nextAckedSequence = 0;
@@ -183,6 +201,7 @@ export function createOrderedTerminalInputBinding(
       check();
       ordered = config.environment.capabilities.terminalOrderedInput === true;
       pasteAssembly = ordered && config.environment.capabilities.terminalPasteAssembly === true;
+      binaryInput = config.environment.capabilities.terminalBinaryInput === true;
       if (ordered) {
         if (!Number.isSafeInteger(attachmentSequence)) {
           throw new TerminalInputError({
@@ -212,7 +231,7 @@ export function createOrderedTerminalInputBinding(
   return {
     session,
     prepare: Effect.tryPromise({ try: prepare, catch: mapError }),
-    write: (data, origin) =>
+    write: (data, origin, encoding) =>
       Effect.tryPromise({
         try: async (signal) => {
           check();
@@ -235,8 +254,34 @@ export function createOrderedTerminalInputBinding(
             orderedTail = ready.catch(() => undefined);
             await ready;
             check();
+            // Mixed-version safety (#461): only send `encoding: "base64"` to servers advertising
+            // `terminalBinaryInput`. Older ordered servers reject unknown fields via
+            // `deny_unknown_fields`, and older legacy servers would write literal base64 ASCII.
+            // Without `terminalBinaryInput`, an older server can only carry UTF-8 text: pure
+            // 7-bit ASCII bytes round-trip identically, while any byte >= 0x80 would be re-encoded
+            // as a multi-byte UTF-8 sequence and corrupt the PTY stream, so drop it cleanly.
+            const sendBinary = encoding === "base64" && binaryInput;
+            let effectiveData = data;
+            if (encoding === "base64" && !binaryInput) {
+              const decoded = decodeBinaryTerminalInputBase64(data);
+              if (decoded === null) {
+                return;
+              }
+              for (let index = 0; index < decoded.length; index += 1) {
+                if (decoded.charCodeAt(index) > 0x7f) {
+                  return;
+                }
+              }
+              effectiveData = decoded;
+            }
             if (ordered) {
-              const frames = splitTerminalInputPasteFrames(data, pasteAssembly);
+              const frames: Array<StagedTerminalInputFrame & { readonly encoding?: "base64" }> =
+                sendBinary
+                  ? sliceBase64Frames(effectiveData, 16 * 1024).map((chunk) => ({
+                      data: chunk,
+                      encoding: "base64" as const,
+                    }))
+                  : splitTerminalInputPasteFrames(effectiveData, pasteAssembly);
               const lease = inputId!;
               const scheduled = frames.map((frame) => {
                 const frameSequence = sequence++;
@@ -255,6 +300,7 @@ export function createOrderedTerminalInputBinding(
                             data: frame.data,
                             ...marked,
                             ...(frame.pasteStage ? { pasteStage: frame.pasteStage } : {}),
+                            ...(frame.encoding ? { encoding: frame.encoding } : {}),
                           });
                           check();
                           if (
@@ -285,28 +331,43 @@ export function createOrderedTerminalInputBinding(
               pumpDispatch();
               await Promise.all(scheduled);
             } else {
-              const segments = partitionTerminalInputSegments(data);
-              const legacyFrames: string[] = [];
-              for (const segment of segments) {
-                if (segment.kind === "paste") {
-                  if (
-                    segment.data.length > MAX_LEGACY_WRITE_LENGTH ||
-                    encoder.encode(segment.data).length > MAX_LEGACY_WRITE_LENGTH
-                  ) {
-                    throw new TerminalInputError({
-                      code: "capacity",
-                      message: "Terminal paste exceeds the 64 KiB limit for legacy terminal input.",
-                    });
+              const legacyFrames: Array<{ readonly data: string; readonly encoding?: "base64" }> =
+                [];
+              if (sendBinary) {
+                for (const chunk of sliceBase64Frames(effectiveData, MAX_LEGACY_WRITE_LENGTH)) {
+                  legacyFrames.push({ data: chunk, encoding: "base64" });
+                }
+              } else {
+                const segments = partitionTerminalInputSegments(effectiveData);
+                for (const segment of segments) {
+                  if (segment.kind === "paste") {
+                    if (
+                      segment.data.length > MAX_LEGACY_WRITE_LENGTH ||
+                      encoder.encode(segment.data).length > MAX_LEGACY_WRITE_LENGTH
+                    ) {
+                      throw new TerminalInputError({
+                        code: "capacity",
+                        message:
+                          "Terminal paste exceeds the 64 KiB limit for legacy terminal input.",
+                      });
+                    }
+                    legacyFrames.push({ data: segment.data });
+                  } else {
+                    for (const piece of sliceDelimiterSafeFrames(segment.data)) {
+                      legacyFrames.push({ data: piece });
+                    }
                   }
-                  legacyFrames.push(segment.data);
-                } else {
-                  legacyFrames.push(...sliceDelimiterSafeFrames(segment.data));
                 }
               }
               const write = legacyTail.then(async () => {
                 check();
                 for (const frame of legacyFrames) {
-                  await run(WS_METHODS.terminalWrite, { ...sessionTarget, data: frame, ...marked });
+                  await run(WS_METHODS.terminalWrite, {
+                    ...sessionTarget,
+                    data: frame.data,
+                    ...marked,
+                    ...(frame.encoding ? { encoding: frame.encoding } : {}),
+                  });
                 }
               });
               legacyTail = write.catch(() => undefined);
@@ -356,6 +417,7 @@ export function createTerminalInputBindingRegistry() {
       data: string,
       context?: Context.Context<never>,
       origin?: TerminalInputOrigin,
+      encoding?: TerminalInputEncoding,
     ) {
       const id = key(environmentId, target);
       let binding = bindings.get(id);
@@ -367,7 +429,7 @@ export function createTerminalInputBindingRegistry() {
         binding = createOrderedTerminalInputBinding(session, environmentId, target, context);
         bindings.set(id, binding);
       }
-      return binding.write(data, origin);
+      return binding.write(data, origin, encoding);
     },
     reset(
       environmentId: string,

@@ -1787,4 +1787,310 @@ describe("rightPanelStore v12 fixed icon bar surface model (#426)", () => {
         .byThreadKey["env-1:thread-A"]?.surfaces.find((s) => s.kind === "pullRequest"),
     ).toEqual({ id: "pullRequest", kind: "pullRequest" });
   });
+
+  it("lifts pending Create MR/PR state into the Pull Request tab with sourceControl return target", async () => {
+    const store = useRightPanelStore.getState();
+    store.open(refA, "sourceControl");
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      commitInput: { commitStagedIndexAsIs: true, commitMessage: "feat: lift create" },
+      submittedDraft: "feat: lift create",
+      submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+      returnTo: "sourceControl",
+    });
+
+    const state = useRightPanelStore.getState();
+    expect(selectActiveRightPanel(state.byThreadKey, refA)).toBe("pullRequest");
+    expect(selectThreadRightPanelState(state.byThreadKey, refA).surfaces).toContainEqual({
+      id: "pullRequest",
+      kind: "pullRequest",
+    });
+    expect(state.pendingCreatePullRequestByThreadKey["env-1:thread-A"]).toMatchObject({
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      commitInput: { commitStagedIndexAsIs: true, commitMessage: "feat: lift create" },
+      submittedDraft: "feat: lift create",
+      submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+      returnTo: "sourceControl",
+    });
+    expect(state.pullRequestReturnSurfaceByThreadKey["env-1:thread-A"]).toBe("sourceControl");
+
+    // Draft edits survive switching to another right-panel tab and returning.
+    store.updatePendingCreatePullRequest(refA, (draft) => ({
+      ...draft,
+      editedTitle: "Custom MR title",
+      editedBody: "Custom MR description",
+      baseBranch: "main",
+    }));
+    store.open(refA, "diff");
+    store.open(refA, "pullRequest");
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]?.draft,
+    ).toMatchObject({
+      editedTitle: "Custom MR title",
+      editedBody: "Custom MR description",
+      baseBranch: "main",
+    });
+
+    // Switching to Source Control and reopening Create for the same checkout resumes the draft.
+    store.open(refA, "sourceControl");
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      commitInput: { commitStagedIndexAsIs: true, commitMessage: "feat: lift create" },
+      submittedDraft: "feat: lift create",
+      submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+      returnTo: "sourceControl",
+    });
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]?.draft,
+    ).toMatchObject({
+      editedTitle: "Custom MR title",
+      editedBody: "Custom MR description",
+      baseBranch: "main",
+    });
+
+    // Verify persistence: real layout edits write to shared storage, transient draft edits skip
+    // writing (preserving another window's newer layout), and v11 migration still writes v12.
+    const storageName = useRightPanelStore.persist.getOptions().name!;
+    const storageVersion = useRightPanelStore.persist.getOptions().version!;
+    const otherWindowPayload = JSON.stringify({
+      state: {
+        byThreadKey: {
+          "env-1:thread-B": {
+            isOpen: true,
+            activeSurfaceId: "files",
+            surfaces: [{ id: "files", kind: "files" }],
+          },
+        },
+      },
+      version: storageVersion,
+    });
+    const fakeStorage = new Map<string, string>();
+    let writes = 0;
+    const origWindow = (globalThis as { window?: unknown }).window;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => fakeStorage.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            writes += 1;
+            fakeStorage.set(k, v);
+          },
+          removeItem: (k: string) => fakeStorage.delete(k),
+        },
+      },
+    });
+    try {
+      // 1. A real layout edit reaches the backing storage.
+      store.open(refA, "diff");
+      store.open(refA, "pullRequest");
+      expect(writes).toBeGreaterThanOrEqual(2);
+      const writesAfterLayout = writes;
+
+      // 2. Another window saves a newer layout; transient draft keystrokes must NOT overwrite it.
+      fakeStorage.set(storageName, otherWindowPayload);
+      store.updatePendingCreatePullRequest(refA, (draft) => ({
+        ...draft,
+        editedTitle: "Edited without touching storage",
+      }));
+      expect(writes).toBe(writesAfterLayout);
+      expect(fakeStorage.get(storageName)).toBe(otherWindowPayload);
+
+      // 3. Hydrating a legacy v11 payload writes the migrated v12 payload back to disk.
+      fakeStorage.set(
+        storageName,
+        JSON.stringify({
+          state: {
+            byThreadKey: {
+              "env-1:thread-A": {
+                isOpen: true,
+                activeSurfaceId: "pullRequest:12",
+                surfaces: [
+                  {
+                    id: "pullRequest:12",
+                    kind: "pullRequest",
+                    number: 12,
+                    provider: "github",
+                    tab: "conversation",
+                  },
+                ],
+              },
+            },
+          },
+          version: 11,
+        }),
+      );
+      const writesBeforeMigration = writes;
+      await useRightPanelStore.persist.rehydrate();
+      expect(writes).toBeGreaterThan(writesBeforeMigration);
+      const persistedAfterMigration = JSON.parse(fakeStorage.get(storageName)!) as {
+        version: number;
+      };
+      expect(persistedAfterMigration.version).toBe(storageVersion);
+
+      // 4. If a migration write fails (e.g. QuotaExceededError), a subsequent update retries and writes v12.
+      const legacyV11Payload = JSON.stringify({
+        state: {
+          byThreadKey: {
+            "env-1:thread-A": {
+              isOpen: true,
+              activeSurfaceId: "pullRequest:15",
+              surfaces: [
+                {
+                  id: "pullRequest:15",
+                  kind: "pullRequest",
+                  number: 15,
+                  provider: "github",
+                  tab: "conversation",
+                },
+              ],
+            },
+          },
+        },
+        version: 11,
+      });
+      fakeStorage.set(storageName, legacyV11Payload);
+      let failNextWrite = true;
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          localStorage: {
+            getItem: (k: string) => fakeStorage.get(k) ?? null,
+            setItem: (k: string, v: string) => {
+              writes += 1;
+              if (failNextWrite) {
+                failNextWrite = false;
+                throw new DOMException("Quota exceeded", "QuotaExceededError");
+              }
+              fakeStorage.set(k, v);
+            },
+            removeItem: (k: string) => fakeStorage.delete(k),
+          },
+        },
+      });
+      await useRightPanelStore.persist.rehydrate();
+      expect(failNextWrite).toBe(false);
+      expect(JSON.parse(fakeStorage.get(storageName)!).version).toBe(11);
+      // Now writable again with v11 still on disk: a transient draft edit flushes the v12 migration.
+      store.updatePendingCreatePullRequest(refA, (draft) => ({
+        ...draft,
+        editedTitle: "Triggers pending migration retry",
+      }));
+      expect(JSON.parse(fakeStorage.get(storageName)!).version).toBe(storageVersion);
+
+      // 4b. If a migration write fails AND another window saves a newer v12 layout meanwhile,
+      // Window A's transient draft edit must NOT overwrite Window B's newer layout on disk.
+      fakeStorage.set(storageName, legacyV11Payload);
+      failNextWrite = true;
+      await useRightPanelStore.persist.rehydrate();
+      expect(failNextWrite).toBe(false);
+      expect(JSON.parse(fakeStorage.get(storageName)!).version).toBe(11);
+      // Window B writes a newer v12 layout.
+      fakeStorage.set(storageName, otherWindowPayload);
+      const writesBeforeStaleRetry = writes;
+      store.updatePendingCreatePullRequest(refA, (draft) => ({
+        ...draft,
+        editedTitle: "Must not clobber Window B",
+      }));
+      expect(writes).toBe(writesBeforeStaleRetry);
+      expect(fakeStorage.get(storageName)).toBe(otherWindowPayload);
+
+      // 5. Denied storage access (window.localStorage getter throws SecurityError) falls back to memory without throwing.
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: {
+          get localStorage(): never {
+            throw new DOMException("Access denied", "SecurityError");
+          },
+        },
+      });
+      expect(() => store.open(refA, "sourceControl")).not.toThrow();
+      expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+        "sourceControl",
+      );
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
+    }
+
+    // Stale async callbacks from an earlier attempt cannot settle or mutate a replacement draft.
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      returnTo: "sourceControl",
+    });
+    const firstAttemptId =
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]
+        ?.attemptId;
+    expect(firstAttemptId).toBeTruthy();
+    store.clearPullRequestSelection(refA);
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      returnTo: "sourceControl",
+    });
+    const secondAttemptId =
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]
+        ?.attemptId;
+    expect(secondAttemptId).toBeTruthy();
+    expect(secondAttemptId).not.toBe(firstAttemptId);
+    store.updatePendingCreatePullRequest(
+      refA,
+      (draft) => ({
+        ...draft,
+        progress: {
+          kind: "created",
+          number: 999,
+          url: "https://gitlab.example.test/mr/999",
+        },
+      }),
+      firstAttemptId,
+    );
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]?.draft
+        ?.progress,
+    ).toEqual({ kind: "review" });
+
+    // Explicit clearPullRequestSelection (e.g. project PR list route) clears BOTH pending Create and returnSurface.
+    store.clearPullRequestSelection(refA);
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+    expect(
+      useRightPanelStore.getState().pullRequestReturnSurfaceByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+
+    // Opening a PR from Source Control and clearing selection with preserveReturnSurface keeps Back to Source Control.
+    store.openPullRequest(
+      refA,
+      { number: 91, provider: "gitlab", cwd: "/repo/worktree" },
+      undefined,
+      { returnTo: "sourceControl" },
+    );
+    store.clearPullRequestSelection(refA, { preserveReturnSurface: true });
+    expect(
+      useRightPanelStore.getState().pullRequestReturnSurfaceByThreadKey["env-1:thread-A"],
+    ).toBe("sourceControl");
+    expect(store.consumePullRequestReturnSurface(refA)).toBe("sourceControl");
+    expect(store.consumePullRequestReturnSurface(refA)).toBeNull();
+
+    // Clearing pending create or removing the thread drops the transient entry cleanly.
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      returnTo: "sourceControl",
+    });
+    store.clearPendingCreatePullRequest(refA);
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      returnTo: "sourceControl",
+    });
+    store.removeThread(refA);
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+    expect(
+      useRightPanelStore.getState().pullRequestReturnSurfaceByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+  });
 });

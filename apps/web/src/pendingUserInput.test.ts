@@ -10,6 +10,8 @@ import {
   formatUserInputOptionLabel,
   isRecommendedUserInputOption,
   loadPendingUserInputDraft,
+  migrateLegacyPendingUserInputDraftsForThread,
+  pendingUserInputDraftKey,
   providerSupportsPendingUserInputCancel,
   prunePendingUserInputDraftsForThread,
   resolvePendingUserInputAnswer,
@@ -465,5 +467,141 @@ describe("pending user input Orca helpers and draft persistence (#430)", () => {
 
     clearPendingUserInputDraft("env:thread-1", "req-a");
     expect(store.size).toBe(0);
+  });
+
+  it("isolates replacement opening drafts sharing a requestId", () => {
+    installMemoryStorage();
+    const open1 = "2026-12-04T00:00:00.000Z";
+    const open2 = "2026-12-04T00:00:10.000Z";
+    savePendingUserInputDraft(
+      "env:thread-1",
+      "req-reused",
+      { scope: { selectedOptionLabels: ["Old answer"] } },
+      undefined,
+      open1,
+    );
+    savePendingUserInputDraft(
+      "env:thread-1",
+      "req-reused",
+      { scope: { selectedOptionLabels: ["Replacement answer"] } },
+      undefined,
+      open2,
+    );
+
+    // Delayed stale settlement clearing opening 1 must NOT delete opening 2's draft.
+    clearPendingUserInputDraft("env:thread-1", "req-reused", open1);
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reused", open1)).toBeNull();
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reused", open2)).toEqual({
+      scope: { selectedOptionLabels: ["Replacement answer"] },
+    });
+
+    // Pruning against currently open (requestId, createdAt) keys preserves opening 2 only.
+    prunePendingUserInputDraftsForThread(
+      "env:thread-1",
+      new Set([pendingUserInputDraftKey("req-reused", open2)]),
+    );
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reused", open2)).toEqual({
+      scope: { selectedOptionLabels: ["Replacement answer"] },
+    });
+
+    // Allowed question IDs + secret filtering prevents answers from an earlier form leaking.
+    savePendingUserInputDraft(
+      "env:thread-1",
+      "req-reused",
+      {
+        scope: { selectedOptionLabels: ["Replacement answer"] },
+        oldSecret: { customAnswer: "leaked-token" },
+      },
+      new Set(),
+      open2,
+      new Set(["scope"]),
+    );
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reused", open2)).toEqual({
+      scope: { selectedOptionLabels: ["Replacement answer"] },
+    });
+  });
+
+  it("migrates legacy unqualified drafts to the active opening before pruning", () => {
+    installMemoryStorage();
+    savePendingUserInputDraft("env:thread-1", "req-legacy", {
+      scope: { selectedOptionLabels: ["Orchestration-first"] },
+      token: { customAnswer: "old-secret" },
+      unrelated: { customAnswer: "drop-me" },
+    });
+
+    // Before live migration effect runs, reading the active opening still restores eligible answers.
+    expect(
+      loadPendingUserInputDraft(
+        "env:thread-1",
+        "req-legacy",
+        "act-open-1",
+        new Set(["token"]),
+        new Set(["scope", "token"]),
+      ),
+    ).toEqual({
+      scope: { selectedOptionLabels: ["Orchestration-first"] },
+    });
+
+    migrateLegacyPendingUserInputDraftsForThread("env:thread-1", [
+      {
+        requestId: "req-legacy",
+        openingId: "act-open-1",
+        questionIds: new Set(["scope", "token"]),
+        secretQuestionIds: new Set(["token"]),
+      },
+    ]);
+    prunePendingUserInputDraftsForThread(
+      "env:thread-1",
+      new Set([pendingUserInputDraftKey("req-legacy", "act-open-1")]),
+    );
+
+    expect(loadPendingUserInputDraft("env:thread-1", "req-legacy", "act-open-1")).toEqual({
+      scope: { selectedOptionLabels: ["Orchestration-first"] },
+    });
+    expect(loadPendingUserInputDraft("env:thread-1", "req-legacy")).toBeNull();
+  });
+
+  it("refuses to migrate or fallback-read legacy drafts for reopened or predating openings", () => {
+    installMemoryStorage();
+    savePendingUserInputDraft("env:thread-1", "req-reopened", {
+      scope: { selectedOptionLabels: ["Old A answer"] },
+    });
+
+    // Reopened requestId in thread history -> allowLegacyFallback: false blocks both read and migration.
+    expect(
+      loadPendingUserInputDraft(
+        "env:thread-1",
+        "req-reopened",
+        "act-open-2",
+        new Set(),
+        new Set(["scope"]),
+        { allowLegacyFallback: false, openingCreatedAt: new Date().toISOString() },
+      ),
+    ).toBeNull();
+
+    // Draft predating opening B by > 60s is also refused even if allowLegacyFallback is true.
+    const farFutureOpening = new Date(Date.now() + 120_000).toISOString();
+    expect(
+      loadPendingUserInputDraft(
+        "env:thread-1",
+        "req-reopened",
+        "act-open-2",
+        new Set(),
+        new Set(["scope"]),
+        { allowLegacyFallback: true, openingCreatedAt: farFutureOpening },
+      ),
+    ).toBeNull();
+
+    migrateLegacyPendingUserInputDraftsForThread("env:thread-1", [
+      {
+        requestId: "req-reopened",
+        openingId: "act-open-2",
+        openingCreatedAt: farFutureOpening,
+        allowLegacyMigration: false,
+        questionIds: new Set(["scope"]),
+      },
+    ]);
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reopened", "act-open-2")).toBeNull();
+    expect(loadPendingUserInputDraft("env:thread-1", "req-reopened")).toBeNull();
   });
 });

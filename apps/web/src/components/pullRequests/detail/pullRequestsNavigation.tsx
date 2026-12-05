@@ -48,6 +48,8 @@ export interface PullRequestsNavigation {
   readonly discardDeleted: (() => void) | null;
   /** "Back to …", or null where there is no list to go back to. */
   readonly back: (() => void) | null;
+  /** Optional explicit label for the back control (e.g. "Back to Source Control"). */
+  readonly backLabel?: string;
 }
 
 export const PullRequestsNavigationContext = createContext<PullRequestsNavigation | null>(null);

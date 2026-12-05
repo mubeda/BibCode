@@ -60,6 +60,7 @@ macro_rules! desktop_bridge_commands {
             desktop_bridge_confirm,
             desktop_bridge_open_external,
             desktop_bridge_open_in_file_manager,
+            desktop_bridge_write_clipboard_image,
         ]
     };
 }
@@ -195,6 +196,7 @@ pub fn run() {
         bridge::desktop_bridge_confirm,
         bridge::desktop_bridge_open_external,
         bridge::desktop_bridge_open_in_file_manager,
+        bridge::desktop_bridge_write_clipboard_image,
         preview::commands::desktop_preview_create_tab,
         preview::commands::desktop_preview_close_tab,
         preview::commands::desktop_preview_set_bounds,
@@ -459,12 +461,16 @@ mod firewall;
 mod gstreamer_environment;
 #[cfg(target_os = "linux")]
 pub use gstreamer_environment::repair_process_environment as repair_gstreamer_environment;
+mod clipboard_image;
 #[cfg(target_os = "linux")]
 mod linux_text_rendering;
 #[cfg(target_os = "linux")]
 mod linux_theme;
 #[cfg(target_os = "macos")]
 mod macos_webview;
+#[doc(hidden)]
+pub mod native_context_menu;
+mod native_context_menu_policy;
 mod network_interfaces;
 mod preview;
 mod relaunch;

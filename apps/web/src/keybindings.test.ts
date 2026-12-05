@@ -14,9 +14,13 @@ import {
   chatFindShortcutLabel,
   diffChangeCommandForEvent,
   diffChangeShortcutLabel,
+  FILES_EDITOR_SURFACE_ATTRIBUTE,
+  filesFindShortcutLabel,
   formatShortcutLabel,
   isChatFindFallbackShortcut,
+  isFilesEditorFocus,
   shouldOpenChatFind,
+  shouldOpenFilesFind,
   shouldStartCodeReview,
   isChatNewShortcut,
   isSteerQueuedMessageShortcut,
@@ -1086,6 +1090,114 @@ describe("Find in thread shortcut", () => {
   it("labels the effective key", () => {
     assert.strictEqual(chatFindShortcutLabel(DEFAULT_RESOLVED_KEYBINDINGS, mac), "⌘F");
     assert.strictEqual(chatFindShortcutLabel(DEFAULT_RESOLVED_KEYBINDINGS, linux), "Ctrl+F");
+  });
+});
+
+describe("Find in file shortcut", () => {
+  const mac = "MacIntel";
+  const linux = "Linux";
+  const modF = (platform: string, overrides: Partial<ShortcutEventLike> = {}) =>
+    event({
+      key: "f",
+      metaKey: platform === mac,
+      ctrlKey: platform !== mac,
+      ...overrides,
+    });
+
+  it("opens find with the built-in Mod+F when focus is inside a Files editor surface", () => {
+    for (const platform of [mac, linux]) {
+      assert.strictEqual(
+        shouldOpenFilesFind(
+          null,
+          modF(platform),
+          DEFAULT_RESOLVED_KEYBINDINGS,
+          { filesEditorFocus: true },
+          platform,
+        ),
+        true,
+      );
+    }
+    assert.strictEqual(
+      shouldOpenFilesFind(
+        null,
+        modF(mac),
+        DEFAULT_RESOLVED_KEYBINDINGS,
+        { filesEditorFocus: false },
+        mac,
+      ),
+      false,
+    );
+  });
+
+  it("does not fire when another command owns Mod+F or extra modifiers are pressed", () => {
+    const keybindings: ResolvedKeybindingsConfig = [
+      ...DEFAULT_RESOLVED_KEYBINDINGS,
+      { shortcut: modShortcut("f"), command: "sidebar.toggle" },
+    ];
+    const command = resolveShortcutCommand(modF(mac), keybindings, { platform: mac });
+    assert.strictEqual(command, "sidebar.toggle");
+    assert.strictEqual(
+      shouldOpenFilesFind(command, modF(mac), keybindings, { filesEditorFocus: true }, mac),
+      false,
+    );
+    assert.strictEqual(
+      shouldOpenFilesFind(
+        null,
+        modF(mac, { shiftKey: true }),
+        DEFAULT_RESOLVED_KEYBINDINGS,
+        { filesEditorFocus: true },
+        mac,
+      ),
+      false,
+    );
+  });
+
+  it("replaces built-in Mod+F once a user rule binds files.find", () => {
+    const keybindings: ResolvedKeybindingsConfig = [
+      ...DEFAULT_RESOLVED_KEYBINDINGS,
+      { shortcut: modShortcut("f", { altKey: true }), command: "files.find" },
+    ];
+    const bound = modF(mac, { altKey: true });
+    const command = resolveShortcutCommand(bound, keybindings, { platform: mac });
+    assert.strictEqual(command, "files.find");
+    assert.strictEqual(
+      shouldOpenFilesFind(command, bound, keybindings, { filesEditorFocus: false }, mac),
+      true,
+    );
+    assert.strictEqual(
+      shouldOpenFilesFind(null, modF(mac), keybindings, { filesEditorFocus: true }, mac),
+      false,
+    );
+    assert.strictEqual(filesFindShortcutLabel(keybindings, mac), "⌥⌘F");
+  });
+
+  it("labels the effective shortcut when no rule names files.find", () => {
+    assert.strictEqual(filesFindShortcutLabel(DEFAULT_RESOLVED_KEYBINDINGS, mac), "⌘F");
+    assert.strictEqual(filesFindShortcutLabel(DEFAULT_RESOLVED_KEYBINDINGS, linux), "Ctrl+F");
+  });
+
+  it("detects Files editor surface focus across regular and shadow-root descendants", () => {
+    const surface = {
+      closest: (selector: string) =>
+        selector === `[${FILES_EDITOR_SURFACE_ATTRIBUTE}]` ? surface : null,
+      parentElement: null,
+      getRootNode: () => null,
+    } as unknown as Element;
+    const shadowInner = {
+      closest: () => null,
+      parentElement: null,
+      getRootNode: () => ({ host: surface }),
+    } as unknown as Element;
+    const chatNode = {
+      closest: () => null,
+      parentElement: null,
+      getRootNode: () => null,
+    } as unknown as Element;
+
+    assert.isTrue(isFilesEditorFocus(surface));
+    assert.isTrue(isFilesEditorFocus(shadowInner));
+    assert.isFalse(isFilesEditorFocus(chatNode));
+    assert.isFalse(isFilesEditorFocus(null));
   });
 });
 

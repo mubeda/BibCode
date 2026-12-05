@@ -694,6 +694,7 @@ export interface ChatComposerProps {
   onSkipAndSubmitActivePendingUserInput?: () => void;
   onToggleActivePendingUserInputCollapsed?: () => void;
   onCancelActivePendingUserInput?: () => void;
+  onStopTurnForPendingUserInput?: () => void;
   onChangeActivePendingUserInputCustomAnswer: (
     questionId: string,
     value: string,
@@ -802,6 +803,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     onSkipAndSubmitActivePendingUserInput,
     onToggleActivePendingUserInputCollapsed,
     onCancelActivePendingUserInput,
+    onStopTurnForPendingUserInput,
     onChangeActivePendingUserInputCustomAnswer: _onChangeActivePendingUserInputCustomAnswer,
     onProviderModelSelect,
     getModelDisabledReason,
@@ -2409,6 +2411,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 onSkipAndSubmit={onSkipAndSubmitActivePendingUserInput}
                 onToggleCollapsed={onToggleActivePendingUserInputCollapsed}
                 onClose={onCancelActivePendingUserInput}
+                onStopTurn={onStopTurnForPendingUserInput}
               />
             ) : showPlanFollowUpPrompt && activeProposedPlan ? (
               <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
@@ -2432,6 +2435,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3 sm:px-4">
                 <ComposerPendingApprovalActions
                   requestId={activePendingApproval.requestId}
+                  requestKind={activePendingApproval.requestKind}
                   isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
                   onRespondToApproval={onRespondToApproval}
                 />
@@ -2461,6 +2465,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 onSkipAndSubmit={onSkipAndSubmitActivePendingUserInput}
                 onToggleCollapsed={onToggleActivePendingUserInputCollapsed}
                 onClose={onCancelActivePendingUserInput}
+                onStopTurn={onStopTurnForPendingUserInput}
               />
             </div>
           ) : null}
@@ -2791,6 +2796,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               </Tooltip>
               <ComposerPendingApprovalActions
                 requestId={activePendingApproval.requestId}
+                requestKind={activePendingApproval.requestKind}
                 isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
                 onRespondToApproval={onRespondToApproval}
               />

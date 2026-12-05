@@ -461,3 +461,40 @@ export function presentCreatePullRequestProgress(
       };
   }
 }
+
+/**
+ * Editable form and progress state for the Create PR/MR review surface. Lifted into
+ * `rightPanelStore` for inline panel presentation so switching right-panel tabs
+ * preserves user edits and in-flight operation state (#450).
+ */
+export interface CreatePullRequestDraftState {
+  readonly baseBranch: string | null;
+  readonly headBranch: string | null | undefined;
+  readonly headSearch: string | undefined;
+  readonly branchSearch: string;
+  readonly editedTitle: string | undefined;
+  readonly editedBody: string | undefined;
+  readonly createOptions: CreateOptionsState;
+  readonly progress: CreatePullRequestProgress;
+  readonly observedHead: string | null | undefined;
+  readonly selectedHead: string | null;
+  readonly attemptedHead: string | null;
+}
+
+export function createInitialCreatePullRequestDraftState(
+  initialSourceBranch: string | null = null,
+): CreatePullRequestDraftState {
+  return {
+    baseBranch: null,
+    headBranch: initialSourceBranch ?? undefined,
+    headSearch: undefined,
+    branchSearch: "",
+    editedTitle: undefined,
+    editedBody: undefined,
+    createOptions: EMPTY_CREATE_OPTIONS,
+    progress: REVIEW_PROGRESS,
+    observedHead: undefined,
+    selectedHead: null,
+    attemptedHead: null,
+  };
+}

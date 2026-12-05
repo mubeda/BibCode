@@ -18,6 +18,7 @@ import {
   createEnvironmentServerConfigsAtom,
   createEnvironmentShellSummaryAtom,
   resolveEnvironmentAvailabilityStatus,
+  resolveEnvironmentDegradedCause,
 } from "./shell.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
@@ -37,6 +38,7 @@ function environmentEntry(environmentId: EnvironmentId, label: string) {
 
 function shellState(input: {
   readonly status: EnvironmentShellState["status"];
+  readonly degradedCause?: EnvironmentShellState["degradedCause"];
   readonly updatedAt?: string;
   readonly error?: string;
   readonly snapshotSequence?: number;
@@ -52,6 +54,7 @@ function shellState(input: {
             threads: [],
           }),
     status: input.status,
+    ...(input.degradedCause !== undefined ? { degradedCause: input.degradedCause } : {}),
     error: input.error === undefined ? Option.none() : Option.some(input.error),
   };
 }
@@ -214,6 +217,88 @@ describe("environment shell projections", () => {
         currentStatus: "starting",
       }),
     ).toBe("unavailable");
+  });
+
+  it("distinguishes transport-disconnected, reconnecting, and sync-error degraded causes", () => {
+    const cached = shellState({
+      status: "degraded",
+      updatedAt: "2026-07-01T00:00:00.000Z",
+    }).snapshot;
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "offline" },
+        snapshot: cached,
+        status: "degraded",
+      }),
+    ).toBe("disconnected");
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "backoff" },
+        snapshot: cached,
+        status: "degraded",
+      }),
+    ).toBe("disconnected");
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connecting", stage: "configuring" },
+        snapshot: cached,
+        status: "degraded",
+      }),
+    ).toBe("reconnecting");
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected" },
+        snapshot: cached,
+        status: "degraded",
+      }),
+    ).toBe("sync-error");
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected" },
+        snapshot: Option.none(),
+        status: "unavailable",
+      }),
+    ).toBe("sync-error");
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "offline" },
+        snapshot: Option.none(),
+        status: "unavailable",
+      }),
+    ).toBeNull();
+    expect(
+      resolveEnvironmentDegradedCause({
+        connection: { ...AVAILABLE_CONNECTION_STATE, phase: "connected" },
+        snapshot: cached,
+        status: "live",
+      }),
+    ).toBeNull();
+
+    const harness = makeHarness();
+    const before = harness.registry.get(harness.summaryAtom);
+    harness.registry.set(
+      harness.shellStateAtom(ENVIRONMENT_ID),
+      shellState({
+        status: "degraded",
+        degradedCause: "disconnected",
+        updatedAt: "2026-06-01T00:00:00.000Z",
+      }),
+    );
+    const disconnected = harness.registry.get(harness.summaryAtom);
+    expect(disconnected).not.toBe(before);
+    expect(disconnected.statuses[0]?.degradedCause).toBe("disconnected");
+
+    harness.registry.set(
+      harness.shellStateAtom(ENVIRONMENT_ID),
+      shellState({
+        status: "degraded",
+        degradedCause: "sync-error",
+        updatedAt: "2026-06-01T00:00:00.000Z",
+      }),
+    );
+    const syncError = harness.registry.get(harness.summaryAtom);
+    expect(syncError).not.toBe(disconnected);
+    expect(syncError.statuses[0]?.degradedCause).toBe("sync-error");
   });
 
   it("treats configuring as starting without a snapshot and degraded with cached data", () => {

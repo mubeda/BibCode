@@ -1,3 +1,5 @@
+import type { TerminalInputEncoding } from "@bibcode/contracts";
+
 export interface TerminalInputSendResult {
   readonly ok: boolean;
   readonly error?: unknown;
@@ -15,6 +17,7 @@ export interface TerminalInputSchedulerOptions {
   readonly send: (
     data: string,
     origin: TerminalInputSchedulerOrigin,
+    encoding?: TerminalInputEncoding,
   ) => Promise<TerminalInputSendResult>;
   /**
    * Invoked once when a current-generation write fails, after dependent input is
@@ -32,7 +35,11 @@ export interface TerminalInputSchedulerOptions {
 
 export interface TerminalInputScheduler {
   /** Appends input in arrival order and schedules a drain. Empty strings are ignored. */
-  enqueue(data: string, origin?: TerminalInputSchedulerOrigin): void;
+  enqueue(
+    data: string,
+    origin?: TerminalInputSchedulerOrigin,
+    encoding?: TerminalInputEncoding,
+  ): void;
   /**
    * Reserves the current end of the queue for input that is not ready yet. Later
    * input waits behind the reservation, within the pending limit, until the returned
@@ -165,6 +172,7 @@ export function createTerminalInputScheduler(
   interface Segment {
     data: string;
     readonly origin: TerminalInputSchedulerOrigin;
+    readonly encoding: TerminalInputEncoding;
   }
   // Pending input in arrival order; adjacent input of one origin shares a segment.
   let pending: Segment[] = [];
@@ -197,19 +205,46 @@ export function createTerminalInputScheduler(
     data: string | null;
     filled: boolean;
     readonly origin: TerminalInputSchedulerOrigin;
+    readonly encoding: TerminalInputEncoding;
   }
   // Input waiting behind the first unfilled reservation, in arrival order.
   let held: Array<Segment | Reservation> = [];
   let reservationEpoch = 0;
 
-  const append = (data: string, origin: TerminalInputSchedulerOrigin) => {
+  const append = (
+    data: string,
+    origin: TerminalInputSchedulerOrigin,
+    encoding: TerminalInputEncoding = "utf8",
+  ) => {
     const last = pending.at(-1);
-    if (last !== undefined && last.origin === origin) last.data += data;
-    else pending.push({ data, origin });
+    // Binary base64 segments must never coalesce with UTF-8 or with another padded base64 frame.
+    if (
+      last !== undefined &&
+      last.origin === origin &&
+      last.encoding === "utf8" &&
+      encoding === "utf8"
+    ) {
+      last.data += data;
+    } else {
+      pending.push({ data, origin, encoding });
+    }
   };
 
   const takeFrame = (): Segment => {
     const head = pending[0]!;
+    if (head.encoding === "base64") {
+      // Split base64 strictly on 4-char quantum boundaries so every frame is valid base64.
+      const limit = Math.max(4, Math.floor(Math.min(maxFrameLength, maxFrameBytes) / 4) * 4);
+      const end = Math.min(head.data.length, limit);
+      const frame: Segment = {
+        data: head.data.slice(0, end),
+        origin: head.origin,
+        encoding: head.encoding,
+      };
+      head.data = head.data.slice(end);
+      if (head.data.length === 0) pending.shift();
+      return frame;
+    }
     const startIdx = head.data.indexOf(BRACKETED_PASTE_START);
     let end: number;
     if (startIdx !== -1) {
@@ -237,7 +272,11 @@ export function createTerminalInputScheduler(
       end = takeDelimiterSafePrefixLength(head.data, maxFrameLength, maxFrameBytes);
     }
 
-    const frame = { data: head.data.slice(0, end), origin: head.origin };
+    const frame: Segment = {
+      data: head.data.slice(0, end),
+      origin: head.origin,
+      encoding: head.encoding,
+    };
     head.data = head.data.slice(end);
     if (head.data.length === 0) pending.shift();
     return frame;
@@ -279,7 +318,7 @@ export function createTerminalInputScheduler(
       inFlight.add(token);
       void (async () => {
         try {
-          const result = await options.send(frame.data, frame.origin);
+          const result = await options.send(frame.data, frame.origin, frame.encoding);
           if (frameGeneration === generation && !result.ok && !stopped) fail(result.error);
         } catch (error) {
           if (frameGeneration === generation && !stopped) fail(error);
@@ -314,27 +353,27 @@ export function createTerminalInputScheduler(
       const head = held[0]!;
       if ("filled" in head && !head.filled) break;
       held.shift();
-      if (head.data) append(head.data, head.origin);
+      if (head.data) append(head.data, head.origin, head.encoding);
     }
     if (pending.length > 0) scheduleDrain();
   };
 
   return {
-    enqueue(data, origin) {
+    enqueue(data, origin, encoding = "utf8") {
       if (data.length === 0 || stopped) return;
       if (exceedsPending(data)) {
         failOverflow();
         return;
       }
       if (held.length > 0) {
-        held.push({ data, origin });
+        held.push({ data, origin, encoding });
         return;
       }
-      append(data, origin);
+      append(data, origin, encoding);
       scheduleDrain();
     },
     reserve(origin) {
-      const reservation: Reservation = { data: null, filled: false, origin };
+      const reservation: Reservation = { data: null, filled: false, origin, encoding: "utf8" };
       const epoch = reservationEpoch;
       held.push(reservation);
       return (data) => {
@@ -409,4 +448,63 @@ export function terminalInputKey(
 export function terminalInputCharacterBytes(character: string): number {
   const codePoint = character.codePointAt(0)!;
   return codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+}
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Encodes a Latin-1 binary string (such as xterm's `onBinary`, one raw byte per code unit
+ * `0x00..0xFF`) as standard padded base64 for byte-preserving PTY delivery (#461).
+ */
+export function encodeBinaryTerminalInputBase64(binaryString: string): string {
+  if (binaryString.length === 0) return "";
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i += 1) {
+    bytes[i] = binaryString.charCodeAt(i) & 0xff;
+  }
+  let output = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1]! : 0;
+    const b2 = has2 ? bytes[i + 2]! : 0;
+    output +=
+      BASE64_ALPHABET[b0 >> 2]! +
+      BASE64_ALPHABET[((b0 & 0x03) << 4) | (b1 >> 4)]! +
+      (has1 ? BASE64_ALPHABET[((b1 & 0x0f) << 2) | (b2 >> 6)]! : "=") +
+      (has2 ? BASE64_ALPHABET[b2 & 0x3f]! : "=");
+  }
+  return output;
+}
+
+/**
+ * Decodes strict standard base64 back to a Latin-1 string (one raw byte per code unit) for
+ * mixed-version fallback when a remote server does not advertise `terminalBinaryInput` (#461).
+ * Returns `null` if the input is not valid standard base64 so malformed input never reaches a PTY.
+ */
+export function decodeBinaryTerminalInputBase64(base64: string): string | null {
+  if (base64.length === 0) return "";
+  if (base64.length % 4 !== 0) return null;
+  let padding = 0;
+  if (base64.endsWith("==")) padding = 2;
+  else if (base64.endsWith("=")) padding = 1;
+  const bodyLength = base64.length - padding;
+  let output = "";
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < bodyLength; i += 1) {
+    const value = BASE64_ALPHABET.indexOf(base64[i]!);
+    if (value === -1) return null;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      output += String.fromCharCode((buffer >> bits) & 0xff);
+    }
+  }
+  if (bits > 0 && (buffer & ((1 << bits) - 1)) !== 0) {
+    return null;
+  }
+  return output;
 }

@@ -755,6 +755,7 @@ struct EnvironmentCapabilities {
     remote_update_control: bool,
     remote_update_progress: bool,
     terminal_ordered_input: bool,
+    terminal_binary_input: bool,
     terminal_size_ownership: bool,
     /// `preview.tunnelOpen`, `preview.tunnelWrite` and `preview.tunnelClose` (#69): what a
     /// desktop reads before routing an environment's previews through SOCKS.
@@ -764,6 +765,7 @@ struct EnvironmentCapabilities {
     conversation_only_rewind: bool,
     session_renewal: bool,
     usage_access: bool,
+    antigravity_usage_access: bool,
     git_manager_commit_search: bool,
     git_manager_set_upstream: bool,
     git_manager_branch_compare: bool,
@@ -780,11 +782,13 @@ impl Default for EnvironmentCapabilities {
             remote_update_control: true,
             remote_update_progress: true,
             terminal_ordered_input: true,
+            terminal_binary_input: true,
             terminal_size_ownership: true,
             preview_tunnels: true,
             conversation_only_rewind: true,
             session_renewal: true,
             usage_access: true,
+            antigravity_usage_access: true,
             git_manager_commit_search: true,
             git_manager_set_upstream: true,
             git_manager_branch_compare: true,
@@ -1836,6 +1840,7 @@ mod tests {
         .expect("serialize descriptor");
         assert_eq!(json["capabilities"]["sessionRenewal"], true);
         assert_eq!(json["capabilities"]["usageAccess"], true);
+        assert_eq!(json["capabilities"]["antigravityUsageAccess"], true);
     }
 
     #[test]

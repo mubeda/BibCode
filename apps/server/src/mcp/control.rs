@@ -1382,6 +1382,20 @@ impl ToolCall<'_> {
             {
                 continue;
             }
+            if matches!(
+                command["type"].as_str(),
+                Some("thread.approval.respond" | "thread.user-input.respond")
+            ) && command
+                .get("openingActivityId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .is_none()
+            {
+                return Err(invalid_argument(
+                    "Stored reply predates opening fencing and was not admitted; call list_pending_requests and retry with a new clientRequestId.",
+                ));
+            }
             if let Some(mode) = command["runtimeMode"].as_str() {
                 self.check_thread_mode(mode)?;
             }

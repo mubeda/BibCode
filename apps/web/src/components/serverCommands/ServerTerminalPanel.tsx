@@ -176,6 +176,7 @@ export function ServerTerminalPanel({
         focusRequestId={focusRequestId}
         focusEligible
         chatThread={false}
+        hasWorkspace={false}
         // Only terminal.open starts or replaces the shell; the exit only leaves (no close).
         attachOnly
         onAddTerminalContext={noop}
