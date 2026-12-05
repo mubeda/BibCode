@@ -1482,7 +1482,7 @@ describe("GitManagerCreatePullRequestDialog", () => {
       returnTo: "sourceControl",
     });
 
-    function InlineHost() {
+    function InlineHost({ onSettled }: { readonly onSettled: () => void }) {
       const pending = useRightPanelStore(
         (state) => state.pendingCreatePullRequestByThreadKey[threadKey] ?? null,
       );
@@ -1497,13 +1497,13 @@ describe("GitManagerCreatePullRequestDialog", () => {
             useRightPanelStore.getState().updatePendingCreatePullRequest(threadRef, updater)
           }
           onOpenChange={vi.fn()}
-          onSettled={vi.fn()}
+          onSettled={onSettled}
         />
       );
     }
 
     await act(async () => {
-      root.render(<InlineHost />);
+      root.render(<InlineHost onSettled={vi.fn()} />);
     });
     await chooseTarget("main");
     await setValue("git-manager-create-pr-title", "Draft survives tab switch");
@@ -1514,7 +1514,7 @@ describe("GitManagerCreatePullRequestDialog", () => {
       root.render(<div data-testid="other-tab">Diff</div>);
     });
     await act(async () => {
-      root.render(<InlineHost />);
+      root.render(<InlineHost onSettled={vi.fn()} />);
     });
 
     expect(input("git-manager-create-pr-base").value).toBe("main");
@@ -1524,13 +1524,13 @@ describe("GitManagerCreatePullRequestDialog", () => {
     // Switching checkout A -> B -> A permanently revokes the target branch in inline mode.
     h.status = status({ refName: "feature/other" });
     await act(async () => {
-      root.render(<InlineHost />);
+      root.render(<InlineHost onSettled={vi.fn()} />);
     });
     expect(input("git-manager-create-pr-base").value).toBe("");
 
     h.status = status({ refName: "feature/reviewed" });
     await act(async () => {
-      root.render(<InlineHost />);
+      root.render(<InlineHost onSettled={vi.fn()} />);
     });
     expect(input("git-manager-create-pr-base").value).toBe("");
     expect(button("Publish and create pull request").disabled).toBe(true);
