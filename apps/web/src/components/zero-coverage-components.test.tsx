@@ -241,6 +241,7 @@ vi.mock("../state/server", () => ({
 import { AppSidebarLayout } from "./AppSidebarLayout";
 import { DiffWorkerError, DiffWorkerPoolProvider } from "./DiffWorkerPoolProvider";
 import { RightPanelSheet } from "./RightPanelSheet";
+import { ComposerPendingApprovalActions } from "./chat/ComposerPendingApprovalActions";
 import { ComposerPendingApprovalPanel } from "./chat/ComposerPendingApprovalPanel";
 import { ComposerPendingReviewComments } from "./chat/ComposerPendingReviewComments";
 import { ComposerPlanFollowUpBanner } from "./chat/ComposerPlanFollowUpBanner";
@@ -356,6 +357,7 @@ describe("small composer surfaces", () => {
     for (const [requestKind, summary] of [
       ["file-read", "File-read approval requested"],
       ["file-change", "File-change approval requested"],
+      ["unknown", "Approval requested"],
     ] as const) {
       await rerender(
         mounted,
@@ -371,6 +373,21 @@ describe("small composer surfaces", () => {
       expect(mounted.container.textContent).toContain(summary);
       expect(mounted.container.textContent).toContain("1/3");
     }
+
+    const onRespondToApproval = vi.fn(async () => undefined);
+    await rerender(
+      mounted,
+      <ComposerPendingApprovalActions
+        requestId={ApprovalRequestId.make("approval-unknown")}
+        requestKind="unknown"
+        isResponding={false}
+        onRespondToApproval={onRespondToApproval}
+      />,
+    );
+    expect(mounted.container.textContent).toContain("Stop turn");
+    expect(mounted.container.textContent).toContain("Reconcile / Decline");
+    expect(mounted.container.textContent).not.toContain("Approve once");
+    expect(mounted.container.textContent).not.toContain("Always allow this session");
   });
 
   it("renders optional plan and error content and invokes dismiss", async () => {

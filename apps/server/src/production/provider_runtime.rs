@@ -687,6 +687,26 @@ pub enum ProviderRuntimeError {
         "cannot perform {action} for thread {thread_id}: the provider session is stale or was lost after restart; start a new turn to relaunch the provider runtime"
     )]
     StaleSession { thread_id: String, action: String },
+    #[error(
+        "{provider} provider confirmed pending request {request_id} is no longer open: {detail}"
+    )]
+    StaleRequest {
+        provider: String,
+        request_id: String,
+        detail: String,
+    },
+    #[error("a response for {provider} pending request {request_id} is already in flight")]
+    ResponseInFlight {
+        provider: String,
+        request_id: String,
+    },
+    #[error(
+        "{provider} pending request {request_id} was already settled by another response while local delivery failed"
+    )]
+    RequestSettledExternally {
+        provider: String,
+        request_id: String,
+    },
     #[error("thread {thread_id} already has an active provider runtime")]
     SessionAlreadyExists { thread_id: String },
     /// The user stopped the thread while its provider was still starting. Nothing was sent, and
@@ -2663,6 +2683,13 @@ pub(crate) fn delivery_detail(
         | ProviderRuntimeError::StaleSession { .. } => {
             "No session is running for this thread.".to_owned()
         }
+        ProviderRuntimeError::StaleRequest { detail, .. } => detail.clone(),
+        ProviderRuntimeError::ResponseInFlight { .. } => {
+            "A response for this request is already being sent.".to_owned()
+        }
+        ProviderRuntimeError::RequestSettledExternally { .. } => {
+            "This request was already settled by another response.".to_owned()
+        }
         ProviderRuntimeError::SessionAlreadyExists { .. } => {
             "A session is already running for this thread.".to_owned()
         }
@@ -2987,6 +3014,13 @@ pub async fn interrupt_activity_of_ended_sessions(
 pub async fn reconcile_abandoned_provider_sessions(
     engine: &OrchestrationEngine,
 ) -> Result<(), ProviderRuntimeError> {
+    reconcile_abandoned_provider_sessions_with_ownership(engine, None).await
+}
+
+pub async fn reconcile_abandoned_provider_sessions_with_ownership(
+    engine: &OrchestrationEngine,
+    ownership: Option<&StartupProcessOwnership>,
+) -> Result<(), ProviderRuntimeError> {
     const RESTART_ERROR: &str =
         "Provider session ended when BiBCode stopped. Review delivery status before continuing.";
     let repositories = engine.repositories();
@@ -3046,6 +3080,7 @@ pub async fn reconcile_abandoned_provider_sessions(
                     Some(runtime),
                     RESTART_ERROR,
                     settled_at,
+                    ownership,
                 )
                 .await
             }
@@ -3110,6 +3145,7 @@ pub async fn reconcile_abandoned_provider_sessions(
                 runtime,
                 RESTART_ERROR,
                 settled_at,
+                ownership,
             )
             .await
         }
@@ -3155,6 +3191,7 @@ pub async fn reconcile_abandoned_provider_sessions(
                         None,
                         RESTART_ERROR,
                         settled_at,
+                        ownership,
                     )
                     .await
                 }
@@ -3263,6 +3300,7 @@ async fn reconcile_abandoned_provider_session(
     runtime: Option<ProviderSessionRuntime>,
     restart_error: &str,
     settled_at: String,
+    ownership: Option<&StartupProcessOwnership>,
 ) -> Result<(), ProviderRuntimeError> {
     let projected_session = repositories
         .get_thread_session(session.thread_id.clone())
@@ -3314,17 +3352,88 @@ async fn reconcile_abandoned_provider_session(
         session.last_error_class = Some("session_stopped".to_owned());
         session.last_error_reason = None;
         session.updated_at = settled_at.clone();
-        engine
-            .dispatch(OrchestrationCommand::ThreadSessionSet {
-                command_id: format!("provider-restart-reconcile:{}", Uuid::new_v4()),
-                thread_id: session.thread_id.clone(),
-                session,
-                compaction_id: None,
-                context_limit: None,
-                created_at: settled_at,
-            })
-            .await
-            .map_err(|error| ProviderRuntimeError::Orchestration(error.to_string()))?;
+        let preserve_open_requests = if let Some(ownership) = ownership {
+            let session_provider_name = session
+                .provider_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let session_instance_id = session
+                .provider_instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let runtime_instance_id = runtime
+                .as_ref()
+                .and_then(|row| row.provider_instance_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let runtime_provider_name = runtime
+                .as_ref()
+                .map(|row| row.provider_name.trim())
+                .filter(|name| !name.is_empty());
+            let (resolved_provider, resolved_instance) = if session_provider_name.is_none()
+                && session_instance_id.is_none()
+                && runtime_instance_id.is_none()
+                && runtime_provider_name.is_none()
+            {
+                match repositories.get_thread(session.thread_id.clone()).await {
+                    Ok(Some(thread)) => (
+                        thread
+                            .model_selection
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned),
+                        thread
+                            .model_selection
+                            .get("instanceId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
+                    ),
+                    _ => (None, None),
+                }
+            } else {
+                (
+                    session_provider_name
+                        .or_else(|| {
+                            if session_instance_id.is_none() && runtime_instance_id.is_none() {
+                                runtime_provider_name
+                            } else {
+                                None
+                            }
+                        })
+                        .map(str::to_owned),
+                    runtime_instance_id
+                        .or(session_instance_id)
+                        .map(str::to_owned),
+                )
+            };
+            ownership.work_may_outlive_bibcode(
+                &session.thread_id,
+                resolved_provider.as_deref().unwrap_or(""),
+                resolved_instance.as_deref(),
+            )
+        } else {
+            false
+        };
+        let command = OrchestrationCommand::ThreadSessionSet {
+            command_id: format!("provider-restart-reconcile:{}", Uuid::new_v4()),
+            thread_id: session.thread_id.clone(),
+            session,
+            compaction_id: None,
+            context_limit: None,
+            created_at: settled_at,
+        };
+        let dispatch_result = if preserve_open_requests {
+            engine.dispatch_preserving_open_requests(command).await
+        } else {
+            engine.dispatch(command).await
+        };
+        dispatch_result.map_err(|error| ProviderRuntimeError::Orchestration(error.to_string()))?;
     }
 
     if let Some(mut runtime) = runtime {
@@ -7206,7 +7315,7 @@ mod workspace_loss_tests {
         .await
         .expect("the thought is written while it streams");
 
-        stop_session(&repositories, &activity, &mut sessions, "t1")
+        stop_session(&f.engine, &activity, &mut sessions, "t1")
             .await
             .unwrap();
 
@@ -8507,6 +8616,27 @@ async fn run_supervisor(
                     }
                     continue;
                 }
+                if let OrchestrationCommand::ThreadApprovalRespond { thread_id, .. } =
+                    command.as_ref()
+                    && let Some(entry) = sessions.get(thread_id)
+                {
+                    let driver = entry.driver.clone();
+                    let OrchestrationCommand::ThreadApprovalRespond {
+                        request_id,
+                        decision,
+                        ..
+                    } = *command
+                    else {
+                        unreachable!();
+                    };
+                    // Run approval replies off the shared supervisor loop so a concurrent reply
+                    // reaches the driver's in-flight guard immediately and a slow provider HTTP
+                    // call cannot stall unrelated threads (#451, #456).
+                    tokio::spawn(async move {
+                        let _ = response.send(driver.approve(request_id, decision).await);
+                    });
+                    continue;
+                }
                 if let OrchestrationCommand::ThreadUserInputRespond { thread_id, .. } =
                     command.as_ref()
                     && let Some(entry) = sessions.get(thread_id)
@@ -8725,13 +8855,7 @@ async fn run_supervisor(
                     .get(&identity.thread_id)
                     .is_some_and(|entry| Arc::ptr_eq(&entry.driver, &identity.driver));
                 let result = if is_current {
-                    stop_session(
-                        &engine.repositories(),
-                        &activity,
-                        &mut sessions,
-                        &identity.thread_id,
-                    )
-                    .await
+                    stop_session(&engine, &activity, &mut sessions, &identity.thread_id).await
                 } else {
                     Ok(())
                 };
@@ -8761,8 +8885,7 @@ async fn run_supervisor(
                         )
                         .await
                     } else {
-                        stop_session(&repositories, &activity, &mut sessions, &identity.thread_id)
-                            .await
+                        stop_session(&engine, &activity, &mut sessions, &identity.thread_id).await
                     }
                 }
                 .await;
@@ -8782,7 +8905,7 @@ async fn run_supervisor(
                             .is_some_and(|entry| Arc::ptr_eq(&entry.driver, &identity.driver))
                 });
                 let stop_result = if is_current {
-                    stop_session(&repositories, &activity, &mut sessions, &thread_id).await
+                    stop_session(&engine, &activity, &mut sessions, &thread_id).await
                 } else {
                     Ok(())
                 };
@@ -8827,6 +8950,7 @@ async fn run_supervisor(
                         runtime,
                         WORKSPACE_LOSS_SESSION_ERROR,
                         settled_at,
+                        None,
                     )
                     .await?;
                     engine.wake_turn_delivery();
@@ -9497,8 +9621,7 @@ async fn run_supervisor(
             }
             SupervisorMessage::Shutdown { response } => {
                 reject_all_deferred(&mut deferred_configuration, ProviderRuntimeError::Shutdown);
-                let result =
-                    shutdown_sessions(&engine.repositories(), &activity, &mut sessions).await;
+                let result = shutdown_sessions(&engine, &activity, &mut sessions).await;
                 stopped.cancel();
                 let _ = response.send(result);
                 return;
@@ -9506,7 +9629,7 @@ async fn run_supervisor(
         }
     }
     reject_all_deferred(&mut deferred_configuration, ProviderRuntimeError::Shutdown);
-    let _ = shutdown_sessions(&engine.repositories(), &activity, &mut sessions).await;
+    let _ = shutdown_sessions(&engine, &activity, &mut sessions).await;
     stopped.cancel();
 }
 
@@ -11394,6 +11517,9 @@ fn normalize_agent_activity_transition_error(error: ProviderRuntimeError) -> Pro
         ProviderRuntimeError::ResponseDropped => "response dropped",
         ProviderRuntimeError::SessionNotFound { .. } => "session missing",
         ProviderRuntimeError::StaleSession { .. } => "session stale",
+        ProviderRuntimeError::StaleRequest { .. } => "request stale",
+        ProviderRuntimeError::ResponseInFlight { .. } => "response in flight",
+        ProviderRuntimeError::RequestSettledExternally { .. } => "request settled externally",
         ProviderRuntimeError::SessionAlreadyExists { .. } => "session conflict",
         ProviderRuntimeError::LaunchStopped { .. } => "session start stopped",
         ProviderRuntimeError::FrozenConversationLost { .. } => "provider conversation lost",
@@ -11959,6 +12085,34 @@ async fn launch_session(
         Ok(result) => result?,
         Err(stopped) => return Err(stopped_launch(stopped).await),
     }
+    // A fresh in-process driver holds no pre-existing approvals or user-input asks from a prior
+    // process; expire any orphaned requests left behind by a restart or relaunch (#451, #456).
+    if !crate::orchestration::EXTERNALLY_RESUMABLE_PROVIDERS.contains(&request.provider.as_str()) {
+        let expired = match unless_launch_stopped(
+            &request,
+            stop,
+            engine.expire_open_requests_for_session_shutdown(
+                &request.thread_id,
+                "restarted",
+                &Uuid::new_v4().to_string(),
+            ),
+        )
+        .await
+        {
+            Ok(result) => {
+                result.map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?
+            }
+            Err(stopped) => return Err(stopped_launch(stopped).await),
+        };
+        if expired > 0 {
+            tracing::info!(
+                thread_id = %request.thread_id,
+                provider = %request.provider,
+                expired,
+                "expired orphaned requests on non-resumable driver launch"
+            );
+        }
+    }
     // A resumed OpenCode session may hold asks BiBCode never recorded, shown only once its
     // event stream has read them: queued messages wait for that read to finish (#187).
     let ask_recovery = (crate::orchestration::EXTERNALLY_RESUMABLE_PROVIDERS
@@ -12244,7 +12398,7 @@ async fn handle_command(
             ),
         })?;
     if matches!(command, OrchestrationCommand::ThreadSessionStop { .. }) {
-        return stop_session(&engine.repositories(), activity, sessions, &thread_id).await;
+        return stop_session(engine, activity, sessions, &thread_id).await;
     }
     match &command {
         OrchestrationCommand::ThreadTurnStart {
@@ -13567,6 +13721,20 @@ async fn restart_session(
             // either way: nothing will report it again (#206).
             interrupt_ended_session_activity(activity, &entry.launch, entry.driver.as_ref(), None)
                 .await;
+            let preserves_requests = driver_preserves_requests_across_retirement(
+                &entry.launch.provider,
+                entry.driver.as_ref(),
+            );
+            let tid = entry.launch.thread_id.clone();
+            if !preserves_requests {
+                let _ = engine
+                    .expire_open_requests_for_session_shutdown(
+                        &tid,
+                        "restarted",
+                        &Uuid::new_v4().to_string(),
+                    )
+                    .await;
+            }
             return Err(error);
         }
     }
@@ -13574,6 +13742,19 @@ async fn restart_session(
         close_publication_and_reap_event_task(&mut entry).await;
         interrupt_ended_session_activity(activity, &entry.launch, entry.driver.as_ref(), None)
             .await;
+        if !driver_preserves_requests_across_retirement(
+            &entry.launch.provider,
+            entry.driver.as_ref(),
+        ) {
+            engine
+                .expire_open_requests_for_session_shutdown(
+                    &entry.launch.thread_id,
+                    "restarted",
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+                .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?;
+        }
         {
             // The process that ran this work is gone.
             let mut lifecycle = entry
@@ -14395,12 +14576,30 @@ fn spawn_event_pump(
                 false,
             );
         }
+        let preserves_requests =
+            driver_preserves_requests_across_retirement(&launch.provider, driver.as_ref());
         if let Err(error) = driver.shutdown().await {
             tracing::debug!(
                 %error,
                 provider = %launch.provider,
                 thread_id = %launch.thread_id,
                 "failed to shut down provider after its event stream ended"
+            );
+        }
+        if !preserves_requests
+            && let Err(error) = engine
+                .expire_open_requests_for_session_shutdown(
+                    &launch.thread_id,
+                    "stopped",
+                    &Uuid::new_v4().to_string(),
+                )
+                .await
+        {
+            tracing::warn!(
+                %error,
+                provider = %launch.provider,
+                thread_id = %launch.thread_id,
+                "failed to expire open requests after unexpected stream termination"
             );
         }
     })
@@ -14945,6 +15144,20 @@ async fn project_provider_event(
             .user_input_request_is_open(launch.thread_id.clone(), request_id.clone())
             .await
             .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?
+    {
+        return Ok(());
+    }
+    // Avoid duplicate durable `approval.resolved` rows when an earlier Stop/interrupt already
+    // expired the approval before a runtime's expiry termination event arrived (#451, #456).
+    if event.event_type == "request.resolved"
+        && event.payload.get("decision").and_then(Value::as_str) == Some("expired")
+        && let Some(request_id) = event.request_id.as_ref()
+        && engine
+            .repositories()
+            .get_pending_approval(launch.thread_id.clone(), request_id.clone())
+            .await
+            .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?
+            .is_none_or(|row| row.status != "pending")
     {
         return Ok(());
     }
@@ -15940,21 +16153,50 @@ pub(crate) fn native_adapter_key(provider: &str) -> &'static str {
     }
 }
 
+/// Only an externally owned resumable server (e.g. a user-owned OpenCode server where
+/// `owns_native_work() == false`) keeps pending asks alive after BiBCode retires the driver.
+/// A BiBCode-owned child process terminated by `shutdown()` cannot keep requests alive (#451, #456).
+fn driver_preserves_requests_across_retirement(
+    provider: &str,
+    driver: &dyn ProviderDriver,
+) -> bool {
+    crate::orchestration::EXTERNALLY_RESUMABLE_PROVIDERS.contains(&provider)
+        && !driver.owns_native_work()
+}
+
 async fn stop_session(
-    repositories: &Repositories,
+    engine: &OrchestrationEngine,
     activity: &ActivityProjection,
     sessions: &mut HashMap<String, SessionEntry>,
     thread_id: &str,
 ) -> Result<(), ProviderRuntimeError> {
+    let mut should_expire_requests = false;
     let result = match detach_session(activity, sessions, thread_id).await {
-        Ok(entry) => entry.driver.shutdown().await,
+        Ok(entry) => {
+            should_expire_requests = !driver_preserves_requests_across_retirement(
+                &entry.launch.provider,
+                entry.driver.as_ref(),
+            );
+            entry.driver.shutdown().await
+        }
         Err(ProviderRuntimeError::SessionNotFound { .. }) => Ok(()),
         Err(error) => return Err(error),
     };
-    repositories
+    engine
+        .repositories()
         .delete_provider_session_runtime(thread_id.to_owned())
         .await
         .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?;
+    if should_expire_requests {
+        engine
+            .expire_open_requests_for_session_shutdown(
+                thread_id,
+                "stopped",
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?;
+    }
     result
 }
 
@@ -15967,6 +16209,26 @@ async fn session_is_confirmed_idle(
         .get(thread_id)
         .is_some_and(|sequence| sequence.active_generation.is_some())
     {
+        return Ok(false);
+    }
+    let tid = thread_id.to_owned();
+    let has_open_requests = repositories
+        .database()
+        .call(move |connection| {
+            let open_user_inputs = crate::persistence::open_user_input_requests_sql("?1");
+            let open: bool = connection.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM projection_pending_approvals WHERE thread_id = ?1 AND status = 'pending')
+                         OR EXISTS(SELECT 1 FROM ({open_user_inputs}))"
+                ),
+                [&tid],
+                |row| row.get(0),
+            )?;
+            Ok(open)
+        })
+        .await
+        .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?;
+    if has_open_requests {
         return Ok(false);
     }
     Ok(repositories
@@ -16778,10 +17040,11 @@ async fn synchronize_activity_lifecycle(
 }
 
 async fn shutdown_sessions(
-    repositories: &Repositories,
+    engine: &OrchestrationEngine,
     activity: &ActivityProjection,
     sessions: &mut HashMap<String, SessionEntry>,
 ) -> Result<(), ProviderRuntimeError> {
+    let repositories = engine.repositories();
     let thread_ids = sessions.keys().cloned().collect::<Vec<_>>();
     let mut detached = Vec::with_capacity(thread_ids.len());
     let mut first_error = None;
@@ -16794,17 +17057,35 @@ async fn shutdown_sessions(
         }
     }
     // Like idle suspension, keep the resume cursor so the next launch resumes the conversation.
-    let mut shutdowns = stream::iter(detached.into_iter().map(|entry| async move {
-        let result = entry.driver.shutdown().await;
-        persist_runtime(
-            repositories,
-            &entry.launch,
-            "suspended",
-            entry.resume_cursor,
-            entry.runtime_payload,
-        )
-        .await?;
-        result
+    let mut shutdowns = stream::iter(detached.into_iter().map(|entry| {
+        let repositories = repositories.clone();
+        let engine = engine.clone();
+        async move {
+            let preserves_requests = driver_preserves_requests_across_retirement(
+                &entry.launch.provider,
+                entry.driver.as_ref(),
+            );
+            let result = entry.driver.shutdown().await;
+            persist_runtime(
+                &repositories,
+                &entry.launch,
+                "suspended",
+                entry.resume_cursor,
+                entry.runtime_payload,
+            )
+            .await?;
+            if !preserves_requests {
+                engine
+                    .expire_open_requests_for_session_shutdown(
+                        &entry.launch.thread_id,
+                        "stopped",
+                        &Uuid::new_v4().to_string(),
+                    )
+                    .await
+                    .map_err(|error| ProviderRuntimeError::Persistence(error.to_string()))?;
+            }
+            result
+        }
     }))
     .buffer_unordered(MAX_PARALLEL_PROVIDER_SESSION_SHUTDOWNS);
     while let Some(result) = shutdowns.next().await {
@@ -17974,7 +18255,22 @@ impl ProviderDriver for CodexDriver {
             self.runtime
                 .respond_to_request(&request_id, &decision)
                 .await
-                .map_err(provider_error("codex"))
+                .map_err(|error| match error {
+                    crate::provider::codex::runtime::RuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "codex".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::codex::runtime::RuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "codex".to_owned(),
+                        detail: format!("Unknown pending approval request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("codex")(other),
+                })
         })
     }
     fn answer(
@@ -17987,7 +18283,22 @@ impl ProviderDriver for CodexDriver {
             self.runtime
                 .respond_to_user_input_with_disposition(&request_id, answers, disposition)
                 .await
-                .map_err(provider_error("codex"))
+                .map_err(|error| match error {
+                    crate::provider::codex::runtime::RuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "codex".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::codex::runtime::RuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "codex".to_owned(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("codex")(other),
+                })
         })
     }
     fn answer_with_followup_guard(
@@ -18006,7 +18317,22 @@ impl ProviderDriver for CodexDriver {
                     followup_guard,
                 )
                 .await
-                .map_err(provider_error("codex"))
+                .map_err(|error| match error {
+                    crate::provider::codex::runtime::RuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "codex".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::codex::runtime::RuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "codex".to_owned(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("codex")(other),
+                })
         })
     }
     fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
@@ -18349,7 +18675,24 @@ impl ProviderDriver for CursorDriver {
             self.runtime
                 .respond_to_request(&request_id, &decision)
                 .await
-                .map_err(provider_error("cursor"))
+                .map_err(|error| {
+                    match error {
+                    crate::provider::cursor::runtime::CursorRuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "cursor".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::cursor::runtime::CursorRuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "cursor".to_owned(),
+                        detail: format!("Unknown pending approval request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("cursor")(other),
+                }
+                })
         })
     }
     fn answer(
@@ -18362,8 +18705,28 @@ impl ProviderDriver for CursorDriver {
             self.runtime
                 .respond_to_user_input_with_disposition(&request_id, answers, disposition)
                 .await
-                .map_err(provider_error("cursor"))
+                .map_err(|error| {
+                    match error {
+                    crate::provider::cursor::runtime::CursorRuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "cursor".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::cursor::runtime::CursorRuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "cursor".to_owned(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("cursor")(other),
+                }
+                })
         })
+    }
+    fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
+        Box::pin(async move { self.runtime.has_pending_requests().await })
     }
     fn set_mode(&self, mode: String) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
         Box::pin(async move {
@@ -18479,9 +18842,21 @@ impl Drop for AntigravityDriver {
     }
 }
 
+/// Builds `agy acp` launch arguments. Antigravity only advertises HTTP MCP capability
+/// (`agentCapabilities.mcpCapabilities.http: true`) when started in `--process-per-session` mode;
+/// plain `agy acp` is used when no MCP server is configured.
+fn antigravity_acp_launch_args(mcp_servers: &[Value]) -> Vec<String> {
+    let mut args = vec!["acp".to_owned()];
+    if !mcp_servers.is_empty() {
+        args.push("--process-per-session".to_owned());
+    }
+    args
+}
+
 impl AntigravityDriver {
-    /// Spawns `<binary> acp` in the checkout with no flag of its own (D-A5, D-A8). A cancelled
-    /// turn the CLI never ends stops the process; that stop is requested, not a crash.
+    /// Spawns `<binary> acp` (adding `--process-per-session` when HTTP MCP servers are configured
+    /// so Antigravity exposes HTTP MCP capability). A cancelled turn the CLI never ends stops the
+    /// process; that stop is requested, not a crash.
     async fn spawn(
         request: ProviderLaunchRequest,
         attachments: AttachmentMaterializer,
@@ -18499,7 +18874,9 @@ impl AntigravityDriver {
     ) -> Result<Self, ProviderRuntimeError> {
         let started = std::time::Instant::now();
         let binary_path = request.binary_path.clone();
-        let mut child = spawn_child(&request, &["acp".to_owned()], true, attribution).await?;
+        let mcp_servers = acp_mcp_servers(request.mcp.as_ref());
+        let launch_args = antigravity_acp_launch_args(&mcp_servers);
+        let mut child = spawn_child(&request, &launch_args, true, attribution).await?;
         let stdout = child
             .stdout()
             .take()
@@ -18530,6 +18907,7 @@ impl AntigravityDriver {
                 control_timeout: ANTIGRAVITY_CONTROL_TIMEOUT,
                 initial_options: request.options,
                 code_review: request.code_review,
+                mcp_servers,
             },
             connection,
             incoming,
@@ -18849,9 +19227,16 @@ impl ProviderDriver for AntigravityDriver {
                 .await
                 .map_err(|error| match error {
                     AntigravityRuntimeError::PendingRequestNotFound { request_id } => {
-                        ProviderRuntimeError::Provider {
+                        ProviderRuntimeError::StaleRequest {
                             provider: "antigravity".to_owned(),
                             detail: format!("Unknown pending approval request: {request_id}"),
+                            request_id,
+                        }
+                    }
+                    AntigravityRuntimeError::ResponseInFlight { request_id } => {
+                        ProviderRuntimeError::ResponseInFlight {
+                            provider: "antigravity".to_owned(),
+                            request_id,
                         }
                     }
                     other => antigravity_error(other),
@@ -18870,14 +19255,24 @@ impl ProviderDriver for AntigravityDriver {
                 .await
                 .map_err(|error| match error {
                     AntigravityRuntimeError::PendingRequestNotFound { request_id } => {
-                        ProviderRuntimeError::Provider {
+                        ProviderRuntimeError::StaleRequest {
                             provider: "antigravity".to_owned(),
                             detail: format!("Unknown pending user-input request: {request_id}"),
+                            request_id,
+                        }
+                    }
+                    AntigravityRuntimeError::ResponseInFlight { request_id } => {
+                        ProviderRuntimeError::ResponseInFlight {
+                            provider: "antigravity".to_owned(),
+                            request_id,
                         }
                     }
                     other => antigravity_error(other),
                 })
         })
+    }
+    fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
+        Box::pin(async move { self.runtime.has_pending_requests().await })
     }
     fn set_mode(&self, mode: String) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
         Box::pin(async move {
@@ -19071,11 +19466,8 @@ impl ProviderDriver for GrokDriver {
         turn_id: Option<String>,
     ) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
         Box::pin(async move {
-            let Some(turn_id) = turn_id else {
-                return Ok(());
-            };
             self.runtime
-                .interrupt_turn(&turn_id)
+                .interrupt_turn(turn_id.as_deref())
                 .await
                 .map_err(provider_error("grok"))
         })
@@ -19089,7 +19481,22 @@ impl ProviderDriver for GrokDriver {
             self.runtime
                 .respond_to_request(&request_id, &decision)
                 .await
-                .map_err(provider_error("grok"))
+                .map_err(|error| match error {
+                    crate::provider::grok::runtime::GrokRuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "grok".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::grok::runtime::GrokRuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "grok".to_owned(),
+                        detail: format!("Unknown pending approval request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("grok")(other),
+                })
         })
     }
     fn answer(
@@ -19102,8 +19509,26 @@ impl ProviderDriver for GrokDriver {
             self.runtime
                 .respond_to_user_input_with_disposition(&request_id, answers, disposition)
                 .await
-                .map_err(provider_error("grok"))
+                .map_err(|error| match error {
+                    crate::provider::grok::runtime::GrokRuntimeError::ResponseInFlight {
+                        request_id,
+                    } => ProviderRuntimeError::ResponseInFlight {
+                        provider: "grok".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::grok::runtime::GrokRuntimeError::PendingRequestNotFound {
+                        request_id,
+                    } => ProviderRuntimeError::StaleRequest {
+                        provider: "grok".to_owned(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("grok")(other),
+                })
         })
+    }
+    fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
+        Box::pin(async move { self.runtime.has_pending_requests().await })
     }
     fn set_mode(&self, mode: String) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
         Box::pin(async move {
@@ -19320,10 +19745,12 @@ impl ProviderDriver for OpenCodeDriver {
         self.runtime.api_version()
     }
     fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
-        // A turn OpenCode is still running, such as one whose request answer was lost, ends
-        // only with OpenCode's own events, which this runtime must stay up to receive.
+        // A turn OpenCode is still running, or a pending permission/question ask populated on
+        // resume before SQLite projection catches up, keeps this runtime alive until settled.
         Box::pin(async move {
-            self.runtime.has_unfinished_rewind().await || self.runtime.has_active_turn().await
+            self.runtime.has_unfinished_rewind().await
+                || self.runtime.has_active_turn().await
+                || self.runtime.has_pending_requests().await
         })
     }
     fn start(&self) -> BoxRuntimeFuture<'_, Result<StartedSession, ProviderRuntimeError>> {
@@ -19484,7 +19911,28 @@ impl ProviderDriver for OpenCodeDriver {
             self.runtime
                 .respond_to_permission(&request_id, &decision)
                 .await
-                .map_err(provider_error("opencode"))
+                .map_err(|error| match error {
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::ResponseInFlight(
+                        request_id,
+                    ) => ProviderRuntimeError::ResponseInFlight {
+                        provider: "opencode".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::SettledExternally(
+                        request_id,
+                    ) => ProviderRuntimeError::RequestSettledExternally {
+                        provider: "opencode".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::UnknownPermission(
+                        request_id,
+                    ) => ProviderRuntimeError::StaleRequest {
+                        provider: "opencode".to_owned(),
+                        detail: format!("Unknown pending permission request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("opencode")(other),
+                })
         })
     }
     fn answer(
@@ -19497,7 +19945,28 @@ impl ProviderDriver for OpenCodeDriver {
             self.runtime
                 .respond_to_user_input_with_disposition(&request_id, answers, disposition)
                 .await
-                .map_err(provider_error("opencode"))
+                .map_err(|error| match error {
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::ResponseInFlight(
+                        request_id,
+                    ) => ProviderRuntimeError::ResponseInFlight {
+                        provider: "opencode".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::SettledExternally(
+                        request_id,
+                    ) => ProviderRuntimeError::RequestSettledExternally {
+                        provider: "opencode".to_owned(),
+                        request_id,
+                    },
+                    crate::provider::opencode::runtime::OpenCodeRuntimeError::UnknownQuestion(
+                        request_id,
+                    ) => ProviderRuntimeError::StaleRequest {
+                        provider: "opencode".to_owned(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    },
+                    other => provider_error("opencode")(other),
+                })
         })
     }
     fn set_mode(&self, _: String) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
@@ -20983,11 +21452,26 @@ mod claude_context_query_tests {
     }
 }
 
+struct ClaudeInFlightRequestGuard {
+    answering: Arc<std::sync::Mutex<HashSet<String>>>,
+    request_id: String,
+}
+
+impl Drop for ClaudeInFlightRequestGuard {
+    fn drop(&mut self) {
+        self.answering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.request_id);
+    }
+}
+
 struct ClaudeDriver {
     provider: String,
     /// The instance's label, which delivery details name the provider by.
     provider_label: String,
     runtime: Arc<Mutex<ClaudeProviderRuntime>>,
+    answering_requests: Arc<std::sync::Mutex<HashSet<String>>>,
     writer: ClaudeWriter,
     events: Mutex<mpsc::Receiver<ProviderEvent>>,
     /// For the events of a request this driver settles. Weak, so the driver does not keep the
@@ -22599,6 +23083,7 @@ impl ClaudeDriver {
             provider: request.provider,
             provider_label: request.provider_label,
             runtime,
+            answering_requests: Arc::new(std::sync::Mutex::new(HashSet::new())),
             writer,
             events: Mutex::new(events_rx),
             events_tx: weak_events_tx,
@@ -22683,20 +23168,41 @@ impl ClaudeDriver {
     /// Answers Claude's request `request_id` with `response`.
     async fn reply_to_request(
         &self,
-        request_id: &str,
+        wire_request_id: &str,
+        public_request_id: &str,
         response: &Value,
+        cancel_token: &CancellationToken,
     ) -> Result<(), ProviderRuntimeError> {
-        let written = write_claude_control_reply(
+        let written = write_claude_control_reply_cancellable(
             &self.writer,
-            &crate::provider::claude::runtime::control_response(request_id, response),
+            &crate::provider::claude::runtime::control_response(wire_request_id, response),
+            Some(cancel_token),
         )
         .await;
-        if written.is_err() {
-            // Claude may hold part of the frame and still waits for its answer, which nothing
-            // can deliver now. Ending its output ends the session, so the turn does not hang.
-            self.output.cancellation.cancel();
+        match written {
+            Ok(()) => Ok(()),
+            Err(ClaudeControlReplyWriteError::Superseded) => {
+                Err(ProviderRuntimeError::StaleRequest {
+                    provider: self.provider.clone(),
+                    detail: format!(
+                        "Stale pending request {public_request_id}: was superseded or withdrawn before delivery"
+                    ),
+                    request_id: public_request_id.to_owned(),
+                })
+            }
+            Err(ClaudeControlReplyWriteError::Io(error)) => {
+                // Claude may hold part of the frame and still waits for its answer, which nothing
+                // can deliver now. Ending its output ends the session, so the turn does not hang.
+                self.output.cancellation.cancel();
+                Err(ProviderRuntimeError::StaleRequest {
+                    provider: self.provider.clone(),
+                    detail: format!(
+                        "Stale pending request {public_request_id}: provider session is no longer running ({error})"
+                    ),
+                    request_id: public_request_id.to_owned(),
+                })
+            }
         }
-        written.map_err(provider_error(&self.provider))
     }
 
     /// Hands the supervisor the events of requests this driver settled, which close their cards.
@@ -23270,20 +23776,50 @@ impl ProviderDriver for ClaudeDriver {
                 "cancel" => Decision::Cancel,
                 _ => Decision::Decline,
             };
-            // Claiming the request is what lets exactly one answer or cancellation win.
-            let Some(resolved) = self
-                .runtime
+            // Claiming the request under `answering_requests` lets a concurrent reply see
+            // `ResponseInFlight` instead of falsely settling the request as stale (#451, #456).
+            let (resolved, _in_flight_guard) = {
+                let mut runtime = self.runtime.lock().await;
+                let mut answering = self
+                    .answering_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if answering.contains(&request_id) {
+                    return Err(ProviderRuntimeError::ResponseInFlight {
+                        provider: self.provider.clone(),
+                        request_id,
+                    });
+                }
+                let Some(resolved) = runtime.resolve_permission_request(&request_id, decision)
+                else {
+                    return Err(ProviderRuntimeError::StaleRequest {
+                        provider: self.provider.clone(),
+                        detail: format!("Unknown pending approval request: {request_id}"),
+                        request_id,
+                    });
+                };
+                answering.insert(request_id.clone());
+                (
+                    resolved,
+                    ClaudeInFlightRequestGuard {
+                        answering: Arc::clone(&self.answering_requests),
+                        request_id: request_id.clone(),
+                    },
+                )
+            };
+            let write_result = self
+                .reply_to_request(
+                    &resolved.wire_request_id,
+                    &request_id,
+                    &resolved.response,
+                    &resolved.cancel_token,
+                )
+                .await;
+            self.runtime
                 .lock()
                 .await
-                .resolve_permission_request(&request_id, decision)
-            else {
-                return Err(ProviderRuntimeError::Provider {
-                    provider: self.provider.clone(),
-                    detail: format!("Unknown pending approval request: {request_id}"),
-                });
-            };
-            self.reply_to_request(&request_id, &resolved.response)
-                .await?;
+                .clear_wire_token_if_current(&resolved.wire_request_id, resolved.wire_generation);
+            write_result?;
             self.publish_request_events(resolved.events).await;
             Ok(())
         })
@@ -23295,25 +23831,64 @@ impl ProviderDriver for ClaudeDriver {
         disposition: crate::provider::UserInputResponseDisposition,
     ) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
         Box::pin(async move {
-            let Some(resolved) = self
-                .runtime
-                .lock()
-                .await
-                .resolve_user_input_request_with_disposition(&request_id, answers, disposition)
-            else {
-                return Err(ProviderRuntimeError::Provider {
-                    provider: self.provider.clone(),
-                    detail: format!("Unknown pending user-input request: {request_id}"),
-                });
+            let (resolved, _in_flight_guard) = {
+                let mut runtime = self.runtime.lock().await;
+                let mut answering = self
+                    .answering_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if answering.contains(&request_id) {
+                    return Err(ProviderRuntimeError::ResponseInFlight {
+                        provider: self.provider.clone(),
+                        request_id,
+                    });
+                }
+                let Some(resolved) = runtime.resolve_user_input_request_with_disposition(
+                    &request_id,
+                    answers,
+                    disposition,
+                ) else {
+                    return Err(ProviderRuntimeError::StaleRequest {
+                        provider: self.provider.clone(),
+                        detail: format!("Unknown pending user-input request: {request_id}"),
+                        request_id,
+                    });
+                };
+                answering.insert(request_id.clone());
+                (
+                    resolved,
+                    ClaudeInFlightRequestGuard {
+                        answering: Arc::clone(&self.answering_requests),
+                        request_id: request_id.clone(),
+                    },
+                )
             };
             // The answers go back as the tool's input, which is how Claude reads them.
-            self.reply_to_request(
-                &request_id,
-                &json!({ "behavior": "allow", "updatedInput": resolved.updated_input }),
-            )
-            .await?;
+            let write_result = self
+                .reply_to_request(
+                    &resolved.wire_request_id,
+                    &request_id,
+                    &json!({ "behavior": "allow", "updatedInput": resolved.updated_input }),
+                    &resolved.cancel_token,
+                )
+                .await;
+            self.runtime
+                .lock()
+                .await
+                .clear_wire_token_if_current(&resolved.wire_request_id, resolved.wire_generation);
+            write_result?;
             self.publish_request_events(resolved.events).await;
             Ok(())
+        })
+    }
+    fn holds_unsettled_work(&self) -> BoxRuntimeFuture<'_, bool> {
+        Box::pin(async move {
+            self.runtime.lock().await.has_pending_requests()
+                || !self
+                    .answering_requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty()
         })
     }
     fn set_mode(&self, mode: String) -> BoxRuntimeFuture<'_, Result<(), ProviderRuntimeError>> {
@@ -24111,26 +24686,74 @@ fn claude_test_writer() -> ClaudeWriter {
 /// actor awaits an approval for every session, so the write is bounded like an interrupt.
 const CLAUDE_CONTROL_REPLY_TIMEOUT: Duration = PROVIDER_INTERRUPT_SETTLEMENT_TIMEOUT;
 
-/// Writes one `control_response` frame. A timeout or a failed write is an error: the caller
-/// then knows the answer may not have reached Claude.
-async fn write_claude_control_reply(
+enum ClaudeControlReplyWriteError {
+    Superseded,
+    Io(std::io::Error),
+}
+
+/// Writes one `control_response` frame. Observes `cancel_token` across lock acquisition and
+/// before byte 0 is written so a superseded or withdrawn request never leaks onto a reused wire
+/// ID when stdin drains (#451, #456).
+async fn write_claude_control_reply_cancellable(
     writer: &ClaudeWriter,
     response: &Value,
-) -> Result<(), std::io::Error> {
-    let mut bytes = serde_json::to_vec(response)?;
+    cancel_token: Option<&CancellationToken>,
+) -> Result<(), ClaudeControlReplyWriteError> {
+    if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ClaudeControlReplyWriteError::Superseded);
+    }
+    let mut bytes = serde_json::to_vec(response).map_err(|err| {
+        ClaudeControlReplyWriteError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    })?;
     bytes.push(b'\n');
     let write = async {
-        let mut writer = writer.lock().await;
-        writer.write_all(&bytes).await?;
-        writer.flush().await
+        let mut guard = tokio::select! {
+            biased;
+            () = async {
+                match cancel_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(ClaudeControlReplyWriteError::Superseded),
+            guard = writer.lock() => guard,
+        };
+        if cancel_token.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ClaudeControlReplyWriteError::Superseded);
+        }
+        let first_written = tokio::select! {
+            biased;
+            () = async {
+                match cancel_token {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(ClaudeControlReplyWriteError::Superseded),
+            result = guard.write(&bytes) => result.map_err(ClaudeControlReplyWriteError::Io)?,
+        };
+        if first_written == 0 && !bytes.is_empty() {
+            return Err(ClaudeControlReplyWriteError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            )));
+        }
+        if first_written < bytes.len() {
+            guard
+                .write_all(&bytes[first_written..])
+                .await
+                .map_err(ClaudeControlReplyWriteError::Io)?;
+        }
+        guard
+            .flush()
+            .await
+            .map_err(ClaudeControlReplyWriteError::Io)
     };
     tokio::time::timeout(CLAUDE_CONTROL_REPLY_TIMEOUT, write)
         .await
         .map_err(|_| {
-            std::io::Error::new(
+            ClaudeControlReplyWriteError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "Claude did not read the answer in time",
-            )
+            ))
         })?
 }
 
@@ -24207,18 +24830,33 @@ async fn emit_claude_value(
     // Answers the runtime gives by itself to a request from Claude. Written off this loop, so
     // a slow stdin cannot hold back Claude's output.
     let control_responses = std::mem::take(&mut output.control_responses);
+    let control_response_tokens = std::mem::take(&mut output.control_response_tokens);
     if !control_responses.is_empty() {
         let writer = writer.clone();
         let cancellation = cancellation.clone();
+        let runtime = Arc::clone(runtime);
         tokio::spawn(async move {
-            for response in control_responses {
-                if write_claude_control_reply(&writer, &response)
-                    .await
-                    .is_err()
-                {
-                    // Claude waits for this answer and cannot get it: end the session.
-                    cancellation.cancel();
-                    return;
+            for (index, response) in control_responses.into_iter().enumerate() {
+                let token_info = control_response_tokens.get(index);
+                let result = write_claude_control_reply_cancellable(
+                    &writer,
+                    &response,
+                    token_info.map(|(_, _, token)| token),
+                )
+                .await;
+                if let Some((wire_id, wire_gen, _)) = token_info {
+                    runtime
+                        .lock()
+                        .await
+                        .clear_wire_token_if_current(wire_id, *wire_gen);
+                }
+                match result {
+                    Ok(()) | Err(ClaudeControlReplyWriteError::Superseded) => {}
+                    Err(ClaudeControlReplyWriteError::Io(_)) => {
+                        // Claude waits for this answer and cannot get it: end the session.
+                        cancellation.cancel();
+                        return;
+                    }
                 }
             }
         });
@@ -42052,10 +42690,18 @@ while IFS= read -r line; do
         printf '%s\n' "$!" > "$BIBCODE_TEST_DESCENDANT_PID"
         continue
       fi
+      has_pps=0
+      for arg in "$@"; do
+        [ "$arg" = "--process-per-session" ] && has_pps=1
+      done
+      mcp_caps=""
+      if [ "$has_pps" -eq 1 ] && [ -z "$BIBCODE_TEST_DISABLE_HTTP_MCP" ]; then
+        mcp_caps=',"mcpCapabilities":{"http":true}'
+      fi
       if [ -n "$BIBCODE_TEST_NO_RESUME" ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true%s},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "$mcp_caps" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
       else
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{}}%s},"agentInfo":{"name":"fixture","version":"%s"}}}\n' "$id" "$mcp_caps" "${BIBCODE_TEST_AGY_VERSION:-1.5.13}"
       fi ;;
     *'"method":"session/new"'*)
       [ -z "$BIBCODE_TEST_SIGNED_OUT" ] || { printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$id"; continue; }
@@ -42178,6 +42824,76 @@ done
                 ["initialize", "session/new", "session/set_config_option"],
                 "{instance}: no authenticate, and the approval mode is written"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_chat_with_http_mcp_uses_process_per_session_and_respects_capability() {
+        for (disable_cap, expected_forwarded) in [(false, true), (true, false)] {
+            let temp = TempDir::new().expect("provider fixture directory");
+            let argv = temp.path().join("argv");
+            let requests = temp.path().join("requests.jsonl");
+            let factory = super::NativeProviderDriverFactory::new(temp.path().join("attachments"));
+            let mut request = native_launch(&temp, "antigravity");
+            request.binary_path = executable_fixture(&temp, "agy", ANTIGRAVITY_FIXTURE)
+                .to_string_lossy()
+                .into_owned();
+            request.mcp = Some(super::ProviderMcpConfig {
+                endpoint: "http://127.0.0.1:43210/mcp".to_owned(),
+                authorization_header: "Bearer test-token".to_owned(),
+                provider_session_id: "sess-1".to_owned(),
+            });
+            request.environment.insert(
+                "BIBCODE_TEST_ARGV_CAPTURE".to_owned(),
+                argv.to_string_lossy().into_owned(),
+            );
+            request.environment.insert(
+                "BIBCODE_TEST_REQUEST_CAPTURE".to_owned(),
+                requests.to_string_lossy().into_owned(),
+            );
+            if disable_cap {
+                request
+                    .environment
+                    .insert("BIBCODE_TEST_DISABLE_HTTP_MCP".to_owned(), "1".to_owned());
+            }
+            let driver = super::AntigravityDriver::spawn(
+                request,
+                factory.attachments.clone(),
+                factory.attribution.clone(),
+            )
+            .await
+            .expect("the Antigravity fixture spawns");
+            driver.start().await.expect("the chat starts");
+            driver.shutdown().await.expect("fixture shutdown");
+
+            let argv = std::fs::read_to_string(&argv).expect("argv captured");
+            let mut lines = argv.lines();
+            assert_eq!(
+                lines.next(),
+                Some("acp --process-per-session"),
+                "HTTP MCP launch must pass --process-per-session"
+            );
+            let session_new = std::fs::read_to_string(&requests)
+                .expect("requests captured")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|message| message["method"].as_str() == Some("session/new"))
+                .expect("session/new request captured");
+            let forwarded = session_new["params"]["mcpServers"]
+                .as_array()
+                .expect("mcpServers array");
+            if expected_forwarded {
+                assert_eq!(forwarded.len(), 1);
+                assert_eq!(forwarded[0]["name"], "bibcode");
+                assert_eq!(forwarded[0]["type"], "http");
+                assert_eq!(forwarded[0]["url"], "http://127.0.0.1:43210/mcp");
+            } else {
+                assert!(
+                    forwarded.is_empty(),
+                    "must still drop mcpServers when initialize omits mcpCapabilities.http"
+                );
+            }
         }
     }
 
@@ -44972,6 +45688,7 @@ done
             None,
             "Provider session ended when BiBCode stopped.",
             "2026-07-16T00:00:05Z".to_owned(),
+            None,
         )
         .await
         .expect("reconcile");
@@ -45909,6 +46626,150 @@ done
             "unexpected Grok error message: {:?}",
             final_session.last_error
         );
+    }
+
+    #[tokio::test]
+    async fn session_is_confirmed_idle_returns_false_while_approval_or_user_input_is_open() {
+        let database = Database::open_in_memory().await.expect("database");
+        database
+            .call(|connection| {
+                run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let engine = super::OrchestrationEngine::start(database, EngineOptions::default())
+            .await
+            .expect("engine");
+        let created_at = "2026-12-04T00:00:00Z";
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "project.create", "commandId": "p1", "projectId": "proj-idle",
+                    "title": "Idle", "workspaceRoot": "/tmp/idle",
+                    "defaultModelSelection": { "provider": "codex", "model": "gpt-5" },
+                    "createdAt": created_at
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.create", "commandId": "t1", "threadId": "thread-idle",
+                    "projectId": "proj-idle", "title": "Idle thread",
+                    "modelSelection": { "provider": "codex", "model": "gpt-5" },
+                    "runtimeMode": "approval-required", "interactionMode": "default",
+                    "branch": null, "worktreePath": null, "createdAt": created_at
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.session.set", "commandId": "s1", "threadId": "thread-idle",
+                    "createdAt": created_at,
+                    "session": {
+                        "threadId": "thread-idle", "status": "ready", "providerName": "claudeAgent",
+                        "runtimeMode": "approval-required", "activeTurnId": null,
+                        "lastError": null, "updatedAt": created_at
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let seqs = std::collections::HashMap::new();
+        assert!(
+            super::session_is_confirmed_idle(&engine.repositories(), &seqs, "thread-idle")
+                .await
+                .unwrap(),
+            "ready session with no open requests is confirmed idle"
+        );
+
+        // Open approval prevents idle suspension.
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append", "commandId": "a1", "threadId": "thread-idle",
+                    "createdAt": created_at,
+                    "activity": {
+                        "id": "a1", "tone": "approval", "kind": "approval.requested",
+                        "summary": "Approve?", "payload": { "requestId": "apr-1", "requestKind": "command" },
+                        "createdAt": created_at
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !super::session_is_confirmed_idle(&engine.repositories(), &seqs, "thread-idle")
+                .await
+                .unwrap(),
+            "open approval must prevent idle suspension"
+        );
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append", "commandId": "a2", "threadId": "thread-idle",
+                    "createdAt": created_at,
+                    "activity": {
+                        "id": "a2", "tone": "approval", "kind": "approval.resolved",
+                        "summary": "Approved", "payload": { "requestId": "apr-1", "decision": "accept" },
+                        "createdAt": created_at
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            super::session_is_confirmed_idle(&engine.repositories(), &seqs, "thread-idle")
+                .await
+                .unwrap(),
+        );
+
+        // Open user-input request also prevents idle suspension.
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append", "commandId": "q1", "threadId": "thread-idle",
+                    "createdAt": created_at,
+                    "activity": {
+                        "id": "q1", "tone": "info", "kind": "user-input.requested",
+                        "summary": "Question", "payload": { "requestId": "q-1", "questions": [] },
+                        "createdAt": created_at
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !super::session_is_confirmed_idle(&engine.repositories(), &seqs, "thread-idle")
+                .await
+                .unwrap(),
+            "open user-input must prevent idle suspension"
+        );
+
+        // Clean shutdown/relaunch of a non-resumable driver expires orphaned requests.
+        let expired = engine
+            .expire_open_requests_for_session_shutdown("thread-idle", "restarted", "shutdown-1")
+            .await
+            .unwrap();
+        assert_eq!(expired, 1);
+        assert!(
+            super::session_is_confirmed_idle(&engine.repositories(), &seqs, "thread-idle")
+                .await
+                .unwrap(),
+            "after shutdown expiry the thread has no open requests and is idle"
+        );
+        engine.shutdown().await;
     }
 }
 

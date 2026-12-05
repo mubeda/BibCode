@@ -236,15 +236,20 @@ pub struct UserInputRequestInput {
 }
 
 /// What a resolved approval tells Claude: the body of the `control_response`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ResolvedPermission {
+    pub wire_request_id: String,
+    pub wire_generation: u64,
+    pub cancel_token: CancellationToken,
     pub response: Value,
     pub events: Vec<CanonicalEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ResolvedUserInput {
+    pub wire_request_id: String,
+    pub wire_generation: u64,
+    pub cancel_token: CancellationToken,
     pub updated_input: Value,
     pub events: Vec<CanonicalEvent>,
 }
@@ -282,6 +287,9 @@ struct InFlightTool {
 
 #[derive(Debug, Clone)]
 struct PendingApproval {
+    wire_request_id: String,
+    wire_generation: u64,
+    cancel_token: CancellationToken,
     provider_item_id: String,
     /// The turn that asked, which may have ended by the time the request is settled.
     turn_id: Option<String>,
@@ -290,6 +298,9 @@ struct PendingApproval {
 
 #[derive(Debug, Clone)]
 struct PendingUserInput {
+    wire_request_id: String,
+    wire_generation: u64,
+    cancel_token: CancellationToken,
     provider_item_id: String,
     turn_id: Option<String>,
     original_input: Value,
@@ -1588,6 +1599,9 @@ pub struct ClaudeRuntimeOutput {
     /// `control_response` frames the driver must write to Claude: answers the runtime gives by
     /// itself to a request Claude sent.
     pub control_responses: Vec<Value>,
+    /// Per-response wire cancellation tokens aligned 1:1 with `control_responses` so superseded
+    /// or withdrawn automatic denials cancel before byte 0 (#451, #456).
+    pub control_response_tokens: Vec<(String, u64, CancellationToken)>,
     pub activity: Vec<ProviderActivityMutation>,
     pub native_event_id: Option<String>,
     /// How much work Claude runs outside a turn (live background tasks, answers it owes), when
@@ -1636,6 +1650,14 @@ pub struct ClaudeProviderRuntime {
     open_reasoning_blocks: BTreeSet<(Option<String>, u64)>,
     pending_approvals: BTreeMap<String, PendingApproval>,
     pending_user_inputs: BTreeMap<String, PendingUserInput>,
+    /// Tracks all previously allocated public request IDs in this runtime so generated handles can
+    /// never collide with a distinct raw wire ID (#451, #456).
+    used_public_request_ids: BTreeSet<String>,
+    next_wire_generation: u64,
+    /// Active cancellation token per wire `request_id` (plus its owning turn) so reuse,
+    /// withdrawal, or turn end cancels any unwritten in-flight stdin reply before byte 0
+    /// (#451, #456).
+    active_wire_tokens: BTreeMap<String, (u64, CancellationToken, Option<String>)>,
     in_flight_tools: BTreeMap<String, InFlightTool>,
     background_tasks: ClaudeBackgroundTasks,
     activity_tracker: ClaudeActivityTracker,
@@ -1717,6 +1739,9 @@ impl ClaudeProviderRuntime {
             open_reasoning_blocks: BTreeSet::new(),
             pending_approvals: BTreeMap::new(),
             pending_user_inputs: BTreeMap::new(),
+            used_public_request_ids: BTreeSet::new(),
+            next_wire_generation: 0,
+            active_wire_tokens: BTreeMap::new(),
             in_flight_tools: BTreeMap::new(),
             background_tasks: ClaudeBackgroundTasks::default(),
             activity_tracker,
@@ -2192,6 +2217,7 @@ impl ClaudeProviderRuntime {
             }
             return ClaudeRuntimeOutput {
                 control_responses: Vec::new(),
+                control_response_tokens: Vec::new(),
                 events: Vec::new(),
                 activity,
                 native_event_id: has_control_effects
@@ -2298,6 +2324,7 @@ impl ClaudeProviderRuntime {
         };
         ClaudeRuntimeOutput {
             control_responses: Vec::new(),
+            control_response_tokens: Vec::new(),
             events,
             activity,
             native_event_id: has_control_effects
@@ -2558,6 +2585,7 @@ impl ClaudeProviderRuntime {
         });
         ClaudeRuntimeOutput {
             control_responses: Vec::new(),
+            control_response_tokens: Vec::new(),
             events: Vec::new(),
             activity,
             native_event_id: Some(recovered.native_event_id),
@@ -2628,15 +2656,31 @@ impl ClaudeProviderRuntime {
                 match tool_name.as_str() {
                     // The plan is read from the tool call and reviewed in BiBCode, so Claude's
                     // own approval of it is never given here.
-                    "ExitPlanMode" => output.control_responses.push(control_response(
-                        request_id,
-                        &json!({ "behavior": "deny", "message": EXIT_PLAN_MODE_DENIAL }),
-                    )),
+                    "ExitPlanMode" => {
+                        output.events = self.retire_pending_for_wire_id(request_id);
+                        let (wire_gen, token) = self.register_wire_token(request_id);
+                        output.control_responses.push(control_response(
+                            request_id,
+                            &json!({ "behavior": "deny", "message": EXIT_PLAN_MODE_DENIAL }),
+                        ));
+                        output.control_response_tokens.push((
+                            request_id.to_owned(),
+                            wire_gen,
+                            token,
+                        ));
+                    }
                     _ if self.auto_decline_code_review => {
+                        output.events = self.retire_pending_for_wire_id(request_id);
+                        let (wire_gen, token) = self.register_wire_token(request_id);
                         output.control_responses.push(control_response(
                             request_id,
                             &json!({ "behavior": "deny", "message": CODE_REVIEW_DENIAL }),
-                        ))
+                        ));
+                        output.control_response_tokens.push((
+                            request_id.to_owned(),
+                            wire_gen,
+                            token,
+                        ));
                     }
                     "AskUserQuestion" => {
                         output.events = self.open_user_input_request(
@@ -2670,22 +2714,122 @@ impl ClaudeProviderRuntime {
         }
     }
 
+    /// Removes an active wire-ID cancellation token once its stdin reply finishes flushing,
+    /// checking the monotonic generation so cleanup can never erase a replacement opening's token.
+    pub fn clear_wire_token_if_current(&mut self, wire_request_id: &str, expected_generation: u64) {
+        if self
+            .active_wire_tokens
+            .get(wire_request_id)
+            .is_some_and(|(gen_id, _, _)| *gen_id == expected_generation)
+        {
+            self.active_wire_tokens.remove(wire_request_id);
+        }
+    }
+
+    fn register_wire_token(&mut self, wire_request_id: &str) -> (u64, CancellationToken) {
+        if let Some((_, prev_token, _)) = self.active_wire_tokens.remove(wire_request_id) {
+            prev_token.cancel();
+        }
+        self.next_wire_generation = self.next_wire_generation.saturating_add(1);
+        let generation = self.next_wire_generation;
+        let token = CancellationToken::new();
+        self.active_wire_tokens.insert(
+            wire_request_id.to_owned(),
+            (generation, token.clone(), self.current_turn_id.clone()),
+        );
+        (generation, token)
+    }
+
+    fn retire_pending_for_wire_id(&mut self, wire_request_id: &str) -> Vec<CanonicalEvent> {
+        let mut retired_events = Vec::new();
+        let retired_approvals: Vec<String> = self
+            .pending_approvals
+            .iter()
+            .filter(|(_, entry)| entry.wire_request_id == wire_request_id)
+            .map(|(public_id, _)| public_id.clone())
+            .collect();
+        for public_id in retired_approvals {
+            if let Some(old) = self.pending_approvals.remove(&public_id) {
+                old.cancel_token.cancel();
+                retired_events.push(self.event(
+                    "request.resolved",
+                    old.turn_id,
+                    Some(public_id),
+                    Some(json!({ "providerItemId": old.provider_item_id })),
+                    json!({ "decision": "expired" }),
+                ));
+            }
+        }
+        let retired_questions: Vec<String> = self
+            .pending_user_inputs
+            .iter()
+            .filter(|(_, entry)| entry.wire_request_id == wire_request_id)
+            .map(|(public_id, _)| public_id.clone())
+            .collect();
+        for public_id in retired_questions {
+            if let Some(old) = self.pending_user_inputs.remove(&public_id) {
+                old.cancel_token.cancel();
+                retired_events.push(self.event(
+                    "user-input.expired",
+                    old.turn_id,
+                    Some(public_id),
+                    Some(json!({ "providerItemId": old.provider_item_id })),
+                    json!({}),
+                ));
+            }
+        }
+        retired_events
+    }
+
+    /// Allocates a collision-free public request ID and per-opening cancellation token for an
+    /// incoming wire `request_id`, cancelling any unwritten in-flight reply and retiring any
+    /// still-open approval/question carrying the same wire ID.
+    fn allocate_public_request_id(
+        &mut self,
+        wire_request_id: &str,
+    ) -> (String, u64, CancellationToken, Vec<CanonicalEvent>) {
+        let retired_events = self.retire_pending_for_wire_id(wire_request_id);
+        let (generation, token) = self.register_wire_token(wire_request_id);
+        let public_id = if self
+            .used_public_request_ids
+            .insert(wire_request_id.to_owned())
+        {
+            wire_request_id.to_owned()
+        } else {
+            let mut suffix = generation;
+            loop {
+                let candidate = format!("{wire_request_id}#bibcode-{suffix}");
+                if self.used_public_request_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix = suffix.saturating_add(1);
+            }
+        };
+        (public_id, generation, token, retired_events)
+    }
+
     pub fn open_permission_request(
         &mut self,
         input: PermissionRequestInput,
         request_id: &str,
     ) -> Vec<CanonicalEvent> {
+        let (public_request_id, wire_generation, cancel_token, mut events) =
+            self.allocate_public_request_id(request_id);
         let provider_item_id = input.tool_use_id.clone();
         let tool_name = input.tool_name.clone();
         let tool_input = input.input.clone();
         let suggestions = input.suggestions.clone();
         self.pending_approvals.insert(
-            request_id.to_owned(),
+            public_request_id.clone(),
             PendingApproval {
+                wire_request_id: request_id.to_owned(),
+                wire_generation,
+                cancel_token,
                 provider_item_id: provider_item_id.clone(),
                 turn_id: self.current_turn_id.clone(),
                 raw: json!({
-                    "requestId": request_id,
+                    "requestId": public_request_id,
+                    "wireRequestId": request_id,
                     "providerItemId": provider_item_id,
                     "toolName": tool_name,
                     "input": tool_input,
@@ -2703,13 +2847,14 @@ impl ClaudeProviderRuntime {
         if let Some(detail) = permission_request_detail(&input.tool_name, &input.input) {
             payload["detail"] = json!(detail);
         }
-        vec![self.event(
+        events.push(self.event(
             "request.opened",
             self.current_turn_id.clone(),
-            Some(request_id.to_owned()),
+            Some(public_request_id),
             Some(json!({ "providerItemId": input.tool_use_id })),
             payload,
-        )]
+        ));
+        events
     }
 
     /// Settles a pending approval: the reply for Claude and the event that closes the card.
@@ -2772,7 +2917,13 @@ impl ClaudeProviderRuntime {
             Some(json!({ "providerItemId": pending.provider_item_id })),
             payload,
         )];
-        Some(ResolvedPermission { response, events })
+        Some(ResolvedPermission {
+            wire_request_id: pending.wire_request_id,
+            wire_generation: pending.wire_generation,
+            cancel_token: pending.cancel_token,
+            response,
+            events,
+        })
     }
 
     pub fn open_user_input_request(
@@ -2780,28 +2931,35 @@ impl ClaudeProviderRuntime {
         input: UserInputRequestInput,
         request_id: &str,
     ) -> Vec<CanonicalEvent> {
+        let (public_request_id, wire_generation, cancel_token, mut events) =
+            self.allocate_public_request_id(request_id);
         let questions = normalize_questions(&input.input);
         let provider_item_id = input.tool_use_id.clone();
         self.pending_user_inputs.insert(
-            request_id.to_owned(),
+            public_request_id.clone(),
             PendingUserInput {
+                wire_request_id: request_id.to_owned(),
+                wire_generation,
+                cancel_token,
                 provider_item_id: provider_item_id.clone(),
                 turn_id: self.current_turn_id.clone(),
                 original_input: input.input.clone(),
                 raw: json!({
-                    "requestId": request_id,
+                    "requestId": public_request_id,
+                    "wireRequestId": request_id,
                     "providerItemId": provider_item_id,
                     "questions": questions.clone(),
                 }),
             },
         );
-        vec![self.event(
+        events.push(self.event(
             "user-input.requested",
             self.current_turn_id.clone(),
-            Some(request_id.to_owned()),
+            Some(public_request_id),
             Some(json!({ "providerItemId": input.tool_use_id })),
             json!({ "questions": questions }),
-        )]
+        ));
+        events
     }
 
     /// Settles a pending question. `None` when it is not pending, as for an approval.
@@ -2895,24 +3053,56 @@ impl ClaudeProviderRuntime {
             resolved_payload,
         )];
         Some(ResolvedUserInput {
+            wire_request_id: pending.wire_request_id,
+            wire_generation: pending.wire_generation,
+            cancel_token: pending.cancel_token,
             updated_input,
             events,
         })
     }
 
-    /// Closes a request Claude withdrew, or that its owner (the turn or the process) left
-    /// behind. Nothing is written to Claude for it. Empty when the request is not pending.
-    pub fn cancel_request(&mut self, request_id: &str) -> Vec<CanonicalEvent> {
-        if let Some(pending) = self.pending_approvals.remove(request_id) {
+    /// Closes a request Claude withdrew over `control_cancel_request`. Matches exclusively by
+    /// wire `request_id` so a crafted wire ID cannot cancel a distinct request's public handle.
+    pub fn cancel_request(&mut self, wire_request_id: &str) -> Vec<CanonicalEvent> {
+        if let Some((_, token, _)) = self.active_wire_tokens.remove(wire_request_id) {
+            token.cancel();
+        }
+        let approval_key = self
+            .pending_approvals
+            .iter()
+            .find_map(|(public_id, entry)| {
+                (entry.wire_request_id == wire_request_id).then(|| public_id.clone())
+            });
+        if let Some(public_id) = approval_key {
+            return self.cancel_public_request(&public_id);
+        }
+        let question_key = self
+            .pending_user_inputs
+            .iter()
+            .find_map(|(public_id, entry)| {
+                (entry.wire_request_id == wire_request_id).then(|| public_id.clone())
+            });
+        if let Some(public_id) = question_key {
+            return self.cancel_public_request(&public_id);
+        }
+        Vec::new()
+    }
+
+    fn cancel_public_request(&mut self, public_id: &str) -> Vec<CanonicalEvent> {
+        if let Some(pending) = self.pending_approvals.remove(public_id) {
+            pending.cancel_token.cancel();
+            self.clear_wire_token_if_current(&pending.wire_request_id, pending.wire_generation);
             return vec![self.event(
                 "request.resolved",
                 pending.turn_id,
-                Some(request_id.to_owned()),
+                Some(public_id.to_owned()),
                 Some(json!({ "providerItemId": pending.provider_item_id })),
                 json!({ "decision": Decision::Cancel }),
             )];
         }
-        if let Some(pending) = self.pending_user_inputs.remove(request_id) {
+        if let Some(pending) = self.pending_user_inputs.remove(public_id) {
+            pending.cancel_token.cancel();
+            self.clear_wire_token_if_current(&pending.wire_request_id, pending.wire_generation);
             let pending_questions = pending
                 .raw
                 .get("questions")
@@ -2930,7 +3120,7 @@ impl ClaudeProviderRuntime {
             return vec![self.event(
                 "user-input.resolved",
                 pending.turn_id,
-                Some(request_id.to_owned()),
+                Some(public_id.to_owned()),
                 Some(json!({ "providerItemId": pending.provider_item_id })),
                 payload,
             )];
@@ -2940,6 +3130,11 @@ impl ClaudeProviderRuntime {
 
     /// Closes every pending request. A request belongs to the Claude process and the turn that
     /// asked, so an interrupt or the end of the process leaves nobody to answer it.
+    #[must_use]
+    pub fn has_pending_requests(&self) -> bool {
+        !self.pending_approvals.is_empty() || !self.pending_user_inputs.is_empty()
+    }
+
     pub fn cancel_pending_requests(&mut self) -> Vec<CanonicalEvent> {
         let request_ids = self
             .pending_approvals
@@ -2947,15 +3142,24 @@ impl ClaudeProviderRuntime {
             .chain(self.pending_user_inputs.keys())
             .cloned()
             .collect::<Vec<_>>();
-        request_ids
+        let events = request_ids
             .iter()
-            .flat_map(|request_id| self.cancel_request(request_id))
-            .collect()
+            .flat_map(|request_id| self.cancel_public_request(request_id))
+            .collect();
+        // Cancel any already-claimed in-flight stdin replies belonging to the ended/cancelled
+        // turn so they cannot flush after turn end if Claude later reuses the wire ID (#451, #456).
+        for (_, (_, token, _)) in std::mem::take(&mut self.active_wire_tokens) {
+            token.cancel();
+        }
+        events
     }
 
     pub fn handle_stream_failure(&mut self, error: &str) -> Vec<CanonicalEvent> {
         self.stop_turn_input();
         self.delivery_acknowledgement_cancellation.cancel();
+        for (_, (_, token, _)) in std::mem::take(&mut self.active_wire_tokens) {
+            token.cancel();
+        }
         self.follow_ups_after_turn = 0;
         self.follow_ups_carried = 0;
         self.follow_ups_awaiting_replay = 0;
@@ -3020,10 +3224,18 @@ impl ClaudeProviderRuntime {
             .into_iter()
             .filter_map(|value| {
                 let request_id = value.get("requestId")?.as_str()?.to_owned();
+                let wire_request_id = value
+                    .get("wireRequestId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| request_id.clone());
                 let provider_item_id = value.get("providerItemId")?.as_str()?.to_owned();
                 Some((
                     request_id,
                     PendingApproval {
+                        wire_request_id,
+                        wire_generation: 0,
+                        cancel_token: CancellationToken::new(),
                         provider_item_id,
                         turn_id: None,
                         raw: value,
@@ -3036,10 +3248,18 @@ impl ClaudeProviderRuntime {
             .into_iter()
             .filter_map(|value| {
                 let request_id = value.get("requestId")?.as_str()?.to_owned();
+                let wire_request_id = value
+                    .get("wireRequestId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| request_id.clone());
                 let provider_item_id = value.get("providerItemId")?.as_str()?.to_owned();
                 Some((
                     request_id,
                     PendingUserInput {
+                        wire_request_id,
+                        wire_generation: 0,
+                        cancel_token: CancellationToken::new(),
                         provider_item_id,
                         turn_id: None,
                         original_input: json!({

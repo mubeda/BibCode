@@ -27,6 +27,8 @@ interface CenterTerminalPanelProps {
   workspaceUnavailable?: string | null;
   /** False when no chat owns the terminal: no Add to chat, and links open without one. */
   chatThread?: boolean;
+  /** False when the terminal has no project workspace (e.g. standalone ServerTerminalPanel). */
+  hasWorkspace?: boolean;
   /** The session exists already: attach to it and never start one. */
   attachOnly?: boolean;
 }
@@ -54,6 +56,7 @@ export function CenterTerminalPanel({
   onClose,
   workspaceUnavailable = null,
   chatThread = true,
+  hasWorkspace = chatThread,
   attachOnly = false,
 }: CenterTerminalPanelProps) {
   const { terminalId, command, label } = surface;
@@ -106,6 +109,7 @@ export function CenterTerminalPanel({
       onCloseTerminal={onClose}
       onAddTerminalContext={onAddTerminalContext}
       chatThread={chatThread}
+      hasWorkspace={hasWorkspace}
       attachOnly={attachOnly}
       terminalLabelsById={terminalLabelsById}
       {...(terminalCommandsById ? { terminalCommandsById } : {})}

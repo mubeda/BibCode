@@ -63,9 +63,9 @@
       "verificationDate": "2026-09-04",
       "status": "partial",
       "ledgerClosure": {
-        "rows": 270,
+        "rows": 271,
         "statuses": {
-          "green": 144,
+          "green": 145,
           "current": 79,
           "blocked": 42,
           "removed": 5
@@ -310,7 +310,7 @@
   "inventorySummary": {
     "javascriptDirect": 100,
     "javascriptLedger": 102,
-    "rustRegistry": 141,
+    "rustRegistry": 142,
     "rustPath": 3,
     "rustGit": 1,
     "actions": 9,
@@ -2187,6 +2187,18 @@
       "notes": "Cross-platform active-interface enumeration for desktop remote endpoint discovery; filtering, normalization, deduplication, and ranking remain application-owned and fixture-tested."
     },
     {
+      "key": "rust:workspace:image",
+      "name": "image",
+      "current": "0.25.10",
+      "target": "0.25.10",
+      "channel": "stable",
+      "source": "https://crates.io/crates/image",
+      "cohort": "rust-desktop-clipboard",
+      "platforms": ["linux", "macos", "windows"],
+      "status": "green",
+      "notes": "Bounded raster decoding and PNG normalization for the desktop clipboard image bridge (#465); default features disabled with png, jpeg, gif, and webp enabled only."
+    },
+    {
       "key": "rust:workspace:junction",
       "name": "junction",
       "current": "2.0.0",
@@ -3367,9 +3379,9 @@
       "channel": "stable",
       "source": "https://crates.io/crates/png",
       "cohort": "ios-simulator-previews",
-      "platforms": ["macos"],
+      "platforms": ["linux", "macos", "windows"],
       "status": "green",
-      "notes": "PNG encoding of live iOS simulator screenshots for the MCP screenshot tool; already in Cargo.lock through other dependencies. Exact pin, released 2026-02-14 (at least 14 days before 2026-10-15); declared in [workspace.dependencies], consumed by the macOS-only target table in apps/server; covered by the device::ios tests and the opt-in tests/ios_simulator.rs."
+      "notes": "PNG encoding of live iOS simulator screenshots for the MCP screenshot tool and desktop clipboard image bridge tests (#465); declared in [workspace.dependencies], consumed by apps/server on macOS and apps/desktop dev-dependencies across all platforms."
     },
     {
       "key": "rust:workspace:prost",

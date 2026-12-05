@@ -9,6 +9,7 @@ import {
 import {
   createTerminalInputScheduler,
   createTerminalInputSchedulerRegistry,
+  encodeBinaryTerminalInputBase64,
   type TerminalInputScheduler,
   type TerminalInputSchedulerOrigin,
   type TerminalInputSendResult,
@@ -28,6 +29,7 @@ import {
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   TerminalImagePasteMimeType,
+  type TerminalInputEncoding,
   type TerminalLaunchCommand,
   type TerminalSize,
   type TerminalResizeInput,
@@ -48,6 +50,7 @@ import {
 } from "react";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { Button } from "~/components/ui/button";
+import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { type TerminalContextSelection } from "~/lib/terminalContext";
 import { isMacPlatform, randomUUID } from "~/lib/utils";
 import { useOpenInPreferredEditor } from "../editorPreferences";
@@ -55,14 +58,21 @@ import {
   collectWrappedTerminalLinkLine,
   extractTerminalLinks,
   fileUrlToPath,
+  findTerminalPathLinkAtCell,
   isNetworkPath,
   isTerminalLinkActivation,
   resolvePathLinkTarget,
   resolveWrappedTerminalLinkRange,
+  type TerminalPathLinkCellHit,
   terminalLinkLabelShowsUri,
   terminalPreviewFilePath,
   wrappedTerminalLinkRangeIntersectsBufferLine,
 } from "../terminal-links";
+import { resolveWorkspaceRelativeFilePath } from "./files/fileContextMenu.logic";
+import {
+  isContextMenuKeyboardShortcut,
+  useWorkspaceFileContextMenu,
+} from "./files/useWorkspaceFileContextMenu";
 import {
   isDiffToggleShortcut,
   isTerminalClearShortcut,
@@ -80,6 +90,7 @@ import { MAX_TERMINALS_PER_GROUP, type ThreadTerminalGroup } from "../types";
 import { readLocalApi } from "~/localApi";
 import { useAttachedTerminalSession } from "../state/terminalSessions";
 import { serverEnvironment } from "../state/server";
+import { usePrimaryEnvironmentId } from "../state/environments";
 import { previewEnvironment } from "../state/preview";
 import { terminalEnvironment } from "../state/terminal";
 import { assetEnvironment } from "../state/assets";
@@ -185,6 +196,7 @@ interface TerminalInputBinding {
         data: string,
         fallbackError: string,
         origin: TerminalInputSchedulerOrigin,
+        encoding?: TerminalInputEncoding,
       ) => Promise<TerminalInputSendResult>)
     | null;
   ordered: boolean;
@@ -331,11 +343,12 @@ function createTerminalInputWriter<A, E>(input: {
       readonly terminalId: string;
       readonly data: string;
       readonly userInputClaim?: string | null;
+      readonly encoding?: TerminalInputEncoding;
     };
   }) => Promise<AtomCommandResult<A, E>>;
 }): NonNullable<TerminalInputBinding["write"]> {
   const { environmentId, threadId, terminalId, run } = input;
-  return async (data, fallbackError, origin) => {
+  return async (data, fallbackError, origin, encoding) => {
     const result = await run({
       environmentId,
       input: {
@@ -343,6 +356,7 @@ function createTerminalInputWriter<A, E>(input: {
         terminalId,
         data,
         ...(origin === undefined ? {} : { userInputClaim: origin }),
+        ...(encoding === "base64" ? { encoding } : {}),
       },
     });
     return atomCommandTerminalInputResult(result, fallbackError);
@@ -355,7 +369,11 @@ export function enqueueTerminalInput<A, E>(input: {
   readonly terminalId: string;
   readonly data: string;
   readonly fallbackError: string;
-  readonly write: (data: string) => Promise<AtomCommandResult<A, E>>;
+  readonly write: (
+    data: string,
+    origin?: string | null,
+    encoding?: TerminalInputEncoding,
+  ) => Promise<AtomCommandResult<A, E>>;
   readonly onWriteError?: ((error: unknown) => void) | undefined;
 }): void {
   if (input.data.length === 0) return;
@@ -370,9 +388,11 @@ export function enqueueTerminalInput<A, E>(input: {
     return;
   }
   // A mounted renderer's writer keeps marking who produced its input (#348).
+  // When detached, preserve queued frames' origin and binary encoding so an unmounted
+  // renderer's queued mouse report is never flushed as literal base64 text (#461).
   if (binding.renderer === null) {
-    binding.write = async (data, fallbackError) =>
-      atomCommandTerminalInputResult(await input.write(data), fallbackError);
+    binding.write = async (data, fallbackError, origin, encoding) =>
+      atomCommandTerminalInputResult(await input.write(data, origin, encoding), fallbackError);
   }
   binding.pendingFallbacks.push({
     remaining: input.data.length,
@@ -519,7 +539,7 @@ function acquireTerminalInputBinding(inputKey: string): {
       maxPendingBytes: 1024 * 1024,
       stopOnError: () => keyedBinding.ordered,
       onReset: () => keyedBinding.resetInput?.(),
-      send: async (data, origin) => {
+      send: async (data, origin, encoding) => {
         const generation = keyedBinding.generation;
         let remaining = data.length;
         let fallbackError = "Terminal write failed";
@@ -565,7 +585,7 @@ function acquireTerminalInputBinding(inputKey: string): {
         }
         let result: TerminalInputSendResult;
         try {
-          result = await write(data, fallbackError, origin);
+          result = await write(data, fallbackError, origin, encoding);
         } catch (error) {
           notifyFallbackFailures(error);
           throw error;
@@ -602,7 +622,7 @@ function acquireTerminalInputBinding(inputKey: string): {
     });
 
     return {
-      enqueue: (data, origin) => rawScheduler.enqueue(data, origin),
+      enqueue: (data, origin, encoding) => rawScheduler.enqueue(data, origin, encoding),
       reserve: (origin) => rawScheduler.reserve(origin),
       reset: () => {
         keyedBinding.generation += 1;
@@ -988,6 +1008,8 @@ interface TerminalViewportProps {
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
   /** False when no chat owns the terminal: no Add to chat, and links open without one. */
   chatThread?: boolean;
+  /** False when the terminal has no project workspace (e.g. standalone ServerTerminalPanel). */
+  hasWorkspace?: boolean;
   /** The session exists already: attach to it and never start one (no working directory). */
   attachOnly?: boolean;
   focusRequestId: number;
@@ -1040,6 +1062,7 @@ export function TerminalViewport({
   onSessionExited,
   onAddTerminalContext,
   chatThread = true,
+  hasWorkspace = chatThread,
   attachOnly = false,
   focusRequestId,
   autoFocus,
@@ -1155,6 +1178,27 @@ export function TerminalViewport({
   const readWorkspaceUnavailable = useEffectEvent(() => workspaceUnavailable);
   const readHasThread = useEffectEvent(() => chatThread && threadRef.threadId.length > 0);
   const readChatThread = useEffectEvent(() => chatThread);
+  const readHasWorkspace = useEffectEvent(() => hasWorkspace && workspaceUnavailable === null);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const isPrimaryEnvironment =
+    typeof primaryEnvironmentId === "string" && primaryEnvironmentId === environmentId;
+  const canUsePrimaryExternalActions = isPrimaryEnvironment && workspaceUnavailable === null;
+  const readIsPrimaryEnvironment = useEffectEvent(() => canUsePrimaryExternalActions);
+  const {
+    showWorkspaceFileContextMenu,
+    openFromKeyboard: openWorkspaceFileContextMenuFromKeyboard,
+  } = useWorkspaceFileContextMenu({
+    environmentId,
+    threadRef: chatThread ? threadRef : null,
+    workspaceRoot: hasWorkspace && workspaceUnavailable === null ? cwd : null,
+    hasWorkspace: hasWorkspace && workspaceUnavailable === null,
+    isPrimaryEnvironment: canUsePrimaryExternalActions,
+    availableEditors: serverConfig?.availableEditors ?? [],
+  });
+  const runTerminalFileContextMenu = useEffectEvent(showWorkspaceFileContextMenu);
+  const runTerminalFileContextMenuFromKeyboard = useEffectEvent(
+    openWorkspaceFileContextMenuFromKeyboard,
+  );
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
@@ -1692,6 +1736,7 @@ export function TerminalViewport({
       setMirroringSize(next);
     };
     let mirrorScale = 1;
+    let mirrorOverflows = false;
     // A mirror never clips the owner's grid: it scales the whole xterm element down, which
     // keeps the grid's cells and both renderers intact. A negative bottom margin gives the
     // element its scaled height for scrolling, so below the floor the box scrolls from the
@@ -1709,13 +1754,16 @@ export function TerminalViewport({
         appliedSize !== null &&
         fitted !== null &&
         (appliedSize.rows * scale > fitted.rows || appliedSize.cols * scale > fitted.cols);
+      const wasOverflowing = mirrorOverflows;
       mirrorScale = scale;
+      mirrorOverflows = overflows;
       element.style.transformOrigin = scale < 1 ? "0 0" : "";
       element.style.transform = scale < 1 ? `scale(${scale})` : "";
       element.style.marginBottom = scale < 1 ? `${(scale - 1) * element.offsetHeight}px` : "";
       element.style.pointerEvents = scale < 1 ? "none" : "";
       mount.style.overflow = overflows ? "auto" : "";
-      if (overflows) mount.scrollTop = mount.scrollHeight;
+      // Only pin the bottom rows when first entering overflow, never clobbering user scroll.
+      if (overflows && !wasOverflowing) mount.scrollTop = mount.scrollHeight;
     };
     let appliedSize: TerminalSize | null = null;
     // A server that hands the size over published it un-owned: it waits for use (#348).
@@ -2356,11 +2404,15 @@ export function TerminalViewport({
         ? sizeClaim
         : null;
     };
-    const sendTerminalInput = (data: string, fallbackError: string) => {
+    const sendTerminalInput = (
+      data: string,
+      fallbackError: string,
+      encoding?: TerminalInputEncoding,
+    ) => {
       if (!replyGuard.acceptInput()) return;
       if (inputBlocked() || data.length === 0) return;
       inputBinding.pendingFallbacks.push({ remaining: data.length, message: fallbackError });
-      inputScheduler.enqueue(data, inputOrigin(data));
+      inputScheduler.enqueue(data, inputOrigin(encoding === "base64" ? undefined : data), encoding);
     };
 
     terminal.attachCustomKeyEventHandler((event) => {
@@ -2515,6 +2567,10 @@ export function TerminalViewport({
       sendTerminalInput(data, "Terminal write failed");
     });
 
+    const binaryInputDisposable = terminal.onBinary((data) => {
+      sendTerminalInput(encodeBinaryTerminalInputBase64(data), "Terminal write failed", "base64");
+    });
+
     const selectionDisposable = terminal.onSelectionChange(() => {
       if (terminalRef.current?.hasSelection()) {
         return;
@@ -2522,17 +2578,402 @@ export function TerminalViewport({
       clearSelectionAction();
     });
 
+    const lastHoveredViewportCellRef: { current: { col: number; viewportRow: number } | null } = {
+      current: null,
+    };
+    const clearHoveredViewportCell = () => {
+      lastHoveredViewportCellRef.current = null;
+    };
+    const hoverScrollDisposable =
+      typeof terminal.onScroll === "function" ? terminal.onScroll(clearHoveredViewportCell) : null;
+
+    const pointerToViewportCell = (
+      event: MouseEvent,
+    ): { col: number; viewportRow: number } | null => {
+      const screen =
+        mount.querySelector<HTMLElement>(".xterm-screen") ??
+        (terminal.element as HTMLElement | null) ??
+        mount;
+      const rect = screen.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || terminal.cols <= 0 || terminal.rows <= 0) {
+        return null;
+      }
+      const xtermCore = (
+        terminal as unknown as {
+          _core?: {
+            _renderService?: {
+              dimensions?: {
+                css?: { cell?: { width?: number; height?: number } };
+              };
+            };
+          };
+        }
+      )._core;
+      // On a scaled mirror (`mirrorScale < 1`), `screen.getBoundingClientRect()` is already
+      // CSS-transformed while `_renderService.dimensions.css.cell` holds unscaled cell dimensions.
+      const useMeasuredCssCell = mirrorScale >= 1;
+      const cellWidth =
+        useMeasuredCssCell &&
+        xtermCore?._renderService?.dimensions?.css?.cell?.width &&
+        xtermCore._renderService.dimensions.css.cell.width > 0
+          ? xtermCore._renderService.dimensions.css.cell.width
+          : rect.width / terminal.cols;
+      const cellHeight =
+        useMeasuredCssCell &&
+        xtermCore?._renderService?.dimensions?.css?.cell?.height &&
+        xtermCore._renderService.dimensions.css.cell.height > 0
+          ? xtermCore._renderService.dimensions.css.cell.height
+          : rect.height / terminal.rows;
+      const relX = event.clientX - rect.left;
+      const relY = event.clientY - rect.top;
+      if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) {
+        return null;
+      }
+      const col = Math.max(1, Math.min(terminal.cols, Math.floor(relX / cellWidth) + 1));
+      const viewportRow = Math.max(0, Math.min(terminal.rows - 1, Math.floor(relY / cellHeight)));
+      return { col, viewportRow };
+    };
+
+    const viewportCellToBufferRow = (viewportRow: number): number =>
+      terminal.buffer.active.viewportY + viewportRow + 1;
+
+    const findPathLinkAtCell = (col: number, row: number): TerminalPathLinkCellHit | null =>
+      findTerminalPathLinkAtCell({
+        col,
+        row,
+        cwd: terminalLaunch.cwd,
+        getLine: (bufferLineIndex) => terminal.buffer.active.getLine(bufferLineIndex),
+      });
+
+    const buildTerminalPathMenuRequest = (hitLink: TerminalPathLinkCellHit) => {
+      const workspaceAllowed = readHasWorkspace();
+      const relativePath =
+        workspaceAllowed && !hitLink.isNetworkPath
+          ? resolveWorkspaceRelativeFilePath(hitLink.filePath, terminalLaunch.cwd)
+          : null;
+      const previewFile =
+        workspaceAllowed && !hitLink.isNetworkPath
+          ? terminalPreviewFilePath(hitLink.rawPath, terminalLaunch.cwd)
+          : null;
+      const hasSelection = terminal.hasSelection();
+      const selectionText = hasSelection ? terminal.getSelection() : "";
+      const requestId = ++selectionActionRequestIdRef.current;
+
+      return {
+        target: {
+          fullPath: hitLink.fullPath,
+          relativePath,
+          ...(hitLink.line !== undefined ? { line: hitLink.line } : {}),
+          ...(hitLink.column !== undefined ? { column: hitLink.column } : {}),
+          isNetworkPath: hitLink.isNetworkPath,
+        },
+        includeCopySelection: hasSelection && selectionText.length > 0,
+        onCopySelection: () => {
+          const isCurrent = () => requestId === selectionActionRequestIdRef.current;
+          void copySelectionText(selectionText, isCurrent).then(() => {
+            if (isCurrent()) terminal.focus();
+          });
+        },
+        onOpenExternalEditor: () => {
+          if (readWorkspaceUnavailable() !== null || !readIsPrimaryEnvironment()) return;
+          openEditorPath(hitLink.fullPath);
+        },
+        ...(previewFile !== null && readHasThread() && canPreviewAnyUrlInRuntime()
+          ? {
+              onOpenPreview: () => {
+                if (readWorkspaceUnavailable() !== null) return;
+                void (async () => {
+                  const outcome = await openPreviewFile(previewFile);
+                  if (outcome.ok) return;
+                  if (readIsPrimaryEnvironment()) {
+                    const onOpenInEditor = () => openEditorPath(hitLink.fullPath);
+                    if (outcome.outside) showFileOutsideWorkspaceNotice({ onOpenInEditor });
+                    else showPreviewFailedNotice({ onOpenInEditor });
+                  } else {
+                    toastManager.add(
+                      stackedThreadToast({
+                        type: "warning",
+                        title: outcome.outside
+                          ? "This file is outside the workspace"
+                          : "Couldn't preview this file",
+                        description: outcome.outside
+                          ? "Only files inside the thread's workspace can open in the browser."
+                          : "Preview failed for this remote file.",
+                      }),
+                    );
+                  }
+                })();
+              },
+            }
+          : {}),
+      };
+    };
+
     const handleContextMenu = (event: MouseEvent) => {
-      if (!localApi || !terminal.hasSelection()) return;
+      if (!localApi) return;
+      const viewportCell = pointerToViewportCell(event);
+      const hitLink = viewportCell
+        ? findPathLinkAtCell(viewportCell.col, viewportCellToBufferRow(viewportCell.viewportRow))
+        : null;
+      if (hitLink !== null) {
+        event.preventDefault();
+        event.stopPropagation();
+        lastHoveredViewportCellRef.current = viewportCell;
+        void runTerminalFileContextMenu({
+          ...buildTerminalPathMenuRequest(hitLink),
+          position: { x: event.clientX, y: event.clientY },
+        });
+        return;
+      }
+      if (!terminal.hasSelection()) return;
       event.preventDefault();
       event.stopPropagation();
       selectionPointerRef.current = { x: event.clientX, y: event.clientY };
       void showSelectionAction();
     };
+
+    const handleContextMenuKeyDown = (event: KeyboardEvent) => {
+      if (!localApi || !isContextMenuKeyboardShortcut(event)) return;
+      const cursorRow = terminal.buffer.active.baseY + terminal.buffer.active.cursorY + 1;
+      const cursorCol = terminal.buffer.active.cursorX + 1;
+      const hovered = lastHoveredViewportCellRef.current;
+      // Only fall back to the text cursor in the normal buffer without active mouse tracking so
+      // full-screen TUIs (vim, tmux, etc.) keep receiving Shift+F10 unobstructed.
+      const allowCursorFallback =
+        terminal.buffer.active.type !== "alternate" && terminal.modes.mouseTrackingMode === "none";
+      const hitLink =
+        (hovered
+          ? findPathLinkAtCell(hovered.col, viewportCellToBufferRow(hovered.viewportRow))
+          : null) ?? (allowCursorFallback ? findPathLinkAtCell(cursorCol, cursorRow) : null);
+      if (!hitLink) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void runTerminalFileContextMenuFromKeyboard(mount, buildTerminalPathMenuRequest(hitLink));
+    };
     const handlePointerDown = () => {
       handleSizeTrigger("pointer");
       clearSelectionAction();
       terminal.focus();
+    };
+    let mirrorWheelLineAccumulator = 0;
+    const handleWheel = (event: WheelEvent) => {
+      // Unscaled terminals let xterm handle wheel events natively without double-scrolling.
+      if (mirrorScale >= 1 || event.deltaY === 0) return;
+
+      const xtermCore = (
+        terminal as unknown as {
+          _core?: {
+            coreMouseService?: {
+              consumeWheelEvent?: (
+                wheelEvent: WheelEvent,
+                cellHeight: number | undefined,
+                dpr: number | undefined,
+              ) => number;
+              triggerMouseEvent?: (mouseEvent: {
+                col: number;
+                row: number;
+                x: number;
+                y: number;
+                button: number;
+                action: number;
+                ctrl: boolean;
+                alt: boolean;
+                shift: boolean;
+              }) => boolean;
+            };
+            coreService?: {
+              triggerDataEvent?: (data: string, wasUserInput?: boolean) => void;
+            };
+            _renderService?: {
+              dimensions?: {
+                css?: {
+                  cell?: { width?: number; height?: number };
+                  canvas?: { width?: number; height?: number };
+                };
+                device?: {
+                  cell?: { height?: number };
+                };
+              };
+            };
+            _coreBrowserService?: { dpr?: number };
+          };
+        }
+      )._core;
+
+      const cssDims = xtermCore?._renderService?.dimensions?.css;
+      const dpr = xtermCore?._coreBrowserService?.dpr ?? window.devicePixelRatio ?? 1;
+      const cssCellHeight = cssDims?.cell?.height;
+      const deviceCellHeight =
+        xtermCore?._renderService?.dimensions?.device?.cell?.height ??
+        (cssCellHeight && cssCellHeight > 0 ? cssCellHeight * dpr : 17 * dpr);
+
+      const mouseMode = terminal.modes.mouseTrackingMode;
+      // Matches xterm CoreMouseService: VT200, drag, and any handle wheel events; none and X10 do not.
+      const mouseHandlesWheel =
+        mouseMode === "vt200" || mouseMode === "drag" || mouseMode === "any";
+      if (mouseHandlesWheel) {
+        event.preventDefault();
+        event.stopPropagation();
+        noteUserInput();
+
+        const coreMouseService = xtermCore?.coreMouseService;
+        if (!coreMouseService?.consumeWheelEvent || !coreMouseService.triggerMouseEvent) {
+          handleSizeTrigger("pointer");
+          return;
+        }
+        const consumed = coreMouseService.consumeWheelEvent(event, deviceCellHeight, dpr);
+        if (consumed === 0) return;
+
+        const screenEl =
+          terminal.element?.querySelector<HTMLElement>(".xterm-screen") ?? terminal.element;
+        const rect = screenEl?.getBoundingClientRect();
+        const rawX = rect ? (event.clientX - rect.left) / mirrorScale : 0;
+        const rawY = rect ? (event.clientY - rect.top) / mirrorScale : 0;
+        const safeRawX = Number.isFinite(rawX) ? rawX : 0;
+        const safeRawY = Number.isFinite(rawY) ? rawY : 0;
+        const cssCellWidth = cssDims?.cell?.width ?? 0;
+        const cssCellH = cssDims?.cell?.height ?? 0;
+        let x = 0;
+        let y = 0;
+        let col = 0;
+        let row = 0;
+        if (
+          Number.isFinite(cssCellWidth) &&
+          cssCellWidth > 0 &&
+          Number.isFinite(cssCellH) &&
+          cssCellH > 0
+        ) {
+          const rawCanvasW = cssDims?.canvas?.width;
+          const rawCanvasH = cssDims?.canvas?.height;
+          const canvasW =
+            rawCanvasW !== undefined && Number.isFinite(rawCanvasW) && rawCanvasW > 0
+              ? rawCanvasW
+              : cssCellWidth * terminal.cols;
+          const canvasH =
+            rawCanvasH !== undefined && Number.isFinite(rawCanvasH) && rawCanvasH > 0
+              ? rawCanvasH
+              : cssCellH * terminal.rows;
+          const clampedX = Math.min(Math.max(safeRawX, 0), Math.max(0, canvasW - 1));
+          const clampedY = Math.min(Math.max(safeRawY, 0), Math.max(0, canvasH - 1));
+          col = Math.min(
+            Math.max(Math.floor(clampedX / cssCellWidth), 0),
+            Math.max(0, terminal.cols - 1),
+          );
+          row = Math.min(
+            Math.max(Math.floor(clampedY / cssCellH), 0),
+            Math.max(0, terminal.rows - 1),
+          );
+          x = Math.floor(clampedX);
+          y = Math.floor(clampedY);
+        } else if (
+          rect &&
+          Number.isFinite(rect.width) &&
+          rect.width > 0 &&
+          Number.isFinite(rect.height) &&
+          rect.height > 0
+        ) {
+          const unscaledW = rect.width / mirrorScale;
+          const unscaledH = rect.height / mirrorScale;
+          const clampedX = Math.min(Math.max(safeRawX, 0), Math.max(0, unscaledW - 1));
+          const clampedY = Math.min(Math.max(safeRawY, 0), Math.max(0, unscaledH - 1));
+          col = Math.min(
+            Math.max(Math.floor((clampedX / unscaledW) * terminal.cols), 0),
+            Math.max(0, terminal.cols - 1),
+          );
+          row = Math.min(
+            Math.max(Math.floor((clampedY / unscaledH) * terminal.rows), 0),
+            Math.max(0, terminal.rows - 1),
+          );
+          x = Math.floor(clampedX);
+          y = Math.floor(clampedY);
+        }
+        coreMouseService.triggerMouseEvent({
+          col,
+          row,
+          x,
+          y,
+          button: 4,
+          action: event.deltaY < 0 ? 0 : 1,
+          ctrl: event.ctrlKey,
+          alt: event.altKey,
+          shift: event.shiftKey,
+        });
+        handleSizeTrigger("pointer");
+        return;
+      }
+
+      // Priority 2: Alternate buffer where mouse tracking does not handle wheel (none / X10):
+      // match xterm CoreBrowserTerminal's wheel-to-cursor-key fallback.
+      if (terminal.buffer.active.type === "alternate") {
+        event.preventDefault();
+        event.stopPropagation();
+        noteUserInput();
+        const consumed = xtermCore?.coreMouseService?.consumeWheelEvent
+          ? xtermCore.coreMouseService.consumeWheelEvent(event, deviceCellHeight, dpr)
+          : event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+            ? Math.abs(event.deltaY) >= (cssCellHeight && cssCellHeight > 0 ? cssCellHeight : 17)
+              ? Math.sign(event.deltaY)
+              : 0
+            : Math.sign(event.deltaY);
+        if (consumed === 0) return;
+        const cursorSeq = `\u001b${terminal.modes.applicationCursorKeysMode ? "O" : "["}${event.deltaY < 0 ? "A" : "B"}`;
+        if (xtermCore?.coreService?.triggerDataEvent) {
+          xtermCore.coreService.triggerDataEvent(cursorSeq, true);
+        } else {
+          sendTerminalInput(cursorSeq, "Terminal write failed");
+        }
+        return;
+      }
+
+      // Priority 3: Normal buffer — scroll xterm's scrollback without claiming size, and when
+      // already at xterm's scrollback boundary on an overflowing mirror (0.5 readability floor),
+      // let the browser scroll `mount` natively so both row 1 and the last row remain reachable.
+      const activeBuffer = terminal.buffer.active;
+      const bufferCanAdvance =
+        (event.deltaY < 0 && activeBuffer.viewportY > 0) ||
+        (event.deltaY > 0 && activeBuffer.viewportY < activeBuffer.baseY);
+      if (!bufferCanAdvance) {
+        // Already at xterm's scrollback boundary in this direction: reset fractional delta and
+        // leave defaultPrevented === false so an overflowing mount scrolls natively.
+        mirrorWheelLineAccumulator = 0;
+        return;
+      }
+      // Buffer still has scrollback in this direction: claim the wheel gesture even for sub-line
+      // trackpad deltas so the outer mount does not scroll prematurely.
+      event.preventDefault();
+      event.stopPropagation();
+
+      const sensitivity =
+        typeof terminal.options.scrollSensitivity === "number" &&
+        Number.isFinite(terminal.options.scrollSensitivity)
+          ? terminal.options.scrollSensitivity
+          : 1;
+      let linesDelta: number;
+      if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
+        mirrorWheelLineAccumulator = 0;
+        linesDelta = Math.trunc(event.deltaY * sensitivity);
+        if (linesDelta === 0) linesDelta = Math.sign(event.deltaY);
+      } else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+        mirrorWheelLineAccumulator = 0;
+        linesDelta = Math.trunc(event.deltaY * terminal.rows * sensitivity);
+        if (linesDelta === 0) linesDelta = Math.sign(event.deltaY) * terminal.rows;
+      } else {
+        const lineHeight = cssCellHeight && cssCellHeight > 0 ? cssCellHeight : 17;
+        const scaled = (event.deltaY * sensitivity) / lineHeight;
+        if (
+          mirrorWheelLineAccumulator !== 0 &&
+          Math.sign(mirrorWheelLineAccumulator) !== Math.sign(scaled)
+        ) {
+          mirrorWheelLineAccumulator = 0;
+        }
+        mirrorWheelLineAccumulator += scaled;
+        linesDelta = Math.trunc(mirrorWheelLineAccumulator);
+        mirrorWheelLineAccumulator -= linesDelta;
+      }
+
+      if (linesDelta !== 0) {
+        terminal.scrollLines(linesDelta);
+      }
     };
     // Mouse-capturing CLIs (Codex, opencode) would receive a plain drag and
     // leave nothing for Ctrl+C to copy. Invert xterm's force-selection
@@ -2558,9 +2999,22 @@ export function TerminalViewport({
       if (!(event.target instanceof Node && terminal.element?.contains(event.target)))
         event.preventDefault();
       const tracking = terminal.modes.mouseTrackingMode !== "none";
-      if (tracking && event.button === 2 && terminal.hasSelection()) {
-        Object.defineProperty(event, forceSelectionKey, { value: true });
-        return;
+      if (tracking && event.button === 2) {
+        const viewportCell = pointerToViewportCell(event);
+        const hitLink = viewportCell
+          ? findPathLinkAtCell(viewportCell.col, viewportCellToBufferRow(viewportCell.viewportRow))
+          : null;
+        if (hitLink !== null) {
+          // Intercept before xterm forwards button 2 to a mouse-tracking TUI.
+          event.preventDefault();
+          event.stopPropagation();
+          lastHoveredViewportCellRef.current = viewportCell;
+          return;
+        }
+        if (terminal.hasSelection()) {
+          Object.defineProperty(event, forceSelectionKey, { value: true });
+          return;
+        }
       }
       if (event.button !== 0 || !tracking) {
         invertingGesture = false;
@@ -2570,6 +3024,9 @@ export function TerminalViewport({
       invertForceSelectionKey(event);
     };
     const handleHover = (event: MouseEvent) => {
+      if (event.buttons === 0) {
+        lastHoveredViewportCellRef.current = pointerToViewportCell(event);
+      }
       if (
         event.buttons === 0 &&
         terminal.modes.mouseTrackingMode === "any" &&
@@ -2774,10 +3231,14 @@ export function TerminalViewport({
     mount.addEventListener("mousedown", handleMouseDown, true);
     const screenElement = mount.querySelector<HTMLElement>(".xterm-screen");
     screenElement?.addEventListener("mousemove", handleHover);
+    screenElement?.addEventListener("mouseleave", clearHoveredViewportCell);
+    mount.addEventListener("mouseleave", clearHoveredViewportCell);
     ownerDocument.addEventListener("mousemove", handleGestureMouse, true);
     ownerDocument.addEventListener("mouseup", handleGestureMouse, true);
-    mount.addEventListener("contextmenu", handleContextMenu);
+    mount.addEventListener("contextmenu", handleContextMenu, true);
+    mount.addEventListener("keydown", handleContextMenuKeyDown, true);
     mount.addEventListener("pointerdown", handlePointerDown);
+    mount.addEventListener("wheel", handleWheel, { passive: false });
     const handleFocus = () => handleSizeTrigger("focus");
     const handleWindowFocus = () => {
       if (mount.contains(document.activeElement)) handleFocus();
@@ -2829,7 +3290,9 @@ export function TerminalViewport({
       setRendererAttachmentInput(null);
       unregisterSizeReader();
       inputDisposable.dispose();
+      binaryInputDisposable.dispose();
       selectionDisposable.dispose();
+      hoverScrollDisposable?.dispose();
       terminalLinksDisposable.dispose();
       clearSelectionAction();
       cancelImagePastesRef.current();
@@ -2839,10 +3302,14 @@ export function TerminalViewport({
       mount.removeEventListener("paste", handlePaste, true);
       mount.removeEventListener("mousedown", handleMouseDown, true);
       screenElement?.removeEventListener("mousemove", handleHover);
+      screenElement?.removeEventListener("mouseleave", clearHoveredViewportCell);
+      mount.removeEventListener("mouseleave", clearHoveredViewportCell);
       ownerDocument.removeEventListener("mousemove", handleGestureMouse, true);
       ownerDocument.removeEventListener("mouseup", handleGestureMouse, true);
-      mount.removeEventListener("contextmenu", handleContextMenu);
+      mount.removeEventListener("contextmenu", handleContextMenu, true);
+      mount.removeEventListener("keydown", handleContextMenuKeyDown, true);
       mount.removeEventListener("pointerdown", handlePointerDown);
+      mount.removeEventListener("wheel", handleWheel);
       mount.removeEventListener("focusin", handleFocus);
       window.removeEventListener("focus", handleWindowFocus);
       themeObserver.disconnect();
@@ -3451,6 +3918,8 @@ interface ThreadTerminalPanelProps {
   onAddTerminalContext: (selection: TerminalContextSelection) => void;
   /** False when no chat owns the terminal; see `TerminalViewport`. */
   chatThread?: boolean;
+  /** False when the terminal has no project workspace (e.g. standalone ServerTerminalPanel). */
+  hasWorkspace?: boolean;
   /** See `TerminalViewport`. */
   attachOnly?: boolean;
   keybindings: ResolvedKeybindingsConfig;
@@ -3541,6 +4010,7 @@ export default function ThreadTerminalPanel({
   onCloseTerminal,
   onAddTerminalContext,
   chatThread = true,
+  hasWorkspace = chatThread,
   attachOnly = false,
   keybindings,
   terminalLabelsById,
@@ -3923,6 +4393,7 @@ export default function ThreadTerminalPanel({
                           onSessionExited={() => onCloseTerminal(terminalId)}
                           onAddTerminalContext={onAddTerminalContext}
                           chatThread={chatThread}
+                          hasWorkspace={hasWorkspace}
                           attachOnly={attachOnly}
                           focusRequestId={focusRequestId}
                           autoFocus={focusEligible && terminalId === resolvedActiveTerminalId}
@@ -3964,6 +4435,7 @@ export default function ThreadTerminalPanel({
                   onSessionExited={() => onCloseTerminal(resolvedActiveTerminalId)}
                   onAddTerminalContext={onAddTerminalContext}
                   chatThread={chatThread}
+                  hasWorkspace={hasWorkspace}
                   attachOnly={attachOnly}
                   focusRequestId={focusRequestId}
                   autoFocus={focusEligible}

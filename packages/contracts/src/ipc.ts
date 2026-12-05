@@ -1408,9 +1408,14 @@ export interface DesktopBridge {
   showContextMenu: <T extends string>(
     items: readonly ContextMenuEntry<T>[],
     position?: { x: number; y: number },
+    options?: ContextMenuShowOptions<T>,
   ) => Promise<T | null>;
   openExternal: (url: string) => Promise<boolean>;
   openInFileManager?: (path: string, isDirectory: boolean) => Promise<void>;
+  writeClipboardImage?: (input: {
+    readonly dataBase64: string;
+    readonly mimeType?: string;
+  }) => Promise<void>;
   onMenuAction: (listener: (action: string) => void) => () => void;
   getUpdateState: () => Promise<DesktopUpdateState>;
   checkForUpdate: () => Promise<DesktopUpdateCheckResult>;
@@ -1460,6 +1465,17 @@ export interface DesktopPreviewTunnelBridge {
   /** Bytes for the page; resolves once they are written. */
   write: (connectionId: string, data: string) => Promise<void>;
   close: (connectionId: string) => Promise<void>;
+}
+
+export interface ContextMenuShowOptions<T extends string = string> {
+  /**
+   * Optional synchronous callback invoked inside the DOM pointer `click` or keyboard
+   * `Enter`/`Space` event handler before the fallback menu closes and before the returned Promise
+   * resolves. Used by browser-mode actions that require live transient user activation (such as
+   * `navigator.clipboard.write([new ClipboardItem(...)])`). Native OS context menus do not invoke
+   * this callback.
+   */
+  readonly onSelect?: (id: T) => void;
 }
 
 export interface DesktopPreviewBridge {
@@ -1581,6 +1597,7 @@ export interface LocalApi {
     show: <T extends string>(
       items: readonly ContextMenuEntry<T>[],
       position?: { x: number; y: number },
+      options?: ContextMenuShowOptions<T>,
     ) => Promise<T | null>;
   };
   persistence: {

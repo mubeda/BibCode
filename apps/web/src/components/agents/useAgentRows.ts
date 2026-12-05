@@ -1,4 +1,7 @@
-import type { EnvironmentAvailabilityStatus } from "@bibcode/client-runtime/state/shell";
+import type {
+  EnvironmentAvailabilityStatus,
+  EnvironmentDegradedCause,
+} from "@bibcode/client-runtime/state/shell";
 import { offShellThreads } from "@bibcode/client-runtime/state/off-shell-threads";
 import { useEffect, useMemo } from "react";
 
@@ -44,6 +47,16 @@ export function useAgentRows(): ReadonlyArray<AgentRow> {
     () =>
       new Map<string, EnvironmentAvailabilityStatus>(
         availability.map(({ environmentId, status }) => [environmentId, status]),
+      ),
+    [availability],
+  );
+  const degradedCauseByEnvironmentId = useMemo(
+    () =>
+      new Map<string, EnvironmentDegradedCause | null>(
+        availability.map(({ environmentId, degradedCause }) => [
+          environmentId,
+          degradedCause ?? null,
+        ]),
       ),
     [availability],
   );
@@ -98,6 +111,7 @@ export function useAgentRows(): ReadonlyArray<AgentRow> {
         environments.map((environment) => [environment.environmentId, environment.label]),
       ),
       availabilityByEnvironmentId,
+      degradedCauseByEnvironmentId,
       liveBranchByThreadKey,
       terminals: terminalSources,
       freshness: freshness(evidence),
@@ -106,6 +120,7 @@ export function useAgentRows(): ReadonlyArray<AgentRow> {
   }, [
     availabilityByEnvironmentId,
     checkoutKeyByThreadKey,
+    degradedCauseByEnvironmentId,
     environments,
     freshness,
     liveBranchByCheckoutKey,

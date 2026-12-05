@@ -194,6 +194,8 @@ interface GitManagerHistoryViewProps {
   readonly compareTargetBranch?: string | GitManagerBranchRefTarget | null | undefined;
   readonly branchCompareDisabledReason?: string | null | undefined;
   readonly compareRefreshEpoch?: number | undefined;
+  /** Incrementing this counter triggers a fresh history read (for toolbar Refresh). */
+  readonly externalRefreshEpoch?: number | undefined;
   readonly openCheckoutFileDisabledReason?: string | null | undefined;
   readonly onCloseCompare?: (() => void) | undefined;
   readonly onOpenCheckoutFile?: ((cwd: string, path: string) => void) | undefined;
@@ -498,6 +500,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
   compareTargetBranch = null,
   branchCompareDisabledReason = null,
   compareRefreshEpoch,
+  externalRefreshEpoch = 0,
   openCheckoutFileDisabledReason = null,
   onCloseCompare,
   onOpenCheckoutFile,
@@ -1559,6 +1562,12 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
     refreshFromRef.current = null;
     resetForRefresh();
   }, [firstPage, firstPageQuery.error, firstPageQuery.isPending, resetForRefresh]);
+  const lastExternalRefreshEpochRef = useRef(externalRefreshEpoch);
+  useEffect(() => {
+    if (externalRefreshEpoch === lastExternalRefreshEpochRef.current) return;
+    lastExternalRefreshEpochRef.current = externalRefreshEpoch;
+    handleRefresh();
+  }, [externalRefreshEpoch, handleRefresh]);
 
   if (compareTargetBranch != null) {
     const compareTarget = normalizeBranchTarget(compareTargetBranch)!;

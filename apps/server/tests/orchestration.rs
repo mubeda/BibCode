@@ -139,6 +139,46 @@ async fn all_contract_commands_persist_canonical_events_and_project_atomically()
         0, 1, 3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 5, 6, 4, 2,
     ];
     for index in order {
+        if index == 12 {
+            // Open `r1` and `r2` before dispatching their respond commands so admission validates
+            // against real open pending requests (#451, #456).
+            engine
+                .dispatch(decode(json!({
+                    "type": "thread.activity.append",
+                    "commandId": "c08a-open-r1",
+                    "threadId": "t1",
+                    "activity": {
+                        "id": "open-r1",
+                        "tone": "approval",
+                        "kind": "approval.requested",
+                        "summary": "Approval requested",
+                        "payload": { "requestId": "r1", "requestType": "command_execution_approval" },
+                        "turnId": "turn-1",
+                        "createdAt": CREATED_AT
+                    },
+                    "createdAt": CREATED_AT
+                })))
+                .await
+                .expect("open approval r1 succeeds");
+            engine
+                .dispatch(decode(json!({
+                    "type": "thread.activity.append",
+                    "commandId": "c08b-open-r2",
+                    "threadId": "t1",
+                    "activity": {
+                        "id": "open-r2",
+                        "tone": "approval",
+                        "kind": "user-input.requested",
+                        "summary": "Input requested",
+                        "payload": { "requestId": "r2", "questions": [{ "id": "question", "question": "Answer?" }] },
+                        "turnId": "turn-1",
+                        "createdAt": CREATED_AT
+                    },
+                    "createdAt": CREATED_AT
+                })))
+                .await
+                .expect("open user-input r2 succeeds");
+        }
         if index == 22 {
             let before_revert = load_snapshot(&engine.repositories()).await.unwrap();
             assert_eq!(
@@ -182,10 +222,14 @@ async fn all_contract_commands_persist_canonical_events_and_project_atomically()
             "thread.message-sent",
             "thread.turn-start-requested",
             "thread.turn-interrupt-requested",
+            "thread.activity-appended",
+            "thread.activity-appended",
             "thread.approval-response-requested",
             "thread.user-input-response-requested",
             "thread.checkpoint-revert-requested",
             "thread.session-stop-requested",
+            "thread.activity-appended",
+            "thread.activity-appended",
             "thread.session-set",
             "thread.message-sent",
             "thread.message-sent",
@@ -202,11 +246,11 @@ async fn all_contract_commands_persist_canonical_events_and_project_atomically()
     );
     assert_eq!(events[7].event.payload["attachments"], json!([]));
     assert_eq!(
-        events[14].event.payload["session"]["runtimeMode"],
+        events[18].event.payload["session"]["runtimeMode"],
         "full-access"
     );
-    assert_eq!(events[19].event.payload["activity"]["id"], "activity-1");
-    assert_eq!(events[19].event.metadata["requestId"], "r3");
+    assert_eq!(events[23].event.payload["activity"]["id"], "activity-1");
+    assert_eq!(events[23].event.metadata["requestId"], "r3");
     assert_eq!(
         events[0].event.payload["worktreeDiscovery"],
         json!({"visibility":"hidden","initialPromptDismissedAt":null,"baselinePaths":[]})
@@ -257,7 +301,7 @@ async fn all_contract_commands_persist_canonical_events_and_project_atomically()
         .dispatch(decode(values[17].clone()))
         .await
         .expect("idempotent retry");
-    assert_eq!(duplicate.sequence, 16);
+    assert_eq!(duplicate.sequence, 20);
     engine.shutdown().await;
 
     repositories
@@ -278,7 +322,7 @@ async fn all_contract_commands_persist_canonical_events_and_project_atomically()
         OrchestrationEngine::start(repositories.database().clone(), EngineOptions::default())
             .await
             .expect("restart");
-    assert_eq!(restarted.read_events(0).await.unwrap().len(), 26);
+    assert_eq!(restarted.read_events(0).await.unwrap().len(), 30);
     let replayed = load_snapshot(&restarted.repositories()).await.unwrap();
     assert_eq!(replayed.projects[0].title, "Renamed");
     assert_eq!(

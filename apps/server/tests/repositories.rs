@@ -515,6 +515,7 @@ fn public_repository_api_inventory_is_explicit() {
         "create_fenced_mcp_auth_session",
         "revoke_mcp_credential",
         "live_shell_thread_ids_among",
+        "list_initial_messages_by_thread",
         "list_older_thread_rows",
         "load_capped_shell_snapshot_rows",
         "load_thread_shell_rows",
@@ -1522,7 +1523,7 @@ async fn conversation_projection_repositories_round_trip_order_and_delete() {
         .expect("approval upsert");
     assert_row_eq(
         &repositories
-            .get_pending_approval("approval-b".to_owned())
+            .get_pending_approval("thread-conversation".to_owned(), "approval-b".to_owned())
             .await
             .expect("approval lookup")
             .expect("approval exists"),
@@ -1539,12 +1540,12 @@ async fn conversation_projection_repositories_round_trip_order_and_delete() {
         ["approval-a", "approval-b"]
     );
     repositories
-        .delete_pending_approval("approval-a".to_owned())
+        .delete_pending_approval("thread-conversation".to_owned(), "approval-a".to_owned())
         .await
         .expect("approval deletion");
     assert!(
         repositories
-            .get_pending_approval("approval-a".to_owned())
+            .get_pending_approval("thread-conversation".to_owned(), "approval-a".to_owned())
             .await
             .expect("deleted approval lookup")
             .is_none()

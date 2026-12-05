@@ -496,9 +496,12 @@ function isWindowsWebViewRuntime(): boolean {
 async function showTauriContextMenu<T extends string>(
   items: readonly ContextMenuEntry<T>[],
   position?: { x: number; y: number },
+  options?: { readonly onSelect?: (id: T) => void },
 ): Promise<T | null> {
   if (isWindowsWebViewRuntime()) {
-    return showContextMenuFallback(items, position);
+    return options === undefined
+      ? showContextMenuFallback(items, position)
+      : showContextMenuFallback(items, position, options);
   }
 
   try {
@@ -512,7 +515,9 @@ async function showTauriContextMenu<T extends string>(
       error.method === "showContextMenu" &&
       error.capability === "nativeContextMenu"
     ) {
-      return showContextMenuFallback(items, position);
+      return options === undefined
+        ? showContextMenuFallback(items, position)
+        : showContextMenuFallback(items, position, options);
     }
     throw error;
   }
@@ -674,6 +679,8 @@ function createTauriDesktopBridge(
       tauriInvokeOr("desktop_bridge_open_external", { url }, () => openBrowserFallback(url)),
     openInFileManager: (path: string, isDirectory: boolean) =>
       tauriInvokeDesktop("desktop_bridge_open_in_file_manager", { path, isDirectory }),
+    writeClipboardImage: (input) =>
+      tauriInvokeDesktop("desktop_bridge_write_clipboard_image", { input }),
     onMenuAction: (listener: (action: string) => void) => tauriListen(MENU_ACTION_EVENT, listener),
     onCloseRequest: (listener: (request: DesktopCloseRequest) => void) =>
       tauriListen(CLOSE_REQUEST_EVENT, listener),

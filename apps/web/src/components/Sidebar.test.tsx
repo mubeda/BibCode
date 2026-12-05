@@ -4502,12 +4502,16 @@ staticDescribe("SidebarThreadRow direct rendering", () => {
     const commitRename = vi.fn(async () => {});
     const cancelRename = vi.fn();
     const renamingCommittedRef = { current: false };
+    const onGenerateTitle = vi.fn();
+    const onStopGenerateTitle = vi.fn();
     const props = rowProps(thread, {
       renamingThreadKey: threadKeyOf(thread),
       renamingTitle: "Edited title",
       setRenamingTitle,
       commitRename,
       cancelRename,
+      onGenerateTitle,
+      onStopGenerateTitle,
       renamingCommittedRef,
     });
     const markup = render(<SidebarThreadRow {...props} />);
@@ -4516,8 +4520,19 @@ staticDescribe("SidebarThreadRow direct rendering", () => {
 
     const input = mustFindProps(
       (candidate) =>
-        typeof candidate["onBlur"] === "function" && candidate["value"] === "Edited title",
+        typeof candidate["onChange"] === "function" && candidate["value"] === "Edited title",
       "rename input",
+    );
+    const renameGroup = mustFindProps(
+      (candidate) =>
+        typeof candidate["onBlur"] === "function" &&
+        typeof candidate["className"] === "string" &&
+        candidate["className"].includes("items-center"),
+      "rename focus group",
+    );
+    const generateButton = mustFindProps(
+      (candidate) => candidate["aria-label"] === "Generate thread title with AI",
+      "generate thread title button",
     );
 
     const focus = vi.fn();
@@ -4528,6 +4543,27 @@ staticDescribe("SidebarThreadRow direct rendering", () => {
 
     invoke(input, "onChange", { target: { value: "New" } });
     expect(setRenamingTitle).toHaveBeenCalledWith("New");
+
+    // WebKit pointer-down (`relatedTarget: null`) protection: mousedown prevents focus loss.
+    const mouseDown = mouseEvent();
+    invoke(generateButton, "onMouseDown", mouseDown);
+    expect(mouseDown.preventDefault).toHaveBeenCalled();
+    expect(mouseDown.stopPropagation).toHaveBeenCalled();
+
+    // Clicking Generate triggers onGenerateTitle with the scoped thread ref.
+    const generateClick = mouseEvent();
+    invoke(generateButton, "onClick", generateClick);
+    expect(onGenerateTitle).toHaveBeenCalledWith(expect.objectContaining({ threadId: thread.id }));
+
+    // Keyboard Tab from input into the Generate button stays inside the focus group without committing.
+    const innerNode = {};
+    renamingCommittedRef.current = false;
+    commitRename.mockClear();
+    invoke(renameGroup, "onBlur", {
+      relatedTarget: innerNode,
+      currentTarget: { contains: (node: unknown) => node === innerNode },
+    });
+    expect(commitRename).not.toHaveBeenCalled();
 
     invoke(input, "onKeyDown", keyboardEvent("Enter"));
     expect(commitRename).toHaveBeenCalledWith(
@@ -4542,13 +4578,28 @@ staticDescribe("SidebarThreadRow direct rendering", () => {
 
     renamingCommittedRef.current = false;
     commitRename.mockClear();
-    invoke(input, "onBlur", {});
+    invoke(renameGroup, "onBlur", {
+      relatedTarget: null,
+      currentTarget: { contains: () => false },
+    });
     expect(commitRename).toHaveBeenCalled();
 
     renamingCommittedRef.current = true;
     commitRename.mockClear();
-    invoke(input, "onBlur", {});
+    invoke(renameGroup, "onBlur", {
+      relatedTarget: null,
+      currentTarget: { contains: () => false },
+    });
     expect(commitRename).not.toHaveBeenCalled();
+
+    // While generating, button switches to Stop and calls onStopGenerateTitle.
+    render(<SidebarThreadRow {...props} isGeneratingTitle />);
+    const stopButton = mustFindProps(
+      (candidate) => candidate["aria-label"] === "Stop generating thread title",
+      "stop generate thread title button",
+    );
+    invoke(stopButton, "onClick", mouseEvent());
+    expect(onStopGenerateTitle).toHaveBeenCalledTimes(1);
 
     const click = mouseEvent();
     invoke(input, "onClick", click);

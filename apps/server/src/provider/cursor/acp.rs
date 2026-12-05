@@ -226,11 +226,20 @@ impl Drop for PendingResponseRegistration {
     }
 }
 
+pub type AcpFlushedHook = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+pub struct AcpReplyPublishHook {
+    pub begin: Box<dyn FnOnce() + Send>,
+    pub finish: Box<dyn FnOnce(bool) -> AcpFlushedHook + Send>,
+}
+
 enum WriterMessage {
     Json(Value),
     EncodedRequest {
         bytes: Vec<u8>,
         written: oneshot::Sender<Result<(), AcpRequestWriteFailure>>,
+        cancel: Option<CancellationToken>,
+        publish_hook: Option<AcpReplyPublishHook>,
     },
     /// Ends the writer task, which owns the agent's stdin.
     Shutdown,
@@ -318,9 +327,11 @@ impl AcpJsonRpcConnection {
     /// It resolves at once with an error when the incoming channel is closed.
     pub async fn barrier(&self) -> Result<(), oneshot::error::RecvError> {
         let (reached, receiver) = oneshot::channel();
-        if let Some(incoming) = self.inner.incoming.upgrade() {
-            let _ = incoming.send(IncomingEvent::Barrier(reached)).await;
-        }
+        let Some(incoming) = self.inner.incoming.upgrade() else {
+            drop(reached);
+            return receiver.await;
+        };
+        let _ = incoming.send(IncomingEvent::Barrier(reached)).await;
         receiver.await
     }
 
@@ -409,14 +420,93 @@ impl AcpJsonRpcConnection {
                             break;
                         }
                     }
-                    WriterMessage::EncodedRequest { bytes, written } => {
+                    WriterMessage::EncodedRequest {
+                        bytes,
+                        written,
+                        cancel,
+                        mut publish_hook,
+                    } => {
+                        if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                            let _ = written.send(Err(AcpRequestWriteFailure {
+                                error: AcpProtocolError::InvalidMessage {
+                                    message: "superseded_request".to_owned(),
+                                },
+                                bytes_written: Some(0),
+                            }));
+                            continue;
+                        }
+                        // Begin buffering runtime event publication before byte 0 without blocking
+                        // the incoming task or stdout reader: if cancelled or failed, buffered
+                        // events flush in order without resolution; if written + flushed, the
+                        // resolution event publishes strictly before any buffered peer output
+                        // (#451, #456).
+                        let finish_hook = publish_hook.take().map(|hook| {
+                            (hook.begin)();
+                            hook.finish
+                        });
                         let mut bytes_written = 0;
-                        let write_outcome = tokio::select! {
-                            biased;
-                            () = writer_inner.closed_signal.cancelled() => None,
-                            result = write_all_counted(&mut sink, &bytes, &mut bytes_written) => Some(result),
+                        // Before byte 0 is written, observe cancellation even while stdin is full
+                        // and `sink.write` is pending so a superseded request never leaks onto a
+                        // reused wire ID when stdin drains (#451, #456). Once >= 1 byte is written,
+                        // finish the frame without mid-line cancellation.
+                        enum FirstWriteOutcome {
+                            Closed,
+                            Superseded,
+                            Written(io::Result<usize>),
+                        }
+                        let first_write = if bytes.is_empty() {
+                            FirstWriteOutcome::Written(Ok(0))
+                        } else {
+                            tokio::select! {
+                                biased;
+                                () = writer_inner.closed_signal.cancelled() => FirstWriteOutcome::Closed,
+                                () = async {
+                                    match cancel.as_ref() {
+                                        Some(token) => token.cancelled().await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                } => FirstWriteOutcome::Superseded,
+                                result = sink.write(&bytes) => FirstWriteOutcome::Written(result),
+                            }
+                        };
+                        let write_outcome = match first_write {
+                            FirstWriteOutcome::Closed => None,
+                            FirstWriteOutcome::Superseded => {
+                                if let Some(finish) = finish_hook {
+                                    finish(false).await;
+                                }
+                                let _ = written.send(Err(AcpRequestWriteFailure {
+                                    error: AcpProtocolError::InvalidMessage {
+                                        message: "superseded_request".to_owned(),
+                                    },
+                                    bytes_written: Some(0),
+                                }));
+                                continue;
+                            }
+                            FirstWriteOutcome::Written(Err(error)) => Some(Err(error)),
+                            FirstWriteOutcome::Written(Ok(0)) if !bytes.is_empty() => {
+                                Some(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "failed to write whole buffer",
+                                )))
+                            }
+                            FirstWriteOutcome::Written(Ok(n)) => {
+                                bytes_written = n;
+                                if bytes_written < bytes.len() {
+                                    tokio::select! {
+                                        biased;
+                                        () = writer_inner.closed_signal.cancelled() => None,
+                                        result = write_all_counted(&mut sink, &bytes, &mut bytes_written) => Some(result),
+                                    }
+                                } else {
+                                    Some(Ok(()))
+                                }
+                            }
                         };
                         let Some(write_result) = write_outcome else {
+                            if let Some(finish) = finish_hook {
+                                finish(false).await;
+                            }
                             let (reason, cause) = writer_inner
                                 .close_reason
                                 .lock()
@@ -432,6 +522,9 @@ impl AcpJsonRpcConnection {
                             break;
                         };
                         if let Err(error) = write_result {
+                            if let Some(finish) = finish_hook {
+                                finish(false).await;
+                            }
                             let message = error.to_string();
                             let _ = written.send(Err(AcpRequestWriteFailure {
                                 error: AcpProtocolError::WriteFailure {
@@ -453,6 +546,9 @@ impl AcpJsonRpcConnection {
                             result = sink.flush() => Some(result),
                         };
                         let Some(flush_result) = flush_outcome else {
+                            if let Some(finish) = finish_hook {
+                                finish(false).await;
+                            }
                             let (reason, cause) = writer_inner
                                 .close_reason
                                 .lock()
@@ -468,6 +564,9 @@ impl AcpJsonRpcConnection {
                             break;
                         };
                         if let Err(error) = flush_result {
+                            if let Some(finish) = finish_hook {
+                                finish(false).await;
+                            }
                             let message = error.to_string();
                             let _ = written.send(Err(AcpRequestWriteFailure {
                                 error: AcpProtocolError::WriteFailure {
@@ -483,7 +582,22 @@ impl AcpJsonRpcConnection {
                             .await;
                             break;
                         }
-                        let _ = written.send(Ok(()));
+                        let published = match finish_hook {
+                            Some(finish) => finish(true).await,
+                            None => true,
+                        };
+                        if published {
+                            let _ = written.send(Ok(()));
+                        } else {
+                            let _ = written.send(Err(AcpRequestWriteFailure {
+                                error: AcpProtocolError::Closed {
+                                    reason: "reply event hold retired before resolution could be published"
+                                        .to_owned(),
+                                    cause: AcpCloseCause::ConnectionClosed,
+                                },
+                                bytes_written: Some(bytes.len()),
+                            }));
+                        }
                     }
                     WriterMessage::Shutdown => break,
                 }
@@ -494,17 +608,19 @@ impl AcpJsonRpcConnection {
         let reader_incoming = incoming_tx.clone();
         let stdout_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            match read_stdout_loop(
-                &mut reader,
-                config.max_stdout_line_bytes,
-                config.max_oversized_drain_bytes,
-                &reader_inner,
-                &reader_incoming,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(error) => fail_connection(&reader_inner, &reader_incoming, error).await,
+            let outcome = tokio::select! {
+                biased;
+                () = reader_inner.closed_signal.cancelled() => Ok(()),
+                result = read_stdout_loop(
+                    &mut reader,
+                    config.max_stdout_line_bytes,
+                    config.max_oversized_drain_bytes,
+                    &reader_inner,
+                    &reader_incoming,
+                ) => result,
+            };
+            if let Err(error) = outcome {
+                fail_connection(&reader_inner, &reader_incoming, error).await;
             }
         });
 
@@ -538,6 +654,31 @@ impl AcpJsonRpcConnection {
     /// the agent. The readers end when the agent's output closes. Safe to call from `Drop`.
     pub fn shutdown(&self) {
         let _ = self.inner.writer.send(WriterMessage::Shutdown);
+    }
+
+    /// Force-closes a stalled or failed connection immediately, waking any in-flight write/flush
+    /// via `closed_signal`, failing pending requests, and emitting `IncomingEvent::Closed`.
+    pub async fn close_with_reason(&self, reason: String) {
+        let _ = self.inner.writer.send(WriterMessage::Shutdown);
+        let error = AcpProtocolError::WriteFailure { message: reason };
+        if let Some(incoming) = self.inner.incoming.upgrade() {
+            fail_connection(&self.inner, &incoming, error).await;
+            return;
+        }
+        let cause = AcpCloseCause::from_error(&error);
+        let reason = error.to_string();
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        *self.inner.close_reason.lock().await = Some((reason.clone(), cause));
+        self.inner.closed_signal.cancel();
+        let pending = std::mem::take(&mut *self.inner.pending());
+        for (_, request) in pending {
+            let _ = request.responder.send(Err(AcpProtocolError::Closed {
+                reason: reason.clone(),
+                cause,
+            }));
+        }
     }
 
     /// Whether the transport has failed or closed and can no longer serve requests.
@@ -607,7 +748,12 @@ impl AcpJsonRpcConnection {
         if self
             .inner
             .writer
-            .send(WriterMessage::EncodedRequest { bytes, written })
+            .send(WriterMessage::EncodedRequest {
+                bytes,
+                written,
+                cancel: None,
+                publish_hook: None,
+            })
             .is_err()
         {
             registration.remove();
@@ -651,27 +797,165 @@ impl AcpJsonRpcConnection {
             })
     }
 
+    /// Synchronously enqueues a JSON-RPC response onto the writer task's unbounded channel without
+    /// blocking on stdin I/O, returning a oneshot that resolves once `write_all` + `flush` finish.
+    /// Callers may invoke this while holding a fast generation lock to prevent a racing wire-ID
+    /// replacement from slipping between validation and enqueue, then drop the lock before
+    /// awaiting [`Self::await_response_flushed`] (#451, #456).
+    pub fn enqueue_response(
+        &self,
+        wire_id: Value,
+        result: Value,
+    ) -> Result<oneshot::Receiver<Result<(), AcpRequestWriteFailure>>, AcpProtocolError> {
+        self.enqueue_response_cancellable(wire_id, result, None)
+    }
+
+    /// Synchronously enqueues a JSON-RPC response carrying an optional cancellation token checked
+    /// by the writer task right before writing byte 0, so a superseded reply already queued
+    /// behind an earlier frame still writes zero bytes (#451, #456).
+    pub fn enqueue_response_cancellable(
+        &self,
+        wire_id: Value,
+        result: Value,
+        cancel: Option<CancellationToken>,
+    ) -> Result<oneshot::Receiver<Result<(), AcpRequestWriteFailure>>, AcpProtocolError> {
+        self.enqueue_response_cancellable_with_hook(wire_id, result, cancel, None)
+    }
+
+    pub fn enqueue_response_cancellable_with_hook(
+        &self,
+        wire_id: Value,
+        result: Value,
+        cancel: Option<CancellationToken>,
+        publish_hook: Option<AcpReplyPublishHook>,
+    ) -> Result<oneshot::Receiver<Result<(), AcpRequestWriteFailure>>, AcpProtocolError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AcpProtocolError::Closed {
+                reason: "connection closed".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
+            });
+        }
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": wire_id,
+            "result": result,
+        }))
+        .map_err(|error| AcpProtocolError::InvalidMessage {
+            message: error.to_string(),
+        })?;
+        bytes.push(b'\n');
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .writer
+            .send(WriterMessage::EncodedRequest {
+                bytes,
+                written: tx,
+                cancel,
+                publish_hook,
+            })
+            .map_err(|_| AcpProtocolError::Closed {
+                reason: "writer dropped".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
+            })?;
+        Ok(rx)
+    }
+
+    pub async fn await_response_flushed(
+        &self,
+        rx: oneshot::Receiver<Result<(), AcpRequestWriteFailure>>,
+    ) -> Result<(), AcpProtocolError> {
+        match rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(failure)) => Err(failure.error),
+            Err(_) => {
+                let (reason, cause) = self.close_reason().await;
+                Err(AcpProtocolError::Closed { reason, cause })
+            }
+        }
+    }
+
+    /// Sends a JSON-RPC response and waits for the writer task to finish `write_all` + `flush`
+    /// on the child stdin pipe before returning, so broken-pipe failures are reported instead of
+    /// emitting a fake `request.resolved` / `user-input.resolved` event (#451, #456).
+    pub async fn respond_flushed(
+        &self,
+        wire_id: Value,
+        result: Value,
+    ) -> Result<(), AcpProtocolError> {
+        self.ensure_open().await?;
+        let rx = self.enqueue_response(wire_id, result)?;
+        self.await_response_flushed(rx).await
+    }
+
+    pub async fn respond_cancellable(
+        &self,
+        wire_id: Value,
+        result: Value,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(), AcpProtocolError> {
+        self.ensure_open().await?;
+        let _rx = self.enqueue_response_cancellable(wire_id, result, cancel)?;
+        Ok(())
+    }
+
     pub async fn respond_error(
         &self,
         wire_id: Value,
         error: JsonRpcErrorShape,
     ) -> Result<(), AcpProtocolError> {
-        self.ensure_open().await?;
+        self.respond_error_cancellable(wire_id, error, None).await
+    }
+
+    pub fn enqueue_response_error_cancellable(
+        &self,
+        wire_id: Value,
+        error: JsonRpcErrorShape,
+        cancel: Option<CancellationToken>,
+    ) -> Result<oneshot::Receiver<Result<(), AcpRequestWriteFailure>>, AcpProtocolError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AcpProtocolError::Closed {
+                reason: "connection closed".to_owned(),
+                cause: AcpCloseCause::ConnectionClosed,
+            });
+        }
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": wire_id,
+            "error": {
+                "code": error.code,
+                "message": error.message,
+                "data": error.data,
+            },
+        }))
+        .map_err(|err| AcpProtocolError::InvalidMessage {
+            message: err.to_string(),
+        })?;
+        bytes.push(b'\n');
+        let (tx, rx) = oneshot::channel();
         self.inner
             .writer
-            .send(WriterMessage::Json(json!({
-                "jsonrpc": "2.0",
-                "id": wire_id,
-                "error": {
-                    "code": error.code,
-                    "message": error.message,
-                    "data": error.data,
-                },
-            })))
+            .send(WriterMessage::EncodedRequest {
+                bytes,
+                written: tx,
+                cancel,
+                publish_hook: None,
+            })
             .map_err(|_| AcpProtocolError::Closed {
                 reason: "writer dropped".to_owned(),
                 cause: AcpCloseCause::ConnectionClosed,
-            })
+            })?;
+        Ok(rx)
+    }
+
+    pub async fn respond_error_cancellable(
+        &self,
+        wire_id: Value,
+        error: JsonRpcErrorShape,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(), AcpProtocolError> {
+        self.ensure_open().await?;
+        let _rx = self.enqueue_response_error_cancellable(wire_id, error, cancel)?;
+        Ok(())
     }
     async fn ensure_open(&self) -> Result<(), AcpProtocolError> {
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -1704,6 +1988,15 @@ async fn route_stdout_envelope(
     inner: &Arc<Inner>,
     incoming: &mpsc::Sender<IncomingEvent>,
 ) -> Result<(), AcpProtocolError> {
+    if inner.closed.load(Ordering::SeqCst) {
+        let (reason, cause) = inner
+            .close_reason
+            .lock()
+            .await
+            .clone()
+            .unwrap_or_else(|| ("closed".to_owned(), AcpCloseCause::ConnectionClosed));
+        return Err(AcpProtocolError::Closed { reason, cause });
+    }
     if let Some(method) = envelope.method {
         if let Some(wire_id) = envelope.id {
             incoming
@@ -2804,12 +3097,14 @@ mod tests {
             Err(AcpProtocolError::Closed { reason, .. }) if reason == "closed"
         ));
 
+        let (open_writer, _open_writer_rx) = mpsc::unbounded_channel();
+        let (_open_connection, open_inner) = connection_with_writer(open_writer);
         let (incoming, incoming_rx) = mpsc::channel(16);
         drop(incoming_rx);
         assert!(matches!(
             route_stdout_message(
                 json!({"id":"request","method":"approval"}),
-                &inner,
+                &open_inner,
                 &incoming,
             )
             .await,
@@ -2817,7 +3112,7 @@ mod tests {
         ));
 
         let (error_tx, _error_rx) = oneshot::channel();
-        inner.pending().insert(
+        open_inner.pending().insert(
             "2".to_owned(),
             PendingRequest {
                 method: "failure".to_owned(),
@@ -2827,7 +3122,7 @@ mod tests {
         assert!(matches!(
             route_stdout_message(
                 json!({"id":2,"error":{"code":"invalid"}}),
-                &inner,
+                &open_inner,
                 &incoming,
             )
             .await,

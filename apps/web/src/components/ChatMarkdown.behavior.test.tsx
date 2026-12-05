@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 const mocks = vi.hoisted(() => ({
   openEditor: vi.fn(),
   openFile: vi.fn(),
+  revealInFiles: vi.fn(),
   openFileInPreview: vi.fn(),
   openUrlInPreview: vi.fn(),
   contextMenuShow: vi.fn(),
@@ -29,6 +30,12 @@ vi.mock("@effect/atom-react", () => ({ useAtomValue: () => ({ availableEditors: 
 vi.mock("../hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
 vi.mock("../editorPreferences", () => ({ useOpenInPreferredEditor: () => mocks.openEditor }));
 vi.mock("../state/entities", () => ({ useActiveEnvironmentId: () => "env-1" }));
+vi.mock("../state/environments", () => ({
+  usePrimaryEnvironmentId: () => "env-1",
+  useEnvironmentHttpBaseUrl: () => "https://server.test/",
+}));
+vi.mock("../state/projects", () => ({ projectEnvironment: { createDownloadUrl: {} } }));
+vi.mock("../state/shell", () => ({ shellEnvironment: { openInEditor: {} } }));
 vi.mock("../state/server", () => ({
   serverEnvironment: { configValueAtom: () => ({}) },
 }));
@@ -40,7 +47,9 @@ vi.mock("../state/session", () => ({
   usePreparedConnection: () => Option.some({ httpBaseUrl: "https://server.test/" }),
 }));
 vi.mock("../rightPanelStore", () => ({
-  useRightPanelStore: { getState: () => ({ openFile: mocks.openFile }) },
+  useRightPanelStore: {
+    getState: () => ({ openFile: mocks.openFile, revealInFiles: mocks.revealInFiles }),
+  },
 }));
 vi.mock("../previewStateStore", () => ({
   isPreviewSupportedInRuntime: () => mocks.previewSupported,
@@ -140,17 +149,16 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mountFileLink(withThread = true): Promise<HTMLAnchorElement> {
+async function mountFileLink(
+  withThread = true,
+  markdownText = "[index.ts](/workspace/src/index.ts#L12)",
+): Promise<HTMLAnchorElement> {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   await act(async () =>
     root?.render(
-      <ChatMarkdown
-        text="[index.ts](/workspace/src/index.ts#L12)"
-        cwd="/workspace"
-        {...(withThread ? { threadRef } : {})}
-      />,
+      <ChatMarkdown text={markdownText} cwd="/workspace" {...(withThread ? { threadRef } : {})} />,
     ),
   );
   return container.querySelector<HTMLAnchorElement>(".chat-markdown-file-link")!;
@@ -283,28 +291,55 @@ describe("ChatMarkdown file-link behavior", () => {
 
     mocks.contextMenuShow.mockResolvedValueOnce("open");
     await dispatch();
+    expect(mocks.openFile).toHaveBeenCalledWith(threadRef, "src/index.ts", 12);
+
+    mocks.contextMenuShow.mockResolvedValueOnce("open-external-editor");
+    await dispatch();
     expect(mocks.openEditor).toHaveBeenCalled();
 
-    mocks.contextMenuShow.mockResolvedValueOnce("open-in-browser");
+    mocks.contextMenuShow.mockResolvedValueOnce("open-preview");
     await dispatch();
     expect(mocks.openFileInPreview).toHaveBeenCalled();
 
+    mocks.contextMenuShow.mockResolvedValueOnce("reveal-in-files");
+    await dispatch();
+    expect(mocks.revealInFiles).toHaveBeenCalledWith(threadRef, "src/index.ts");
+
     const writeText = vi.fn(async () => {});
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
-    mocks.contextMenuShow.mockResolvedValueOnce("copy-relative");
+    mocks.contextMenuShow.mockResolvedValueOnce("copy-relative-path");
     await dispatch();
-    mocks.contextMenuShow.mockResolvedValueOnce("copy-full");
+    mocks.contextMenuShow.mockResolvedValueOnce("copy-path");
     await dispatch();
-    expect(writeText).toHaveBeenCalledWith("workspace/src/index.ts:12");
+    expect(writeText).toHaveBeenCalledWith("src/index.ts");
     expect(writeText).toHaveBeenCalledWith("/workspace/src/index.ts:12");
+
+    // Keyboard Shift+F10 also opens the shared file menu.
+    mocks.contextMenuShow.mockResolvedValueOnce("reveal-in-files");
+    await act(async () => {
+      link.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    await flush();
+    expect(mocks.revealInFiles).toHaveBeenCalledTimes(2);
 
     mocks.localApiAvailable = false;
     await dispatch();
-    expect(mocks.contextMenuShow).toHaveBeenCalledTimes(4);
+    expect(mocks.contextMenuShow).toHaveBeenCalledTimes(7);
   });
 
-  it("reports context-menu and clipboard failures with safe fallbacks", async () => {
-    const link = await mountFileLink();
+  it("reports context-menu and clipboard failures with safe fallbacks and never logs file paths", async () => {
+    const sentinel = "sentinel-secret-folder/private-token.ts";
+    const link = await mountFileLink(
+      true,
+      `[/workspace/${sentinel}:12](/workspace/${sentinel}:12)`,
+    );
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     const dispatch = async () => {
       await act(async () =>
@@ -313,16 +348,29 @@ describe("ChatMarkdown file-link behavior", () => {
       await flush();
     };
 
-    mocks.contextMenuShow.mockRejectedValueOnce(new Error("menu failed"));
-    await dispatch();
-    expect(consoleError).toHaveBeenCalledWith(
-      "[chat-markdown] action failed",
-      expect.objectContaining({ operation: "show-file-context-menu" }),
-      expect.any(Error),
+    mocks.contextMenuShow.mockRejectedValueOnce(
+      new Error(`menu failed for /workspace/${sentinel}`),
     );
+    await dispatch();
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "show-file-context-menu",
+      code: "Error",
+    });
+
+    mocks.openEditor.mockRejectedValueOnce(new Error(`cannot open /workspace/${sentinel}`));
+    mocks.contextMenuShow.mockResolvedValueOnce("open-external-editor");
+    await dispatch();
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "open-file-in-editor",
+      code: "Error",
+    });
+
+    // Sentinel path must NEVER appear in any console.error argument.
+    const serializedLogs = JSON.stringify(consoleError.mock.calls);
+    expect(serializedLogs).not.toContain(sentinel);
 
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-    mocks.contextMenuShow.mockResolvedValueOnce("copy-relative");
+    mocks.contextMenuShow.mockResolvedValueOnce("copy-relative-path");
     await dispatch();
     expect(mocks.toastAdd).toHaveBeenCalledWith(
       expect.objectContaining({ title: "Failed to copy relative path" }),
@@ -333,11 +381,11 @@ describe("ChatMarkdown file-link behavior", () => {
       configurable: true,
       value: { writeText: vi.fn(async () => Promise.reject(failure)) },
     });
-    mocks.contextMenuShow.mockResolvedValueOnce("copy-full");
+    mocks.contextMenuShow.mockResolvedValueOnce("copy-path");
     await dispatch();
     expect(mocks.toastAdd).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: "Failed to copy full path",
+        title: "Failed to copy path",
         description: "clipboard failed",
       }),
     );
@@ -355,7 +403,7 @@ describe("ChatMarkdown file-link behavior", () => {
       expect.objectContaining({ title: "Unable to open file in browser" }),
     );
 
-    mocks.contextMenuShow.mockResolvedValueOnce("open-in-browser");
+    mocks.contextMenuShow.mockResolvedValueOnce("open-preview");
     mocks.openFileInPreview.mockRejectedValueOnce("preview threw");
     await act(async () =>
       link.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })),
@@ -500,20 +548,18 @@ describe("ChatMarkdown external-link behavior", () => {
     await act(async () => link.click());
     const onError = mocks.openLink.mock.calls[0]![0].onError as (cause: unknown) => void;
     onError(cause);
-    expect(consoleError).toHaveBeenCalledWith(
-      "[chat-markdown] action failed",
-      { operation: "open-link", target: url },
-      cause,
-    );
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "open-link",
+      code: "Error",
+    });
 
     consoleError.mockClear();
     mocks.openLink.mockReturnValueOnce("unavailable");
     await act(async () => link.click());
-    expect(consoleError).toHaveBeenCalledWith(
-      "[chat-markdown] action failed",
-      { operation: "open-link", target: url },
-      expect.any(Error),
-    );
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "open-link",
+      code: "Error",
+    });
   });
 
   it("does not route non-HTTP schemes", async () => {
@@ -576,21 +622,19 @@ describe("ChatMarkdown external-link behavior", () => {
 
     mocks.contextMenuShow.mockRejectedValueOnce(new Error("menu unavailable"));
     await openContextMenu(link);
-    expect(consoleError).toHaveBeenCalledWith(
-      "[chat-markdown] action failed",
-      { operation: "show-link-context-menu", target: url },
-      expect.any(Error),
-    );
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "show-link-context-menu",
+      code: "Error",
+    });
 
     consoleError.mockClear();
     mocks.openLink.mockReturnValueOnce("unavailable");
     mocks.contextMenuShow.mockResolvedValueOnce("open-external");
     await openContextMenu(link);
-    expect(consoleError).toHaveBeenCalledWith(
-      "[chat-markdown] action failed",
-      { operation: "open-link", target: url },
-      expect.any(Error),
-    );
+    expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
+      operation: "open-link",
+      code: "Error",
+    });
   });
 
   it("does not intercept external-link context menus without all preview capabilities", async () => {

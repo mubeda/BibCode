@@ -13,7 +13,6 @@ import {
   CloudIcon,
   GitBranchPlusIcon,
   GitMergeIcon,
-  GitPullRequestIcon,
   MonitorIcon,
   MoreHorizontalIcon,
   PanelLeftIcon,
@@ -63,11 +62,13 @@ import {
   type SyncOperationOptions,
 } from "./toolbar/GitManagerSyncButton";
 import { resolveSyncState, type SyncState } from "./toolbar/syncButton.logic";
+import { GitManagerDisabledReasonButton } from "./GitManagerDisabledReasonButton";
 import type { RepositoryUnavailable } from "./gitManagerRepositoryAvailability";
 import {
   useGitManagerOperationRunner,
   type GitManagerOperationRunner,
 } from "./useGitManagerOperationRunner";
+import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -77,7 +78,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 interface BranchCheckoutTarget {
@@ -187,6 +188,7 @@ export interface GitManagerToolbarProps {
   readonly onToggleBranchesSidebar?: () => void;
   readonly onOpenStashTab?: () => void;
   readonly onRefresh?: () => void;
+  readonly refreshing?: boolean | undefined;
   readonly onOpenCommandSearch?: (() => void) | undefined;
   readonly onOpenUndoDialog?: (() => void) | undefined;
   readonly onUndoCommit?: (expected?: {
@@ -196,12 +198,8 @@ export interface GitManagerToolbarProps {
   }) => Promise<boolean | string>;
   readonly undoDisabledReason?: string | null;
   readonly headerRef?: RefObject<HTMLElement | null> | undefined;
-  readonly providerToggleLabel?: string;
-  readonly providerToggleAriaLabel?: string;
-  readonly pullRequestsDisabledReason?: string | null;
   readonly newBranchDisabledReason?: string | null;
   readonly onNewBranch?: () => void;
-  readonly onToggleProviderPane?: () => void;
   readonly onMergeCurrentIntoBranch?: () => void;
   readonly mergeCurrentIntoDisabledReason?: string | null;
   readonly onOpenMergeDialog?: () => void;
@@ -232,17 +230,14 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
   onToggleBranchesSidebar,
   onOpenStashTab,
   onRefresh,
+  refreshing = false,
   onOpenCommandSearch,
   onOpenUndoDialog,
   onUndoCommit,
   undoDisabledReason,
   headerRef,
-  providerToggleLabel,
-  providerToggleAriaLabel,
-  pullRequestsDisabledReason,
   newBranchDisabledReason: newBranchDisabledReasonProp,
   onNewBranch,
-  onToggleProviderPane,
   onMergeCurrentIntoBranch,
   mergeCurrentIntoDisabledReason,
   onOpenMergeDialog,
@@ -832,11 +827,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     mergeCurrentIntoDisabledReason ?? stashMergeDisabledReason;
   const effectiveMergeDisabledReason = mergeDisabledReason ?? stashMergeDisabledReason;
   const effectiveRebaseDisabledReason = rebaseDisabledReason ?? stashMergeDisabledReason;
-  const effectivePullRequestsDisabledReason =
-    pullRequestsDisabledReason ??
-    (onToggleProviderPane === undefined
-      ? "Pull request visibility is owned by the Git Manager panel."
-      : null);
   const activeUndoSubject =
     activeUndoTarget === null
       ? null
@@ -921,6 +911,17 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
             state={syncState}
             onOperation={runSyncOperation}
           />
+          <GitManagerDisabledReasonButton
+            aria-label="New branch"
+            disabledReason={newBranchDisabledReason}
+            enabledTitle="Create a new branch"
+            size="xs"
+            variant="ghost"
+            onClick={onNewBranch ?? createBranch}
+          >
+            <GitBranchPlusIcon aria-hidden="true" className="size-3.5" />
+            <span>New branch</span>
+          </GitManagerDisabledReasonButton>
           <Button
             aria-label="Stash"
             disabled={onOpenStashTab === undefined}
@@ -933,14 +934,23 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
             <span>Stash</span>
           </Button>
           <Button
+            aria-busy={refreshing || undefined}
             aria-label="Refresh repository"
             disabled={refreshDisabledReason !== null}
             size="xs"
-            title={refreshDisabledReason ?? "Refresh repository"}
+            title={
+              refreshDisabledReason ??
+              (refreshing ? "Refreshing repository…" : "Refresh repository")
+            }
             variant="ghost"
             onClick={handleRefresh}
           >
-            <RefreshCwIcon aria-hidden="true" className="size-3.5" />
+            <span
+              aria-hidden="true"
+              className={cn("inline-flex", refreshing && "motion-safe:animate-spin")}
+            >
+              <RefreshCwIcon className="size-3.5" />
+            </span>
           </Button>
           {onOpenCommandSearch === undefined ? null : (
             <Button
@@ -1028,24 +1038,6 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
               <span className="sr-only">More Git actions</span>
             </MenuTrigger>
             <MenuPopup align="end" side="bottom" className="min-w-52">
-              <MenuItem
-                aria-label={providerToggleAriaLabel}
-                disabled={effectivePullRequestsDisabledReason !== null}
-                title={effectivePullRequestsDisabledReason ?? undefined}
-                onClick={onToggleProviderPane}
-              >
-                <GitPullRequestIcon aria-hidden="true" className="size-3.5" />
-                <span>{providerToggleLabel ?? "Show pull requests"}</span>
-              </MenuItem>
-              <MenuSeparator />
-              <MenuItem
-                disabled={newBranchDisabledReason !== null}
-                title={newBranchDisabledReason ?? undefined}
-                onClick={onNewBranch ?? createBranch}
-              >
-                <GitBranchPlusIcon aria-hidden="true" className="size-3.5" />
-                <span>New branch</span>
-              </MenuItem>
               <MenuItem
                 disabled={
                   onMergeCurrentIntoBranch === undefined ||

@@ -1101,9 +1101,9 @@ fn fake_antigravity_cli(
     path
 }
 
-/// Antigravity quota polling (`agy -p "/usage"` / `--version`) is removed (#429): omitting it
-/// returns Claude and Codex only, and explicitly naming `antigravity` (even forced) returns an
-/// unavailable snapshot without ever spawning the configured `agy` binary.
+/// Antigravity quota polling (#452) is registered in `production_fetchers` and opt-in: omitting it
+/// returns Claude and Codex only, and explicitly naming `antigravity` (even forced) while consent
+/// is `ask` returns an unavailable snapshot without ever spawning the configured `agy` binary.
 #[cfg(unix)]
 #[tokio::test]
 async fn provider_usage_rpcs_answer_antigravity_only_when_named() {
@@ -1131,13 +1131,15 @@ async fn provider_usage_rpcs_answer_antigravity_only_when_named() {
     .into_iter()
     .filter(|fetcher| fetcher.provider == provider_usage::ProviderUsageProvider::Antigravity)
     .collect::<Vec<_>>();
-    assert!(
-        antigravity.is_empty(),
-        "production_fetchers must not register an Antigravity CLI usage fetcher"
+    assert_eq!(
+        antigravity.len(),
+        1,
+        "production_fetchers must register the opt-in Antigravity usage fetcher"
     );
-    let usage = provider_usage::ProviderUsageService::new(
+    let usage = provider_usage::ProviderUsageService::with_usage_access_consent(
         antigravity,
         Arc::new(time::OffsetDateTime::now_utc),
+        bibcode_server::server_settings::UsageAccessSettings::default(),
     );
     let mut registry = RpcRegistry::empty();
     register_server_terminal_rpc(&mut registry, fixture_services_with_usage(usage));
@@ -3528,6 +3530,7 @@ async fn provider_usage_wire_carries_per_provider_usage_access_over_rpc() {
         bibcode_server::server_settings::UsageAccessSettings {
             claude: bibcode_server::server_settings::ProviderUsageAccess::Ask,
             codex: bibcode_server::server_settings::ProviderUsageAccess::Deny,
+            antigravity: bibcode_server::server_settings::ProviderUsageAccess::Ask,
         },
     );
     let temp = TempDir::new().expect("temporary directory");
@@ -3764,7 +3767,7 @@ async fn server_update_settings_revokes_in_flight_provider_usage_and_guards_rese
         );
         assert_eq!(
             updated["usageAccess"],
-            json!({ "claude": "deny", "codex": "allow" })
+            json!({ "antigravity": "ask", "claude": "deny", "codex": "allow" })
         );
 
         let immediate =

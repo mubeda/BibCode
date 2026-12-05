@@ -390,6 +390,7 @@ pub(crate) enum V2Output {
     },
     PermissionSettled {
         request_id: String,
+        decision: Option<String>,
     },
     FormAsked {
         form_id: String,
@@ -526,8 +527,23 @@ impl V2TurnTranslator {
             "permission.replied" => data
                 .get("requestID")
                 .and_then(Value::as_str)
-                .map(|request_id| V2Output::PermissionSettled {
-                    request_id: request_id.to_owned(),
+                .map(|request_id| {
+                    let decision = data
+                        .get("reply")
+                        .or_else(|| data.get("decision"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .and_then(|raw| match raw {
+                            "always" | "acceptForSession" => Some("acceptForSession".to_owned()),
+                            "once" | "accept" => Some("accept".to_owned()),
+                            "reject" | "decline" => Some("decline".to_owned()),
+                            "cancel" => Some("cancel".to_owned()),
+                            _ => None,
+                        });
+                    V2Output::PermissionSettled {
+                        request_id: request_id.to_owned(),
+                        decision,
+                    }
                 })
                 .into_iter()
                 .collect(),
@@ -822,7 +838,7 @@ mod tests {
         assert_eq!(asked.1, "shell: echo bibcode-v2");
         assert!(outputs.iter().any(|output| matches!(
             output,
-            V2Output::PermissionSettled { request_id } if *request_id == asked.0
+            V2Output::PermissionSettled { request_id, .. } if *request_id == asked.0
         )));
         assert_eq!(text_of(&outputs), "Done after tool.");
         assert!(matches!(outputs.last(), Some(V2Output::TurnEnded(None))));

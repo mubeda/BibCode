@@ -5333,19 +5333,29 @@ in [Missing-workspace runtime guard](#missing-workspace-runtime-guard).
 
 ## Ordered terminal input
 
-Current servers advertise `terminalOrderedInput` and `terminalPasteAssembly`.
-The client negotiates from the actual RPC session's initial configuration; an
-omitted/false `terminalOrderedInput` capability keeps the serialized
-`terminal.write` path (which sends complete bracketed-paste envelopes up to
-64 KiB in a single write instead of slicing at 16 KiB, and fails cleanly above
-64 KiB rather than emitting a partial unclosed envelope). A failure on the
-ordered path does not retry through the legacy method.
+Current servers advertise `terminalOrderedInput`, `terminalPasteAssembly`, and
+`terminalBinaryInput`. The client negotiates from the actual RPC session's
+initial configuration; an omitted/false `terminalOrderedInput` capability keeps
+the serialized `terminal.write` path (which sends complete bracketed-paste
+envelopes up to 64 KiB in a single write instead of slicing at 16 KiB, and fails
+cleanly above 64 KiB rather than emitting a partial unclosed envelope). A
+failure on the ordered path does not retry through the legacy method.
 
-| Method                 | Input                                                                                       | Successful result                                                                         |
-| ---------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `terminal.beginInput`  | Thread, terminal, and a monotonically increasing `attachmentSequence`                       | An opaque `inputId`                                                                       |
-| `terminal.writeInput`  | Thread, terminal, `inputId`, zero-based frame `sequence`, `data`, and optional `pasteStage` | The matching `inputId` and `sequence`, after the PTY write (or after staging a `"chunk"`) |
-| `terminal.cancelInput` | Thread, terminal, and `inputId`                                                             | Null; unknown/already removed leases are harmless                                         |
+| Method                 | Input                                                                                                            | Successful result                                                                         |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `terminal.beginInput`  | Thread, terminal, and a monotonically increasing `attachmentSequence`                                            | An opaque `inputId`                                                                       |
+| `terminal.writeInput`  | Thread, terminal, `inputId`, zero-based frame `sequence`, `data`, optional `pasteStage`, and optional `encoding` | The matching `inputId` and `sequence`, after the PTY write (or after staging a `"chunk"`) |
+| `terminal.cancelInput` | Thread, terminal, and `inputId`                                                                                  | Null; unknown/already removed leases are harmless                                         |
+
+Both `terminal.write` and `terminal.writeInput` accept optional
+`encoding: "utf8" | "base64"` (default `"utf8"`). Binary terminal reports from
+xterm `onBinary` (for example VT200/X10 mouse reports containing bytes `>= 0x80`
+such as columns past 95) are base64-encoded on the client and decoded directly
+to raw bytes on the server (`TerminalWriter::enqueue_bytes`) without UTF-8
+re-encoding when the server advertises `terminalBinaryInput`. Against older
+servers without `terminalBinaryInput`, the client omits `encoding` and forwards
+only pure 7-bit ASCII reports (`<= 0x7f`), dropping non-ASCII binary reports
+rather than corrupting the PTY stream with multi-byte UTF-8 sequences.
 
 When `terminalPasteAssembly` is advertised, multi-frame bracketed pastes
 (`\x1b[200~...\x1b[201~` spanning more than one 16 KiB frame) carry
@@ -5621,15 +5631,24 @@ boolean `force`. Omitting `force`, or sending `false`, uses the normal refresh
 throttle; `force: true` starts an explicit fetch even inside that interval.
 The default preserves compatibility for older clients.
 
-Antigravity does not poll account quota via `agy -p "/usage"` or a usage-only
-`agy --version` probe (#429). `server.getProviderUsage` and
-`server.refreshProviderUsage` answer an omitted provider list with Claude and
-Codex alone. If an older client explicitly names `antigravity` in `providers`
-(including with `force: true`), the server returns an `unavailable` snapshot for
-Antigravity without spawning `agy` and without consuming the 30-second
-Claude/Codex refresh throttle when no other provider was requested. Antigravity
-quota limits and reset times are classified in-band from the active `agy acp`
-chat session (`session/update` `agent_message_chunk` notices and
+Antigravity account quota polling is opt-in and capability-gated (#452).
+`server.getProviderUsage` and `server.refreshProviderUsage` answer an omitted
+provider list with Claude and Codex alone so older clients never trigger
+Antigravity reads. Servers advertise `antigravityUsageAccess: true` in their
+environment descriptor (`GET /api/environment`, lifecycle descriptor, and
+`server.getConfig`). When a request explicitly names `antigravity` and
+`usageAccess.antigravity` is `"allow"`, the server probes `agy --version`
+(1.1.11+) and `agy --help` for `--settings` support, runs
+`agy --settings '{"disableSlashCommands":false}' -p "/usage" --output-format json`
+inside a scratch directory with `ProcessAttributionRegistry` attribution, and
+enforces a per-provider five-minute floor across both automatic and forced
+refreshes without consuming the 30-second Claude/Codex refresh throttle.
+Revoking consent cancels any in-flight attempt and clears the cached snapshot
+without resetting the five-minute floor. Clients connected to servers lacking
+`antigravityUsageAccess` render Antigravity usage as unavailable with no
+consent prompt and send zero Antigravity refresh RPCs. Antigravity quota limits
+and reset times also continue to be classified in-band from active `agy acp`
+chat sessions (`session/update` `agent_message_chunk` notices and
 `session/prompt` quota errors) and surfaced as a single in-chat usage-limit
 notice per turn.
 

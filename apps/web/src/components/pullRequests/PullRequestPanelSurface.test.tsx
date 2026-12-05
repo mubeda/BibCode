@@ -7,12 +7,15 @@ import { makeTestExecutionEnvironmentCapabilities } from "@bibcode/shared/testSu
 import { act, useContext, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { sourceControlDraftKey } from "../../sourceControlDraft";
+import { useSourceControlPanelStore } from "../../sourceControlPanelStore";
 import { usePullRequestsStore } from "../../pullRequestsStore";
 import {
   type PullRequestRightPanelSurface,
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../../rightPanelStore";
+import type { GitManagerCreatePullRequestDialogProps } from "../gitManager/provider/GitManagerCreatePullRequestDialog";
 import type { PullRequestsNavigation } from "./detail/pullRequestsNavigation";
 import { context as availableContext } from "./testFixtures";
 
@@ -24,6 +27,7 @@ const h = vi.hoisted(() => ({
   detailProps: null as Record<string, unknown> | null,
   detailMounts: 0,
   panelProps: null as Record<string, unknown> | null,
+  createProps: null as GitManagerCreatePullRequestDialogProps | null,
   navigation: null as unknown,
   fileAnchor: null as string | null,
   navigate: vi.fn(),
@@ -74,6 +78,27 @@ vi.mock("../../state/query", () => ({
     revalidate: vi.fn(),
     requiresRetry: false,
   }),
+}));
+vi.mock("../gitManager/provider/GitManagerCreatePullRequestDialog", () => ({
+  GitManagerCreatePullRequestDialog: (props: GitManagerCreatePullRequestDialogProps) => {
+    h.createProps = props;
+    return (
+      <div data-testid="embedded-create-pr" data-presentation={props.presentation ?? "dialog"}>
+        <button type="button" onClick={() => props.onOpenChange(false)}>
+          Cancel create
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            props.onDone?.({ number: 91, provider: "gitlab" });
+            props.onOpenChange(false);
+          }}
+        >
+          Done create
+        </button>
+      </div>
+    );
+  },
 }));
 vi.mock("./PullRequestsPanel", () => ({
   PullRequestsPanel: (props: Record<string, unknown>) => {
@@ -154,13 +179,19 @@ beforeEach(() => {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
-  useRightPanelStore.setState({ byThreadKey: {} });
+  useRightPanelStore.setState({
+    byThreadKey: {},
+    pendingCreatePullRequestByThreadKey: {},
+    pullRequestReturnSurfaceByThreadKey: {},
+  });
+  useSourceControlPanelStore.setState({ byCwdKey: {}, byThreadKey: {} });
   usePullRequestsStore.setState({ byProjectKey: {} });
   useRightPanelStore
     .getState()
     .openPullRequest(threadRef, { number: 89, provider: "gitlab" }, "commits");
   h.detailProps = null;
   h.panelProps = null;
+  h.createProps = null;
   h.navigation = null;
   h.fileAnchor = null;
   h.navigate.mockReset();
@@ -411,5 +442,197 @@ describe("PullRequestPanelSurface", () => {
       "/repo/worktree",
     );
     await act(async () => actionsRoot.unmount());
+  });
+
+  it("renders lifted Create MR/PR state inline, preserves draft on Cancel/Back, clears draft only on created commit, and opens created MR with Back to Source Control", async () => {
+    const scope = { environmentId: "env" as never, cwd: "/repo/worktree" };
+    const draftKey = sourceControlDraftKey(scope);
+    useSourceControlPanelStore.getState().setCwdMessage(draftKey, "Draft commit message");
+    useSourceControlPanelStore
+      .getState()
+      .setCwdCoAuthors(draftKey, [{ name: "Test User", email: "user@example.test" }]);
+
+    // Source Control opens Create MR in the Pull Request tab (lifted state survives Source Control unmount).
+    useRightPanelStore.getState().open(threadRef, "sourceControl");
+    useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+      scope,
+      commitInput: { commitStagedIndexAsIs: true, commitMessage: "Draft commit message" },
+      submittedDraft: "Draft commit message",
+      submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+      returnTo: "sourceControl",
+    });
+
+    await render({ surface: listSurface });
+    expect(container.querySelector('[data-testid="embedded-create-pr"]')).not.toBeNull();
+    expect(
+      container
+        .querySelector('[data-testid="embedded-create-pr"]')
+        ?.getAttribute("data-presentation"),
+    ).toBe("inline");
+    expect(h.createProps?.commitInput).toEqual({
+      commitStagedIndexAsIs: true,
+      commitMessage: "Draft commit message",
+    });
+
+    // Clicking Back to Source Control returns directly to Source Control and preserves the draft.
+    const backButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Back to Source Control",
+    );
+    expect(backButton).toBeDefined();
+    await act(async () => backButton!.click());
+    expect(panelState().activeSurfaceId).toBe("sourceControl");
+    expect(useSourceControlPanelStore.getState().byCwdKey[draftKey]?.message).toBe(
+      "Draft commit message",
+    );
+
+    // Reopen Create MR and settle without a created commit -> draft stays intact.
+    await act(async () => {
+      useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+        scope,
+        commitInput: { commitStagedIndexAsIs: true, commitMessage: "Draft commit message" },
+        submittedDraft: "Draft commit message",
+        submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+        returnTo: "sourceControl",
+      });
+    });
+    await render({ surface: listSurface });
+    await act(async () => {
+      h.createProps?.onSettled({
+        commit: { status: "skipped_not_requested" },
+      } as never);
+    });
+    expect(useSourceControlPanelStore.getState().byCwdKey[draftKey]?.message).toBe(
+      "Draft commit message",
+    );
+
+    // Settle WITH a created commit -> draft clears conditionally, even if pendingCreate was
+    // cleared while the request was in flight.
+    const capturedOnSettled = h.createProps?.onSettled;
+    await act(async () => {
+      useRightPanelStore.getState().clearPendingCreatePullRequest(threadRef);
+      capturedOnSettled?.({
+        commit: { status: "created" },
+      } as never);
+    });
+    expect(useSourceControlPanelStore.getState().byCwdKey[draftKey]?.message ?? "").toBe("");
+
+    // Reopen pending create so the running-state and Done checks continue cleanly.
+    await act(async () => {
+      useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+        scope,
+        commitInput: { commitStagedIndexAsIs: true, commitMessage: "Draft commit message" },
+        submittedDraft: "Draft commit message",
+        submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+        returnTo: "sourceControl",
+      });
+    });
+    await render({ surface: listSurface });
+
+    // While creation is running, Back to Source Control is disabled and does not leave the surface.
+    await act(async () => {
+      useRightPanelStore.getState().updatePendingCreatePullRequest(threadRef, (draft) => ({
+        ...draft,
+        progress: { kind: "running", phase: "pr", pushed: true },
+      }));
+    });
+    const backWhileRunning = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Back to Source Control",
+    );
+    expect(backWhileRunning?.disabled).toBe(true);
+    await act(async () => backWhileRunning!.click());
+    expect(panelState().activeSurfaceId).toBe("pullRequest");
+
+    await act(async () => {
+      useRightPanelStore.getState().updatePendingCreatePullRequest(threadRef, (draft) => ({
+        ...draft,
+        progress: { kind: "review" },
+      }));
+    });
+
+    // Clicking Done opens the created MR inside the Pull Request tab with Back to Source Control.
+    const doneButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Done create",
+    );
+    expect(doneButton).toBeDefined();
+    await act(async () => doneButton!.click());
+    const activeAfterDone = panelState().surfaces.find(
+      (entry): entry is PullRequestRightPanelSurface => entry.kind === "pullRequest",
+    );
+    expect(panelState().activeSurfaceId).toBe("pullRequest");
+    expect(activeAfterDone).toEqual({
+      id: "pullRequest",
+      kind: "pullRequest",
+      selection: { number: 91, provider: "gitlab", tab: "conversation", cwd: "/repo/worktree" },
+    });
+
+    await render({ surface: activeAfterDone! });
+    const navigation = h.navigation as PullRequestsNavigation;
+    expect(navigation.backLabel).toBe("Back to Source Control");
+    await act(async () => navigation.back!());
+    expect(panelState().activeSurfaceId).toBe("sourceControl");
+  });
+
+  it("returns directly to Source Control from View MR detail and after requestGone, while explicit list navigation clears stale Create state", async () => {
+    useRightPanelStore.getState().open(threadRef, "sourceControl");
+    useRightPanelStore
+      .getState()
+      .openPullRequest(
+        threadRef,
+        { number: 89, provider: "gitlab", cwd: "/repo/worktree" },
+        "conversation",
+        { returnTo: "sourceControl" },
+      );
+    const active = panelState().surfaces.find(
+      (entry): entry is PullRequestRightPanelSurface => entry.kind === "pullRequest",
+    )!;
+    await render({ surface: active });
+    const navigation = h.navigation as PullRequestsNavigation;
+    expect(navigation.backLabel).toBe("Back to Source Control");
+
+    // When the opened request is gone/deleted, falling back to the embedded list preserves Back to Source Control.
+    await act(async () => navigation.requestGone!());
+    await render({ surface: listSurface });
+    const listBack = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Back to Source Control",
+    );
+    expect(listBack).toBeDefined();
+
+    // Selecting another row from the embedded list AND navigating to a revert PR both preserve Back to Source Control.
+    const onSelectRequest = h.panelProps?.onSelectRequest as (target: {
+      number: number;
+      provider: "gitlab";
+      cwd?: string;
+    }) => void;
+    await act(async () =>
+      onSelectRequest({ number: 90, provider: "gitlab", cwd: "/repo/worktree" }),
+    );
+    const selectedFromList = panelState().surfaces.find(
+      (entry): entry is PullRequestRightPanelSurface => entry.kind === "pullRequest",
+    )!;
+    await render({ surface: selectedFromList });
+    expect((h.navigation as PullRequestsNavigation).backLabel).toBe("Back to Source Control");
+
+    await act(async () => (h.navigation as PullRequestsNavigation).openRequest!(95));
+    const revertSurface = panelState().surfaces.find(
+      (entry): entry is PullRequestRightPanelSurface => entry.kind === "pullRequest",
+    )!;
+    await render({ surface: revertSurface });
+    expect((h.navigation as PullRequestsNavigation).backLabel).toBe("Back to Source Control");
+
+    await act(async () => (h.navigation as PullRequestsNavigation).back!());
+    expect(panelState().activeSurfaceId).toBe("sourceControl");
+    expect(h.navigate).not.toHaveBeenCalled();
+
+    // Explicit list navigation (clearPullRequestSelection) drops a stale pending Create form so the list renders.
+    await act(async () => {
+      useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+        scope: { environmentId: "env" as never, cwd: "/repo/worktree" },
+        returnTo: "sourceControl",
+      });
+      useRightPanelStore.getState().clearPullRequestSelection(threadRef);
+    });
+    await render({ surface: listSurface });
+    expect(container.querySelector('[data-testid="embedded-create-pr"]')).toBeNull();
+    expect(h.panelProps).not.toBeNull();
   });
 });

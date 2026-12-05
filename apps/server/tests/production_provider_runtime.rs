@@ -15199,7 +15199,7 @@ async fn native_claude_driver_supports_the_complete_live_command_surface() {
     for decision in ["acceptForSession", "decline"] {
         assert!(matches!(
             driver.approve("approval-1".to_owned(), decision.to_owned()).await,
-            Err(ProviderRuntimeError::Provider { detail, .. })
+            Err(ProviderRuntimeError::StaleRequest { detail, .. })
                 if detail.contains("Unknown pending approval request")
         ));
     }
@@ -18085,7 +18085,7 @@ async fn native_opencode_driver_supports_session_turn_and_control_commands() {
         driver
             .approve("unknown".to_owned(), "accept".to_owned())
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "opencode"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "opencode"
     ));
     assert!(matches!(
         driver
@@ -18095,7 +18095,7 @@ async fn native_opencode_driver_supports_session_turn_and_control_commands() {
                 bibcode_server::provider::UserInputResponseDisposition::Answered,
             )
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "opencode"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "opencode"
     ));
     let activity_event = timeout(Duration::from_secs(2), async {
         loop {
@@ -18328,7 +18328,7 @@ done
         driver
             .approve("unknown".to_owned(), "accept".to_owned())
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "codex"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "codex"
     ));
     assert!(matches!(
         driver
@@ -18338,7 +18338,7 @@ done
                 bibcode_server::provider::UserInputResponseDisposition::Answered,
             )
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "codex"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "codex"
     ));
     match timeout_at(owner_deadline, driver.shutdown()).await {
         Ok(result) => result.expect("native Codex fixture should shut down"),
@@ -19928,7 +19928,7 @@ done
         cursor
             .approve("unknown".to_owned(), "accept".to_owned())
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "cursor"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "cursor"
     ));
     assert!(matches!(
         cursor
@@ -19938,7 +19938,7 @@ done
                 bibcode_server::provider::UserInputResponseDisposition::Answered,
             )
             .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "cursor"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "cursor"
     ));
     cursor.shutdown().await.unwrap();
 
@@ -19974,7 +19974,7 @@ done
     ));
     assert!(matches!(
         grok.approve("unknown".to_owned(), "accept".to_owned()).await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "grok"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "grok"
     ));
     assert!(matches!(
         grok.answer(
@@ -19983,7 +19983,7 @@ done
             bibcode_server::provider::UserInputResponseDisposition::Answered,
         )
         .await,
-        Err(ProviderRuntimeError::Provider { provider, .. }) if provider == "grok"
+        Err(ProviderRuntimeError::StaleRequest { provider, .. }) if provider == "grok"
     ));
     grok.shutdown().await.unwrap();
 }

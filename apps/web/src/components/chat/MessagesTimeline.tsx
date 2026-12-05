@@ -1651,6 +1651,9 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           routeThreadKey={ctx.routeThreadKey}
           resolvedTheme={ctx.resolvedTheme}
           onOpenTurnDiff={ctx.onOpenTurnDiff}
+          environmentId={ctx.threadRef?.environmentId ?? ctx.activeThreadEnvironmentId ?? undefined}
+          threadRef={ctx.threadRef ?? undefined}
+          workspaceRoot={ctx.markdownCwd}
         />
         {row.showAssistantMeta ? (
           <div className="mt-1.5 flex items-center gap-2 text-xs tabular-nums opacity-0 transition-opacity duration-200 focus-within:opacity-100 group-hover/assistant:opacity-100">
@@ -1948,11 +1951,17 @@ const AssistantChangedFilesSection = memo(function AssistantChangedFilesSection(
   routeThreadKey,
   resolvedTheme,
   onOpenTurnDiff,
+  environmentId,
+  threadRef,
+  workspaceRoot,
 }: {
   turnSummary: TurnDiffSummary | undefined;
   routeThreadKey: string;
   resolvedTheme: "light" | "dark";
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
+  environmentId?: EnvironmentId | undefined;
+  threadRef?: ScopedThreadRef | undefined;
+  workspaceRoot?: string | undefined;
 }) {
   if (!turnSummary) return null;
   // Captured, so still a revert target, but with no baseline to read its changes against.
@@ -1974,6 +1983,9 @@ const AssistantChangedFilesSection = memo(function AssistantChangedFilesSection(
       routeThreadKey={routeThreadKey}
       resolvedTheme={resolvedTheme}
       onOpenTurnDiff={onOpenTurnDiff}
+      environmentId={environmentId}
+      threadRef={threadRef}
+      workspaceRoot={workspaceRoot}
     />
   );
 });
@@ -1986,12 +1998,18 @@ function AssistantChangedFilesSectionInner({
   routeThreadKey,
   resolvedTheme,
   onOpenTurnDiff,
+  environmentId,
+  threadRef,
+  workspaceRoot,
 }: {
   turnSummary: TurnDiffSummary;
   checkpointFiles: TurnDiffSummary["files"];
   routeThreadKey: string;
   resolvedTheme: "light" | "dark";
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
+  environmentId?: EnvironmentId | undefined;
+  threadRef?: ScopedThreadRef | undefined;
+  workspaceRoot?: string | undefined;
 }) {
   const allDirectoriesExpanded = useUiStateStore(
     (store) => store.threadChangedFilesExpandedById[routeThreadKey]?.[turnSummary.turnId] ?? false,
@@ -2043,6 +2061,9 @@ function AssistantChangedFilesSectionInner({
         allDirectoriesExpanded={allDirectoriesExpanded}
         resolvedTheme={resolvedTheme}
         onOpenTurnDiff={onOpenTurnDiff}
+        environmentId={environmentId}
+        threadRef={threadRef}
+        workspaceRoot={workspaceRoot}
       />
       {hiddenFiles > 0 && (
         <button

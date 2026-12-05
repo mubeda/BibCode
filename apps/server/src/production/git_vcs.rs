@@ -236,6 +236,7 @@ pub const GIT_VCS_UNARY_METHODS: &[&str] = &[
     "vcs.unstageFiles",
     "vcs.discardFiles",
     "vcs.generateCommitMessage",
+    "vcs.generatePullRequestContent",
     "git.resolvePullRequest",
     "git.preparePullRequestThread",
     "server.discoverSourceControl",
@@ -282,6 +283,10 @@ pub struct GitVcsRpcServices {
     interactive_git_sign_in: bool,
     /// Where this server's Git runs, for a failed push's guidance (#343).
     place: ExecutionPlace,
+    provider_settings: Option<crate::server_settings::ProviderSettingsStore>,
+    process_attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
+    #[cfg(test)]
+    text_generation_preflight_env: Option<crate::text_generation::antigravity::PreflightEnv>,
     #[cfg(test)]
     status_stream_enrichment_test_hook: Option<Arc<StatusStreamEnrichmentTestHook>>,
 }
@@ -440,6 +445,10 @@ impl GitVcsRpcServices {
             mcp_settings: None,
             interactive_git_sign_in: false,
             place: ExecutionPlace::default(),
+            provider_settings: None,
+            process_attribution: None,
+            #[cfg(test)]
+            text_generation_preflight_env: None,
             #[cfg(test)]
             status_stream_enrichment_test_hook: None,
         }
@@ -555,6 +564,26 @@ impl GitVcsRpcServices {
         availability_registry: WorkspaceAvailabilityRegistry,
     ) -> Self {
         self.availability_registry = Some(availability_registry);
+        self
+    }
+
+    #[must_use]
+    pub fn with_text_generation(
+        mut self,
+        provider_settings: crate::server_settings::ProviderSettingsStore,
+        process_attribution: Option<crate::diagnostics::ProcessAttributionRegistry>,
+    ) -> Self {
+        self.provider_settings = Some(provider_settings);
+        self.process_attribution = process_attribution;
+        self
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_text_generation_preflight_env_for_test(
+        mut self,
+        env: crate::text_generation::antigravity::PreflightEnv,
+    ) -> Self {
+        self.text_generation_preflight_env = Some(env);
         self
     }
 
@@ -1195,13 +1224,200 @@ impl GitVcsRpcServices {
             "vcs.generateCommitMessage" => {
                 let input: CommitMessageInput =
                     decode(request.payload, "vcs.generateCommitMessage")?;
+                // MCP `git_generate_commit_message` stays strictly deterministic with zero LLM
+                // spawns even when Antigravity is selected in Settings (#453, clause 6(b)).
+                if agent_session(&context).is_some() {
+                    let context = self
+                        .repository
+                        .commit_context(&input.cwd, &cancellation)
+                        .await
+                        .map_err(serialize_error)?;
+                    let message = summarize_commit_context(&context, input.file_paths.as_deref());
+                    return Ok(json!({ "message": message }));
+                }
+                let antigravity_target = match self.provider_settings.as_ref() {
+                    Some(store) => {
+                        crate::text_generation::antigravity::resolve_selected_antigravity_target(
+                            store,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+                if let Some(target) = antigravity_target {
+                    let Some(file_paths) = input
+                        .file_paths
+                        .as_deref()
+                        .filter(|paths| !paths.is_empty())
+                    else {
+                        return Err(vcs_error(
+                            "vcs.generateCommitMessage",
+                            &input.cwd,
+                            "Select at least one changed file to generate a commit message.",
+                        ));
+                    };
+                    let diff = self
+                        .repository
+                        .commit_context_for_paths(
+                            &input.cwd,
+                            file_paths,
+                            crate::text_generation::antigravity::MAX_CONTEXT_BYTES,
+                            &cancellation,
+                        )
+                        .await
+                        .map_err(serialize_error)?;
+                    if diff.trim().is_empty() {
+                        return Err(vcs_error(
+                            "vcs.generateCommitMessage",
+                            &input.cwd,
+                            "No changes found in the selected files.",
+                        ));
+                    }
+                    let message = self
+                        .run_antigravity_commit_message(&target, &input.cwd, &diff, &cancellation)
+                        .await
+                        .map_err(|error| {
+                            vcs_error("vcs.generateCommitMessage", &input.cwd, &error.detail)
+                        })?;
+                    return Ok(json!({ "message": message }));
+                }
+                if let Some(file_paths) = input.file_paths.as_deref() {
+                    if file_paths.is_empty() {
+                        return Err(vcs_error(
+                            "vcs.generateCommitMessage",
+                            &input.cwd,
+                            "Select at least one changed file to generate a commit message.",
+                        ));
+                    }
+                    let message = summarize_commit_context("", Some(file_paths));
+                    return Ok(json!({ "message": message }));
+                }
                 let context = self
                     .repository
                     .commit_context(&input.cwd, &cancellation)
                     .await
                     .map_err(serialize_error)?;
-                let message = summarize_commit_context(&context, input.file_paths.as_deref());
+                let message = summarize_commit_context(&context, None);
                 Ok(json!({ "message": message }))
+            }
+            "vcs.generatePullRequestContent" => {
+                let input: GeneratePullRequestContentInput =
+                    decode(request.payload, "vcs.generatePullRequestContent")?;
+                let max_bytes = crate::text_generation::antigravity::MAX_CONTEXT_BYTES;
+                // Reserve both raw and JSON-encoded budget for pending changes when a pending
+                // commit scope is present so an escape-heavy branch diff (e.g., control chars or
+                // backslashes that expand up to 6x in JSON) can never starve the pending section
+                // when `encode_bounded_user_ndjson` enforces `MAX_STDIN_BYTES` (48 KiB).
+                let max_encoded_context =
+                    crate::text_generation::antigravity::MAX_STDIN_BYTES.saturating_sub(4 * 1024);
+                let pending_encoded_reserve = 14 * 1024;
+                let branch_raw_budget = if input.pending_commit_scope.is_some() {
+                    max_bytes.saturating_sub(12 * 1024)
+                } else {
+                    max_bytes
+                };
+                let branch_encoded_budget = if input.pending_commit_scope.is_some() {
+                    max_encoded_context.saturating_sub(pending_encoded_reserve)
+                } else {
+                    max_encoded_context
+                };
+                let branch_raw = self
+                    .repository
+                    .branch_diff_context(
+                        &input.cwd,
+                        input.base_branch.as_deref(),
+                        input.head_branch.as_deref(),
+                        branch_raw_budget,
+                        &cancellation,
+                    )
+                    .await
+                    .map_err(serialize_error)?;
+                let mut combined =
+                    crate::text_generation::antigravity::truncate_json_encoded_bytes(
+                        &branch_raw,
+                        branch_encoded_budget,
+                    )
+                    .to_owned();
+                if let Some(scope) = input.pending_commit_scope.as_ref() {
+                    let remaining = max_bytes.saturating_sub(combined.len());
+                    let pending = match scope {
+                        PendingCommitScopeInput::StagedIndex => self
+                            .repository
+                            .commit_context_staged_index(&input.cwd, remaining, &cancellation)
+                            .await
+                            .map_err(serialize_error)?,
+                        PendingCommitScopeInput::Paths { file_paths } => {
+                            if file_paths.is_empty() {
+                                return Err(vcs_error(
+                                    "vcs.generatePullRequestContent",
+                                    &input.cwd,
+                                    "Select at least one changed file for the pending commit.",
+                                ));
+                            }
+                            self.repository
+                                .commit_context_for_paths(
+                                    &input.cwd,
+                                    file_paths,
+                                    remaining,
+                                    &cancellation,
+                                )
+                                .await
+                                .map_err(serialize_error)?
+                        }
+                    };
+                    if !pending.trim().is_empty() {
+                        if !combined.is_empty() && combined.len() + 2 < max_bytes {
+                            combined.push_str("\n\n");
+                        }
+                        let budget = max_bytes.saturating_sub(combined.len());
+                        let section = format!("Pending commit diff:\n{}", pending.trim());
+                        let raw_bounded =
+                            crate::text_generation::truncate_utf8_bytes(&section, budget);
+                        let encoded_bounded =
+                            crate::text_generation::antigravity::truncate_json_encoded_bytes(
+                                raw_bounded,
+                                pending_encoded_reserve,
+                            );
+                        combined.push_str(encoded_bounded);
+                    }
+                }
+                if combined.trim().is_empty() {
+                    return Err(vcs_error(
+                        "vcs.generatePullRequestContent",
+                        &input.cwd,
+                        "No branch commits or selected changes to summarize.",
+                    ));
+                }
+                let antigravity_target = if agent_session(&context).is_some() {
+                    None
+                } else {
+                    match self.provider_settings.as_ref() {
+                        Some(store) => {
+                            crate::text_generation::antigravity::resolve_selected_antigravity_target(
+                                store,
+                            )
+                            .await
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(target) = antigravity_target {
+                    let generated = self
+                        .run_antigravity_pr_content(&target, &input.cwd, &combined, &cancellation)
+                        .await
+                        .map_err(|error| {
+                            vcs_error("vcs.generatePullRequestContent", &input.cwd, &error.detail)
+                        })?;
+                    return Ok(json!({
+                        "title": generated.title,
+                        "body": generated.body,
+                    }));
+                }
+                let generated = summarize_pull_request_context(&combined);
+                Ok(json!({
+                    "title": generated.title,
+                    "body": generated.body,
+                }))
             }
             "git.resolvePullRequest" => {
                 let input: PullRequestInput = decode(request.payload, "git.resolvePullRequest")?;
@@ -2682,6 +2898,23 @@ struct CommitMessageInput {
     file_paths: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+enum PendingCommitScopeInput {
+    StagedIndex,
+    Paths {
+        #[serde(rename = "filePaths")]
+        file_paths: Vec<String>,
+    },
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeneratePullRequestContentInput {
+    cwd: PathBuf,
+    base_branch: Option<String>,
+    head_branch: Option<String>,
+    pending_commit_scope: Option<PendingCommitScopeInput>,
+}
+#[derive(Deserialize)]
 struct PullRequestInput {
     cwd: PathBuf,
     reference: String,
@@ -4146,6 +4379,132 @@ fn summarize_commit_context(context: &str, paths: Option<&[String]>) -> String {
             || "Update working tree".into(),
             |path| format!("Update {path}"),
         )
+}
+
+fn summarize_pull_request_context(
+    context: &str,
+) -> crate::text_generation::antigravity::GeneratedPullRequestContent {
+    let mut commit_subjects = Vec::new();
+    let mut in_commits = false;
+    for line in context.lines() {
+        if line == "Commits:" {
+            in_commits = true;
+            continue;
+        }
+        if in_commits {
+            if line.trim().is_empty() {
+                in_commits = false;
+                continue;
+            }
+            if let Some((_, subject)) = line.trim().split_once(' ') {
+                let subject = subject.trim();
+                if !subject.is_empty() {
+                    commit_subjects.push(subject.to_owned());
+                }
+            }
+        }
+    }
+    let mut changed_files = Vec::new();
+    for line in context.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ")
+            && let Some((_, path)) = rest.split_once(" b/")
+            && !changed_files.iter().any(|existing| existing == path)
+        {
+            changed_files.push(path.to_owned());
+        }
+    }
+    let title = if let Some(first) = commit_subjects.first() {
+        crate::text_generation::sanitize_pr_title(first)
+    } else if !changed_files.is_empty() {
+        crate::text_generation::sanitize_pr_title(&format!("Update {}", changed_files.join(", ")))
+    } else {
+        "Update repository changes".to_owned()
+    };
+    let mut body_lines = Vec::new();
+    if !commit_subjects.is_empty() {
+        body_lines.push("## Commits".to_owned());
+        for subject in commit_subjects.iter().take(10) {
+            body_lines.push(format!("- {subject}"));
+        }
+    }
+    if !changed_files.is_empty() {
+        if !body_lines.is_empty() {
+            body_lines.push(String::new());
+        }
+        body_lines.push("## Changed files".to_owned());
+        for path in changed_files.iter().take(20) {
+            body_lines.push(format!("- `{path}`"));
+        }
+    }
+    crate::text_generation::antigravity::GeneratedPullRequestContent {
+        title,
+        body: crate::text_generation::sanitize_pr_body(&body_lines.join("\n")),
+    }
+}
+
+impl GitVcsRpcServices {
+    async fn run_antigravity_commit_message(
+        &self,
+        target: &crate::text_generation::antigravity::AntigravityTextGenTarget,
+        cwd: &Path,
+        diff: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<String, crate::text_generation::TextGenerationError> {
+        #[cfg(test)]
+        if let Some(env) = self.text_generation_preflight_env.as_ref() {
+            return crate::text_generation::antigravity::generate_commit_message_with_env(
+                target,
+                cwd,
+                diff,
+                self.process_attribution.as_ref(),
+                cancellation,
+                env,
+                Duration::from_secs(30),
+            )
+            .await;
+        }
+        crate::text_generation::antigravity::generate_commit_message(
+            target,
+            cwd,
+            diff,
+            self.process_attribution.as_ref(),
+            cancellation,
+        )
+        .await
+    }
+
+    async fn run_antigravity_pr_content(
+        &self,
+        target: &crate::text_generation::antigravity::AntigravityTextGenTarget,
+        cwd: &Path,
+        context: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        crate::text_generation::antigravity::GeneratedPullRequestContent,
+        crate::text_generation::TextGenerationError,
+    > {
+        #[cfg(test)]
+        if let Some(env) = self.text_generation_preflight_env.as_ref() {
+            return crate::text_generation::antigravity::generate_pull_request_content_with_env(
+                target,
+                cwd,
+                context,
+                self.process_attribution.as_ref(),
+                cancellation,
+                env,
+                Duration::from_secs(30),
+            )
+            .await;
+        }
+        crate::text_generation::antigravity::generate_pull_request_content(
+            target,
+            cwd,
+            context,
+            self.process_attribution.as_ref(),
+            cancellation,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -9631,3 +9990,981 @@ mod stacked_failure_tests {
 #[cfg(test)]
 #[path = "git_vcs_sign_in_tests.rs"]
 mod sign_in_tests;
+
+#[cfg(all(test, unix))]
+mod text_generation_integration_tests {
+    use super::*;
+    use crate::{
+        config::ServerConfig,
+        diagnostics::ProcessAttributionRegistry,
+        lifecycle::ServerRuntime,
+        rpc::{RpcRegistry, RpcRequest, RpcSessionContext},
+        server_settings::ProviderSettingsStore,
+        text_generation::antigravity::PreflightEnv,
+    };
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::process::Command as StdCommand;
+    use tempfile::TempDir;
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn run_git(cwd: &Path, args: &[&str]) {
+        let output = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "user@example.test")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "user@example.test")
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("repo dir creates");
+        run_git(dir, &["init", "-q", "-b", "main"]);
+        run_git(dir, &["config", "user.name", "Test User"]);
+        run_git(dir, &["config", "user.email", "user@example.test"]);
+        run_git(dir, &["config", "core.autocrlf", "false"]);
+        run_git(dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("base.txt"), "base\n").expect("base writes");
+        run_git(dir, &["add", "base.txt"]);
+        run_git(dir, &["commit", "-q", "-m", "Initial commit"]);
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).expect("script writes");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("script chmods");
+    }
+
+    async fn configure_antigravity_settings(settings_root: &Path, binary_path: &Path) {
+        std::fs::create_dir_all(settings_root).expect("settings dir creates");
+        let doc = json!({
+            "providers": {
+                "antigravity": {
+                    "enabled": true,
+                    "binaryPath": binary_path.to_string_lossy()
+                }
+            },
+            "textGenerationModelSelection": {
+                "instanceId": "antigravity",
+                "model": "gemini-2.5-flash"
+            }
+        });
+        std::fs::write(
+            settings_root.join("settings.json"),
+            serde_json::to_string_pretty(&doc).expect("json"),
+        )
+        .expect("settings.json writes");
+    }
+
+    fn clean_env(root: &Path) -> (PreflightEnv, PathBuf) {
+        let home = root.join("home");
+        let scratch_tmp = root.join("scratch-tmp");
+        std::fs::create_dir_all(&home).expect("home creates");
+        std::fs::create_dir_all(&scratch_tmp).expect("scratch tmp creates");
+        let repo = home.join("checkout");
+        let env = PreflightEnv {
+            home_dir: Some(home),
+            temp_dir: scratch_tmp,
+            tmpdir_env: None,
+            sandbox_available: true,
+            platform_is_windows: true,
+            linux_userns_probe_required: false,
+        };
+        (env, repo)
+    }
+
+    async fn call_unary(
+        services: &GitVcsRpcServices,
+        tag: &str,
+        payload: Value,
+    ) -> Result<Value, Value> {
+        let request = RpcRequest {
+            id: crate::rpc::RequestId::try_from("1").expect("id"),
+            tag: tag.to_owned(),
+            payload,
+            headers: Vec::new(),
+            trace_id: None,
+            span_id: None,
+            sampled: None,
+        };
+        services
+            .handle_unary_with_context(
+                request,
+                RpcSessionContext::unauthenticated(),
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paid_generate_commit_message_rejects_empty_and_omitted_file_paths_with_zero_spawns() {
+        let temp = TempDir::new().expect("tempdir");
+        let (env, repo) = clean_env(temp.path());
+        init_repo(&repo);
+        std::fs::write(repo.join("a.ts"), "export const a = 1;\n").expect("a writes");
+
+        let sentinel = temp.path().join("spawned.marker");
+        let fake_agy = temp.path().join("fake-agy.sh");
+        write_executable(
+            &fake_agy,
+            &format!(
+                "#!/bin/sh\necho spawned > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"bad\"}}\\n'\n",
+                sentinel.display()
+            ),
+        );
+        let settings_root = temp.path().join("settings");
+        configure_antigravity_settings(&settings_root, &fake_agy).await;
+
+        let services = GitVcsRpcServices::default()
+            .with_text_generation(ProviderSettingsStore::new(&settings_root), None)
+            .with_text_generation_preflight_env_for_test(env);
+
+        let omitted = call_unary(
+            &services,
+            "vcs.generateCommitMessage",
+            json!({ "cwd": repo.to_string_lossy() }),
+        )
+        .await;
+        assert!(omitted.is_err(), "omitted filePaths must fail on paid path");
+
+        let empty = call_unary(
+            &services,
+            "vcs.generateCommitMessage",
+            json!({ "cwd": repo.to_string_lossy(), "filePaths": [] }),
+        )
+        .await;
+        assert!(empty.is_err(), "empty filePaths must fail on paid path");
+
+        assert!(
+            !sentinel.exists(),
+            "fake agy must never spawn for omitted or empty filePaths"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paid_generate_commit_message_excludes_unselected_files_and_caps_stdin_bytes() {
+        let temp = TempDir::new().expect("tempdir");
+        let (env, repo) = clean_env(temp.path());
+        init_repo(&repo);
+
+        // Create a large selected file (> 40 KiB) and an unselected secret file.
+        let large_body = "export const line = '0123456789abcdef0123456789abcdef';\n".repeat(900);
+        std::fs::write(repo.join("a.ts"), &large_body).expect("a.ts writes");
+        std::fs::write(repo.join("secret.txt"), "TOP_SECRET_CANARY_999\n")
+            .expect("secret.txt writes");
+
+        let captured_stdin = temp.path().join("stdin.ndjson");
+        let fake_agy = temp.path().join("fake-agy.sh");
+        write_executable(
+            &fake_agy,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"Add a.ts helper\"}}\\n'\n",
+                captured_stdin.display()
+            ),
+        );
+        let settings_root = temp.path().join("settings");
+        configure_antigravity_settings(&settings_root, &fake_agy).await;
+
+        let services = GitVcsRpcServices::default()
+            .with_text_generation(ProviderSettingsStore::new(&settings_root), None)
+            .with_text_generation_preflight_env_for_test(env);
+
+        let response = call_unary(
+            &services,
+            "vcs.generateCommitMessage",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "filePaths": ["a.ts"]
+            }),
+        )
+        .await
+        .expect("commit message generates");
+        assert_eq!(response["message"], "Add a.ts helper");
+
+        let stdin_raw = std::fs::read_to_string(&captured_stdin).expect("stdin captured");
+        assert!(
+            !stdin_raw.contains("TOP_SECRET_CANARY_999"),
+            "unselected file content leaked into stdin"
+        );
+        assert!(
+            !stdin_raw.contains("secret.txt"),
+            "unselected filename leaked into stdin"
+        );
+        assert!(
+            stdin_raw.len() <= 48 * 1024,
+            "stdin exceeded bounded ceiling: {} bytes",
+            stdin_raw.len()
+        );
+
+        // Escape-heavy (32 KiB of backslashes) selected file must STILL stay within the 48 KiB
+        // encoded NDJSON stdin ceiling after JSON escaping!
+        std::fs::write(repo.join("escapes.txt"), "\\".repeat(40 * 1024)).expect("escapes writes");
+        let escape_res = call_unary(
+            &services,
+            "vcs.generateCommitMessage",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "filePaths": ["escapes.txt"]
+            }),
+        )
+        .await
+        .expect("escape-heavy commit message generates");
+        assert_eq!(escape_res["message"], "Add a.ts helper");
+        let escape_stdin = std::fs::read_to_string(&captured_stdin).expect("escape stdin");
+        assert!(
+            escape_stdin.len() <= 48 * 1024,
+            "escape-heavy JSON-encoded stdin exceeded 48 KiB ceiling: {} bytes",
+            escape_stdin.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_context_for_paths_uses_literal_pathspecs_and_does_not_follow_symlinks() {
+        let temp = TempDir::new().expect("tempdir");
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let outside_secret = temp.path().join("outside-secret.txt");
+        std::fs::write(&outside_secret, "EXTERNAL_SYMLINK_SECRET_CANARY\n").expect("secret writes");
+
+        // Untracked glob-metacharacter filename `[a].txt`, sibling `a.txt`, and symlink `leak.link`.
+        std::fs::write(repo.join("[a].txt"), "LITERAL_BRACKET_FILE\n").expect("bracket file");
+        std::fs::write(repo.join("a.txt"), "SIBLING_A_CANARY\n").expect("a file");
+        std::os::unix::fs::symlink(&outside_secret, repo.join("leak.link")).expect("symlink");
+
+        let git_repo = GitRepository::default();
+        let cancel = CancellationToken::new();
+
+        let literal_diff = git_repo
+            .commit_context_for_paths(&repo, &["[a].txt".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect("literal pathspec read succeeds");
+        assert!(literal_diff.contains("LITERAL_BRACKET_FILE"));
+        assert!(
+            !literal_diff.contains("SIBLING_A_CANARY"),
+            "glob metacharacter path must not match sibling file: {literal_diff}"
+        );
+
+        let symlink_diff = git_repo
+            .commit_context_for_paths(&repo, &["leak.link".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect("symlink read succeeds");
+        assert!(
+            !symlink_diff.contains("EXTERNAL_SYMLINK_SECRET_CANARY"),
+            "untracked symlink must never follow target file: {symlink_diff}"
+        );
+        assert!(symlink_diff.contains("new symlink ->"));
+
+        // Selecting a directory path must fail closed instead of expanding unselected files inside it.
+        let nested_dir = repo.join("nested-dir");
+        std::fs::create_dir_all(&nested_dir).expect("nested dir");
+        std::fs::write(nested_dir.join("unselected.txt"), "DIR_EXPANSION_CANARY\n")
+            .expect("unselected writes");
+        let dir_err = git_repo
+            .commit_context_for_paths(&repo, &["nested-dir".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect_err("directory path must be rejected");
+        assert!(
+            dir_err.detail.contains("directory"),
+            "expected directory rejection, got: {}",
+            dir_err.detail
+        );
+
+        // Replacing a tracked directory with a regular file must fail closed BOTH while the old
+        // descendant is still in the index AND when its removal is staged (HEAD-only descendant).
+        let replaced_dir = repo.join("replaced-dir");
+        std::fs::create_dir_all(&replaced_dir).expect("replaced dir");
+        std::fs::write(
+            replaced_dir.join("secret.txt"),
+            "REPLACED_DIR_SECRET_CANARY\n",
+        )
+        .expect("secret writes");
+        run_git(&repo, &["add", "replaced-dir/secret.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "Add tracked directory"]);
+        std::fs::remove_dir_all(&replaced_dir).expect("remove tracked dir");
+        std::fs::write(&replaced_dir, "now a regular file\n").expect("replace with file");
+        let replaced_err = git_repo
+            .commit_context_for_paths(&repo, &["replaced-dir".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect_err("file replacing tracked directory in index must be rejected");
+        assert!(
+            replaced_err.detail.contains("descendant"),
+            "expected index descendant rejection, got: {}",
+            replaced_err.detail
+        );
+        // Stage removal of the old directory entry so the descendant exists ONLY in HEAD.
+        run_git(&repo, &["rm", "-q", "--cached", "replaced-dir/secret.txt"]);
+        let head_only_err = git_repo
+            .commit_context_for_paths(&repo, &["replaced-dir".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect_err("file replacing tracked directory in HEAD only must be rejected");
+        assert!(
+            head_only_err.detail.contains("descendant"),
+            "expected HEAD-only descendant rejection, got: {}",
+            head_only_err.detail
+        );
+        // Restore clean state before submodule check.
+        std::fs::remove_file(&replaced_dir).expect("remove replacement file");
+        run_git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+
+        // An updated, initialized submodule (`mode 160000` gitlink) is a directory in the working
+        // tree but must be accepted as one exact pointer entry without leaking nested contents
+        // even when `diff.submodule=diff` is configured!
+        let sub_remote = temp.path().join("sub-origin");
+        init_repo(&sub_remote);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_remote.to_string_lossy(),
+                "submod",
+            ],
+        );
+        run_git(&repo, &["commit", "-q", "-m", "Add submodule"]);
+        run_git(&repo, &["config", "diff.submodule", "diff"]);
+        std::fs::write(
+            sub_remote.join("next.txt"),
+            "SUBMODULE_INNER_SECRET_CANARY\n",
+        )
+        .expect("sub next writes");
+        run_git(&sub_remote, &["add", "next.txt"]);
+        run_git(&sub_remote, &["commit", "-q", "-m", "Advance submodule"]);
+        run_git(&repo.join("submod"), &["pull", "-q"]);
+        let submod_diff = git_repo
+            .commit_context_for_paths(&repo, &["submod".to_owned()], 32 * 1024, &cancel)
+            .await
+            .expect("updated initialized submodule gitlink must be accepted");
+        assert!(
+            submod_diff.contains("Subproject commit"),
+            "expected submodule pointer diff, got: {submod_diff}"
+        );
+        assert!(
+            !submod_diff.contains("SUBMODULE_INNER_SECRET_CANARY"),
+            "submodule diff must stay short and never inline nested contents: {submod_diff}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generate_pull_request_content_uses_three_dot_merge_base_and_pending_scope() {
+        let temp = TempDir::new().expect("tempdir");
+        let (env, repo) = clean_env(temp.path());
+        let remote = temp.path().join("origin.git");
+        std::fs::create_dir_all(&remote).expect("remote dir");
+        run_git(&remote, &["init", "-q", "--bare", "-b", "main"]);
+        init_repo(&repo);
+        run_git(
+            &repo,
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
+        run_git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Create a remote-only `origin/release` target branch (no local `release` branch),
+        // with base-only file D landed after divergence.
+        run_git(&repo, &["checkout", "-q", "-b", "release"]);
+        std::fs::write(repo.join("base_only.txt"), "BASE_ONLY_CANARY\n").expect("base_only writes");
+        run_git(&repo, &["add", "base_only.txt"]);
+        run_git(&repo, &["commit", "-q", "-m", "Advance release"]);
+        run_git(&repo, &["push", "-q", "-u", "origin", "release"]);
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["branch", "-D", "release"]);
+
+        // Diverge `feature` from `main` with a large escape-heavy commit A (20 KiB of ASCII unit
+        // separators `\x1f`, which expand 6x to `\u001f` in JSON -> >60 KiB if unbudgeted) to
+        // prove encoded pending budget reservation keeps staged pending changes visible under the
+        // 48 KiB stdin cap.
+        run_git(&repo, &["checkout", "-q", "-b", "feature"]);
+        let large_commit_body = format!(
+            "export const a = 'COMMIT_A_CANARY';\n{}\n",
+            "\x1f".repeat(20 * 1024)
+        );
+        std::fs::write(repo.join("committed.ts"), large_commit_body).expect("committed writes");
+        std::fs::write(
+            repo.join("shared.ts"),
+            "line1\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("shared base writes");
+        run_git(&repo, &["add", "committed.ts", "shared.ts"]);
+        run_git(&repo, &["commit", "-q", "-m", "Add committed feature"]);
+
+        // Partially stage the SAME file `shared.ts`: staged hunk B + unstaged hunk C!
+        std::fs::write(
+            repo.join("shared.ts"),
+            "line1 STAGED_B_CANARY\nline2\nline3\nline4\nline5\n",
+        )
+        .expect("shared staged writes");
+        run_git(&repo, &["add", "shared.ts"]);
+        std::fs::write(
+            repo.join("shared.ts"),
+            "line1 STAGED_B_CANARY\nline2\nline3\nline4\nline5 UNSTAGED_C_CANARY\n",
+        )
+        .expect("shared unstaged writes");
+
+        let captured_stdin = temp.path().join("pr-stdin.ndjson");
+        let fake_agy = temp.path().join("fake-agy.sh");
+        write_executable(
+            &fake_agy,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"{{\\\\\"title\\\\\":\\\\\"Add feature workflow\\\\\",\\\\\"body\\\\\":\\\\\"- Include commit A\\\\\\\\n- Include staged B\\\\\"}}\"}}\\n'\n",
+                captured_stdin.display()
+            ),
+        );
+        let settings_root = temp.path().join("settings");
+        configure_antigravity_settings(&settings_root, &fake_agy).await;
+
+        let services = GitVcsRpcServices::default()
+            .with_text_generation(ProviderSettingsStore::new(&settings_root), None)
+            .with_text_generation_preflight_env_for_test(env.clone());
+
+        let result = call_unary(
+            &services,
+            "vcs.generatePullRequestContent",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "baseBranch": "release",
+                "headBranch": "feature",
+                "pendingCommitScope": { "mode": "stagedIndex" }
+            }),
+        )
+        .await
+        .expect("PR content generates against remote-only origin/release");
+        assert_eq!(result["title"], "Add feature workflow");
+        assert_eq!(result["body"], "- Include commit A\n- Include staged B");
+
+        let stdin_raw = std::fs::read_to_string(&captured_stdin).expect("pr stdin captured");
+        assert!(
+            stdin_raw.len() <= 48 * 1024,
+            "PR stdin exceeded 48 KiB encoded ceiling: {} bytes",
+            stdin_raw.len()
+        );
+        assert!(stdin_raw.contains("COMMIT_A_CANARY"), "missing commit A");
+        assert!(
+            stdin_raw.contains("STAGED_B_CANARY"),
+            "missing staged hunk B from partially staged shared.ts (pending budget reservation)"
+        );
+        assert!(
+            !stdin_raw.contains("UNSTAGED_C_CANARY"),
+            "unstaged hunk C from partially staged shared.ts leaked into stagedIndex PR context"
+        );
+        assert!(
+            !stdin_raw.contains("BASE_ONLY_CANARY"),
+            "base-only file D leaked into three-dot PR context"
+        );
+
+        // Remote-only source branch whose name is hexadecimal (`deadbeef`) and collides with a
+        // local tag pointing elsewhere must STILL resolve `refs/remotes/origin/deadbeef` rather
+        // than the local tag!
+        run_git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["checkout", "-q", "-b", "deadbeef"]);
+        std::fs::write(repo.join("remote_src.txt"), "REMOTE_SRC_BRANCH_CANARY\n")
+            .expect("remote_src writes");
+        run_git(&repo, &["add", "remote_src.txt"]);
+        run_git(
+            &repo,
+            &["commit", "-q", "-m", "Add remote-only hex branch commit"],
+        );
+        run_git(&repo, &["push", "-q", "-u", "origin", "deadbeef"]);
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["branch", "-D", "deadbeef"]);
+        // Create a colliding local tag pointing at `main` (which has zero diff against `main`).
+        run_git(&repo, &["tag", "deadbeef", "main"]);
+
+        let tag_collision_stdin = temp.path().join("pr-tag-collision.ndjson");
+        let fake_agy_tag = temp.path().join("fake-agy-tag.sh");
+        write_executable(
+            &fake_agy_tag,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"{{\\\\\"title\\\\\":\\\\\"Remote branch wins\\\\\",\\\\\"body\\\\\":\\\\\"ok\\\\\"}}\"}}\\n'\n",
+                tag_collision_stdin.display()
+            ),
+        );
+        configure_antigravity_settings(&settings_root, &fake_agy_tag).await;
+        let tag_result = call_unary(
+            &services,
+            "vcs.generatePullRequestContent",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "baseBranch": "main",
+                "headBranch": "deadbeef"
+            }),
+        )
+        .await
+        .expect("remote-only hex source branch must not be shadowed by colliding local tag");
+        assert_eq!(tag_result["title"], "Remote branch wins");
+        let tag_stdin = std::fs::read_to_string(&tag_collision_stdin).expect("tag stdin");
+        assert!(
+            tag_stdin.contains("REMOTE_SRC_BRANCH_CANARY"),
+            "expected remote-only branch commit, not colliding tag: {tag_stdin}"
+        );
+
+        // When NO branch `deadbeef` exists (only a local tag `deadbeef` pointing at a non-main
+        // commit and no matching ODB commit), PR generation must fail specifically with
+        // unresolved source branch instead of silently resolving the local tag.
+        run_git(&repo, &["tag", "-f", "deadbeef", "feature"]);
+        run_git(&repo, &["update-ref", "-d", "refs/remotes/origin/deadbeef"]);
+        let missing_hex_err = call_unary(
+            &services,
+            "vcs.generatePullRequestContent",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "baseBranch": "main",
+                "headBranch": "deadbeef"
+            }),
+        )
+        .await
+        .expect_err("local tag `deadbeef` without matching branch or ODB commit must not resolve");
+        let missing_hex_text = missing_hex_err.to_string();
+        assert!(
+            missing_hex_text.contains("Source branch `deadbeef` could not be resolved"),
+            "expected unresolved source branch error (not empty diff), got: {missing_hex_text}"
+        );
+
+        // With `diff.submodule=diff` configured, neither the PR three-dot branch diff nor the
+        // `stagedIndex` pending diff may inline nested submodule contents into provider stdin.
+        run_git(&repo, &["checkout", "-q", "main"]);
+        run_git(&repo, &["checkout", "-q", "-b", "submod-pr"]);
+        let pr_sub_remote = temp.path().join("pr-sub-origin");
+        init_repo(&pr_sub_remote);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &pr_sub_remote.to_string_lossy(),
+                "pr-submod",
+            ],
+        );
+        run_git(&repo, &["commit", "-q", "-m", "Add PR submodule"]);
+        run_git(&repo, &["config", "diff.submodule", "diff"]);
+        std::fs::write(
+            pr_sub_remote.join("committed_secret.txt"),
+            "PR_BRANCH_SUBMODULE_SECRET_CANARY\n",
+        )
+        .expect("sub commit secret");
+        run_git(&pr_sub_remote, &["add", "committed_secret.txt"]);
+        run_git(&pr_sub_remote, &["commit", "-q", "-m", "Sub commit 2"]);
+        run_git(&repo.join("pr-submod"), &["pull", "-q"]);
+        run_git(&repo, &["add", "pr-submod"]);
+        run_git(&repo, &["commit", "-q", "-m", "Bump submodule in branch"]);
+        // Also advance submodule and stage pointer update for `stagedIndex` pending diff.
+        std::fs::write(
+            pr_sub_remote.join("staged_secret.txt"),
+            "PR_STAGED_SUBMODULE_SECRET_CANARY\n",
+        )
+        .expect("sub staged secret");
+        run_git(&pr_sub_remote, &["add", "staged_secret.txt"]);
+        run_git(&pr_sub_remote, &["commit", "-q", "-m", "Sub commit 3"]);
+        run_git(&repo.join("pr-submod"), &["pull", "-q"]);
+        run_git(&repo, &["add", "pr-submod"]);
+
+        let submod_pr_stdin = temp.path().join("pr-submod.ndjson");
+        let fake_agy_submod = temp.path().join("fake-agy-submod.sh");
+        write_executable(
+            &fake_agy_submod,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"{{\\\\\"title\\\\\":\\\\\"Bump submodule\\\\\",\\\\\"body\\\\\":\\\\\"short pointer only\\\\\"}}\"}}\\n'\n",
+                submod_pr_stdin.display()
+            ),
+        );
+        configure_antigravity_settings(&settings_root, &fake_agy_submod).await;
+        call_unary(
+            &services,
+            "vcs.generatePullRequestContent",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "baseBranch": "main",
+                "headBranch": "submod-pr",
+                "pendingCommitScope": { "mode": "stagedIndex" }
+            }),
+        )
+        .await
+        .expect("PR generation with submodule succeeds");
+        let submod_stdin_raw = std::fs::read_to_string(&submod_pr_stdin).expect("submod pr stdin");
+        assert!(
+            submod_stdin_raw.contains("Subproject commit"),
+            "expected short submodule pointer diff: {submod_stdin_raw}"
+        );
+        assert!(
+            !submod_stdin_raw.contains("PR_BRANCH_SUBMODULE_SECRET_CANARY"),
+            "branch diff must not inline nested submodule contents: {submod_stdin_raw}"
+        );
+        assert!(
+            !submod_stdin_raw.contains("PR_STAGED_SUBMODULE_SECRET_CANARY"),
+            "stagedIndex diff must not inline nested submodule contents: {submod_stdin_raw}"
+        );
+        run_git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+        run_git(&repo, &["checkout", "-q", "feature"]);
+
+        // Empty branch diff + empty pending scope rejects with zero spawns.
+        let sentinel = temp.path().join("empty-pr.marker");
+        let fake_agy_empty = temp.path().join("fake-agy-empty.sh");
+        write_executable(
+            &fake_agy_empty,
+            &format!(
+                "#!/bin/sh\necho spawned > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"bad\"}}\\n'\n",
+                sentinel.display()
+            ),
+        );
+        let empty_settings = temp.path().join("settings-empty");
+        configure_antigravity_settings(&empty_settings, &fake_agy_empty).await;
+        let empty_services = GitVcsRpcServices::default()
+            .with_text_generation(ProviderSettingsStore::new(&empty_settings), None)
+            .with_text_generation_preflight_env_for_test(env);
+
+        let empty_err = call_unary(
+            &empty_services,
+            "vcs.generatePullRequestContent",
+            json!({
+                "cwd": repo.to_string_lossy(),
+                "baseBranch": "main",
+                "headBranch": "main"
+            }),
+        )
+        .await;
+        assert!(
+            empty_err.is_err(),
+            "empty PR diff without pending commit must fail"
+        );
+        assert!(!sentinel.exists(), "empty PR request must never spawn agy");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn websocket_unary_interrupt_cancels_text_generation_and_reaps_child() {
+        let temp = TempDir::new().expect("tempdir");
+        let (env, repo) = clean_env(temp.path());
+        init_repo(&repo);
+        std::fs::write(repo.join("a.ts"), "export const a = 1;\n").expect("a writes");
+
+        let pid_file = temp.path().join("child.pid");
+        let fake_agy = temp.path().join("fake-agy-sleep.sh");
+        write_executable(
+            &fake_agy,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let settings_root = temp.path().join("settings");
+        configure_antigravity_settings(&settings_root, &fake_agy).await;
+
+        let attribution = ProcessAttributionRegistry::new();
+        let services = GitVcsRpcServices::default()
+            .with_text_generation(
+                ProviderSettingsStore::new(&settings_root),
+                Some(attribution.clone()),
+            )
+            .with_text_generation_preflight_env_for_test(env);
+
+        // Wire real desktop-bootstrap authentication (NOT `with_unsafe_no_auth`) plus both new
+        // RPC handlers to verify authenticated scope enforcement end-to-end.
+        let database = crate::persistence::Database::open_in_memory()
+            .await
+            .expect("db opens");
+        database
+            .call(|connection| {
+                crate::persistence::run_migrations(connection, None)?;
+                Ok(())
+            })
+            .await
+            .expect("migrations");
+        let engine = crate::orchestration::engine::OrchestrationEngine::start(
+            database,
+            crate::orchestration::engine::EngineOptions::default(),
+        )
+        .await
+        .expect("engine starts");
+        let created_at = "2026-12-04T00:00:00.000Z";
+        engine
+            .dispatch(
+                serde_json::from_value::<crate::orchestration::engine::OrchestrationCommand>(
+                    json!({
+                        "type": "project.create",
+                        "commandId": "auth-p",
+                        "projectId": "p-auth",
+                        "title": "Sample",
+                        "workspaceRoot": repo.to_string_lossy(),
+                        "createdAt": created_at
+                    }),
+                )
+                .expect("project cmd"),
+            )
+            .await
+            .expect("project creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<crate::orchestration::engine::OrchestrationCommand>(
+                    json!({
+                        "type": "thread.create",
+                        "commandId": "auth-t",
+                        "threadId": "t-auth",
+                        "projectId": "p-auth",
+                        "title": "New thread",
+                        "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                        "runtimeMode": "full-access",
+                        "interactionMode": "default",
+                        "branch": "main",
+                        "worktreePath": repo.to_string_lossy(),
+                        "createdAt": created_at
+                    }),
+                )
+                .expect("thread cmd"),
+            )
+            .await
+            .expect("thread creates");
+        engine
+            .dispatch(
+                serde_json::from_value::<crate::orchestration::engine::OrchestrationCommand>(
+                    json!({
+                        "type": "thread.turn.start",
+                        "commandId": "auth-msg",
+                        "threadId": "t-auth",
+                        "message": {
+                            "messageId": "m-auth-1",
+                            "role": "user",
+                            "text": "Investigate authenticated websocket cancel",
+                            "attachments": []
+                        },
+                        "runtimeMode": "full-access",
+                        "interactionMode": "default",
+                        "createdAt": created_at
+                    }),
+                )
+                .expect("msg cmd"),
+            )
+            .await
+            .expect("msg persists");
+
+        let mut registry = RpcRegistry::empty();
+        register_git_vcs_rpc(&mut registry, services);
+        crate::production::orchestration_rpc::register_orchestration_rpc(&mut registry, engine);
+        let state_dir = temp.path().join("server-state");
+        std::fs::create_dir_all(&state_dir).expect("state dir creates");
+        let bootstrap = "test-desktop-bootstrap-453";
+        let handle = ServerRuntime::start_with_registry(
+            ServerConfig::new(&state_dir)
+                .with_bind("127.0.0.1", 0)
+                .with_desktop(bootstrap)
+                .expect("desktop auth config"),
+            registry,
+        )
+        .await
+        .expect("authenticated server starts");
+
+        // Exchange bootstrap token for access token and single-use WebSocket ticket.
+        let client = reqwest::Client::new();
+        let addr = handle.local_addr();
+        let token_res = client
+            .post(format!("http://{addr}/oauth/token"))
+            .form(&[
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                ),
+                ("subject_token", bootstrap),
+                (
+                    "subject_token_type",
+                    "urn:bibcode:params:oauth:token-type:environment-bootstrap",
+                ),
+                (
+                    "requested_token_type",
+                    "urn:ietf:params:oauth:token-type:access_token",
+                ),
+            ])
+            .send()
+            .await
+            .expect("oauth token exchange");
+        assert!(token_res.status().is_success());
+        let access_token = token_res.json::<Value>().await.expect("token json")["access_token"]
+            .as_str()
+            .expect("access token")
+            .to_owned();
+        let ticket_res = client
+            .post(format!("http://{addr}/api/auth/websocket-ticket"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .expect("ws ticket");
+        assert!(ticket_res.status().is_success());
+        let ws_ticket = ticket_res.json::<Value>().await.expect("ticket json")["ticket"]
+            .as_str()
+            .expect("ticket")
+            .to_owned();
+
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?wsTicket={ws_ticket}"))
+                .await
+                .expect("authenticated ws connects");
+
+        // 1. Authenticated dispatch of `orchestration.generateThreadTitle` passes auth::scope.
+        socket
+            .send(Message::Text(
+                json!({
+                    "_tag": "Request",
+                    "id": "4530",
+                    "tag": "orchestration.generateThreadTitle",
+                    "payload": { "threadId": "t-auth" },
+                    "headers": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("title request sends");
+        let title_msg = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("title exit arrives")
+            .expect("ws frame")
+            .expect("ws ok");
+        let title_text = title_msg.to_text().expect("text frame");
+        assert!(
+            title_text.contains("Investigate authenticated websocket cancel"),
+            "authenticated orchestration.generateThreadTitle must succeed: {title_text}"
+        );
+
+        // 2. Authenticated dispatch of `vcs.generatePullRequestContent` passes auth::scope
+        // (verified through scope guard down to handler's empty-diff domain error, not 403/auth).
+        socket
+            .send(Message::Text(
+                json!({
+                    "_tag": "Request",
+                    "id": "4532",
+                    "tag": "vcs.generatePullRequestContent",
+                    "payload": {
+                        "cwd": repo.to_string_lossy(),
+                        "baseBranch": "main",
+                        "headBranch": "main"
+                    },
+                    "headers": []
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("pr request sends");
+        let pr_msg = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("pr exit arrives")
+            .expect("ws frame")
+            .expect("ws ok");
+        let pr_text = pr_msg.to_text().expect("text frame");
+        assert!(
+            pr_text.contains("No branch commits or selected changes"),
+            "authenticated vcs.generatePullRequestContent must pass auth::scope to handler: {pr_text}"
+        );
+
+        // 3. Connected production TypeScript client (`runAtomCommand` + `createVcsEnvironmentAtoms`
+        // + `makeWsRpcProtocolClient` over real WebSocket) -> authenticated Rust server -> Stop
+        // (`AbortController.abort()`) proves draft preservation, live ProcessAttributionRegistry
+        // registration, child reaping, and attribution cleanup for the SAME request!
+        let ticket_res_2 = client
+            .post(format!("http://{addr}/api/auth/websocket-ticket"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .expect("second ws ticket");
+        assert!(ticket_res_2.status().is_success());
+        let ws_ticket_2 = ticket_res_2.json::<Value>().await.expect("ticket2 json")["ticket"]
+            .as_str()
+            .expect("ticket2")
+            .to_owned();
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let smoke_script =
+            workspace_root.join("packages/client-runtime/scripts/rust-rpc-interrupt-smoke.ts");
+        let ready_file = temp.path().join("child-attributed.ready");
+        let aborted_file = temp.path().join("client-aborted.ready");
+        let done_file = temp.path().join("server-reaped.done");
+        let mut node_child = tokio::process::Command::new("node")
+            .arg(&smoke_script)
+            .arg(format!("ws://{addr}/ws?wsTicket={ws_ticket_2}"))
+            .arg(&repo)
+            .arg(&ready_file)
+            .arg(&aborted_file)
+            .arg(&done_file)
+            .current_dir(&workspace_root)
+            .spawn()
+            .expect("launch connected TypeScript client Stop smoke");
+
+        // 1. Observe the real child PID and live ProcessAttributionRegistry entry while the
+        // production client request is in flight, then signal the client to press Stop.
+        let child_pid: u32 = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = raw.trim().parse::<u32>()
+                    && !attribution.registered_sources().is_empty()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("production TS client request spawned and attributed child");
+        std::fs::write(&ready_file, "ready").expect("signal client to trigger Stop");
+
+        // 2. Wait for the client to report Stop abort completed, then assert BEFORE the client
+        // closes its WebSocket (proving wire `Interrupt`, NOT socket close, cancelled the server
+        // handler!) that the SAME child is dead and ProcessAttributionRegistry is empty!
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !aborted_file.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("production TS client aborted request");
+        assert!(
+            node_child.try_wait().expect("try_wait").is_none(),
+            "client WebSocket process must still be open while asserting wire Interrupt cleanup"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let alive = StdCommand::new("kill")
+                    .args(["-0", &child_pid.to_string()])
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false);
+                if !alive && attribution.registered_sources().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("wire Interrupt must reap child and clear attribution while WebSocket stays open");
+
+        // 3. Release the client to close its WebSocket cleanly and assert exit 0.
+        std::fs::write(&done_file, "done").expect("release client to close socket");
+        let smoke_status = tokio::time::timeout(Duration::from_secs(15), node_child.wait())
+            .await
+            .expect("connected TS client Stop smoke finishes")
+            .expect("wait on node smoke");
+        assert!(
+            smoke_status.success(),
+            "connected production TypeScript client Stop smoke failed with {smoke_status}"
+        );
+
+        let _ = socket.close(None).await;
+        handle.shutdown();
+        handle.join().await.expect("server joins");
+    }
+}

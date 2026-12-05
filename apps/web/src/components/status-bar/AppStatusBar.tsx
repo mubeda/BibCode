@@ -43,7 +43,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useKnownTerminalSessions } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { ClaudeAI, OpenAI } from "../Icons";
+import { AntigravityIcon, ClaudeAI, OpenAI } from "../Icons";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { ProviderUsageControl } from "./ProviderUsageControl";
@@ -63,6 +63,8 @@ import {
 } from "./providerUsagePresentation";
 
 export const STATUS_BAR_USAGE_REFRESH_INTERVAL_MS = 30_000;
+export const STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
+const STATUS_BAR_ANTIGRAVITY_CLIENT_JITTER_BUFFER_MS = 2_000;
 export const STATUS_BAR_RESOURCE_REFRESH_INTERVAL_MS = 2_000;
 export const STATUS_BAR_USAGE_ICON_ONLY_BREAKPOINT_PX = 820;
 
@@ -95,8 +97,11 @@ interface ProviderUsagePresentation {
   readonly percentageDisplay: UsagePercentageDisplay;
   readonly showClaudeUsage: boolean;
   readonly showCodexUsage: boolean;
+  readonly showAntigravityUsage: boolean;
   readonly claudeUsageAccess: ProviderUsageAccess;
   readonly codexUsageAccess: ProviderUsageAccess;
+  readonly antigravityUsageAccess: ProviderUsageAccess;
+  readonly antigravityUsageSupported: boolean;
   readonly relativeLabelKey: string;
   readonly providers: ReadonlyArray<ProviderUsageViewModel>;
 }
@@ -104,6 +109,7 @@ interface ProviderUsagePresentation {
 interface StatusBarClientSettings {
   readonly showClaudeUsage: boolean;
   readonly showCodexUsage: boolean;
+  readonly showAntigravityUsage: boolean;
   readonly showResourceUsage: boolean;
   readonly statusBarUsageMode: StatusBarUsageMode;
   readonly usagePercentageDisplay: UsagePercentageDisplay;
@@ -121,6 +127,7 @@ function providerGrantKey(environmentId: EnvironmentId, provider: UsageConsentPr
 const selectStatusBarClientSettings = (settings: ClientSettings): StatusBarClientSettings => ({
   showClaudeUsage: settings.statusBarItems.includes("claude"),
   showCodexUsage: settings.statusBarItems.includes("codex"),
+  showAntigravityUsage: settings.statusBarItems.includes("antigravity"),
   showResourceUsage: settings.statusBarItems.includes("resource-usage"),
   statusBarUsageMode: settings.statusBarUsageMode,
   usagePercentageDisplay: settings.usagePercentageDisplay,
@@ -131,6 +138,7 @@ const equalStatusBarClientSettings = (
 ): boolean =>
   previous.showClaudeUsage === next.showClaudeUsage &&
   previous.showCodexUsage === next.showCodexUsage &&
+  previous.showAntigravityUsage === next.showAntigravityUsage &&
   previous.showResourceUsage === next.showResourceUsage &&
   previous.statusBarUsageMode === next.statusBarUsageMode &&
   previous.usagePercentageDisplay === next.usagePercentageDisplay;
@@ -153,14 +161,38 @@ function buildProviderUsagePresentation(
   input: Omit<ProviderUsagePresentation, "providers">,
   presentationNow: DateTime.Utc | undefined,
 ): ProviderUsagePresentation {
+  const now = presentationNow ?? DateTime.nowUnsafe();
   const derived = buildProviderUsageViewModels(input.snapshots, {
-    now: presentationNow ?? DateTime.nowUnsafe(),
+    now,
     percentageDisplay: input.percentageDisplay,
   });
   const byProvider = new Map(derived.map((provider) => [provider.provider, provider]));
   return {
     ...input,
-    providers: (["claude", "codex"] as const).flatMap((provider) => {
+    providers: (["claude", "codex", "antigravity"] as const).flatMap((provider) => {
+      if (provider === "antigravity") {
+        if (!input.showAntigravityUsage) return [];
+        if (!input.antigravityUsageSupported) {
+          return [
+            {
+              provider: "antigravity",
+              status: "unavailable",
+              windows: [],
+              detailedWindows: [],
+              compactWindows: [],
+              groups: [],
+              plan: null,
+              credits: null,
+              updatedAt: now,
+              error:
+                "Antigravity usage is unavailable on this server. Update the server to enable it.",
+            },
+          ];
+        }
+        if (input.antigravityUsageAccess !== "allow") return [];
+        const viewModel = byProvider.get("antigravity");
+        return viewModel !== undefined ? [viewModel] : [];
+      }
       const visible = {
         claude: input.showClaudeUsage && input.claudeUsageAccess === "allow",
         codex: input.showCodexUsage && input.codexUsageAccess === "allow",
@@ -237,14 +269,102 @@ export function startStatusBarUsageAutoRefresh({
   intervalMs = STATUS_BAR_USAGE_REFRESH_INTERVAL_MS,
   activity = pageWindowActivity(),
   refreshOnStart = true,
+  minRefreshIntervalMs,
+  requireActiveOnStart = false,
+  initialLastRefreshAtMs = null,
+  onRefreshTriggered,
 }: {
   readonly refresh: StatusBarUsageRefresh;
   readonly intervalMs?: number;
   /** `null` polls regardless, where there is no page to watch. */
   readonly activity?: StatusBarWindowActivity | null;
   readonly refreshOnStart?: boolean;
+  /**
+   * When set, enforces a minimum elapsed time between refreshes across both timer ticks and
+   * blur/refocus events so rapid window switches never bypass the provider's cadence.
+   */
+  readonly minRefreshIntervalMs?: number;
+  /** When true, never issues a start refresh while the window is hidden or unfocused. */
+  readonly requireActiveOnStart?: boolean;
+  readonly initialLastRefreshAtMs?: number | null;
+  readonly onRefreshTriggered?: (timestampMs: number) => void;
 }): () => void {
   const isActive = () => isStatusBarWindowActive(activity);
+
+  if (minRefreshIntervalMs !== undefined) {
+    let lastRefreshAtMs: number | null = initialLastRefreshAtMs;
+    let timeoutId: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+    const pause = () => {
+      if (timeoutId === null) return;
+      globalThis.clearTimeout(timeoutId);
+      timeoutId = null;
+    };
+
+    const scheduleAfter = (delayMs: number) => {
+      pause();
+      if (!isActive()) return;
+      timeoutId = globalThis.setTimeout(() => {
+        timeoutId = null;
+        if (!isActive()) return;
+        trigger();
+      }, delayMs);
+    };
+
+    const trigger = () => {
+      const now = Date.now();
+      lastRefreshAtMs = now;
+      onRefreshTriggered?.(now);
+      runStatusBarUsageRefresh(refresh);
+      scheduleAfter(minRefreshIntervalMs);
+    };
+
+    const follow = () => {
+      if (!isActive()) {
+        pause();
+        return;
+      }
+      if (timeoutId !== null) return;
+      if (lastRefreshAtMs === null) {
+        trigger();
+        return;
+      }
+      const elapsed = Date.now() - lastRefreshAtMs;
+      if (elapsed >= minRefreshIntervalMs) {
+        trigger();
+      } else {
+        scheduleAfter(Math.max(0, minRefreshIntervalMs - elapsed));
+      }
+    };
+
+    if (isActive()) {
+      if (refreshOnStart) {
+        follow();
+      } else {
+        const remaining =
+          lastRefreshAtMs === null
+            ? minRefreshIntervalMs
+            : Math.max(0, minRefreshIntervalMs - (Date.now() - lastRefreshAtMs));
+        scheduleAfter(remaining);
+      }
+    } else if (refreshOnStart && !requireActiveOnStart) {
+      const now = Date.now();
+      lastRefreshAtMs = now;
+      onRefreshTriggered?.(now);
+      runStatusBarUsageRefresh(refresh);
+    }
+
+    activity?.window.addEventListener("focus", follow);
+    activity?.window.addEventListener("blur", follow);
+    activity?.document.addEventListener("visibilitychange", follow);
+    return () => {
+      activity?.window.removeEventListener("focus", follow);
+      activity?.window.removeEventListener("blur", follow);
+      activity?.document.removeEventListener("visibilitychange", follow);
+      pause();
+    };
+  }
+
   let intervalId: ReturnType<typeof globalThis.setInterval> | null = null;
   const poll = () => {
     if (intervalId !== null) return;
@@ -268,7 +388,7 @@ export function startStatusBarUsageAutoRefresh({
   };
 
   // One read even in a background window, so the bar is not empty when it is first seen.
-  if (refreshOnStart) runStatusBarUsageRefresh(refresh);
+  if (refreshOnStart && (!requireActiveOnStart || isActive())) runStatusBarUsageRefresh(refresh);
   if (isActive()) poll();
   activity?.window.addEventListener("focus", follow);
   activity?.window.addEventListener("blur", follow);
@@ -348,11 +468,22 @@ export function createStatusBarResourceRefreshHandler(input: {
 }
 
 function ConsentProviderIcon({ provider }: { readonly provider: UsageConsentProvider }) {
-  return provider === "claude" ? (
-    <ClaudeAI aria-hidden className="size-3 shrink-0" data-provider-icon="claude" />
-  ) : (
-    <OpenAI aria-hidden className="size-3 shrink-0 text-foreground" data-provider-icon="codex" />
-  );
+  switch (provider) {
+    case "claude":
+      return <ClaudeAI aria-hidden className="size-3 shrink-0" data-provider-icon="claude" />;
+    case "codex":
+      return (
+        <OpenAI
+          aria-hidden
+          className="size-3 shrink-0 text-foreground"
+          data-provider-icon="codex"
+        />
+      );
+    case "antigravity":
+      return (
+        <AntigravityIcon aria-hidden className="size-3 shrink-0" data-provider-icon="antigravity" />
+      );
+  }
 }
 
 function ProviderUsageConsentControl({
@@ -511,8 +642,9 @@ function ProviderUsageConsentControl({
               Allow {providerName} usage?
             </h2>
             <p className="mt-1 text-popover-foreground">
-              Read {providerName} sign-in on {environmentLabel ?? "this environment"} to show usage
-              in the status bar.
+              {provider === "antigravity"
+                ? `Run Antigravity CLI (/usage) on ${environmentLabel ?? "this environment"} to show usage in the status bar.`
+                : `Read ${providerName} sign-in on ${environmentLabel ?? "this environment"} to show usage in the status bar.`}
             </p>
           </div>
           {error !== null ? (
@@ -559,8 +691,12 @@ export function AppStatusBarView({
   iconOnly = false,
   showClaudeUsage = true,
   showCodexUsage = true,
+  showAntigravityUsage = false,
   claudeUsageAccess = "allow",
   codexUsageAccess = "allow",
+  antigravityUsageAccess = "allow",
+  antigravityUsageSupported = true,
+  hasRefreshableProviders,
   canPromptUsageConsent = false,
   consentEnvironmentLabel = null,
   showResourceUsage = true,
@@ -585,8 +721,12 @@ export function AppStatusBarView({
   readonly iconOnly?: boolean;
   readonly showClaudeUsage?: boolean;
   readonly showCodexUsage?: boolean;
+  readonly showAntigravityUsage?: boolean;
   readonly claudeUsageAccess?: ProviderUsageAccess;
   readonly codexUsageAccess?: ProviderUsageAccess;
+  readonly antigravityUsageAccess?: ProviderUsageAccess;
+  readonly antigravityUsageSupported?: boolean;
+  readonly hasRefreshableProviders?: boolean;
   readonly canPromptUsageConsent?: boolean;
   readonly consentEnvironmentLabel?: string | null;
   readonly showResourceUsage?: boolean;
@@ -623,8 +763,11 @@ export function AppStatusBarView({
     percentageDisplay: usagePercentageDisplay,
     showClaudeUsage,
     showCodexUsage,
+    showAntigravityUsage,
     claudeUsageAccess,
     codexUsageAccess,
+    antigravityUsageAccess,
+    antigravityUsageSupported,
     relativeLabelKey,
   };
   // Rederive only when an input or a countdown label bucket changes, not on every clock tick.
@@ -637,8 +780,11 @@ export function AppStatusBarView({
     presentation.percentageDisplay !== usagePercentageDisplay ||
     presentation.showClaudeUsage !== showClaudeUsage ||
     presentation.showCodexUsage !== showCodexUsage ||
+    presentation.showAntigravityUsage !== showAntigravityUsage ||
     presentation.claudeUsageAccess !== claudeUsageAccess ||
     presentation.codexUsageAccess !== codexUsageAccess ||
+    presentation.antigravityUsageAccess !== antigravityUsageAccess ||
+    presentation.antigravityUsageSupported !== antigravityUsageSupported ||
     presentation.relativeLabelKey !== relativeLabelKey
   ) {
     presentation = buildProviderUsagePresentation(presentationInput, presentationNow);
@@ -649,11 +795,14 @@ export function AppStatusBarView({
   const visibilityByProvider = {
     claude: showClaudeUsage,
     codex: showCodexUsage,
+    antigravity: showAntigravityUsage,
   } as const;
   const accessByProvider = {
     claude: claudeUsageAccess,
     codex: codexUsageAccess,
+    antigravity: antigravityUsageAccess,
   } as const;
+  const showRefreshButton = hasRefreshableProviders ?? providers.length > 0;
   return (
     <div
       className={`${STATUS_BAR_CLASS_NAME} justify-between outline-none`}
@@ -662,8 +811,21 @@ export function AppStatusBarView({
       tabIndex={-1}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-        {(["claude", "codex"] as const).map((provider) => {
+        {(["claude", "codex", "antigravity"] as const).map((provider) => {
           if (!visibilityByProvider[provider]) return null;
+          if (provider === "antigravity" && !antigravityUsageSupported) {
+            const viewModel = providersByKind.get("antigravity");
+            return viewModel === undefined ? null : (
+              <ProviderUsageControl
+                iconOnly={iconOnly}
+                key={`${providerStateKey ?? "provider-usage"}:antigravity`}
+                statusBarUsageMode={statusBarUsageMode}
+                viewModel={viewModel}
+                onConsumeCodexRateLimitReset={onConsumeCodexRateLimitReset}
+                onOpenProviderSettings={onOpenProviderSettings}
+              />
+            );
+          }
           const access = accessByProvider[provider];
           if (access === "allow") {
             const viewModel = providersByKind.get(provider);
@@ -692,7 +854,7 @@ export function AppStatusBarView({
           }
           return null;
         })}
-        {providers.length > 0 ? (
+        {showRefreshButton ? (
           <button
             aria-busy={isRefreshing}
             aria-label="Refresh provider usage"
@@ -761,6 +923,11 @@ export function AppStatusBar() {
   const autoRefreshEnvironmentRef = useRef<EnvironmentId | null>(null);
   const resourceAutoRefreshCleanupRef = useRef<(() => void) | null>(null);
   const resourceAutoRefreshEnvironmentRef = useRef<EnvironmentId | null>(null);
+  const antigravityRefreshRef = useRef<() => Promise<unknown>>(async () => undefined);
+  const antigravityAutoRefreshCleanupRef = useRef<(() => void) | null>(null);
+  const antigravityAutoRefreshEnvironmentRef = useRef<EnvironmentId | null>(null);
+  const antigravityLastRefreshAtByEnvRef = useRef(new Map<EnvironmentId, number>());
+  const antigravityRefreshFlightsRef = useRef(new Map<EnvironmentId, Promise<void>>());
   const refreshFlightsRef = useRef(new Map<EnvironmentId, Promise<void>>());
   const manualRefreshPendingRef = useRef(new Set<EnvironmentId>());
   const skipImmediateAutoRefreshProvidersRef = useRef(new Set<string>());
@@ -769,7 +936,7 @@ export function AppStatusBar() {
   const previousAutoRefreshStateRef = useRef<{
     readonly environmentId: EnvironmentId;
     readonly providers: Set<UsageConsentProvider>;
-    readonly access: Record<UsageConsentProvider, ProviderUsageAccess>;
+    readonly access: Record<"claude" | "codex", ProviderUsageAccess>;
   } | null>(null);
   const polledProvidersRef = useRef<readonly UsageConsentProvider[]>([]);
   const restoreFocusFrameRef = useRef<number | null>(null);
@@ -781,14 +948,19 @@ export function AppStatusBar() {
   const {
     showClaudeUsage,
     showCodexUsage,
+    showAntigravityUsage,
     showResourceUsage,
     statusBarUsageMode,
     usagePercentageDisplay,
   } = useClientSettings(selectStatusBarClientSettings, equalStatusBarClientSettings);
   const effectiveShowClaudeUsage = clientSettingsHydrated && showClaudeUsage;
   const effectiveShowCodexUsage = clientSettingsHydrated && showCodexUsage;
+  const effectiveShowAntigravityUsage = clientSettingsHydrated && showAntigravityUsage;
   const capabilities = environment?.serverConfig?.environment.capabilities;
   const serverSettings = environment?.serverConfig?.settings;
+  const supportsAntigravityUsageAccess = capabilities?.antigravityUsageAccess === true;
+  const antigravityUsageSupported =
+    environment?.serverConfig == null ? true : supportsAntigravityUsageAccess;
   const claudeUsageAccess = resolveEffectiveUsageAccess(
     environmentId,
     "claude",
@@ -803,14 +975,32 @@ export function AppStatusBar() {
     serverSettings,
     fallbackConsent,
   );
-  const polledProviders = useMemo<readonly UsageConsentProvider[]>(() => {
-    const providers: UsageConsentProvider[] = [];
+  const antigravityUsageAccess = resolveEffectiveUsageAccess(
+    environmentId,
+    "antigravity",
+    capabilities,
+    serverSettings,
+    fallbackConsent,
+  );
+  const requestAntigravityUsage = effectiveShowAntigravityUsage && supportsAntigravityUsageAccess;
+  const polledLegacyProviders = useMemo<readonly ("claude" | "codex")[]>(() => {
+    const providers: ("claude" | "codex")[] = [];
     if (effectiveShowClaudeUsage && claudeUsageAccess === "allow") providers.push("claude");
     if (effectiveShowCodexUsage && codexUsageAccess === "allow") providers.push("codex");
     return providers;
   }, [claudeUsageAccess, codexUsageAccess, effectiveShowClaudeUsage, effectiveShowCodexUsage]);
+  const antigravityPolled = requestAntigravityUsage && antigravityUsageAccess === "allow";
+  const polledProviders = useMemo<readonly UsageConsentProvider[]>(
+    () => (antigravityPolled ? [...polledLegacyProviders, "antigravity"] : polledLegacyProviders),
+    [antigravityPolled, polledLegacyProviders],
+  );
   const usageAtom =
-    environmentId === null ? null : serverEnvironment.providerUsage({ environmentId, input: {} });
+    environmentId === null
+      ? null
+      : serverEnvironment.providerUsage({
+          environmentId,
+          input: requestAntigravityUsage ? { providers: ["claude", "codex", "antigravity"] } : {},
+        });
   const usage = useEnvironmentQuery(usageAtom);
   const resetUsageAtom =
     environmentId === null
@@ -841,14 +1031,17 @@ export function AppStatusBar() {
     reportFailure: false,
   });
   const performRefresh = useCallback(
-    (force: boolean) => {
+    (force: boolean, targetProviders: readonly UsageConsentProvider[] = polledLegacyProviders) => {
       const providers =
         environmentId === null
           ? []
-          : polledProviders.filter(
+          : targetProviders.filter(
               (provider) =>
                 !pendingAllowProvidersRef.current.has(providerGrantKey(environmentId, provider)),
             );
+      if (environmentId !== null && providers.includes("antigravity")) {
+        antigravityLastRefreshAtByEnvRef.current.set(environmentId, Date.now());
+      }
       return createStatusBarRefreshHandler({
         environmentId,
         providers,
@@ -879,7 +1072,7 @@ export function AppStatusBar() {
       environmentId,
       localDiagnostics.refresh,
       localDiagnostics.revalidate,
-      polledProviders,
+      polledLegacyProviders,
       primaryLocalEnvironmentId,
       refreshProviderUsage,
       usage.refresh,
@@ -888,21 +1081,46 @@ export function AppStatusBar() {
   );
   const refresh = useCallback((): Promise<void> => {
     if (environmentId === null) return Promise.resolve();
-    return joinRefreshFlight(refreshFlightsRef.current, environmentId, () => performRefresh(false));
-  }, [environmentId, performRefresh]);
+    return joinRefreshFlight(refreshFlightsRef.current, environmentId, () =>
+      performRefresh(false, polledLegacyProviders),
+    );
+  }, [environmentId, performRefresh, polledLegacyProviders]);
+  const refreshAntigravity = useCallback(
+    (force = false): Promise<void> => {
+      if (environmentId === null || !antigravityPolled) return Promise.resolve();
+      if (pendingAllowProvidersRef.current.has(providerGrantKey(environmentId, "antigravity"))) {
+        return Promise.resolve();
+      }
+      return joinRefreshFlight(antigravityRefreshFlightsRef.current, environmentId, () =>
+        refreshProviderUsage({
+          environmentId,
+          input: { providers: ["antigravity"], force },
+        })
+          .finally(() => {
+            rereadFor({
+              force,
+              refresh: usage.refresh,
+              revalidate: usage.revalidate,
+            })();
+          })
+          .then(() => undefined),
+      );
+    },
+    [antigravityPolled, environmentId, refreshProviderUsage, usage.refresh, usage.revalidate],
+  );
   const handleRefresh = useCallback(() => {
     if (environmentId === null || polledProviders.length === 0) return;
     if (manualRefreshPendingRef.current.has(environmentId)) return;
 
     manualRefreshPendingRef.current.add(environmentId);
     setManualRefreshPending(new Set(manualRefreshPendingRef.current));
-    const flight = performRefresh(true);
+    const flight = performRefresh(true, polledProviders);
     const finish = () => {
       if (!manualRefreshPendingRef.current.delete(environmentId)) return;
       setManualRefreshPending(new Set(manualRefreshPendingRef.current));
     };
     void flight.then(finish, finish);
-  }, [environmentId, performRefresh, polledProviders.length]);
+  }, [environmentId, performRefresh, polledProviders]);
   const supportsUsageAccess =
     environment?.serverConfig?.environment.capabilities.usageAccess === true;
   const refreshUsageQuery = usage.refresh;
@@ -912,15 +1130,18 @@ export function AppStatusBar() {
     decision: "allow" | "deny",
   ): Promise<boolean> => {
     if (environmentId === null) return false;
+    if (provider === "antigravity" && !supportsAntigravityUsageAccess) {
+      return false;
+    }
     const grantKey = providerGrantKey(environmentId, provider);
     if (decision === "allow") {
       pendingAllowProvidersRef.current.add(grantKey);
-      if (autoRefreshEnvironmentRef.current !== environmentId) {
+      if (provider !== "antigravity" && autoRefreshEnvironmentRef.current !== environmentId) {
         skipImmediateAutoRefreshProvidersRef.current.add(grantKey);
       }
     }
     try {
-      if (supportsUsageAccess) {
+      if (provider === "antigravity" || supportsUsageAccess) {
         const result = await updateEnvironmentSettings({
           environmentId,
           input: {
@@ -938,7 +1159,9 @@ export function AppStatusBar() {
       }
 
       if (decision === "allow") {
-        if (
+        if (provider === "antigravity") {
+          antigravityLastRefreshAtByEnvRef.current.set(environmentId, Date.now());
+        } else if (
           autoRefreshEnvironmentRef.current === environmentId &&
           previousAutoRefreshStateRef.current?.environmentId === environmentId &&
           polledProvidersRef.current.includes(provider)
@@ -1031,6 +1254,11 @@ export function AppStatusBar() {
       autoRefreshCleanupRef.current?.();
       autoRefreshCleanupRef.current = null;
       autoRefreshEnvironmentRef.current = null;
+      antigravityAutoRefreshCleanupRef.current?.();
+      antigravityAutoRefreshCleanupRef.current = null;
+      antigravityAutoRefreshEnvironmentRef.current = null;
+      antigravityRefreshFlightsRef.current.clear();
+      antigravityLastRefreshAtByEnvRef.current.clear();
       resourceAutoRefreshCleanupRef.current?.();
       resourceAutoRefreshCleanupRef.current = null;
       resourceAutoRefreshEnvironmentRef.current = null;
@@ -1049,7 +1277,7 @@ export function AppStatusBar() {
   );
 
   const shouldAutoRefreshUsage =
-    environmentId !== null && usage.data !== null && polledProviders.length > 0;
+    environmentId !== null && usage.data !== null && polledLegacyProviders.length > 0;
   useEffect(() => {
     const dispatchAddedRefresh = (
       targetEnvironmentId: EnvironmentId,
@@ -1089,7 +1317,7 @@ export function AppStatusBar() {
       return;
     }
 
-    const nonPendingProviders = polledProviders.filter(
+    const nonPendingProviders = polledLegacyProviders.filter(
       (provider) =>
         !pendingAllowProvidersRef.current.has(providerGrantKey(environmentId, provider)),
     );
@@ -1103,7 +1331,7 @@ export function AppStatusBar() {
       const prevState = previousAutoRefreshStateRef.current;
       if (prevState !== null && prevState.environmentId === environmentId) {
         for (const provider of ["claude", "codex"] as const) {
-          if (!polledProviders.includes(provider)) {
+          if (!polledLegacyProviders.includes(provider)) {
             consentRefreshedProvidersRef.current.delete(providerGrantKey(environmentId, provider));
           }
         }
@@ -1178,7 +1406,7 @@ export function AppStatusBar() {
     claudeUsageAccess,
     codexUsageAccess,
     environmentId,
-    polledProviders,
+    polledLegacyProviders,
     refreshProviderUsage,
     revalidateUsageQuery,
     shouldAutoRefreshUsage,
@@ -1214,6 +1442,51 @@ export function AppStatusBar() {
   }, []);
 
   useEffect(() => {
+    antigravityRefreshRef.current = () => refreshAntigravity(false);
+  }, [refreshAntigravity]);
+
+  const shouldAutoRefreshAntigravity =
+    environmentId !== null && usage.data !== null && antigravityPolled;
+  useEffect(() => {
+    if (!shouldAutoRefreshAntigravity || environmentId === null) {
+      antigravityAutoRefreshCleanupRef.current?.();
+      antigravityAutoRefreshCleanupRef.current = null;
+      antigravityAutoRefreshEnvironmentRef.current = null;
+      return;
+    }
+    if (antigravityAutoRefreshEnvironmentRef.current === environmentId) {
+      return;
+    }
+    antigravityAutoRefreshCleanupRef.current?.();
+    antigravityAutoRefreshEnvironmentRef.current = environmentId;
+    const requestedForced = consumePendingForcedProviderUsageRefresh(environmentId, "antigravity");
+    if (requestedForced) {
+      antigravityLastRefreshAtByEnvRef.current.delete(environmentId);
+    }
+    const initialLastRefreshAtMs =
+      antigravityLastRefreshAtByEnvRef.current.get(environmentId) ?? null;
+    if (requestedForced && isStatusBarWindowActive()) {
+      antigravityLastRefreshAtByEnvRef.current.set(environmentId, Date.now());
+      void refreshAntigravity(true).catch(() => {});
+    }
+    const antigravityClientCadenceMs =
+      STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS +
+      STATUS_BAR_ANTIGRAVITY_CLIENT_JITTER_BUFFER_MS;
+    antigravityAutoRefreshCleanupRef.current = startStatusBarUsageAutoRefresh({
+      refresh: () => antigravityRefreshRef.current(),
+      intervalMs: antigravityClientCadenceMs,
+      minRefreshIntervalMs: antigravityClientCadenceMs,
+      requireActiveOnStart: true,
+      initialLastRefreshAtMs: requestedForced
+        ? (antigravityLastRefreshAtByEnvRef.current.get(environmentId) ?? null)
+        : initialLastRefreshAtMs,
+      onRefreshTriggered: (timestampMs) => {
+        antigravityLastRefreshAtByEnvRef.current.set(environmentId, timestampMs);
+      },
+    });
+  }, [environmentId, refreshAntigravity, shouldAutoRefreshAntigravity]);
+
+  useEffect(() => {
     if (
       environmentId === null ||
       resetUsage === null ||
@@ -1232,8 +1505,12 @@ export function AppStatusBar() {
 
   const rawUsage = visibleProviderUsage(usage.data, usage.emission, resetUsage);
   const effectiveUsageAccess = useMemo(
-    () => ({ claude: claudeUsageAccess, codex: codexUsageAccess }),
-    [claudeUsageAccess, codexUsageAccess],
+    () => ({
+      claude: claudeUsageAccess,
+      codex: codexUsageAccess,
+      antigravity: antigravityUsageAccess,
+    }),
+    [antigravityUsageAccess, claudeUsageAccess, codexUsageAccess],
   );
   const watermarkVersion = useInvalidateUsageOnConsentRevoke(
     environmentId,
@@ -1333,8 +1610,12 @@ export function AppStatusBar() {
         iconOnly={iconOnly}
         showClaudeUsage={effectiveShowClaudeUsage}
         showCodexUsage={effectiveShowCodexUsage}
+        showAntigravityUsage={effectiveShowAntigravityUsage}
         claudeUsageAccess={claudeUsageAccess}
         codexUsageAccess={codexUsageAccess}
+        antigravityUsageAccess={antigravityUsageAccess}
+        antigravityUsageSupported={antigravityUsageSupported}
+        hasRefreshableProviders={polledProviders.length > 0}
         canPromptUsageConsent={canPromptUsageConsent}
         consentEnvironmentLabel={environment?.label ?? null}
         showResourceUsage={showResourceUsage}

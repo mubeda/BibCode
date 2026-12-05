@@ -127,6 +127,7 @@ vi.mock("../ui/menu", () => ({
       <button
         aria-label={props["aria-label"] as string | undefined}
         disabled={props.disabled as boolean}
+        role="menuitem"
         onClick={props.onClick as React.MouseEventHandler<HTMLButtonElement>}
       >
         {props.children as React.ReactNode}
@@ -593,12 +594,13 @@ describe("GitManagerToolbar", () => {
     expect(markup).toContain("Repo Overview is unavailable in this view.");
   });
 
-  it("exposes overflow menu actions and Undo dialog from the redesigned header", async () => {
+  it("exposes New branch before Stash, overflow menu actions without Show pull requests, refresh state, and Undo dialog from the redesigned header", async () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     h.snapshot = refsSnapshot([ref("release/v1")]);
+    const onNewBranch = vi.fn();
     const onOpenMergeDialog = vi.fn();
     const onOpenRebaseDialog = vi.fn();
-    const onToggleProviderPane = vi.fn();
+    const onRefresh = vi.fn();
     const onUndoCommit = vi.fn(async () => true);
     const container = document.createElement("div");
     document.body.append(container);
@@ -618,10 +620,12 @@ describe("GitManagerToolbar", () => {
             branchSyncDisabledReason={null}
             stashMergeDisabledReason={null}
             tagDisabledReason={null}
+            refreshing
+            onNewBranch={onNewBranch}
             onOpenMergeDialog={onOpenMergeDialog}
             onOpenRebaseDialog={onOpenRebaseDialog}
+            onRefresh={onRefresh}
             onSelectedWorktreeChange={() => undefined}
-            onToggleProviderPane={onToggleProviderPane}
             onUndoCommit={onUndoCommit}
           />,
         ),
@@ -632,18 +636,36 @@ describe("GitManagerToolbar", () => {
         await act(async () => action?.click());
       };
 
-      await clickButton("More Git actions");
-      const menuButtons = [...container.querySelectorAll<HTMLButtonElement>("button")];
-      await act(async () =>
-        menuButtons.find((btn) => btn.textContent?.includes("Show pull requests"))?.click(),
+      const headerButtons = [...container.querySelectorAll<HTMLButtonElement>("header button")];
+      const newBranchIdx = headerButtons.findIndex(
+        (btn) => btn.getAttribute("aria-label") === "New branch",
       );
+      const stashIdx = headerButtons.findIndex((btn) => btn.getAttribute("aria-label") === "Stash");
+      expect(newBranchIdx).toBeGreaterThan(-1);
+      expect(stashIdx).toBeGreaterThan(newBranchIdx);
+      await clickButton("New branch");
+      expect(onNewBranch).toHaveBeenCalledOnce();
+
+      const refreshBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Refresh repository"]',
+      );
+      expect(refreshBtn?.getAttribute("aria-busy")).toBe("true");
+      expect(refreshBtn?.querySelector(".motion-safe\\:animate-spin")).not.toBeNull();
+      await clickButton("Refresh repository");
+      expect(onRefresh).toHaveBeenCalledOnce();
+
+      await clickButton("More Git actions");
+      const menuButtons = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+      expect(
+        menuButtons.find((btn) => btn.textContent?.includes("Show pull requests")),
+      ).toBeUndefined();
+      expect(menuButtons.find((btn) => btn.textContent?.trim() === "New branch")).toBeUndefined();
       await act(async () =>
         menuButtons.find((btn) => btn.textContent?.trim() === "Merge…")?.click(),
       );
       await act(async () =>
         menuButtons.find((btn) => btn.textContent?.trim() === "Rebase…")?.click(),
       );
-      expect(onToggleProviderPane).toHaveBeenCalledOnce();
       expect(onOpenMergeDialog).toHaveBeenCalledOnce();
       expect(onOpenRebaseDialog).toHaveBeenCalledOnce();
 

@@ -9,7 +9,10 @@ import {
   type EnvironmentThreadShell,
   threadActivityAgeMs,
 } from "@bibcode/client-runtime/state/models";
-import type { EnvironmentAvailabilityStatus } from "@bibcode/client-runtime/state/shell";
+import type {
+  EnvironmentAvailabilityStatus,
+  EnvironmentDegradedCause,
+} from "@bibcode/client-runtime/state/shell";
 import {
   type EnvironmentId,
   isProviderDriverKind,
@@ -60,6 +63,8 @@ export interface AgentRow {
   readonly pill: ThreadStatusPill | null;
   /** Why the row is in `unknown`; null in every other group. */
   readonly unknownReason: AgentUnknownReason | null;
+  /** The agent's own cached group before an offline override; null otherwise. */
+  readonly lastKnownGroup?: AgentGroupId | null;
   /** The AI Terminal this row is; null for the thread's chat agent. */
   readonly terminalId: string | null;
   readonly environmentLabel: string;
@@ -222,6 +227,7 @@ export function buildAgentRows(input: {
   readonly projectTitleById: ReadonlyMap<string, string>;
   readonly environmentLabelById: ReadonlyMap<string, string>;
   readonly availabilityByEnvironmentId: ReadonlyMap<string, EnvironmentAvailabilityStatus>;
+  readonly degradedCauseByEnvironmentId?: ReadonlyMap<string, EnvironmentDegradedCause | null>;
   /** Live branch per thread key; a thread without one shows its recorded branch. */
   readonly liveBranchByThreadKey?: ReadonlyMap<string, string>;
   readonly terminals?: ReadonlyArray<AgentTerminalSource>;
@@ -235,6 +241,8 @@ export function buildAgentRows(input: {
     shellsByKey.set(key, shell);
     if (!isAgentRowShell(shell)) continue;
     const live = input.availabilityByEnvironmentId.get(shell.environmentId) === "live";
+    const environmentUnavailable =
+      !live && input.degradedCauseByEnvironmentId?.get(shell.environmentId) === "sync-error";
     const status = resolveThreadAgentStatus(
       shell,
       input.freshness === undefined
@@ -242,6 +250,7 @@ export function buildAgentRows(input: {
         : {
             now: input.freshness.now,
             environmentLive: live,
+            environmentUnavailable,
             evidenceAt: input.freshness.evidenceAt(
               key,
               shell.lastActivityAt,
@@ -250,10 +259,26 @@ export function buildAgentRows(input: {
             ),
           },
     );
-    rows.push(buildAgentRow(input, shell, key, null, status, chatAgentDetails(shell, status)));
+    const lastKnownGroup =
+      status.unknownReason === "offline"
+        ? resolveAgentGroup(resolveThreadAgentStatus(shell).pill, null)
+        : null;
+    rows.push(
+      buildAgentRow(
+        input,
+        shell,
+        key,
+        null,
+        status,
+        chatAgentDetails(shell, status),
+        lastKnownGroup,
+      ),
+    );
   }
   for (const source of input.terminals ?? []) {
     const live = input.availabilityByEnvironmentId.get(source.environmentId) === "live";
+    const environmentUnavailable =
+      !live && input.degradedCauseByEnvironmentId?.get(source.environmentId) === "sync-error";
     for (const terminal of source.rows) {
       const threadKey = scopedThreadKey(
         scopeThreadRef(source.environmentId, ThreadId.make(terminal.threadId)),
@@ -268,6 +293,7 @@ export function buildAgentRows(input: {
           : {
               now: input.freshness.now,
               environmentLive: live,
+              environmentUnavailable,
               evidenceAt: input.freshness.evidenceAt(
                 key,
                 terminal.agentStatus.observedAt,
@@ -277,12 +303,26 @@ export function buildAgentRows(input: {
             },
       );
       if (status === null) continue;
+      const rawTerminalStatus =
+        status.unknownReason === "offline" ? resolveTerminalAgentStatus(terminal) : null;
+      const lastKnownGroup =
+        rawTerminalStatus === null
+          ? null
+          : resolveAgentGroup(rawTerminalStatus.pill, rawTerminalStatus.unknownReason);
       rows.push(
-        buildAgentRow(input, shell, key, terminal.terminalId, status, {
-          provider: resolveAgentProvider(terminal.command?.activity?.driverKind),
-          previewLine: terminal.command?.label ?? terminal.label,
-          searchTerms: [terminal.command?.label ?? "", terminal.label],
-        }),
+        buildAgentRow(
+          input,
+          shell,
+          key,
+          terminal.terminalId,
+          status,
+          {
+            provider: resolveAgentProvider(terminal.command?.activity?.driverKind),
+            previewLine: terminal.command?.label ?? terminal.label,
+            searchTerms: [terminal.command?.label ?? "", terminal.label],
+          },
+          lastKnownGroup,
+        ),
       );
     }
   }
@@ -321,6 +361,7 @@ function buildAgentRow(
   terminalId: string | null,
   status: AgentStatus,
   details: AgentRowDetails,
+  lastKnownGroup: AgentGroupId | null = null,
 ): AgentRow {
   const ref = scopeThreadRef(shell.environmentId, shell.id);
   const branch = input.liveBranchByThreadKey?.get(scopedThreadKey(ref)) ?? shell.branch;
@@ -336,6 +377,7 @@ function buildAgentRow(
     group: resolveAgentGroup(pill, unknownReason),
     pill,
     unknownReason,
+    lastKnownGroup,
     terminalId,
     environmentLabel,
     environmentLive: environmentStatus === "live",

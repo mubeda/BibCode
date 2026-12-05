@@ -8,6 +8,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     repositoryIdentity: false,
     terminalOrderedInput: false,
     terminalPasteAssembly: false,
+    terminalBinaryInput: false,
     terminalSizeOwnership: false,
     terminalUserInputClaim: false,
     terminalSizeHandOver: false,
@@ -64,6 +65,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     sendRequests: false,
     sessionRenewal: false,
     usageAccess: false,
+    antigravityUsageAccess: false,
     ...overrides,
   };
 }

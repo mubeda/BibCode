@@ -57,6 +57,12 @@ import { Menu, MenuItem, MenuPopup, MenuTrigger } from "./ui/menu";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { useOpenInPreferredEditor } from "../editorPreferences";
 import { MarkdownCodeBlock, readInitialWordWrapSetting } from "./markdown/MarkdownCodeBlock";
+import { resolveWorkspaceRelativeFilePath } from "./files/fileContextMenu.logic";
+import {
+  isContextMenuKeyboardShortcut,
+  type OpenWorkspaceFileContextMenuRequest,
+  useWorkspaceFileContextMenu,
+} from "./files/useWorkspaceFileContextMenu";
 import { reportMarkdownActionFailure } from "./markdown/markdownActionFailure";
 import { MarkdownMermaidBlock } from "./markdown/MarkdownMermaidBlock";
 import { fenceBody, isClosedMermaidFence } from "./markdown/mermaidFence";
@@ -77,6 +83,7 @@ import { readLocalApi } from "../localApi";
 import { cn } from "../lib/utils";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useActiveEnvironmentId } from "../state/entities";
+import { usePrimaryEnvironmentId } from "../state/environments";
 import { serverEnvironment } from "../state/server";
 import { assetEnvironment } from "../state/assets";
 import { usePreparedConnection } from "../state/session";
@@ -155,9 +162,9 @@ const CODE_FENCE_LANGUAGE_REGEX = /(?:^|\s)language-([^\s]+)/;
 const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
 const MAX_HIGHLIGHT_CACHE_MEMORY_BYTES = 50 * 1024 * 1024;
 
-function reportLinkUnavailable(target: string): void {
+function reportLinkUnavailable(): void {
   reportMarkdownActionFailure(
-    { operation: "open-link", target },
+    { operation: "open-link" },
     new Error("Local API is unavailable in this runtime."),
   );
 }
@@ -659,12 +666,19 @@ interface MarkdownFileLinkProps {
   displayPath: string;
   workspaceRelativePath: string | null;
   line?: number | undefined;
+  column?: number | undefined;
   label: string;
   copyMarkdown: string;
   theme: "light" | "dark";
   threadRef?: ScopedThreadRef | undefined;
+  isPrimaryEnvironment: boolean;
   onOpen: (targetPath: string) => Promise<AtomCommandResult<unknown, unknown>>;
   onOpenInBrowser?: (() => Promise<AtomCommandResult<unknown, unknown>>) | undefined;
+  showWorkspaceFileContextMenu: (request: OpenWorkspaceFileContextMenuRequest) => Promise<unknown>;
+  openFileContextMenuFromKeyboard: (
+    element: HTMLElement,
+    request: Omit<OpenWorkspaceFileContextMenuRequest, "position">,
+  ) => Promise<unknown>;
   className?: string | undefined;
 }
 
@@ -812,12 +826,16 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
   displayPath,
   workspaceRelativePath,
   line,
+  column,
   label,
   copyMarkdown,
   theme,
   threadRef,
+  isPrimaryEnvironment,
   onOpen,
   onOpenInBrowser,
+  showWorkspaceFileContextMenu,
+  openFileContextMenuFromKeyboard,
   className,
 }: MarkdownFileLinkProps) {
   const handleOpenInEditor = useCallback(() => {
@@ -827,10 +845,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-editor", target: targetPath },
-          result.cause,
-        );
+        reportMarkdownActionFailure({ operation: "open-file-in-editor" }, result.cause);
         const error = squashAtomCommandFailure(result);
         toastManager.add(
           stackedThreadToast({
@@ -840,10 +855,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           }),
         );
       } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-editor", target: targetPath },
-          cause,
-        );
+        reportMarkdownActionFailure({ operation: "open-file-in-editor" }, cause);
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -873,13 +885,20 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         if (result._tag === "Success" || isAtomCommandInterrupted(result)) {
           return;
         }
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-browser", target: targetPath },
-          result.cause,
-        );
+        reportMarkdownActionFailure({ operation: "open-file-in-browser" }, result.cause);
         const error = squashAtomCommandFailure(result) as { readonly _tag?: string } | undefined;
         if (error?._tag === "AssetWorkspacePathValidationError") {
-          showFileOutsideWorkspaceNotice({ onOpenInEditor: handleOpenInEditor });
+          if (isPrimaryEnvironment) {
+            showFileOutsideWorkspaceNotice({ onOpenInEditor: handleOpenInEditor });
+          } else {
+            toastManager.add(
+              stackedThreadToast({
+                type: "info",
+                title: "This file is outside the workspace",
+                description: "Only files inside the thread's workspace can open in the browser.",
+              }),
+            );
+          }
           return;
         }
         toastManager.add(
@@ -890,10 +909,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
           }),
         );
       } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "open-file-in-browser", target: targetPath },
-          cause,
-        );
+        reportMarkdownActionFailure({ operation: "open-file-in-browser" }, cause);
         toastManager.add(
           stackedThreadToast({
             type: "error",
@@ -903,45 +919,28 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
         );
       }
     })();
-  }, [handleOpenInEditor, onOpenInBrowser, targetPath]);
+  }, [handleOpenInEditor, isPrimaryEnvironment, onOpenInBrowser]);
 
-  const handleCopy = useCallback(
-    (value: string, title: string) => {
-      if (typeof window === "undefined" || !navigator.clipboard?.writeText) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: `Failed to copy ${title.toLowerCase()}`,
-            description: "Clipboard API unavailable.",
-          }),
-        );
-        return;
-      }
-
-      void navigator.clipboard.writeText(value).then(
-        () => {
-          toastManager.add({
-            type: "success",
-            title: `${title} copied`,
-            description: value,
-          });
-        },
-        (error) => {
-          reportMarkdownActionFailure(
-            { operation: "copy-file-path", target: targetPath, copyTarget: title },
-            error,
-          );
-          toastManager.add(
-            stackedThreadToast({
-              type: "error",
-              title: `Failed to copy ${title.toLowerCase()}`,
-              description: error instanceof Error ? error.message : "An error occurred.",
-            }),
-          );
-        },
-      );
-    },
-    [targetPath],
+  const buildMenuRequest = useCallback(
+    (): Omit<OpenWorkspaceFileContextMenuRequest, "position"> => ({
+      target: {
+        fullPath: targetPath,
+        relativePath: workspaceRelativePath,
+        ...(line !== undefined ? { line } : {}),
+        ...(column !== undefined ? { column } : {}),
+      },
+      onOpenExternalEditor: handleOpenInEditor,
+      ...(onOpenInBrowser ? { onOpenPreview: handleOpenInBrowser } : {}),
+    }),
+    [
+      column,
+      handleOpenInBrowser,
+      handleOpenInEditor,
+      line,
+      onOpenInBrowser,
+      targetPath,
+      workspaceRelativePath,
+    ],
   );
 
   const handleContextMenu = useCallback(
@@ -949,45 +948,30 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
       event.preventDefault();
       event.stopPropagation();
 
-      const api = readLocalApi();
-      if (!api) return;
-
       try {
-        const clicked = await api.contextMenu.show(
-          [
-            { id: "open", label: "Open in editor" },
-            ...(onOpenInBrowser
-              ? ([{ id: "open-in-browser", label: "Open in BiBCode browser" }] as const)
-              : []),
-            { id: "copy-relative", label: "Copy relative path" },
-            { id: "copy-full", label: "Copy full path" },
-          ] as const,
-          { x: event.clientX, y: event.clientY },
-        );
-
-        if (clicked === "open") {
-          handleOpenInEditor();
-          return;
-        }
-        if (clicked === "open-in-browser") {
-          handleOpenInBrowser();
-          return;
-        }
-        if (clicked === "copy-relative") {
-          handleCopy(displayPath, "Relative path");
-          return;
-        }
-        if (clicked === "copy-full") {
-          handleCopy(targetPath, "Full path");
-        }
+        await showWorkspaceFileContextMenu({
+          ...buildMenuRequest(),
+          position: { x: event.clientX, y: event.clientY },
+        });
       } catch (cause) {
-        reportMarkdownActionFailure(
-          { operation: "show-file-context-menu", target: targetPath },
-          cause,
-        );
+        reportMarkdownActionFailure({ operation: "show-file-context-menu" }, cause);
       }
     },
-    [displayPath, handleCopy, handleOpenInBrowser, handleOpenInEditor, onOpenInBrowser, targetPath],
+    [buildMenuRequest, showWorkspaceFileContextMenu],
+  );
+
+  const handleKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLAnchorElement>) => {
+      if (!isContextMenuKeyboardShortcut(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void openFileContextMenuFromKeyboard(event.currentTarget, buildMenuRequest()).catch(
+        (cause) => {
+          reportMarkdownActionFailure({ operation: "show-file-context-menu" }, cause);
+        },
+      );
+    },
+    [buildMenuRequest, openFileContextMenuFromKeyboard],
   );
 
   return (
@@ -1012,6 +996,7 @@ const MarkdownFileLink = memo(function MarkdownFileLink({
               handleOpenInFilePreview();
             }}
             onContextMenu={handleContextMenu}
+            onKeyDown={handleKeyDown}
           >
             <FileTagChipContent path={iconPath} label={label} theme={theme} selectable />
           </a>
@@ -1044,8 +1029,12 @@ function areMarkdownFileLinkPropsEqual(
     previous.copyMarkdown === next.copyMarkdown &&
     previous.theme === next.theme &&
     previous.threadRef === next.threadRef &&
+    previous.isPrimaryEnvironment === next.isPrimaryEnvironment &&
     previous.onOpen === next.onOpen &&
     previous.onOpenInBrowser === next.onOpenInBrowser &&
+    previous.column === next.column &&
+    previous.showWorkspaceFileContextMenu === next.showWorkspaceFileContextMenu &&
+    previous.openFileContextMenuFromKeyboard === next.openFileContextMenuFromKeyboard &&
     previous.className === next.className
   );
 }
@@ -1066,6 +1055,7 @@ interface ChatMarkdownRenderState {
   readonly diffThemeName: DiffThemeName;
   readonly fileLinks: MarkdownFileLinks;
   readonly environmentId: ReturnType<typeof useActiveEnvironmentId>;
+  readonly isPrimaryEnvironment: boolean;
   readonly threadRef: ScopedThreadRef | undefined;
   readonly cwd: string | undefined;
   readonly markdownPath: string | undefined;
@@ -1076,6 +1066,8 @@ interface ChatMarkdownRenderState {
   readonly openMarkdownFileInPreview: (
     path: string,
   ) => Promise<AtomCommandResult<unknown, unknown>>;
+  readonly showWorkspaceFileContextMenu: MarkdownFileLinkProps["showWorkspaceFileContextMenu"];
+  readonly openFileContextMenuFromKeyboard: MarkdownFileLinkProps["openFileContextMenuFromKeyboard"];
 }
 
 const ChatMarkdownRenderContext = createContext<ChatMarkdownRenderState | null>(null);
@@ -1155,10 +1147,14 @@ function MarkdownAnchor({ node, href, children, ...props }: MarkdownComponentPro
     fileLinks,
     resolvedTheme,
     environmentId,
+    isPrimaryEnvironment,
     threadRef,
+    cwd,
     openPreview,
     openInPreferredEditor,
     openMarkdownFileInPreview,
+    showWorkspaceFileContextMenu,
+    openFileContextMenuFromKeyboard,
   } = useChatMarkdownRenderState();
   const link = classifyChatMarkdownLink(href, node, fileLinks.metaByHref);
   if (link.kind !== "file") {
@@ -1174,14 +1170,14 @@ function MarkdownAnchor({ node, href, children, ...props }: MarkdownComponentPro
         invert,
         openPreview,
         onError: (cause) => {
-          reportMarkdownActionFailure({ operation: "open-link", target: url }, cause);
+          reportMarkdownActionFailure({ operation: "open-link" }, cause);
           // Inverting an "app" setting, or keeping a "system" one, opens the system browser.
           showInternalBrowserFailedNotice(url, () =>
             openHref(url, getClientSettings().browserLinkTarget === "app"),
           );
         },
       });
-      if (outcome === "unavailable") reportLinkUnavailable(url);
+      if (outcome === "unavailable") reportLinkUnavailable();
     };
     const routeLink = (event: ReactMouseEvent<HTMLAnchorElement>, invert: boolean) => {
       if (!href || !isHttpUrl(href)) return;
@@ -1230,10 +1226,7 @@ function MarkdownAnchor({ node, href, children, ...props }: MarkdownComponentPro
                 openHref(href, wantApp ? setting === "system" : setting === "app");
               }
             } catch (cause) {
-              reportMarkdownActionFailure(
-                { operation: "show-link-context-menu", target: href },
-                cause,
-              );
+              reportMarkdownActionFailure({ operation: "show-link-context-menu" }, cause);
             }
           })();
         }}
@@ -1264,24 +1257,29 @@ function MarkdownAnchor({ node, href, children, ...props }: MarkdownComponentPro
   }
 
   const fileLinkMeta = link.meta;
+  const safeWorkspaceRelativePath = resolveWorkspaceRelativeFilePath(fileLinkMeta.filePath, cwd);
   return (
     <MarkdownFileLink
       href={fileLinkMeta.targetPath}
       targetPath={fileLinkMeta.targetPath}
       iconPath={fileLinkMeta.filePath}
       displayPath={fileLinkMeta.displayPath}
-      workspaceRelativePath={fileLinkMeta.workspaceRelativePath}
+      workspaceRelativePath={safeWorkspaceRelativePath}
       line={fileLinkMeta.line}
+      column={fileLinkMeta.column}
       label={markdownFileLinkLabel(fileLinkMeta, fileLinks.parentSuffixByPath)}
       copyMarkdown={`[${fileLinkMeta.basename}](${link.normalizedHref})`}
       theme={resolvedTheme}
       threadRef={threadRef}
+      isPrimaryEnvironment={isPrimaryEnvironment}
       onOpen={openInPreferredEditor}
       onOpenInBrowser={
         threadRef && canPreviewAnyUrlInRuntime() && isBrowserPreviewFile(fileLinkMeta.filePath)
           ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
           : undefined
       }
+      showWorkspaceFileContextMenu={showWorkspaceFileContextMenu}
+      openFileContextMenuFromKeyboard={openFileContextMenuFromKeyboard}
       className={props.className}
     />
   );
@@ -1413,11 +1411,27 @@ function ChatMarkdown({
   });
   const preparedConnection = usePreparedConnection(threadRef?.environmentId ?? null);
   const environmentId = useActiveEnvironmentId();
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const effectiveEnvironmentId = threadRef?.environmentId ?? environmentId ?? null;
+  const isPrimaryEnvironment =
+    effectiveEnvironmentId !== null &&
+    typeof primaryEnvironmentId === "string" &&
+    primaryEnvironmentId === effectiveEnvironmentId;
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const openInPreferredEditor = useOpenInPreferredEditor(
     environmentId,
     serverConfig?.availableEditors ?? NO_AVAILABLE_EDITORS,
   );
+  const { showWorkspaceFileContextMenu, openFromKeyboard: openFileContextMenuFromKeyboard } =
+    useWorkspaceFileContextMenu({
+      environmentId: effectiveEnvironmentId,
+      threadRef: threadRef ?? null,
+      workspaceRoot: cwd ?? null,
+      hasWorkspace: Boolean(cwd && cwd.trim().length > 0),
+      isPrimaryEnvironment,
+      httpBaseUrl: preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
+      availableEditors: serverConfig?.availableEditors ?? NO_AVAILABLE_EDITORS,
+    });
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
   const fileLinks = useMemo(() => buildMarkdownFileLinks(text, cwd), [cwd, text]);
   const detailsDisclosure = useMemo<ChatMarkdownDetailsDisclosure | null>(
@@ -1475,6 +1489,7 @@ function ChatMarkdown({
       diffThemeName,
       fileLinks,
       environmentId,
+      isPrimaryEnvironment,
       threadRef,
       cwd,
       markdownPath,
@@ -1483,19 +1498,24 @@ function ChatMarkdown({
       openInPreferredEditor,
       openPreview,
       openMarkdownFileInPreview,
+      showWorkspaceFileContextMenu,
+      openFileContextMenuFromKeyboard,
     }),
     [
       cwd,
       diffThemeName,
       environmentId,
+      isPrimaryEnvironment,
       markdownPath,
       fileLinks,
       isStreaming,
       onTaskListChange,
+      openFileContextMenuFromKeyboard,
       openInPreferredEditor,
       openMarkdownFileInPreview,
       openPreview,
       resolvedTheme,
+      showWorkspaceFileContextMenu,
       skills,
       text,
       threadRef,

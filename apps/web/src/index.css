@@ -416,6 +416,37 @@
   outline-offset: 2px;
 }
 
+/* Find in file highlights across RenderedMarkdownSurface (CSS.highlights), TipTap ProseMirror
+   inline decorations (.file-find-match*), and fallback active block markers. */
+::highlight(bibcode-file-find) {
+  background-color: var(--find-match);
+  color: var(--find-match-foreground);
+}
+
+::highlight(bibcode-file-find-active) {
+  background-color: var(--find-match-active);
+  color: var(--find-match-active-foreground);
+}
+
+.file-find-match {
+  background-color: var(--find-match);
+  color: var(--find-match-foreground);
+  border-radius: 2px;
+}
+
+.file-find-match-active {
+  background-color: var(--find-match-active);
+  color: var(--find-match-active-foreground);
+  border-radius: 2px;
+  outline: 1px solid var(--ring);
+}
+
+[data-file-find-active-block] {
+  border-radius: calc(var(--radius) - 2px);
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
 /* A theme's focus ring and control shadow (#290, R59). These rules sit outside the cascade
    layers so they win over utilities such as outline-none; without the root attributes nothing
    changes. The owner of an input's ring draws the outline for its inner control, and the popups

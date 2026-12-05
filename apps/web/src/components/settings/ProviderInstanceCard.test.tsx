@@ -365,9 +365,10 @@ describe("header + status", () => {
     expect(ui.byLabel("Switch", "Enable Antigravity").checked).toBe(true);
   });
 
-  it("notes Google's written position with an Account terms link once Antigravity is enabled or set up, never blocking it", () => {
+  it("notes Google's clause 6 terms with an Account terms link once Antigravity is enabled or set up, never blocking it", () => {
     const antigravity = getDriverOption(ProviderDriverKind.make("antigravity"))!;
-    const note = "Antigravity FAQ says tools that wrap the Antigravity CLI";
+    const note =
+      "Antigravity terms (clause 6) permit driving the unmodified CLI through ACP and headless mode";
     const card = (enabled: boolean, installed: boolean | undefined) =>
       render(
         baseProps({
@@ -384,6 +385,8 @@ describe("header + status", () => {
     const enabledMarkup = card(true, undefined);
     expect(enabledMarkup).toContain(note);
     expect(enabledMarkup).toContain("Account terms");
+    expect(enabledMarkup).not.toContain("not supported on consumer plans");
+    expect(enabledMarkup).not.toContain("wrap the Antigravity CLI");
     expect(enabledMarkup).not.toContain("Why it is Preview");
     expect(ui.byLabel("Switch", "Enable Antigravity").disabled).toBeUndefined();
     expect(card(false, true)).toContain(note);

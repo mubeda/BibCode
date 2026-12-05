@@ -1517,6 +1517,57 @@ async fn orchestration_lifecycle_and_query_rpcs_round_trip_real_state() {
             "orchestration.dispatchCommand",
             "requires durable provider delivery",
         );
+        harness
+            .engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append",
+                    "commandId": "open-approval-1",
+                    "threadId": "thread-1",
+                    "activity": {
+                        "id": "open-approval-1",
+                        "tone": "approval",
+                        "kind": "approval.requested",
+                        "summary": "Approval requested",
+                        "payload": {
+                            "requestId": "approval-1",
+                            "requestType": "command_execution_approval",
+                            "detail": "cargo test",
+                        },
+                        "turnId": null,
+                        "createdAt": CREATED_AT,
+                    },
+                    "createdAt": CREATED_AT,
+                }))
+                .expect("open approval command"),
+            )
+            .await
+            .expect("open approval");
+        harness
+            .engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append",
+                    "commandId": "open-user-input-1",
+                    "threadId": "thread-1",
+                    "activity": {
+                        "id": "open-user-input-1",
+                        "tone": "approval",
+                        "kind": "user-input.requested",
+                        "summary": "Input requested",
+                        "payload": {
+                            "requestId": "user-input-1",
+                            "questions": [{ "id": "question", "question": "Answer?" }],
+                        },
+                        "turnId": null,
+                        "createdAt": CREATED_AT,
+                    },
+                    "createdAt": CREATED_AT,
+                }))
+                .expect("open user input command"),
+            )
+            .await
+            .expect("open user input");
         dispatch_command(
             &mut socket,
             "5",

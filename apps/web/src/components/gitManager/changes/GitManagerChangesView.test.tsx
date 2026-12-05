@@ -54,6 +54,7 @@ const h = vi.hoisted(() => ({
   commit: vi.fn(),
   undoCommit: vi.fn(),
   discard: vi.fn(),
+  generateCommitMessage: vi.fn(),
   listProps: null as Record<string, unknown> | null,
   listRenderCount: 0,
 }));
@@ -64,6 +65,7 @@ vi.mock("../../../state/vcs", () => ({
     refreshStatus: "cmd:refresh-status",
     stageFiles: "cmd:stage-files",
     unstageFiles: "cmd:unstage-files",
+    generateCommitMessage: "cmd:generate-commit-message",
   },
 }));
 
@@ -174,6 +176,8 @@ vi.mock("../../../state/use-atom-command", () => ({
         return h.undoCommit;
       case "cmd:discard":
         return h.discard;
+      case "cmd:generate-commit-message":
+        return h.generateCommitMessage;
       default:
         return h.openInEditor;
     }
@@ -995,6 +999,62 @@ describe("GitManagerChangesView", () => {
         permitPermanent: true,
       },
     });
+  });
+
+  it("disables commit message generation when the last changed file is excluded and forwards explicit filePaths + AbortSignal when included", async () => {
+    h.status = statusWith("src/only.ts");
+    h.generateCommitMessage.mockReset();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveGenerate: (value: unknown) => void = () => undefined;
+    h.generateCommitMessage.mockImplementation(
+      (_input: unknown, options?: { signal?: AbortSignal }) => {
+        capturedSignal = options?.signal;
+        return new Promise((resolve) => {
+          resolveGenerate = resolve;
+        });
+      },
+    );
+    await renderView();
+
+    // Exclude the last changed file: Generate button becomes disabled with an explicit reason and makes zero RPC calls.
+    const listProps = h.listProps as { onToggle: (path: string) => void };
+    await act(async () => listProps.onToggle("src/only.ts"));
+    const disabledGenerate = buttonWithText("Generate commit message");
+    expect(disabledGenerate.disabled).toBe(true);
+    expect(disabledGenerate.parentElement?.getAttribute("title")).toContain(
+      "Select at least one changed file",
+    );
+    await act(async () => disabledGenerate.click());
+    expect(h.generateCommitMessage).not.toHaveBeenCalled();
+
+    // Re-include the file and trigger Generate: passes explicit filePaths + AbortSignal, and Stop aborts the signal.
+    await act(async () => listProps.onToggle("src/only.ts"));
+    const enabledGenerate = buttonWithText("Generate commit message");
+    expect(enabledGenerate.disabled).toBe(false);
+    await act(async () => enabledGenerate.click());
+    expect(h.generateCommitMessage).toHaveBeenCalledWith(
+      {
+        environmentId: "environment-1",
+        input: {
+          cwd: "/repo/main",
+          filePaths: ["src/only.ts"],
+        },
+      },
+      { signal: expect.any(AbortSignal) },
+    );
+    expect(capturedSignal?.aborted).toBe(false);
+
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop generating commit message"]',
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolveGenerate(AsyncResult.success({ message: "Late message" }));
+    await act(async () => Promise.resolve());
+    const summaryInput = container.querySelector<HTMLInputElement>("#git-manager-summary")!;
+    expect(summaryInput.value).toBe("");
   });
 
   it("says which files a permanent discard kept and how to remove them", async () => {

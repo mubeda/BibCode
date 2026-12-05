@@ -35,6 +35,7 @@ interface FakeTerminalInstance {
   readonly modes: {
     mouseTrackingMode: "none" | "x10" | "vt200" | "drag" | "any";
     bracketedPasteMode: boolean;
+    applicationCursorKeysMode?: boolean;
   };
   readonly textarea: HTMLTextAreaElement;
   cols: number;
@@ -53,6 +54,7 @@ interface FakeTerminalInstance {
   readonly csiHandlers: Map<string, (params: (number | number[])[]) => boolean>;
   readonly oscHandlers: Map<number, (data: string) => boolean>;
   readonly inputDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
+  readonly binaryInputDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly selectionDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly linkDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly bufferLines: Array<FakeTerminalBufferLine | undefined>;
@@ -61,6 +63,7 @@ interface FakeTerminalInstance {
   displayedText: string;
   resetCount: number;
   dataHandler: ((data: string) => void) | null;
+  binaryHandler: ((data: string) => void) | null;
   linkProvider: FakeTerminalLinkProvider | null;
   selectionHandler: (() => void) | null;
   keyHandler: ((event: KeyboardEvent) => boolean) | null;
@@ -416,7 +419,9 @@ vi.mock("@xterm/xterm", () => ({
     );
     readonly clearSelection = vi.fn();
     readonly inputDisposable = { dispose: vi.fn() };
+    readonly binaryInputDisposable = { dispose: vi.fn() };
     readonly selectionDisposable = { dispose: vi.fn() };
+    readonly scrollDisposable = { dispose: vi.fn() };
     readonly linkDisposable = { dispose: vi.fn() };
     readonly bufferLines: Array<FakeTerminalBufferLine | undefined> = [];
     readonly buffer = {
@@ -433,8 +438,10 @@ vi.mock("@xterm/xterm", () => ({
     };
     readonly onRender = vi.fn(() => ({ dispose() {} }));
     dataHandler: ((data: string) => void) | null = null;
+    binaryHandler: ((data: string) => void) | null = null;
     linkProvider: FakeTerminalLinkProvider | null = null;
     selectionHandler: (() => void) | null = null;
+    scrollHandler: ((newPosition: number) => void) | null = null;
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     hasActiveSelection = false;
     modes: {
@@ -468,9 +475,19 @@ vi.mock("@xterm/xterm", () => ({
       return this.inputDisposable;
     }
 
+    onBinary(handler: (data: string) => void) {
+      this.binaryHandler = handler;
+      return this.binaryInputDisposable;
+    }
+
     onSelectionChange(handler: () => void) {
       this.selectionHandler = handler;
       return this.selectionDisposable;
+    }
+
+    onScroll(handler: (newPosition: number) => void) {
+      this.scrollHandler = handler;
+      return this.scrollDisposable;
     }
 
     hasSelection() {
@@ -6840,6 +6857,221 @@ describe("TerminalViewport mounted lifecycle", () => {
       expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }),
     );
     expect(onAddTerminalContext).not.toHaveBeenCalled();
+  });
+
+  it("intercepts button-2 mousedown in capture phase under TUI mouse tracking and opens wide-char file link menu (#465)", async () => {
+    testState.localApiAvailable = true;
+    testState.contextMenuShow.mockResolvedValue(null);
+    const mounted = await mount(<TerminalViewport {...viewportProps()} />);
+    const terminal = xtermState.terminals[0]!;
+    terminal.cols = 80;
+    terminal.rows = 24;
+    terminal.modes.mouseTrackingMode = "vt200";
+    terminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "界界界 src/a.ts:12",
+    };
+
+    const screenElement = mounted.container.querySelector<HTMLElement>(".xterm-screen")!;
+    // 80 cols x 10px = 800px wide, 24 rows x 20px = 480px tall -> col 10 is x=95, row 1 is y=10.
+    vi.spyOn(screenElement, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 480,
+      width: 800,
+      height: 480,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    const tuiMouseDownListener = vi.fn();
+    screenElement.addEventListener("mousedown", tuiMouseDownListener);
+
+    await act(async () => {
+      const mousedown = new MouseEvent("mousedown", {
+        bubbles: true,
+        cancelable: true,
+        button: 2,
+        clientX: 95,
+        clientY: 10,
+      });
+      screenElement.dispatchEvent(mousedown);
+      expect(mousedown.defaultPrevented).toBe(true);
+      expect(tuiMouseDownListener).not.toHaveBeenCalled();
+
+      screenElement.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: 95,
+          clientY: 10,
+        }),
+      );
+    });
+
+    expect(testState.contextMenuShow).toHaveBeenCalledTimes(1);
+    const menuItems = testState.contextMenuShow.mock.calls[0]![0] as Array<
+      { id: string } | { type: "separator" }
+    >;
+    const ids = menuItems.filter((item): item is { id: string } => "id" in item).map((i) => i.id);
+    expect(ids).toContain("open");
+    expect(ids).toContain("reveal-in-files");
+    expect(ids).toContain("download");
+    expect(ids).toContain("copy-relative-path");
+    expect(ids).toContain("copy-path");
+    expect(ids).not.toContain("copy-selection");
+  });
+
+  it("includes Copy selection when a terminal selection coexists with a path link, and respects hasWorkspace=false and UNC refusal (#465)", async () => {
+    testState.localApiAvailable = true;
+    testState.contextMenuShow.mockResolvedValue(null);
+
+    // 1. Coexisting selection + path link includes Copy selection.
+    const mounted = await mount(<TerminalViewport {...viewportProps()} />);
+    const terminal = xtermState.terminals[0]!;
+    terminal.cols = 80;
+    terminal.rows = 24;
+    terminal.hasActiveSelection = true;
+    terminal.selectionText = "selected text";
+    terminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "src/index.ts",
+    };
+    const screenElement = mounted.container.querySelector<HTMLElement>(".xterm-screen")!;
+    vi.spyOn(screenElement, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 480,
+      width: 800,
+      height: 480,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    await act(async () => {
+      screenElement.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: 25,
+          clientY: 10,
+        }),
+      );
+    });
+    const firstIds = (
+      testState.contextMenuShow.mock.calls[0]![0] as Array<{ id: string } | { type: "separator" }>
+    )
+      .filter((item): item is { id: string } => "id" in item)
+      .map((i) => i.id);
+    expect(firstIds).toContain("copy-selection");
+    expect(firstIds).toContain("open");
+
+    // 2. UNC path refuses Open/Download/Copy image.
+    terminal.hasActiveSelection = false;
+    terminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "\\\\fileserver\\share\\photo.png",
+    };
+    await act(async () => {
+      screenElement.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: 55,
+          clientY: 10,
+        }),
+      );
+    });
+    const uncIds = (
+      testState.contextMenuShow.mock.calls[1]![0] as Array<{ id: string } | { type: "separator" }>
+    )
+      .filter((item): item is { id: string } => "id" in item)
+      .map((i) => i.id);
+    expect(uncIds).toEqual(["copy-path"]);
+
+    // 3. Keyboard Shift+F10 opens menu on hovered link.
+    terminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "src/app.ts",
+    };
+    const mountElement = mounted.container.querySelector<HTMLElement>(
+      '[data-terminal-xterm-mount="term-1"]',
+    )!;
+    await act(async () => {
+      screenElement.dispatchEvent(
+        new MouseEvent("mousemove", { bubbles: true, clientX: 25, clientY: 10, buttons: 0 }),
+      );
+      mountElement.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(testState.contextMenuShow).toHaveBeenCalledTimes(3);
+  });
+
+  it("omits workspace-bound file actions when hasWorkspace is false (#465)", async () => {
+    testState.localApiAvailable = true;
+    testState.contextMenuShow.mockResolvedValue(null);
+    const standalone = await mount(
+      <TerminalViewport
+        {...viewportProps({
+          chatThread: false,
+          hasWorkspace: false,
+          cwd: "/home/test-user",
+        })}
+      />,
+    );
+    const standaloneTerminal = xtermState.terminals.at(-1)!;
+    standaloneTerminal.cols = 80;
+    standaloneTerminal.rows = 24;
+    standaloneTerminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "notes/shot.png",
+    };
+    const standaloneScreen = standalone.container.querySelector<HTMLElement>(".xterm-screen")!;
+    vi.spyOn(standaloneScreen, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 480,
+      width: 800,
+      height: 480,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    await act(async () => {
+      standaloneScreen.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: 25,
+          clientY: 10,
+        }),
+      );
+    });
+    const standaloneIds = (
+      testState.contextMenuShow.mock.calls[0]![0] as Array<{ id: string } | { type: "separator" }>
+    )
+      .filter((item): item is { id: string } => "id" in item)
+      .map((i) => i.id);
+    expect(standaloneIds).not.toContain("open");
+    expect(standaloneIds).not.toContain("reveal-in-files");
+    expect(standaloneIds).not.toContain("download");
+    expect(standaloneIds).not.toContain("copy-image");
+    expect(standaloneIds).toContain("copy-path");
   });
 
   it.each([

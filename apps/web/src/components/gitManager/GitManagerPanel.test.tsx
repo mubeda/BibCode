@@ -246,11 +246,11 @@ vi.mock("./GitManagerToolbar", () => ({
         {props.stashMergeDisabledReason as React.ReactNode}
         {props.tagDisabledReason as React.ReactNode}
         {renderAction(
-          (props.providerToggleLabel as string | undefined) ?? "Show pull requests",
-          props.onToggleProviderPane,
-          props.pullRequestsDisabledReason ?? null,
-          "Toggle pull requests",
-          props.providerToggleAriaLabel as string | undefined,
+          "Search Git actions",
+          props.onOpenCommandSearch,
+          null,
+          "Search Git actions",
+          "Search Git actions",
         )}
         {renderAction(
           "New branch",
@@ -636,10 +636,6 @@ describe("GitManagerPanel", () => {
       "This environment does not support Git Manager rewrite operations.",
     ],
     ["gitManagerTagOperations", "This environment does not support Git Manager tag operations."],
-    [
-      "gitManagerPullRequests",
-      "This environment does not support Git Manager pull request operations.",
-    ],
   ] as const)("degrades only the %s surface and renders its reason", (capability, reason) => {
     h.serverConfig = config(true, { [capability]: false });
 
@@ -650,6 +646,34 @@ describe("GitManagerPanel", () => {
     expect(markup).toContain("Graph");
     expect(markup).not.toContain("Git Manager Unavailable");
     expect(h.refsAtom).toHaveBeenCalled();
+  });
+
+  it("degrades only the gitManagerPullRequests surface and reports its reason in command search", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    h.serverConfig = config(true, { gitManagerPullRequests: false });
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+
+    try {
+      await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+      const searchBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Search Git actions"]',
+      );
+      expect(searchBtn).not.toBeNull();
+      await act(async () => searchBtn!.click());
+      expect(document.body.textContent).toContain(
+        "This environment does not support Git Manager pull request operations.",
+      );
+      expect(container.textContent).toContain("Commit");
+      expect(container.textContent).toContain("Graph");
+      expect(container.textContent).not.toContain("Git Manager Unavailable");
+      expect(h.refsAtom).toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
+    }
   });
 
   it("passes commitSearchDisabledReason and refsSnapshot to History when gitManagerCommitSearch is false", () => {
@@ -730,16 +754,23 @@ describe("GitManagerPanel", () => {
       try {
         await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
 
-        const toggle = container.querySelector<HTMLButtonElement>(
-          `button[aria-label="Show ${plural} and checks"]`,
-        );
-        expect(toggle?.textContent).toBe(`Show ${plural}`);
+        const openSearchAndFind = async (label: string) => {
+          const searchBtn = container.querySelector<HTMLButtonElement>(
+            'button[aria-label="Search Git actions"]',
+          );
+          expect(searchBtn).not.toBeNull();
+          await act(async () => searchBtn!.click());
+          return [...document.body.querySelectorAll<HTMLElement>('[role="option"], button')].find(
+            (el) => el.textContent?.includes(label),
+          );
+        };
+
+        const showAction = await openSearchAndFind(`Show ${plural}`);
+        expect(showAction).toBeDefined();
         expect(container.querySelector(`section[aria-label="${title} and checks"]`)).toBeNull();
         expect(h.listPullRequests).not.toHaveBeenCalled();
-        await act(async () => toggle!.click());
+        await act(async () => showAction!.click());
 
-        expect(toggle?.textContent).toBe(`Hide ${plural}`);
-        expect(toggle?.getAttribute("aria-label")).toBe(`Hide ${plural} and checks`);
         expect(container.textContent).toContain(`${title} and checks`);
         expect(container.textContent).toContain("load only when you choose Refresh");
         expect(h.listPullRequests).not.toHaveBeenCalled();
@@ -751,8 +782,9 @@ describe("GitManagerPanel", () => {
         await act(async () => refresh?.click());
 
         expect(h.listPullRequests).toHaveBeenCalledOnce();
-        await act(async () => toggle!.click());
-        expect(toggle?.textContent).toBe(`Show ${plural}`);
+        const hideAction = await openSearchAndFind(`Hide ${plural}`);
+        expect(hideAction).toBeDefined();
+        await act(async () => hideAction!.click());
         expect(container.querySelector(`section[aria-label="${title} and checks"]`)).toBeNull();
         expect(h.listPullRequests).toHaveBeenCalledOnce();
       } finally {
@@ -779,14 +811,17 @@ describe("GitManagerPanel", () => {
       try {
         await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
 
-        const toggle = container.querySelector<HTMLButtonElement>(
-          'button[aria-label="Show change requests and checks"]',
+        const searchBtn = container.querySelector<HTMLButtonElement>(
+          'button[aria-label="Search Git actions"]',
         );
-        expect(toggle?.textContent).toBe("Show change requests");
+        expect(searchBtn).not.toBeNull();
+        await act(async () => searchBtn!.click());
+        const toggle = [
+          ...document.body.querySelectorAll<HTMLElement>('[role="option"], button'),
+        ].find((el) => el.textContent?.includes("Show change requests"));
+        expect(toggle).toBeDefined();
         await act(async () => toggle!.click());
 
-        expect(toggle?.getAttribute("aria-label")).toBe("Hide change requests and checks");
-        expect(toggle?.textContent).toBe("Hide change requests");
         const pane = container.querySelector('section[aria-label="Change requests and checks"]');
         expect(pane?.querySelector("h2")?.textContent).toBe("Change requests and checks");
         expect(pane?.textContent).toContain("Create change request");

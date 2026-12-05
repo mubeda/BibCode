@@ -330,6 +330,115 @@ export function chatFindShortcutLabel(
   return formatShortcutLabel(CHAT_FIND_FALLBACK_SHORTCUT, platform);
 }
 
+/** Marks the Files editor wrapper (toolbar, find bar, and rendered/source surfaces) for Mod+F routing. */
+export const FILES_EDITOR_SURFACE_ATTRIBUTE = "data-files-editor-surface";
+
+interface NodeLike {
+  readonly closest?: (selector: string) => Element | null;
+  readonly hasAttribute?: (name: string) => boolean;
+  readonly getRootNode?: () => unknown;
+  readonly parentNode?: unknown;
+}
+
+function asNodeLike(value: unknown): NodeLike | null {
+  return typeof value === "object" && value !== null ? (value as NodeLike) : null;
+}
+
+function elementWithinFilesEditorSurface(node: unknown): boolean {
+  let current = asNodeLike(node);
+  let hops = 0;
+  while (current !== null && hops < 128) {
+    hops += 1;
+    if (
+      typeof current.closest === "function" &&
+      current.closest(`[${FILES_EDITOR_SURFACE_ATTRIBUTE}]`) !== null
+    ) {
+      return true;
+    }
+    if (
+      typeof current.hasAttribute === "function" &&
+      current.hasAttribute(FILES_EDITOR_SURFACE_ATTRIBUTE)
+    ) {
+      return true;
+    }
+    const root = typeof current.getRootNode === "function" ? current.getRootNode() : null;
+    if (typeof root === "object" && root !== null && "host" in root) {
+      const host = asNodeLike((root as { readonly host?: unknown }).host);
+      if (host !== null && host !== current) {
+        current = host;
+        continue;
+      }
+    }
+    current = asNodeLike(current.parentNode);
+  }
+  return false;
+}
+
+/**
+ * Whether focus or an event target lies inside `[data-files-editor-surface]`, crossing shadow roots
+ * (such as Pierre's virtualized file editor).
+ */
+export function isFilesEditorFocus(
+  target: EventTarget | null,
+  activeElement: Element | null = typeof document === "undefined" ? null : document.activeElement,
+  event?: Pick<Event, "composedPath">,
+): boolean {
+  if (typeof event?.composedPath === "function") {
+    for (const entry of event.composedPath()) {
+      const node = asNodeLike(entry);
+      if (
+        node !== null &&
+        typeof node.hasAttribute === "function" &&
+        node.hasAttribute(FILES_EDITOR_SURFACE_ATTRIBUTE)
+      ) {
+        return true;
+      }
+    }
+  }
+  if (elementWithinFilesEditorSurface(target)) {
+    return true;
+  }
+  return elementWithinFilesEditorSurface(activeElement);
+}
+
+function keybindingsNameFilesFind(keybindings: ResolvedKeybindingsConfig): boolean {
+  return keybindings.some((binding) => binding.command === "files.find");
+}
+
+/**
+ * Whether a keydown opens Find in file: a rule that resolves to `files.find`, or the built-in
+ * Mod+F inside `[data-files-editor-surface]` when no rule claimed the key and none names
+ * `files.find`.
+ */
+export function shouldOpenFilesFind(
+  command: KeybindingCommand | null,
+  event: ShortcutEventLike,
+  keybindings: ResolvedKeybindingsConfig,
+  context: { readonly filesEditorFocus: boolean },
+  platform = navigator.platform,
+): boolean {
+  if (command === "files.find") return true;
+  if (command !== null) return false;
+  return (
+    context.filesEditorFocus &&
+    !keybindingsNameFilesFind(keybindings) &&
+    isChatFindFallbackShortcut(event, platform)
+  );
+}
+
+/** The key that opens Find in file: a custom `files.find` rule's shortcut, or built-in Mod+F. */
+export function filesFindShortcutLabel(
+  keybindings: ResolvedKeybindingsConfig,
+  platform = navigator.platform,
+): string | null {
+  if (keybindingsNameFilesFind(keybindings)) {
+    return shortcutLabelForCommand(keybindings, "files.find", {
+      platform,
+    });
+  }
+  return formatShortcutLabel(CHAT_FIND_FALLBACK_SHORTCUT, platform);
+}
+
 /**
  * Review changes' built-in key (D46). Not a shipped rule, for the reasons Mod+F is not one.
  * Mod+Shift+R stays the browser's hard reload.

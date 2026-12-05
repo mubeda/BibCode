@@ -561,6 +561,8 @@ export interface AgentStatusContext {
   readonly now: number;
   readonly evidenceAt: number | null;
   readonly environmentLive: boolean;
+  /** True when the environment is connected but live status sync failed (not offline). */
+  readonly environmentUnavailable?: boolean;
 }
 
 /** One agent's status in the left panel: its pill, and why it is unknown if it is. */
@@ -603,7 +605,7 @@ export function resolveThreadAgentStatus(
   context?: AgentStatusContext,
 ): AgentStatus {
   if (context !== undefined && !context.environmentLive) {
-    return unknownStatus("offline");
+    return unknownStatus(context.environmentUnavailable ? "unavailable" : "offline");
   }
   const pill = resolveThreadStatusPill({ thread });
   if (
@@ -636,12 +638,12 @@ export function resolveTerminalAgentStatus(
   const running = terminal.status === "running" || terminal.status === "starting";
   if (agent.state === "unavailable") {
     if (!running) return null;
-    return context !== undefined && !context.environmentLive
+    return context !== undefined && !context.environmentLive && !context.environmentUnavailable
       ? unknownStatus("offline")
       : unknownStatus("unavailable");
   }
   if (context !== undefined && !context.environmentLive) {
-    return unknownStatus("offline");
+    return unknownStatus(context.environmentUnavailable ? "unavailable" : "offline");
   }
   switch (agent.state) {
     case "blocked":

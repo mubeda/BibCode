@@ -559,4 +559,37 @@ describe("RightPanelTabs mounted interactions", () => {
     });
     expect(testState.contextMenuShow).toHaveBeenCalledTimes(callsBeforeUnavailable);
   });
+
+  it("uses distinct icons across the entire fixed bar including GitCommitHorizontal for Source Control", async () => {
+    await mount(
+      <RightPanelTabs
+        {...tabsProps({
+          surfaces: [],
+          activeSurfaceId: null,
+          onSelectDevice: vi.fn(),
+        })}
+      />,
+    );
+
+    const bar = document.querySelector("[data-right-panel-icon-bar]")!;
+    const buttons = Array.from(bar.querySelectorAll<HTMLButtonElement>("button"));
+    expect(buttons.length).toBe(9);
+
+    const iconNames = buttons.map((button) => {
+      const svg = button.querySelector("svg");
+      expect(svg).not.toBeNull();
+      const lucideClass = Array.from(svg!.classList).find(
+        (cls) => cls.startsWith("lucide-") && cls !== "lucide",
+      );
+      expect(lucideClass).toBeDefined();
+      return lucideClass!;
+    });
+
+    expect(new Set(iconNames).size).toBe(iconNames.length);
+    expect(
+      iconButton("Source Control").querySelector("svg.lucide-git-commit-horizontal"),
+    ).not.toBeNull();
+    expect(iconButton("Pull Request").querySelector("svg.lucide-git-pull-request")).not.toBeNull();
+    expect(iconButton("Git Manager").querySelector("svg.lucide-git-branch")).not.toBeNull();
+  });
 });

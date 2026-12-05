@@ -13,8 +13,8 @@ import {
 } from "./orderedTerminalInput.ts";
 
 const target = { threadId: ThreadId.make("thread"), terminalId: "terminal" };
-function harness(capable = true) {
-  const frames: Array<{ sequence: number; data: string }> = [];
+function harness(capable = true, capabilities: Record<string, boolean> = {}) {
+  const frames: Array<{ sequence: number; data: string; encoding?: string }> = [];
   let begins = 0;
   const attachmentSequences: number[] = [];
   let cancels = 0;
@@ -27,7 +27,11 @@ function harness(capable = true) {
           begins++;
           return { inputId: "lease" };
         }),
-      [WS_METHODS.terminalWriteInput]: (frame: { sequence: number; data: string }) =>
+      [WS_METHODS.terminalWriteInput]: (frame: {
+        sequence: number;
+        data: string;
+        encoding?: string;
+      }) =>
         Effect.sync(() => {
           frames.push(frame);
           return { inputId: fail ? "wrong" : "lease", sequence: frame.sequence };
@@ -36,13 +40,17 @@ function harness(capable = true) {
         Effect.sync(() => {
           cancels++;
         }),
-      [WS_METHODS.terminalWrite]: (frame: { data: string }) =>
+      [WS_METHODS.terminalWrite]: (frame: { data: string; encoding?: string }) =>
         Effect.sync(() => {
-          frames.push({ sequence: -1, data: frame.data });
+          frames.push({
+            sequence: -1,
+            data: frame.data,
+            ...("encoding" in frame ? { encoding: frame.encoding } : {}),
+          });
         }),
     } as unknown as WsRpcProtocolClient,
     initialConfig: Effect.succeed({
-      environment: { capabilities: { terminalOrderedInput: capable } },
+      environment: { capabilities: { terminalOrderedInput: capable, ...capabilities } },
     } as ServerConfig),
     ready: Effect.void,
     probe: Effect.void,
@@ -463,6 +471,80 @@ describe("ordered terminal input binding", () => {
         expect(h.frames.length).toBe(2);
         expect(h.frames.map((f) => f.data).join("")).toBe(paste);
         registry.reset("env", target);
+      }),
+  );
+
+  it.effect(
+    "preserves order of utf8 and base64 binary frames when terminalBinaryInput is advertised (#461)",
+    () =>
+      Effect.gen(function* () {
+        const h = harness(true, { terminalBinaryInput: true });
+        const binding = createOrderedTerminalInputBinding(
+          h.session,
+          "env",
+          target,
+          yield* Effect.context(),
+        );
+        yield* binding.prepare;
+        yield* binding.write("a", "claim", "utf8");
+        yield* binding.write("hA==", "claim", "base64");
+        yield* binding.write("b", "claim", "utf8");
+        expect(h.frames).toEqual([
+          expect.objectContaining({ sequence: 0, data: "a" }),
+          expect.objectContaining({ sequence: 1, data: "hA==", encoding: "base64" }),
+          expect.objectContaining({ sequence: 2, data: "b" }),
+        ]);
+        expect("encoding" in h.frames[0]!).toBe(false);
+        expect("encoding" in h.frames[2]!).toBe(false);
+        binding.dispose();
+      }),
+  );
+
+  it.effect(
+    "forwards only 7-bit ASCII reports and drops high-bit binary reports on older servers without terminalBinaryInput (#461)",
+    () =>
+      Effect.gen(function* () {
+        // Older ordered server (would reject unknown `encoding` field via deny_unknown_fields,
+        // and UTF-8 encoding any byte >= 0x80 would corrupt the PTY stream).
+        const orderedOld = harness(true, { terminalBinaryInput: false });
+        const orderedBinding = createOrderedTerminalInputBinding(
+          orderedOld.session,
+          "env",
+          target,
+          yield* Effect.context(),
+        );
+        yield* orderedBinding.prepare;
+        // Pure 7-bit ASCII: "\x1b[M`!#" (VT200 wheel up at col 1, row 3) forwards without `encoding`.
+        yield* orderedBinding.write("G1tNYCEj", "claim", "base64");
+        // High-bit byte 0x84: "\x1b[M`\x84#" (VT200 wheel up at col 100, row 3) is dropped cleanly.
+        yield* orderedBinding.write("G1tNYIQj", "claim", "base64");
+        // Malformed or unpadded base64 is rejected rather than forwarded as literal ASCII text.
+        yield* orderedBinding.write("bad!", "claim", "base64");
+        yield* orderedBinding.write("YQ", "claim", "base64");
+        yield* orderedBinding.write("YWI", "claim", "base64");
+        expect(orderedOld.frames).toHaveLength(1);
+        expect("encoding" in orderedOld.frames[0]!).toBe(false);
+        expect(orderedOld.frames[0]!.data).toBe("\u001b[M`!#");
+        orderedBinding.dispose();
+
+        // Older legacy server behaves identically: forwards ASCII without `encoding`, drops >= 0x80 and malformed.
+        const legacyOld = harness(false, { terminalBinaryInput: false });
+        const legacyBinding = createOrderedTerminalInputBinding(
+          legacyOld.session,
+          "env",
+          target,
+          yield* Effect.context(),
+        );
+        yield* legacyBinding.prepare;
+        yield* legacyBinding.write("G1tNYCEj", "claim", "base64");
+        yield* legacyBinding.write("G1tNYIQj", "claim", "base64");
+        yield* legacyBinding.write("bad!", "claim", "base64");
+        yield* legacyBinding.write("YQ", "claim", "base64");
+        yield* legacyBinding.write("YWI", "claim", "base64");
+        expect(legacyOld.frames).toHaveLength(1);
+        expect("encoding" in legacyOld.frames[0]!).toBe(false);
+        expect(legacyOld.frames[0]!.data).toBe("\u001b[M`!#");
+        legacyBinding.dispose();
       }),
   );
 });

@@ -432,7 +432,13 @@ describe("GitManagerPanel repository unavailable", () => {
       expect(button("Choose branch").textContent).toBe("No branch");
       expect(container.textContent).not.toContain("Detached HEAD");
       expect(container.textContent).not.toContain("Loading repository state…");
-      for (const label of ["Choose branch", "Sync unavailable", "Undo", "Create branch"]) {
+      for (const label of [
+        "Choose branch",
+        "Sync unavailable",
+        "New branch",
+        "Undo",
+        "Create branch",
+      ]) {
         expectDisabled(label, message);
       }
       expect(container.querySelector('[aria-label="Worktree"]')).toBeNull();
@@ -444,9 +450,11 @@ describe("GitManagerPanel repository unavailable", () => {
       await act(async () => button("More Git actions").click());
       const menuItems = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')];
       const showPrItem = menuItems.find((item) => item.textContent?.includes("Show pull requests"));
+      const newBranchMenuItem = menuItems.find((item) => item.textContent?.trim() === "New branch");
       const mergeItem = menuItems.find((item) => item.textContent?.trim() === "Merge…");
       const rebaseItem = menuItems.find((item) => item.textContent?.trim() === "Rebase…");
-      expect(showPrItem?.getAttribute("aria-disabled")).not.toBe("true");
+      expect(showPrItem).toBeUndefined();
+      expect(newBranchMenuItem).toBeUndefined();
       expect(mergeItem?.getAttribute("aria-disabled")).toBe("true");
       expect(rebaseItem?.getAttribute("aria-disabled")).toBe("true");
     },

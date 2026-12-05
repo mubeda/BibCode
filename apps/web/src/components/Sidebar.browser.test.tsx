@@ -681,4 +681,84 @@ describe("SidebarThreadRow browser interactions", () => {
       }
     },
   );
+
+  it("generates inline thread titles, aborts the RPC signal on Stop, and discards late responses after typing", async () => {
+    baseScenario();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveGenerate: (value: unknown) => void = () => undefined;
+    h.state.commandResults["orchestration.generateThreadTitle"] = (
+      _input: unknown,
+      options?: { signal?: AbortSignal },
+    ) => {
+      capturedSignal = options?.signal;
+      return new Promise((resolve) => {
+        resolveGenerate = resolve;
+      });
+    };
+
+    const { container, root } = await mount(<Sidebar />);
+    try {
+      await React.act(async () => flush());
+      const threadCard = requiredElement<HTMLElement>(
+        container,
+        `[data-testid="thread-card-button-${threadActive.id}"]`,
+      );
+      await dispatch(threadCard, new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+      await React.act(async () => flush());
+
+      const renameInput = requiredElement<HTMLInputElement>(
+        container,
+        `input[aria-label="Rename ${threadActive.title}"]`,
+      );
+      const generateButton = requiredElement<HTMLButtonElement>(
+        container,
+        'button[aria-label="Generate thread title with AI"]',
+      );
+
+      // WebKit pointer-down keeps input focus intact (`preventDefault` on mousedown).
+      const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+      await dispatch(generateButton, mouseDown);
+      expect(mouseDown.defaultPrevented).toBe(true);
+
+      await dispatch(generateButton, new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await React.act(async () => flush());
+      expect(capturedSignal).toBeInstanceOf(AbortSignal);
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(h.state.commandCalls).toContainEqual(
+        expect.objectContaining({
+          label: "orchestration.generateThreadTitle",
+          input: {
+            environmentId: ENV_MAIN,
+            input: { threadId: threadActive.id },
+          },
+        }),
+      );
+
+      // Clicking Stop aborts the RPC AbortSignal and preserves the current input value.
+      const stopButton = requiredElement<HTMLButtonElement>(
+        container,
+        'button[aria-label="Stop generating thread title"]',
+      );
+      await dispatch(stopButton, new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await React.act(async () => flush());
+      expect(capturedSignal?.aborted).toBe(true);
+
+      resolveGenerate({ _tag: "Success", value: { title: "Too late title" } });
+      await React.act(async () => flush());
+      expect(renameInput.value).toBe(threadActive.title);
+
+      // Second run succeeds and updates the inline rename input without closing rename.
+      h.state.commandResults["orchestration.generateThreadTitle"] = () =>
+        Promise.resolve({ _tag: "Success", value: { title: "Concise AI title" } });
+      const generateAgain = requiredElement<HTMLButtonElement>(
+        container,
+        'button[aria-label="Generate thread title with AI"]',
+      );
+      await dispatch(generateAgain, new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await React.act(async () => flush());
+      expect(renameInput.value).toBe("Concise AI title");
+    } finally {
+      await unmount(root, container);
+    }
+  });
 });

@@ -58,7 +58,7 @@ import {
 
 /** Google's written position on the Antigravity CLI, as `docs/providers/antigravity.md` cites it. */
 const ANTIGRAVITY_TERMS_NOTE =
-  "Google's Antigravity FAQ says tools that wrap the Antigravity CLI are not supported on consumer plans. An API key or an enterprise plan is the route Google supports officially.";
+  "Google's Antigravity terms (clause 6) permit driving the unmodified CLI through ACP and headless mode, and forbid reusing credentials outside the official runtime, exposing raw model proxy endpoints, or sharing one entitlement across users.";
 const ANTIGRAVITY_TERMS_DOCS_URL =
   "https://github.com/mubeda/BibCode/blob/main/docs/providers/antigravity.md#account-terms";
 

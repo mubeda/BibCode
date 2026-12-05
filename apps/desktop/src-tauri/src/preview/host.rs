@@ -1026,6 +1026,10 @@ pub fn create_tab(
         )
         .map_err(|error| error.to_string())?;
     creation_lease.attach_child(&webview);
+    crate::native_context_menu::attach_to_webview(
+        &webview,
+        crate::native_context_menu_policy::NativeContextMenuPolicy::for_current_build(),
+    );
     // Names a tunneled page prefetches would be looked up here, not by its environment.
     #[cfg(target_os = "linux")]
     if tunnel {

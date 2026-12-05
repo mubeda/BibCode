@@ -213,11 +213,17 @@ const h = vi.hoisted(() => {
     openProjectDataRecovery: vi.fn(async () => undefined),
   };
 
-  const runCommand = (command: { label?: string }, input: unknown) => {
+  const runCommand = (
+    command: { label?: string },
+    input: unknown,
+    options?: { signal?: AbortSignal },
+  ) => {
     const label = command?.label ?? "unknown";
-    state.commandCalls.push({ label, input });
-    const impl = state.commandResults[label] as ((value: unknown) => unknown) | undefined;
-    return Promise.resolve(impl ? impl(input) : { _tag: "Success", value: undefined });
+    state.commandCalls.push({ label, input, ...(options ? { options } : {}) });
+    const impl = state.commandResults[label] as
+      | ((value: unknown, options?: { signal?: AbortSignal }) => unknown)
+      | undefined;
+    return Promise.resolve(impl ? impl(input, options) : { _tag: "Success", value: undefined });
   };
 
   const uiStore = makeStore(() => ({
@@ -461,7 +467,15 @@ vi.mock("./preview/openDiscoveredPort", () => ({
 }));
 
 vi.mock("../state/use-atom-command", () => ({
-  useAtomCommand: (command: { label?: string }) => (input: unknown) => h.runCommand(command, input),
+  useAtomCommand:
+    (command: { label?: string }) => (input: unknown, options?: { signal?: AbortSignal }) =>
+      h.runCommand(command, input, options),
+}));
+
+vi.mock("../state/orchestration", () => ({
+  orchestrationEnvironment: {
+    generateThreadTitle: { label: "orchestration.generateThreadTitle" },
+  },
 }));
 
 vi.mock("../state/preview", () => ({

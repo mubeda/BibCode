@@ -562,4 +562,44 @@ describe("ComposerPendingUserInputPanel mounted behavior", () => {
     });
     expect(document.body.textContent).toContain("Question while working: 1 question");
   });
+
+  it("dispatches onClose on X when canSkipAll is true without native cancel, and offers Stop turn when neither cancel nor skip is available (#451, #456)", async () => {
+    const onClose = vi.fn();
+    const onToggleCollapsed = vi.fn();
+    const onStopTurn = vi.fn();
+    const mounted = await mount(
+      renderPanel({
+        canCancel: false,
+        canSkipAll: true,
+        onClose,
+        onToggleCollapsed,
+        onStopTurn,
+      }),
+    );
+
+    const closeBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Skip and close questions"]',
+    );
+    expect(closeBtn).not.toBeNull();
+    await click(closeBtn!);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onToggleCollapsed).not.toHaveBeenCalled();
+
+    // When neither cancel nor skip is supported, Stop turn is offered alongside Collapse.
+    await act(async () => {
+      mounted.root.render(
+        renderPanel({
+          canCancel: false,
+          canSkipAll: false,
+          onClose,
+          onToggleCollapsed,
+          onStopTurn,
+        }),
+      );
+    });
+    const stopBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Stop turn"]');
+    expect(stopBtn).not.toBeNull();
+    await click(stopBtn!);
+    expect(onStopTurn).toHaveBeenCalledTimes(1);
+  });
 });

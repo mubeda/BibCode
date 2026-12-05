@@ -1,5 +1,7 @@
+import { scopedThreadKey } from "@bibcode/client-runtime/environment";
 import { resolveChangeRequestPresentationForKind } from "@bibcode/shared/sourceControl";
 import type {
+  GitRunStackedActionResult,
   ScopedProjectRef,
   ScopedThreadRef,
   SourceControlProviderKind,
@@ -9,12 +11,18 @@ import { useCallback, useMemo, useState } from "react";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { usePullRequestsStore } from "../../pullRequestsStore";
 import {
+  type PullRequestReturnSurface,
   type PullRequestRightPanelSurface,
   selectThreadRightPanelState,
   useRightPanelStore,
 } from "../../rightPanelStore";
+import { sourceControlDraftKey } from "../../sourceControlDraft";
+import { useSourceControlPanelStore } from "../../sourceControlPanelStore";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentConnectionState } from "../../state/environments";
+import { GitManagerDisabledReasonButton } from "../gitManager/GitManagerDisabledReasonButton";
+import { GitManagerCreatePullRequestDialog } from "../gitManager/provider/GitManagerCreatePullRequestDialog";
+import type { CreatePullRequestDraftState } from "../gitManager/provider/GitManagerPullRequestPanel.logic";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { PullRequestsDetailView } from "./detail/PullRequestsDetailView";
@@ -41,6 +49,10 @@ export interface PullRequestPanelSurfaceProps {
   surface: PullRequestRightPanelSurface;
 }
 
+function returnSurfaceBackLabel(target: PullRequestReturnSurface): string {
+  return target === "sourceControl" ? "Back to Source Control" : "Back to Pipelines";
+}
+
 /** Pull Requests inside a thread's right panel: list view or one selected request. */
 export function PullRequestPanelSurface(props: PullRequestPanelSurfaceProps) {
   // A definite width: the detail view lays out by its container's inline size.
@@ -60,7 +72,14 @@ function PullRequestPanelSurfaceContent({
 }: PullRequestPanelSurfaceProps) {
   const navigate = useNavigate();
   const { environmentId } = threadRef;
+  const threadKey = scopedThreadKey(threadRef);
   const projectId = projectRef?.projectId ?? null;
+  const pendingCreate = useRightPanelStore(
+    (state) => state.pendingCreatePullRequestByThreadKey[threadKey] ?? null,
+  );
+  const returnSurface = useRightPanelStore(
+    (state) => state.pullRequestReturnSurfaceByThreadKey[threadKey] ?? null,
+  );
   // The thread view rebuilds its project ref on every thread update; the detail view's
   // effects key on it.
   const stableProjectRef = useMemo(
@@ -94,22 +113,29 @@ function PullRequestPanelSurfaceContent({
       readonly cwd?: string;
     }) => {
       setFileAnchor(null);
-      useRightPanelStore.getState().openPullRequest(threadRef, target);
+      const store = useRightPanelStore.getState();
+      const activeReturn = store.pullRequestReturnSurfaceByThreadKey[threadKey] ?? null;
+      store.openPullRequest(
+        threadRef,
+        target,
+        undefined,
+        activeReturn !== null ? { returnTo: activeReturn } : undefined,
+      );
     },
-    [threadRef],
+    [threadKey, threadRef],
   );
   const navigation = useMemo<PullRequestsNavigation>(() => {
     const store = () => useRightPanelStore.getState();
     const clearSelection = () => {
       setFileAnchor(null);
-      store().clearPullRequestSelection(threadRef);
+      store().clearPullRequestSelection(threadRef, { preserveReturnSurface: true });
     };
     const goBack = () => {
       setFileAnchor(null);
-      const returnSurface = store().consumePullRequestReturnSurface(threadRef);
-      if (returnSurface === "pipelines") {
+      const returnTarget = store().consumePullRequestReturnSurface(threadRef);
+      if (returnTarget !== null) {
         store().clearPullRequestSelection(threadRef, { preserveFocus: true });
-        store().open(threadRef, "pipelines");
+        store().open(threadRef, returnTarget);
         return;
       }
       store().clearPullRequestSelection(threadRef);
@@ -128,11 +154,17 @@ function PullRequestPanelSurfaceContent({
       openRequest: (target) => {
         if (selectedProvider === null) return;
         setFileAnchor(null);
-        store().openPullRequest(threadRef, {
-          number: target,
-          provider: selectedProvider,
-          ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-        });
+        const activeReturn = store().pullRequestReturnSurfaceByThreadKey[threadKey] ?? null;
+        store().openPullRequest(
+          threadRef,
+          {
+            number: target,
+            provider: selectedProvider,
+            ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+          },
+          undefined,
+          activeReturn !== null ? { returnTo: activeReturn } : undefined,
+        );
       },
       requestGone: clearSelection,
       discardDeleted: () => {
@@ -147,12 +179,86 @@ function PullRequestPanelSurfaceContent({
           currentEffectiveCwd === effectiveCwd
         ) {
           setFileAnchor(null);
-          store().clearPullRequestSelection(threadRef, { preserveFocus: true });
+          store().clearPullRequestSelection(threadRef, {
+            preserveFocus: true,
+            preserveReturnSurface: true,
+          });
         }
       },
       back: goBack,
+      ...(returnSurface !== null ? { backLabel: returnSurfaceBackLabel(returnSurface) } : {}),
     };
-  }, [effectiveCwd, gitCwd, selectedNumber, selectedProvider, threadRef]);
+  }, [effectiveCwd, gitCwd, returnSurface, selectedNumber, selectedProvider, threadKey, threadRef]);
+  const pendingCreateAttemptId = pendingCreate?.attemptId;
+  const handleCreateDraftChange = useCallback(
+    (updater: (current: CreatePullRequestDraftState) => CreatePullRequestDraftState) => {
+      useRightPanelStore
+        .getState()
+        .updatePendingCreatePullRequest(threadRef, updater, pendingCreateAttemptId);
+    },
+    [pendingCreateAttemptId, threadRef],
+  );
+  const pendingCreateRunning = pendingCreate?.draft?.progress.kind === "running";
+  const handleReturnFromSurface = useCallback(() => {
+    const store = useRightPanelStore.getState();
+    if (store.pendingCreatePullRequestByThreadKey[threadKey]?.draft?.progress.kind === "running") {
+      return;
+    }
+    store.clearPendingCreatePullRequest(threadRef);
+    const returnTarget = store.consumePullRequestReturnSurface(threadRef);
+    if (returnTarget !== null) {
+      store.open(threadRef, returnTarget);
+    }
+  }, [threadKey, threadRef]);
+  const handleCreateOpenChange = useCallback(
+    (open: boolean) => {
+      if (open) return;
+      const store = useRightPanelStore.getState();
+      // If `onDone` already opened the created MR/PR, pendingCreate was cleared there;
+      // avoid overriding the newly opened detail view.
+      if (!(threadKey in store.pendingCreatePullRequestByThreadKey)) return;
+      store.clearPendingCreatePullRequest(threadRef);
+      const returnTarget = store.consumePullRequestReturnSurface(threadRef);
+      if (returnTarget !== null) {
+        store.open(threadRef, returnTarget);
+      }
+    },
+    [threadKey, threadRef],
+  );
+  const handleCreateSettled = useCallback(
+    (result: GitRunStackedActionResult) => {
+      if (pendingCreate === null) return;
+      // Always clear the matching submitted Source Control draft once the commit is created, even
+      // if the inline pending-create entry was replaced while the request was in flight;
+      // `clearCwdDraft` checks exact draft/co-author equality so a newer edit is never lost.
+      const submitted = pendingCreate.submittedDraft ?? pendingCreate.commitInput?.commitMessage;
+      if (result.commit.status === "created" && submitted !== undefined) {
+        useSourceControlPanelStore
+          .getState()
+          .clearCwdDraft(
+            sourceControlDraftKey(pendingCreate.scope),
+            submitted,
+            pendingCreate.submittedCoAuthors ?? [],
+          );
+      }
+    },
+    [pendingCreate],
+  );
+  const handleCreateDone = useCallback(
+    (request: { number: number; provider: SourceControlProviderKind }) => {
+      if (pendingCreate === null) return;
+      useRightPanelStore.getState().openPullRequest(
+        threadRef,
+        {
+          ...request,
+          cwd: pendingCreate.scope.cwd,
+        },
+        undefined,
+        { returnTo: pendingCreate.returnTo },
+      );
+    },
+    [pendingCreate, threadRef],
+  );
   const scope = useMemo(
     () => ({ environmentId, cwd: effectiveCwd ?? "" }),
     [effectiveCwd, environmentId],
@@ -178,7 +284,55 @@ function PullRequestPanelSurfaceContent({
   if (stableProjectRef === null || effectiveCwd === null) {
     return <PullRequestsUnavailableState reason="Waiting for project data." />;
   }
+  if (
+    pendingCreate !== null &&
+    pendingCreate.scope.environmentId === environmentId &&
+    pendingCreate.scope.cwd === gitCwd
+  ) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex shrink-0 items-center border-b border-border/60 px-3 py-1.5">
+          <GitManagerDisabledReasonButton
+            disabledReason={pendingCreateRunning ? "Wait for the request to finish." : null}
+            size="xs"
+            variant="ghost"
+            onClick={handleReturnFromSurface}
+          >
+            {returnSurfaceBackLabel(pendingCreate.returnTo)}
+          </GitManagerDisabledReasonButton>
+        </div>
+        <GitManagerCreatePullRequestDialog
+          open
+          presentation="inline"
+          attemptId={pendingCreate.attemptId}
+          scope={pendingCreate.scope}
+          draftState={pendingCreate.draft}
+          onDraftStateChange={handleCreateDraftChange}
+          {...(pendingCreate.commitInput ? { commitInput: pendingCreate.commitInput } : {})}
+          onOpenChange={handleCreateOpenChange}
+          onSettled={handleCreateSettled}
+          onDone={handleCreateDone}
+        />
+      </div>
+    );
+  }
   if (selection === undefined) {
+    if (returnSurface !== null) {
+      return (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex shrink-0 items-center border-b border-border/60 px-3 py-1.5">
+            <Button type="button" size="xs" variant="ghost" onClick={handleReturnFromSurface}>
+              {returnSurfaceBackLabel(returnSurface)}
+            </Button>
+          </div>
+          <PullRequestsPanel
+            projectRef={stableProjectRef}
+            mode="embedded"
+            onSelectRequest={handleSelectRequest}
+          />
+        </div>
+      );
+    }
     return (
       <PullRequestsPanel
         projectRef={stableProjectRef}
@@ -194,7 +348,7 @@ function PullRequestPanelSurfaceContent({
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex shrink-0 items-center border-b border-border/60 px-3 py-1.5">
           <Button type="button" size="xs" variant="ghost" onClick={() => navigation.back?.()}>
-            Back
+            {returnSurface !== null ? returnSurfaceBackLabel(returnSurface) : "Back"}
           </Button>
         </div>
         <PullRequestsUnavailableState

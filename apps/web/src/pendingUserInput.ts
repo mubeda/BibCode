@@ -74,8 +74,61 @@ interface PersistedDraftEntry {
   readonly updatedAt: number;
 }
 
-function draftStorageKey(threadKey: string, requestId: string): string {
-  return `${threadKey}::${requestId}`;
+export function pendingUserInputOpeningId(entry: {
+  activityId?: string;
+  createdAt: string;
+}): string {
+  return entry.activityId ?? entry.createdAt;
+}
+
+export function pendingUserInputDraftKey(requestId: string, openingId?: string): string {
+  return openingId ? `${requestId}::${openingId}` : requestId;
+}
+
+export function pendingUserInputStateKey(
+  threadKey: string,
+  requestId: string,
+  openingId?: string,
+): string {
+  return draftStorageKey(threadKey, requestId, openingId);
+}
+
+function draftStorageKey(threadKey: string, requestId: string, openingId?: string): string {
+  return `${threadKey}::${pendingUserInputDraftKey(requestId, openingId)}`;
+}
+
+function filterDraftAnswersForForm(
+  answers: Record<string, PendingUserInputDraftAnswer>,
+  secretQuestionIds?: ReadonlySet<string>,
+  allowedQuestionIds?: ReadonlySet<string>,
+): Record<string, PendingUserInputDraftAnswer> {
+  const filtered: Record<string, PendingUserInputDraftAnswer> = {};
+  for (const [questionId, entry] of Object.entries(answers)) {
+    if (secretQuestionIds?.has(questionId)) {
+      continue;
+    }
+    if (allowedQuestionIds && !allowedQuestionIds.has(questionId)) {
+      continue;
+    }
+    filtered[questionId] = entry;
+  }
+  return filtered;
+}
+
+function draftHasContent(answers: Record<string, PendingUserInputDraftAnswer>): boolean {
+  return Object.values(answers).some(
+    (entry) =>
+      (entry.customAnswer?.trim().length ?? 0) > 0 || (entry.selectedOptionLabels?.length ?? 0) > 0,
+  );
+}
+
+function hasAnyOpeningScopedDraft(
+  store: Record<string, PersistedDraftEntry>,
+  threadKey: string,
+  requestId: string,
+): boolean {
+  const scopedPrefix = `${threadKey}::${requestId}::`;
+  return Object.keys(store).some((key) => key.startsWith(scopedPrefix));
 }
 
 function getBrowserLocalStorage(): Storage | null {
@@ -160,12 +213,59 @@ function writeDraftStore(store: Record<string, PersistedDraftEntry>): void {
   }
 }
 
+function canAttributeLegacyDraft(
+  legacyEntry: PersistedDraftEntry,
+  allowLegacyFallback: boolean,
+  openingCreatedAt?: string,
+): boolean {
+  if (!allowLegacyFallback) {
+    return false;
+  }
+  if (openingCreatedAt && legacyEntry.updatedAt > 0) {
+    const openingMs = Date.parse(openingCreatedAt);
+    if (Number.isFinite(openingMs) && legacyEntry.updatedAt + 60_000 < openingMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function loadPendingUserInputDraft(
   threadKey: string,
   requestId: string,
+  openingId?: string,
+  secretQuestionIds?: ReadonlySet<string>,
+  allowedQuestionIds?: ReadonlySet<string>,
+  options?: {
+    readonly allowLegacyFallback?: boolean | undefined;
+    readonly openingCreatedAt?: string | undefined;
+  },
 ): Record<string, PendingUserInputDraftAnswer> | null {
   const store = readDraftStore();
-  return store[draftStorageKey(threadKey, requestId)]?.answers ?? null;
+  const scoped = store[draftStorageKey(threadKey, requestId, openingId)]?.answers;
+  if (scoped) {
+    const filtered = filterDraftAnswersForForm(scoped, secretQuestionIds, allowedQuestionIds);
+    return draftHasContent(filtered) ? filtered : null;
+  }
+  if (openingId && !hasAnyOpeningScopedDraft(store, threadKey, requestId)) {
+    const legacyEntry = store[draftStorageKey(threadKey, requestId)];
+    if (
+      legacyEntry &&
+      canAttributeLegacyDraft(
+        legacyEntry,
+        options?.allowLegacyFallback ?? true,
+        options?.openingCreatedAt,
+      )
+    ) {
+      const filtered = filterDraftAnswersForForm(
+        legacyEntry.answers,
+        secretQuestionIds,
+        allowedQuestionIds,
+      );
+      return draftHasContent(filtered) ? filtered : null;
+    }
+  }
+  return null;
 }
 
 export function savePendingUserInputDraft(
@@ -173,21 +273,13 @@ export function savePendingUserInputDraft(
   requestId: string,
   answers: Record<string, PendingUserInputDraftAnswer>,
   secretQuestionIds?: ReadonlySet<string>,
+  openingId?: string,
+  allowedQuestionIds?: ReadonlySet<string>,
 ): void {
   const store = readDraftStore();
-  const key = draftStorageKey(threadKey, requestId);
-  const filteredAnswers: Record<string, PendingUserInputDraftAnswer> = {};
-  for (const [questionId, entry] of Object.entries(answers)) {
-    if (secretQuestionIds?.has(questionId)) {
-      continue;
-    }
-    filteredAnswers[questionId] = entry;
-  }
-  const hasContent = Object.values(filteredAnswers).some(
-    (entry) =>
-      (entry.customAnswer?.trim().length ?? 0) > 0 || (entry.selectedOptionLabels?.length ?? 0) > 0,
-  );
-  if (!hasContent) {
+  const key = draftStorageKey(threadKey, requestId, openingId);
+  const filteredAnswers = filterDraftAnswersForForm(answers, secretQuestionIds, allowedQuestionIds);
+  if (!draftHasContent(filteredAnswers)) {
     if (key in store) {
       delete store[key];
       writeDraftStore(store);
@@ -195,29 +287,104 @@ export function savePendingUserInputDraft(
     return;
   }
   store[key] = { answers: filteredAnswers, updatedAt: Date.now() };
+  if (openingId) {
+    const legacyKey = draftStorageKey(threadKey, requestId);
+    if (legacyKey in store) {
+      delete store[legacyKey];
+    }
+  }
   writeDraftStore(store);
 }
 
-export function clearPendingUserInputDraft(threadKey: string, requestId: string): void {
+export function clearPendingUserInputDraft(
+  threadKey: string,
+  requestId: string,
+  openingId?: string,
+): void {
   const store = readDraftStore();
-  const key = draftStorageKey(threadKey, requestId);
+  const key = draftStorageKey(threadKey, requestId, openingId);
   if (key in store) {
     delete store[key];
     writeDraftStore(store);
   }
 }
 
+export interface OpenPendingUserInputDraftMigrationTarget {
+  readonly requestId: string;
+  readonly openingId: string;
+  readonly openingCreatedAt?: string | undefined;
+  readonly allowLegacyMigration?: boolean | undefined;
+  readonly questionIds: ReadonlySet<string>;
+  readonly secretQuestionIds?: ReadonlySet<string>;
+}
+
+/**
+ * Migrates legacy pre-upgrade `threadKey::requestId` drafts onto their current opening-qualified
+ * key before pruning deletes legacy entries, attributing a legacy draft only when no opening-scoped
+ * draft exists yet for that `(threadKey, requestId)`, the request was not reopened in thread
+ * history, the legacy draft does not predate the current opening, and keeping only non-secret
+ * answers belonging to the current opening's questions.
+ */
+export function migrateLegacyPendingUserInputDraftsForThread(
+  threadKey: string,
+  openTargets: ReadonlyArray<OpenPendingUserInputDraftMigrationTarget>,
+): void {
+  if (openTargets.length === 0) {
+    return;
+  }
+  const store = readDraftStore();
+  let changed = false;
+  for (const target of openTargets) {
+    const legacyKey = draftStorageKey(threadKey, target.requestId);
+    const legacyEntry = store[legacyKey];
+    if (!legacyEntry) {
+      continue;
+    }
+    if (hasAnyOpeningScopedDraft(store, threadKey, target.requestId)) {
+      continue;
+    }
+    if (
+      !canAttributeLegacyDraft(
+        legacyEntry,
+        target.allowLegacyMigration ?? true,
+        target.openingCreatedAt,
+      )
+    ) {
+      delete store[legacyKey];
+      changed = true;
+      continue;
+    }
+    const filtered = filterDraftAnswersForForm(
+      legacyEntry.answers,
+      target.secretQuestionIds,
+      target.questionIds,
+    );
+    delete store[legacyKey];
+    if (draftHasContent(filtered)) {
+      const scopedKey = draftStorageKey(threadKey, target.requestId, target.openingId);
+      store[scopedKey] = {
+        answers: filtered,
+        updatedAt: legacyEntry.updatedAt,
+      };
+    }
+    changed = true;
+  }
+  if (changed) {
+    writeDraftStore(store);
+  }
+}
+
 export function prunePendingUserInputDraftsForThread(
   threadKey: string,
-  openRequestIds: ReadonlySet<string>,
+  openRequestKeys: ReadonlySet<string>,
 ): void {
   const store = readDraftStore();
   const prefix = `${threadKey}::`;
   let changed = false;
   for (const key of Object.keys(store)) {
     if (!key.startsWith(prefix)) continue;
-    const requestId = key.slice(prefix.length);
-    if (!openRequestIds.has(requestId)) {
+    const requestKey = key.slice(prefix.length);
+    if (!openRequestKeys.has(requestKey)) {
       delete store[key];
       changed = true;
     }

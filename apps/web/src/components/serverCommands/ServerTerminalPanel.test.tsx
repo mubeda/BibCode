@@ -151,6 +151,9 @@ describe("ServerTerminalPanel", () => {
     expect(terminal?.launchContext).toEqual({ cwd: HOME, worktreePath: null, runtimeEnv: {} });
     expect(terminal?.focusRequestId).toBe(1);
     expect(terminal?.chatThread, "no chat owns it: no Add to chat, threadless links").toBe(false);
+    expect(terminal?.hasWorkspace, "server home directory is never treated as a workspace").toBe(
+      false,
+    );
     expect(container.querySelector("h1")?.textContent).toBe("Server A");
   });
 

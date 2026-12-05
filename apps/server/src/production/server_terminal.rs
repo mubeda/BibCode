@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -987,14 +988,56 @@ fn register_terminal_rpcs(registry: &mut RpcRegistry, services: &ServerTerminalS
         let terminal = terminal.clone();
         let availability = availability.clone();
         async move {
+            const MAX_LEGACY_BINARY_BYTES: usize = 64 * 1024;
+            const MAX_LEGACY_BASE64_LEN: usize = MAX_LEGACY_BINARY_BYTES.div_ceil(3) * 4;
+            if request.payload.get("encoding").and_then(Value::as_str) == Some("base64")
+                && let Some(data) = request.payload.get("data").and_then(Value::as_str)
+                && (data.is_empty() || data.len() > MAX_LEGACY_BASE64_LEN)
+            {
+                let thread_id = request
+                    .payload
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let terminal_id = request
+                    .payload
+                    .get("terminalId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Err(terminal_write_input_error(
+                    thread_id,
+                    terminal_id,
+                    "Terminal binary input exceeded the 64 KiB frame limit.",
+                ));
+            }
             let input: TerminalWritePayload = decode_payload(&request.payload)?;
             let origin = terminal_input_origin(request.payload.get("userInputClaim"))?;
+            let decoded_bytes = decode_binary_terminal_input(
+                &input.data,
+                input.encoding,
+                MAX_LEGACY_BINARY_BYTES,
+                BinaryInputErrorTarget::LegacyWrite {
+                    thread_id: &input.thread_id,
+                    terminal_id: &input.terminal_id,
+                },
+            )?;
             let _workspace_admission =
                 acquire_terminal_thread(availability.as_ref(), &input.thread_id).await?;
-            terminal
-                .write_from(&input.thread_id, &input.terminal_id, &input.data, origin)
-                .await
-                .map_err(terminal_error)?;
+            if let Some(bytes) = decoded_bytes {
+                terminal
+                    .write_bytes_from(&input.thread_id, &input.terminal_id, bytes, origin)
+                    .await
+                    .map_err(|error| {
+                        legacy_terminal_write_error(&input.thread_id, &input.terminal_id, error)
+                    })?;
+            } else {
+                terminal
+                    .write_from(&input.thread_id, &input.terminal_id, &input.data, origin)
+                    .await
+                    .map_err(|error| {
+                        legacy_terminal_write_error(&input.thread_id, &input.terminal_id, error)
+                    })?;
+            }
             Ok(Value::Null)
         }
     });
@@ -1281,20 +1324,51 @@ fn register_ordered_input_rpcs(registry: &mut RpcRegistry, services: &ServerTerm
                 }
                 let input: TerminalInputFramePayload = decode_payload(&request.payload)?;
                 let origin = terminal_input_origin(request.payload.get("userInputClaim"))?;
+                let decoded_bytes = match decode_binary_terminal_input(
+                    &input.data,
+                    input.encoding,
+                    16 * 1024,
+                    BinaryInputErrorTarget::OrderedInput,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = terminal.cancel_input(
+                            context.connection_id(),
+                            &input.thread_id,
+                            &input.terminal_id,
+                            &input.input_id,
+                        );
+                        return Err(error);
+                    }
+                };
                 // In memory only: the session's lease already holds the workspace admission
                 // `terminal.beginInput` took, so a keystroke never waits for the database.
-                let frame = terminal
-                    .prepare_input_write(
-                        context.connection_id(),
-                        &input.thread_id,
-                        &input.terminal_id,
-                        &input.input_id,
-                        input.sequence,
-                        &input.data,
-                    )
-                    .map_err(terminal_error)?
-                    .with_origin(origin)
-                    .with_paste_stage(input.paste_stage);
+                let frame = match decoded_bytes {
+                    Some(bytes) => terminal
+                        .prepare_input_write_bytes(
+                            context.connection_id(),
+                            &input.thread_id,
+                            &input.terminal_id,
+                            &input.input_id,
+                            input.sequence,
+                            bytes,
+                        )
+                        .map_err(terminal_error)?
+                        .with_origin(origin)
+                        .with_paste_stage(input.paste_stage),
+                    None => terminal
+                        .prepare_input_write(
+                            context.connection_id(),
+                            &input.thread_id,
+                            &input.terminal_id,
+                            &input.input_id,
+                            input.sequence,
+                            &input.data,
+                        )
+                        .map_err(terminal_error)?
+                        .with_origin(origin)
+                        .with_paste_stage(input.paste_stage),
+                };
                 // Loss of the session's current admission seals it, which fails this frame
                 // wherever it waits; report that loss rather than the sealed session.
                 let seal = frame.seal();
@@ -1741,12 +1815,90 @@ struct TerminalSessionPayload {
     thread_id: String,
     terminal_id: String,
 }
+enum BinaryInputErrorTarget<'a> {
+    LegacyWrite {
+        thread_id: &'a str,
+        terminal_id: &'a str,
+    },
+    OrderedInput,
+}
+
+fn legacy_terminal_write_error(thread_id: &str, terminal_id: &str, error: TerminalError) -> Value {
+    match error {
+        // `WsTerminalWriteRpc` declares `TerminalError` (which includes `TerminalWriteError`),
+        // not `TerminalInputError`. Map writer-queue capacity rejections to `TerminalWriteError`.
+        TerminalError::Input(input_error) => {
+            terminal_write_input_error(thread_id, terminal_id, &input_error.message)
+        }
+        other => terminal_error(other),
+    }
+}
+
+fn terminal_write_input_error(thread_id: &str, terminal_id: &str, message: &str) -> Value {
+    json!({
+        "_tag": "TerminalWriteError",
+        "threadId": thread_id,
+        "terminalId": terminal_id,
+        "terminalPid": 0,
+        "cause": message,
+    })
+}
+
+fn decode_binary_terminal_input(
+    data: &str,
+    encoding: Option<crate::terminal::TerminalInputEncoding>,
+    max_bytes: usize,
+    target: BinaryInputErrorTarget<'_>,
+) -> Result<Option<Vec<u8>>, Value> {
+    if !matches!(
+        encoding,
+        Some(crate::terminal::TerminalInputEncoding::Base64)
+    ) {
+        return Ok(None);
+    }
+    let bytes = BASE64_STANDARD.decode(data).map_err(|_| match target {
+        BinaryInputErrorTarget::LegacyWrite {
+            thread_id,
+            terminal_id,
+        } => terminal_write_input_error(
+            thread_id,
+            terminal_id,
+            "Terminal binary input must be valid standard base64.",
+        ),
+        BinaryInputErrorTarget::OrderedInput => json!({
+            "_tag": "TerminalInputError",
+            "code": "write",
+            "message": "Terminal binary input must be valid standard base64.",
+        }),
+    })?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(match target {
+            BinaryInputErrorTarget::LegacyWrite {
+                thread_id,
+                terminal_id,
+            } => terminal_write_input_error(
+                thread_id,
+                terminal_id,
+                "Terminal binary input exceeded the 64 KiB frame limit.",
+            ),
+            BinaryInputErrorTarget::OrderedInput => json!({
+                "_tag": "TerminalInputError",
+                "code": "capacity",
+                "message": "Terminal input exceeded its frame limit. Reconnect input before typing again.",
+            }),
+        });
+    }
+    Ok(Some(bytes))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TerminalWritePayload {
     thread_id: String,
     terminal_id: String,
     data: String,
+    #[serde(default)]
+    encoding: Option<crate::terminal::TerminalInputEncoding>,
 }
 
 #[derive(Deserialize)]
@@ -1770,6 +1922,8 @@ struct TerminalInputFramePayload {
     _user_input_claim: serde::de::IgnoredAny,
     #[serde(default)]
     paste_stage: Option<crate::terminal::TerminalPasteStage>,
+    #[serde(default)]
+    encoding: Option<crate::terminal::TerminalInputEncoding>,
 }
 
 #[derive(Deserialize)]

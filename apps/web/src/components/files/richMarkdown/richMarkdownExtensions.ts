@@ -4,7 +4,7 @@
  * Copyright (c) 2026 Lovecast Inc. Licensed under the MIT License (full text in
  * detailsExtension.ts).
  */
-import { Editor, type AnyExtension, type JSONContent } from "@tiptap/core";
+import { Editor, Extension, type AnyExtension, type JSONContent } from "@tiptap/core";
 import CodeBlock from "@tiptap/extension-code-block";
 import Image from "@tiptap/extension-image";
 import { BulletList, ListItem, TaskItem, TaskList } from "@tiptap/extension-list";
@@ -12,6 +12,12 @@ import { TableKit } from "@tiptap/extension-table";
 import { Markdown } from "@tiptap/markdown";
 import StarterKit from "@tiptap/starter-kit";
 
+import {
+  createFileFindProseMirrorPlugin,
+  FILE_FIND_PROSEMIRROR_PLUGIN_KEY,
+  scrollProseMirrorFindMatchIntoView,
+  setProseMirrorFindState,
+} from "../fileFindProseMirror";
 import { createDetailsExtensions } from "./detailsExtension";
 import {
   createMermaidDiagramExtension,
@@ -57,6 +63,15 @@ export type RichMarkdownEditor = {
   removeLink(): void;
   /** Inserts an image linking `relativePath` (a plain, unencoded path) at the caret. */
   insertImage(relativePath: string): void;
+  /** Applies inline find highlights across marks and returns match count + active index. */
+  setFind(
+    query: string,
+    activeIndex: number,
+  ): { readonly count: number; readonly activeIndex: number };
+  /** Scrolls the match at `index` into view when present. */
+  scrollToFindMatch(index: number): void;
+  /** Returns the current number of find matches in the ProseMirror document. */
+  getFindCount(): number;
   serialize(): string;
   destroy(): void;
 };
@@ -166,6 +181,13 @@ function createImageExtension(onViewsChange?: (views: readonly RichMarkdownImage
   }).configure({ inline: true });
 }
 
+const FileFindExtension = Extension.create({
+  name: "bibcodeFileFind",
+  addProseMirrorPlugins() {
+    return [createFileFindProseMirrorPlugin()];
+  },
+});
+
 function extensions(
   onDiagramViewsChange?: (views: readonly MermaidDiagramView[]) => void,
   onImageViewsChange?: (views: readonly RichMarkdownImageView[]) => void,
@@ -188,6 +210,7 @@ function extensions(
     TableKit.configure({ table: { resizable: false } }),
     createImageExtension(onImageViewsChange),
     ...createDetailsExtensions(),
+    FileFindExtension,
     Markdown.configure({ markedOptions: { gfm: true } }),
   ];
 }
@@ -313,6 +336,16 @@ export function createRichMarkdownEditor(input: {
         .join("/");
       editor.chain().focus().setImage({ src, alt: "" }).run();
     },
+    setFind: (query, activeIndex) => {
+      const state = setProseMirrorFindState(editor.view, query, activeIndex);
+      return { count: state.matches.length, activeIndex: state.activeIndex };
+    },
+    scrollToFindMatch: (index) => {
+      const state = FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(editor.state);
+      scrollProseMirrorFindMatchIntoView(editor.view, state?.matches[index]);
+    },
+    getFindCount: () =>
+      FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(editor.state)?.matches.length ?? 0,
     serialize: () => editor.getMarkdown(),
     destroy: () => {
       listeners.clear();

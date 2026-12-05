@@ -117,6 +117,7 @@ fn options(runtime_mode: &str) -> AntigravitySessionOptions {
         control_timeout: Duration::from_secs(3),
         initial_options: Vec::new(),
         code_review: false,
+        mcp_servers: Vec::new(),
     }
 }
 
@@ -4749,4 +4750,158 @@ async fn antigravity_fatal_line_too_long_emits_typed_reason_and_resumes_via_sess
         .await;
     answer_mode(&mut peer2, "auto").await;
     finish(start2).await.expect("resumed via session/resume");
+}
+
+#[tokio::test]
+async fn acp_mcp_servers_forwarded_across_new_resume_load_when_http_capability_advertised() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let log_buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log_buffer.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let bibcode_mcp = vec![json!({
+        "type": "http",
+        "name": "bibcode",
+        "url": "http://127.0.0.1:4123/mcp",
+        "headers": [{ "name": "Authorization", "value": "Bearer test-placeholder-token" }],
+    })];
+
+    // 1. session/new with camelCase mcpCapabilities.http: true
+    let mut opts = options("full-access");
+    opts.mcp_servers = bibcode_mcp.clone();
+    let (runtime, mut peer) = connect(opts);
+    let start = spawn_start(&runtime);
+    let init = peer.expect("initialize").await;
+    peer.reply(
+        &init,
+        initialize_result(
+            "1.5.22",
+            1,
+            json!({
+                "mcpCapabilities": { "http": true },
+                "sessionCapabilities": { "resume": {} },
+            }),
+        ),
+    )
+    .await;
+    let new_req = peer.expect("session/new").await;
+    assert_eq!(new_req["params"]["mcpServers"], json!(bibcode_mcp));
+    peer.reply(
+        &new_req,
+        session_result(SESSION, standard_options("default")),
+    )
+    .await;
+    answer_mode(&mut peer, "auto").await;
+    finish(start).await.expect("new session with http mcp");
+
+    // 2. session/resume with snake_case mcp_capabilities.http: true
+    let mut resume_opts = options("full-access");
+    resume_opts.resume_session_id = Some(SESSION.to_owned());
+    resume_opts.mcp_servers = bibcode_mcp.clone();
+    let (runtime, mut peer) = connect(resume_opts);
+    let start = spawn_start(&runtime);
+    let init = peer.expect("initialize").await;
+    peer.reply(
+        &init,
+        initialize_result(
+            "1.5.22",
+            1,
+            json!({
+                "mcp_capabilities": { "http": true },
+                "session_capabilities": { "resume": {} },
+            }),
+        ),
+    )
+    .await;
+    let resume_req = peer.expect("session/resume").await;
+    assert_eq!(resume_req["params"]["mcpServers"], json!(bibcode_mcp));
+    peer.reply(
+        &resume_req,
+        session_result(SESSION, standard_options("default")),
+    )
+    .await;
+    answer_mode(&mut peer, "auto").await;
+    finish(start).await.expect("resume session with http mcp");
+
+    // 3. session/load with camelCase mcpCapabilities.http: true (resume absent, loadSession true)
+    let mut load_opts = options("full-access");
+    load_opts.resume_session_id = Some(SESSION.to_owned());
+    load_opts.mcp_servers = bibcode_mcp.clone();
+    let (runtime, mut peer) = connect(load_opts);
+    let start = spawn_start(&runtime);
+    let init = peer.expect("initialize").await;
+    peer.reply(
+        &init,
+        initialize_result(
+            "1.5.22",
+            1,
+            json!({
+                "loadSession": true,
+                "mcpCapabilities": { "http": true },
+            }),
+        ),
+    )
+    .await;
+    let load_req = peer.expect("session/load").await;
+    assert_eq!(load_req["params"]["mcpServers"], json!(bibcode_mcp));
+    peer.reply(
+        &load_req,
+        session_result(SESSION, standard_options("default")),
+    )
+    .await;
+    answer_mode(&mut peer, "auto").await;
+    finish(start).await.expect("load session with http mcp");
+
+    // 4. Absent or false mcpCapabilities.http sends [] and still succeeds.
+    for caps in [
+        json!({ "sessionCapabilities": { "resume": {} } }),
+        json!({ "mcpCapabilities": { "http": false }, "sessionCapabilities": { "resume": {} } }),
+    ] {
+        let mut fallback_opts = options("full-access");
+        fallback_opts.mcp_servers = bibcode_mcp.clone();
+        let (runtime, mut peer) = connect(fallback_opts);
+        let start = spawn_start(&runtime);
+        let init = peer.expect("initialize").await;
+        peer.reply(&init, initialize_result("1.5.22", 1, caps))
+            .await;
+        let new_req = peer.expect("session/new").await;
+        assert_eq!(new_req["params"]["mcpServers"], json!([]));
+        peer.reply(
+            &new_req,
+            session_result(SESSION, standard_options("default")),
+        )
+        .await;
+        answer_mode(&mut peer, "auto").await;
+        finish(start)
+            .await
+            .expect("session succeeds with empty mcpServers when http capability absent");
+    }
+
+    let captured_logs = String::from_utf8_lossy(&log_buffer.0.lock().unwrap()).into_owned();
+    assert!(
+        !captured_logs.contains("test-placeholder-token"),
+        "ACP MCP bearer token must never appear in server logs: {captured_logs}"
+    );
 }

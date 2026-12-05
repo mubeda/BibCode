@@ -23,8 +23,10 @@ import {
 } from "./GitManagerBranchContextMenu";
 
 export interface GitManagerBranchesSidebarProps {
+  readonly id?: string | undefined;
   readonly open: boolean;
   readonly overlay?: boolean;
+  readonly width?: number | undefined;
   readonly localBranches: ReadonlyArray<GitManagerRefEntry>;
   readonly remoteBranches: ReadonlyArray<GitManagerRefEntry>;
   readonly selectedWorktreeCwd: string;
@@ -220,8 +222,10 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
 });
 
 export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar({
+  id,
   open,
   overlay = false,
+  width,
   localBranches,
   remoteBranches,
   selectedWorktreeCwd,
@@ -254,9 +258,13 @@ export const GitManagerBranchesSidebar = memo(function GitManagerBranchesSidebar
         className={
           overlay
             ? "absolute inset-y-0 left-0 z-20 flex min-h-0 w-60 max-w-[calc(100%-2rem)] flex-col border-r border-panel-separator bg-background shadow-lg"
-            : "flex min-h-0 w-56 max-w-full shrink-0 flex-col border-r border-panel-separator bg-background sm:w-60"
+            : width !== undefined
+              ? "flex min-h-0 max-w-full shrink-0 flex-col border-r border-panel-separator bg-background"
+              : "flex min-h-0 w-56 max-w-full shrink-0 flex-col border-r border-panel-separator bg-background sm:w-60"
         }
         data-layout={overlay ? "overlay" : "inline"}
+        id={id}
+        style={!overlay && width !== undefined ? { width } : undefined}
       >
         <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border px-2.5">
           <GitBranchIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />

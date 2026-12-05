@@ -22,9 +22,29 @@ export interface TerminalLinkBufferRange {
   end: TerminalLinkBufferPosition;
 }
 
+export interface TerminalBufferCellLike {
+  getWidth(): number;
+  getChars(): string;
+}
+
 export interface TerminalBufferLineLike {
   readonly isWrapped?: boolean;
+  readonly length?: number;
   translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
+  getCell?(x: number): TerminalBufferCellLike | undefined;
+}
+
+export interface TerminalPathLinkCellHit {
+  readonly match: TerminalLinkMatch;
+  /** Unresolved local path or raw URL if blocked. */
+  readonly rawPath: string;
+  /** Resolved path (including `:line[:col]` when present). */
+  readonly fullPath: string;
+  /** Resolved file path without `:line[:col]`. */
+  readonly filePath: string;
+  readonly line?: number;
+  readonly column?: number;
+  readonly isNetworkPath: boolean;
 }
 
 export interface WrappedTerminalLinkLineSegment {
@@ -420,4 +440,186 @@ export function resolvePathLinkTarget(rawPath: string, cwd: string): string {
 
   if (!line) return resolvedPath;
   return `${resolvedPath}:${line}${column ? `:${column}` : ""}`;
+}
+
+/**
+ * Pure Unicode display-column width helper (0 for combining/zero-width marks, 2 for East Asian
+ * Wide/Fullwidth and pictographic emoji ranges, 1 otherwise). Used as fallback when a buffer line
+ * does not expose `IBufferLine.getCell(col)`.
+ */
+export function terminalCharDisplayWidth(codePoint: number): number {
+  if (
+    codePoint === 0 ||
+    codePoint === 0x200d ||
+    (codePoint >= 0x0300 && codePoint <= 0x036f) ||
+    (codePoint >= 0x1ab0 && codePoint <= 0x1aff) ||
+    (codePoint >= 0x1dc0 && codePoint <= 0x1dff) ||
+    (codePoint >= 0x20d0 && codePoint <= 0x20ff) ||
+    (codePoint >= 0xfe00 && codePoint <= 0xfe0f) ||
+    (codePoint >= 0xfe20 && codePoint <= 0xfe2f) ||
+    (codePoint >= 0xe0100 && codePoint <= 0xe01ef)
+  ) {
+    return 0;
+  }
+  if (
+    codePoint >= 0x1100 &&
+    (codePoint <= 0x115f ||
+      codePoint === 0x2329 ||
+      codePoint === 0x232a ||
+      (codePoint >= 0x2e80 && codePoint <= 0x3247 && codePoint !== 0x303f) ||
+      (codePoint >= 0x3250 && codePoint <= 0x4dbf) ||
+      (codePoint >= 0x4e00 && codePoint <= 0xa4c6) ||
+      (codePoint >= 0xa960 && codePoint <= 0xa97c) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+      (codePoint >= 0xfe30 && codePoint <= 0xfe6b) ||
+      (codePoint >= 0xff01 && codePoint <= 0xff60) ||
+      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+      (codePoint >= 0x1f300 && codePoint <= 0x1f64f) ||
+      (codePoint >= 0x1f680 && codePoint <= 0x1f6ff) ||
+      (codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
+      (codePoint >= 0x1fa70 && codePoint <= 0x1faff) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+interface SegmentUtf16ColumnMap {
+  readonly startColByOffset: ReadonlyArray<number>;
+  readonly endColByOffset: ReadonlyArray<number>;
+}
+
+function mapSegmentUtf16OffsetsToDisplayColumns(
+  segmentText: string,
+  bufferLine: TerminalBufferLineLike | null | undefined,
+): SegmentUtf16ColumnMap {
+  const startColByOffset: number[] = Array.from({ length: segmentText.length }, () => 1);
+  const endColByOffset: number[] = Array.from({ length: segmentText.length }, () => 1);
+
+  if (bufferLine?.getCell && typeof bufferLine.length === "number" && bufferLine.length > 0) {
+    let utf16Offset = 0;
+    for (let col = 0; col < bufferLine.length && utf16Offset < segmentText.length; col += 1) {
+      const cell = bufferLine.getCell(col);
+      if (!cell) continue;
+      const width = cell.getWidth();
+      const rawChars = cell.getChars();
+      // Skip width-0 continuation cells emitted after wide characters.
+      if (width === 0 && rawChars.length === 0) {
+        continue;
+      }
+      const chars = rawChars.length > 0 ? rawChars : " ";
+      const span = Math.max(1, width);
+      const startCol = col + 1;
+      const endCol = col + span;
+      for (let i = 0; i < chars.length && utf16Offset < segmentText.length; i += 1) {
+        startColByOffset[utf16Offset] = startCol;
+        endColByOffset[utf16Offset] = endCol;
+        utf16Offset += 1;
+      }
+    }
+    if (utf16Offset >= segmentText.length) {
+      return { startColByOffset, endColByOffset };
+    }
+  }
+
+  let currentCol = 1;
+  let offset = 0;
+  while (offset < segmentText.length) {
+    const codePoint = segmentText.codePointAt(offset) ?? 0;
+    const units = codePoint > 0xffff ? 2 : 1;
+    const width = terminalCharDisplayWidth(codePoint);
+    const startCol = width === 0 ? Math.max(1, currentCol - 1) : currentCol;
+    const endCol = width === 0 ? startCol : currentCol + width - 1;
+    for (let i = 0; i < units && offset + i < segmentText.length; i += 1) {
+      startColByOffset[offset + i] = startCol;
+      endColByOffset[offset + i] = endCol;
+    }
+    currentCol += width;
+    offset += units;
+  }
+
+  return { startColByOffset, endColByOffset };
+}
+
+/**
+ * Finds the detected terminal file-path link occupying 1-based display cell `(col, row)`,
+ * accurately mapping wide characters (CJK/emoji) to display columns via `IBufferLine.getCell`
+ * (or pure Unicode display widths when `getCell` is unavailable).
+ */
+export function findTerminalPathLinkAtCell(input: {
+  readonly col: number;
+  readonly row: number;
+  readonly getLine: (bufferLineIndex: number) => TerminalBufferLineLike | null | undefined;
+  readonly cwd: string;
+}): TerminalPathLinkCellHit | null {
+  const { col, row, getLine, cwd } = input;
+  if (col < 1 || row < 1) return null;
+
+  const wrappedLine = collectWrappedTerminalLinkLine(row, getLine);
+  if (!wrappedLine) return null;
+
+  const targetSegment = wrappedLine.segments.find((segment) => segment.bufferLineNumber === row);
+  if (!targetSegment || targetSegment.text.length === 0) return null;
+
+  const columnMap = mapSegmentUtf16OffsetsToDisplayColumns(targetSegment.text, getLine(row - 1));
+  const pathMatches = extractTerminalLinks(wrappedLine.text).filter(
+    (match) => match.kind === "path",
+  );
+
+  for (const match of pathMatches) {
+    const overlapStart = Math.max(match.start, targetSegment.startIndex);
+    const overlapEnd = Math.min(match.end, targetSegment.endIndex);
+    if (overlapStart >= overlapEnd) continue;
+
+    const firstLocalOffset = overlapStart - targetSegment.startIndex;
+    const lastLocalOffset = overlapEnd - 1 - targetSegment.startIndex;
+    const matchStartCol = columnMap.startColByOffset[firstLocalOffset] ?? 1;
+    const matchEndCol = columnMap.endColByOffset[lastLocalOffset] ?? matchStartCol;
+
+    if (col < matchStartCol || col > matchEndCol) {
+      continue;
+    }
+
+    const isFileUrl = match.text.startsWith("file://");
+    const localPath = isFileUrl ? fileUrlToPath(match.text) : (match.target ?? match.text);
+    if (localPath === null) {
+      return {
+        match,
+        rawPath: match.text,
+        fullPath: match.text,
+        filePath: match.text,
+        isNetworkPath: true,
+      };
+    }
+
+    if (isNetworkPath(localPath)) {
+      return {
+        match,
+        rawPath: localPath,
+        fullPath: localPath,
+        filePath: localPath,
+        isNetworkPath: true,
+      };
+    }
+
+    const fullPath = resolvePathLinkTarget(localPath, cwd);
+    const { path: filePath, line: lineStr, column: colStr } = splitPathAndPosition(fullPath);
+    const parsedLine = lineStr ? Number.parseInt(lineStr, 10) : Number.NaN;
+    const parsedColumn = colStr ? Number.parseInt(colStr, 10) : Number.NaN;
+
+    return {
+      match,
+      rawPath: localPath,
+      fullPath,
+      filePath,
+      ...(Number.isFinite(parsedLine) ? { line: parsedLine } : {}),
+      ...(Number.isFinite(parsedColumn) ? { column: parsedColumn } : {}),
+      isNetworkPath: false,
+    };
+  }
+
+  return null;
 }

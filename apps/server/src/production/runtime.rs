@@ -73,7 +73,7 @@ use crate::{
         provider_runtime::{
             NativeProviderDriverFactory, ProviderRuntimeSupervisor, SupervisorOptions,
             drive_thread_compaction, interrupt_activity_of_ended_sessions, prepare_thread_rewind,
-            reconcile_abandoned_provider_sessions, rewind_thread_conversation,
+            reconcile_abandoned_provider_sessions_with_ownership, rewind_thread_conversation,
             startup_process_ownership,
         },
         pull_requests_rpc::{PullRequestsRpcServices, register_pull_requests_rpc},
@@ -445,9 +445,12 @@ impl ProductionRuntime {
         .await;
         interrupt_activity_of_ended_sessions(&process_ownership, &activity_projections.chat())
             .await;
-        reconcile_abandoned_provider_sessions(&orchestration)
-            .await
-            .map_err(|error| error.to_string())?;
+        reconcile_abandoned_provider_sessions_with_ownership(
+            &orchestration,
+            Some(&process_ownership),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         // No provider session is live yet: a request still open now waits on nobody (#187).
         match orchestration
             .expire_requests_of_settled_sessions(&process_ownership)
@@ -457,6 +460,34 @@ impl ProductionRuntime {
             Ok(expired) => tracing::info!(expired, "expired requests of settled sessions"),
             Err(error) => {
                 tracing::warn!(%error, "failed to expire requests of settled sessions");
+            }
+        }
+        // Any command receipt left in `provider_pending` belonged to an approval/question reply
+        // whose process exited mid-delivery. Mark it truthfully failed without resending (#451).
+        let orphaned_receipt_error = serde_json::json!({
+            "_tag": "OrchestrationDispatchCommandError",
+            "message": "Server restarted while provider delivery was in flight; delivery outcome is uncertain. Refresh and retry if the request is still open."
+        })
+        .to_string();
+        match repositories
+            .database()
+            .call(move |connection| {
+                let updated = connection.execute(
+                    "UPDATE orchestration_command_receipts
+                     SET status = 'provider_failed', error = ?1
+                     WHERE status = 'provider_pending'",
+                    [orphaned_receipt_error],
+                )?;
+                Ok(updated)
+            })
+            .await
+        {
+            Ok(0) => {}
+            Ok(reconciled) => {
+                tracing::info!(reconciled, "reconciled orphaned provider_pending receipts");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to reconcile orphaned provider_pending receipts");
             }
         }
         let referenced_attachment_ids = repositories
@@ -618,7 +649,8 @@ impl ProductionRuntime {
         .with_availability_registry(workspace_availability.clone())
         .with_mcp_settings(control.mcp_server_signal())
         .with_interactive_git_sign_in(config.interactive_git_sign_in)
-        .with_execution_place(execution_place.clone());
+        .with_execution_place(execution_place.clone())
+        .with_text_generation(provider_settings.clone(), Some(process_attribution.clone()));
         let git_vcs = if let Some(dir) = &config.hosting_executable_dir_for_integration_test {
             git_vcs.with_hosting_executable_dir_for_integration_test(dir.clone())
         } else {
@@ -786,6 +818,7 @@ impl ProductionRuntime {
             workspace_availability.clone(),
             attachment_uploads.clone(),
             Some(shell_terminals),
+            Some(process_attribution.clone()),
         );
         crate::production::uploads_rpc::register_uploads_rpc(
             &mut registry,

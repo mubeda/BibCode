@@ -8,8 +8,8 @@
         "_tag": "Fail",
         "error": {
           "_tag": "OrchestrationDispatchCommandError",
-          "message": "__proto__",
-          "cause": null
+          "message": "E",
+          "cause": []
         }
       }
     ]

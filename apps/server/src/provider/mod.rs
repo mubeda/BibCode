@@ -116,7 +116,10 @@ pub(crate) fn build_user_input_resolved_payload(
     Value::Object(payload)
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+static NEXT_REQUEST_OPENING_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub(crate) struct RequestScope(uuid::Uuid);
 
 impl RequestScope {
@@ -124,12 +127,28 @@ impl RequestScope {
         Self(uuid::Uuid::new_v4())
     }
 
+    #[cfg(test)]
     pub(crate) fn approval_id(self, correlation_id: &str) -> String {
         format!("approval:{}:{correlation_id}", self.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn user_input_id(self, correlation_id: &str) -> String {
         format!("user-input:{}:{correlation_id}", self.0)
+    }
+
+    /// Allocates a unique reply handle for a single approval opening so even if a provider reuses
+    /// the same wire `correlation_id` on the same connection, a delayed reply to the earlier
+    /// opening can never match or approve the later opening (#451, #456).
+    pub(crate) fn next_approval_id(self, correlation_id: &str) -> String {
+        let seq = NEXT_REQUEST_OPENING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("approval:{}:{seq}:{correlation_id}", self.0)
+    }
+
+    /// Allocates a unique reply handle for a single user-input opening (#451, #456).
+    pub(crate) fn next_user_input_id(self, correlation_id: &str) -> String {
+        let seq = NEXT_REQUEST_OPENING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("user-input:{}:{seq}:{correlation_id}", self.0)
     }
 }
 
@@ -145,6 +164,8 @@ mod request_scope_tests {
         assert_eq!(first.approval_id("1"), first.approval_id("1"));
         assert_ne!(first.approval_id("1"), second.approval_id("1"));
         assert_ne!(first.approval_id("1"), first.user_input_id("1"));
+        assert_ne!(first.next_approval_id("1"), first.next_approval_id("1"));
+        assert_ne!(first.next_user_input_id("1"), first.next_user_input_id("1"));
     }
 
     #[test]

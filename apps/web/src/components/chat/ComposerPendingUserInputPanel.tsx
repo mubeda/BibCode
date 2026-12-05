@@ -14,6 +14,8 @@ import {
   derivePendingUserInputProgress,
   formatUserInputOptionLabel,
   isRecommendedUserInputOption,
+  pendingUserInputDraftKey,
+  pendingUserInputOpeningId,
   type PendingUserInputDraftAnswer,
 } from "../../pendingUserInput";
 import { cn } from "~/lib/utils";
@@ -39,6 +41,7 @@ export interface PendingUserInputPanelProps {
   onSkipAndSubmit?: (() => void) | undefined;
   onToggleCollapsed?: (() => void) | undefined;
   onClose?: (() => void) | undefined;
+  onStopTurn?: (() => void) | undefined;
 }
 
 export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserInputPanel({
@@ -61,6 +64,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
   onSkipAndSubmit,
   onToggleCollapsed,
   onClose,
+  onStopTurn,
 }: PendingUserInputPanelProps) {
   if (pendingUserInputs.length === 0) return null;
   const activePrompt = pendingUserInputs[0];
@@ -68,7 +72,10 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
 
   return (
     <ComposerPendingUserInputCard
-      key={activePrompt.requestId}
+      key={pendingUserInputDraftKey(
+        activePrompt.requestId,
+        pendingUserInputOpeningId(activePrompt),
+      )}
       prompt={activePrompt}
       isResponding={respondingRequestIds.includes(activePrompt.requestId)}
       isTurnRunning={isTurnRunning}
@@ -88,6 +95,7 @@ export const ComposerPendingUserInputPanel = memo(function ComposerPendingUserIn
       onSkipAndSubmit={onSkipAndSubmit}
       onToggleCollapsed={onToggleCollapsed}
       onClose={onClose}
+      onStopTurn={onStopTurn}
     />
   );
 });
@@ -112,6 +120,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onSkipAndSubmit,
   onToggleCollapsed,
   onClose,
+  onStopTurn,
 }: {
   prompt: PendingUserInput;
   isResponding: boolean;
@@ -132,6 +141,7 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
   onSkipAndSubmit?: (() => void) | undefined;
   onToggleCollapsed?: (() => void) | undefined;
   onClose?: (() => void) | undefined;
+  onStopTurn?: (() => void) | undefined;
 }) {
   const progress = derivePendingUserInputProgress(prompt.questions, answers, questionIndex);
   const activeQuestion = progress.activeQuestion;
@@ -346,9 +356,13 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
     }
   };
 
+  const canCloseOnServer = (canCancel || canSkipAll) && Boolean(onClose);
+  const closeActionLabel = canCancel ? "Cancel questions" : "Skip and close questions";
+  const closeActionTitle = canCancel ? "Cancel and dismiss questions" : "Skip and close questions";
+
   const handleCloseAction = () => {
     clearAutoAdvance();
-    if (canCancel && onClose) {
+    if (canCloseOnServer && onClose) {
       onClose();
     } else {
       onToggleCollapsed?.();
@@ -386,15 +400,31 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               Open
             </Button>
           ) : null}
-          {canCancel && onClose ? (
+          {!canCloseOnServer && !isNonBlocking && onStopTurn ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={isResponding}
+              onClick={() => {
+                clearAutoAdvance();
+                onStopTurn();
+              }}
+              aria-label="Stop turn"
+              title="Stop the turn to clear this question"
+            >
+              Stop turn
+            </Button>
+          ) : null}
+          {canCloseOnServer ? (
             <Button
               type="button"
               size="icon-xs"
               variant="ghost"
               disabled={isResponding}
               onClick={handleCloseAction}
-              aria-label="Cancel questions"
-              title="Cancel questions"
+              aria-label={closeActionLabel}
+              title={closeActionTitle}
             >
               <XIcon className="size-3.5" />
             </Button>
@@ -479,15 +509,31 @@ const ComposerPendingUserInputCard = memo(function ComposerPendingUserInputCard(
               <ChevronDownIcon className="size-3.5" />
             </Button>
           ) : null}
-          {onClose || onToggleCollapsed ? (
+          {!canCloseOnServer && !isNonBlocking && onStopTurn ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={isResponding}
+              onClick={() => {
+                clearAutoAdvance();
+                onStopTurn();
+              }}
+              aria-label="Stop turn"
+              title="Stop the turn to clear this question"
+            >
+              Stop turn
+            </Button>
+          ) : null}
+          {canCloseOnServer ? (
             <Button
               type="button"
               size="icon-xs"
               variant="ghost"
-              disabled={isResponding && canCancel}
+              disabled={isResponding}
               onClick={handleCloseAction}
-              aria-label={canCancel ? "Cancel questions" : "Close questions"}
-              title={canCancel ? "Cancel and dismiss questions" : "Collapse questions"}
+              aria-label={closeActionLabel}
+              title={closeActionTitle}
             >
               <XIcon className="size-3.5" />
             </Button>

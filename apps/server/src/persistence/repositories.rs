@@ -1653,6 +1653,25 @@ impl Repositories {
             })
             .await
     }
+    /// Reads at most the first `limit` persisted messages of a thread in chronological order,
+    /// avoiding loading full history/activities/reasoning when only initial messages are needed.
+    pub async fn list_initial_messages_by_thread(
+        &self,
+        thread_id: String,
+        limit: usize,
+    ) -> Result<Vec<ProjectionThreadMessage>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.database
+            .call(move |connection| {
+                collect(
+                    connection,
+                    &format!("{MESSAGE_SELECT} WHERE thread_id = ?1{MESSAGE_LIST_ORDER} LIMIT ?2"),
+                    rusqlite::params![thread_id, limit],
+                    decode_message,
+                )
+            })
+            .await
+    }
     /// The threads with a started turn still running. A message's marker row, admitted but not
     /// started, has no turn id and does not count.
     pub async fn list_thread_ids_with_running_turns(&self) -> Result<Vec<String>> {
@@ -1840,7 +1859,7 @@ impl Repositories {
     pub async fn upsert_pending_approval(&self, row: ProjectionPendingApproval) -> Result<()> {
         self.database.call(move |connection| { connection.execute(
             "INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT (request_id) DO UPDATE SET thread_id=excluded.thread_id, turn_id=excluded.turn_id, status=excluded.status, decision=excluded.decision, created_at=excluded.created_at, resolved_at=excluded.resolved_at",
+             ON CONFLICT (thread_id, request_id) DO UPDATE SET turn_id=excluded.turn_id, status=excluded.status, decision=excluded.decision, created_at=excluded.created_at, resolved_at=excluded.resolved_at",
             params![row.request_id,row.thread_id,row.turn_id,row.status,row.decision,row.created_at,row.resolved_at])?; Ok(()) }).await
     }
     pub async fn list_pending_approvals_by_thread(
@@ -1851,16 +1870,25 @@ impl Repositories {
     }
     pub async fn get_pending_approval(
         &self,
+        thread_id: String,
         request_id: String,
     ) -> Result<Option<ProjectionPendingApproval>> {
-        self.database.call(move |connection| connection.query_row("SELECT request_id, thread_id, turn_id, status, decision, created_at, resolved_at FROM projection_pending_approvals WHERE request_id = ?", [request_id], decode_pending_approval).optional().map_err(Into::into)).await
+        self.database.call(move |connection| connection.query_row("SELECT request_id, thread_id, turn_id, status, decision, created_at, resolved_at FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?", params![thread_id, request_id], decode_pending_approval).optional().map_err(Into::into)).await
     }
-    pub async fn delete_pending_approval(&self, request_id: String) -> Result<()> {
-        self.delete(
-            "DELETE FROM projection_pending_approvals WHERE request_id = ?",
-            request_id,
-        )
-        .await
+    pub async fn delete_pending_approval(
+        &self,
+        thread_id: String,
+        request_id: String,
+    ) -> Result<()> {
+        self.database
+            .call(move |connection| {
+                connection.execute(
+                    "DELETE FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
+                    params![thread_id, request_id],
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn upsert_projection_state(&self, row: ProjectionState) -> Result<()> {
@@ -5470,8 +5498,29 @@ pub struct ChangeFeedRead {
 }
 
 /// The events `changes_since` maps, and the approval and input activities among
-/// `thread.activity-appended`.
-const TRANSITION_FILTER: &str = "e.aggregate_kind = 'thread' AND (e.event_type IN ('thread.created', 'thread.archived', 'thread.turn-start-requested', 'thread.session-set') OR (e.event_type = 'thread.activity-appended' AND json_extract(e.payload_json, '$.activity.kind') IN ('approval.requested', 'approval.resolved', 'approval.expired', 'user-input.requested', 'user-input.resolved', 'user-input.expired')))";
+/// `thread.activity-appended` (including confirmed stale settlement failures so change-feed and
+/// webhook consumers see stale approvals/questions close as expired, while excluding retryable
+/// failures).
+fn transition_filter_sql() -> String {
+    let stale_clauses = STALE_PENDING_REQUEST_FAILURE_PHRASES
+        .iter()
+        .map(|phrase| {
+            format!(
+                "lower(COALESCE(json_extract(e.payload_json, '$.activity.payload.detail'), '')) LIKE '%{phrase}%'"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!(
+        "e.aggregate_kind = 'thread' AND (\
+            e.event_type IN ('thread.created', 'thread.archived', 'thread.turn-start-requested', 'thread.session-set') \
+            OR (e.event_type = 'thread.activity-appended' AND (\
+                json_extract(e.payload_json, '$.activity.kind') IN ('approval.requested', 'approval.resolved', 'approval.expired', 'user-input.requested', 'user-input.resolved', 'user-input.expired') \
+                OR (json_extract(e.payload_json, '$.activity.kind') IN ('provider.approval.respond.failed', 'provider.user-input.respond.failed') AND ({stale_clauses}))\
+            ))\
+        )"
+    )
+}
 
 /// The transition fields, extracted in SQL. A session update also reads the status and turn
 /// of the thread's session update before it, through the stream's index.
@@ -5481,7 +5530,7 @@ const TRANSITION_COLUMNS: &str = "e.sequence, e.event_type, e.stream_id, e.occur
     CASE WHEN e.event_type = 'thread.session-set' THEN json_extract(e.payload_json, '$.session.activeTurnId') END, \
     CASE WHEN e.event_type = 'thread.session-set' THEN (SELECT json_array(json_extract(p.payload_json, '$.session.status'), json_extract(p.payload_json, '$.session.activeTurnId')) FROM orchestration_events AS p WHERE p.aggregate_kind = 'thread' AND p.stream_id = e.stream_id AND p.sequence < e.sequence AND p.event_type = 'thread.session-set' ORDER BY p.sequence DESC LIMIT 1) END, \
     CASE WHEN e.event_type = 'thread.activity-appended' THEN json_extract(e.payload_json, '$.activity.kind') END, \
-    CASE WHEN e.event_type = 'thread.activity-appended' THEN COALESCE(json_extract(e.payload_json, '$.activity.payload.requestId'), json_extract(e.metadata_json, '$.requestId')) END, \
+    CASE WHEN e.event_type = 'thread.activity-appended' THEN COALESCE(NULLIF(json_extract(e.payload_json, '$.activity.payload.requestId'), ''), json_extract(e.metadata_json, '$.requestId')) END, \
     json_extract(e.metadata_json, '$.actor'), \
     CASE WHEN e.event_type = 'thread.created' THEN json_extract(e.payload_json, '$.purpose') END";
 
@@ -5528,9 +5577,10 @@ fn transitions_sql(thread: bool) -> String {
     } else {
         "?3 IS NULL AND"
     };
+    let transition_filter = transition_filter_sql();
     format!(
         "SELECT {TRANSITION_COLUMNS} FROM orchestration_events AS e \
-         WHERE {stream} e.sequence > ?1 AND e.sequence <= ?2 AND {TRANSITION_FILTER} \
+         WHERE {stream} e.sequence > ?1 AND e.sequence <= ?2 AND {transition_filter} \
          ORDER BY e.sequence"
     )
 }
@@ -5870,6 +5920,18 @@ pub(crate) fn queued_provider_turn_head_on(
 /// newest record is the ask itself, or a refused answer the provider did not call stale.
 /// One rule for the queue head and the thread's pending-question count, so a question holds
 /// the queue exactly while the left panel says the agent awaits input.
+pub(crate) fn pending_approval_is_open_on(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projection_pending_approvals WHERE thread_id = ?1 AND request_id = ?2 AND status = 'pending')",
+        params![thread_id, request_id],
+        |row| row.get(0),
+    )
+}
+
 pub(crate) fn user_input_request_is_open_on(
     connection: &Connection,
     thread_id: &str,
@@ -5883,20 +5945,106 @@ pub(crate) fn user_input_request_is_open_on(
     )
 }
 
+/// Canonical lowercase substring phrases identifying stale/lost-session pending-request
+/// failures across SQLite queries, migrations, projectors, and web client reducers (#451, #456).
+/// Keep in exact parity with `STALE_PENDING_REQUEST_FAILURE_PHRASES` in `apps/web/src/session-logic.ts`.
+pub(crate) const STALE_PENDING_REQUEST_FAILURE_PHRASES: &[&str] = &[
+    "stale pending approval request",
+    "stale pending user-input request",
+    "unknown pending approval request",
+    "unknown pending permission request",
+    "unknown pending request",
+    "unknown pending user-input request",
+    "unknown pending user input request",
+    "unknown pending codex user input request",
+    "unknown pending question",
+    "unknown permission",
+    "unknown question",
+    "pending request not found",
+    "stale provider session",
+    "no active session",
+    "no active provider session",
+    "session is no longer active",
+    "provider session is no longer running",
+    "was superseded or withdrawn before delivery",
+];
+
+pub(crate) fn is_stale_pending_request_failure_detail(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    STALE_PENDING_REQUEST_FAILURE_PHRASES
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// Normalizes a pending-request activity payload by merging non-empty `requestId` and
+/// `requestKind` from event `metadata` whenever the payload lacks a valid non-empty value or is
+/// not a JSON object. Shared by Migration 80 and `apply_activities_projector_tx` so full
+/// projection rebuilds preserve the exact same repaired shape (#451, #456).
+pub(crate) fn merge_pending_request_activity_metadata(
+    payload: &mut Value,
+    metadata: &Value,
+) -> bool {
+    let meta_request_id = metadata
+        .get("requestId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let meta_request_kind = metadata
+        .get("requestKind")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    if meta_request_id.is_none() && meta_request_kind.is_none() {
+        return false;
+    }
+    let mut changed = false;
+    if !payload.is_object() {
+        *payload = serde_json::json!({});
+        changed = true;
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        let has_valid_request_id = obj
+            .get("requestId")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if !has_valid_request_id && let Some(request_id) = meta_request_id {
+            obj.insert("requestId".to_owned(), Value::String(request_id.to_owned()));
+            changed = true;
+        }
+        let has_valid_request_kind = obj
+            .get("requestKind")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if !has_valid_request_kind && let Some(request_kind) = meta_request_kind {
+            obj.insert(
+                "requestKind".to_owned(),
+                Value::String(request_kind.to_owned()),
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(crate) fn open_user_input_requests_sql(thread_expr: &str) -> String {
+    let stale_any = STALE_PENDING_REQUEST_FAILURE_PHRASES
+        .iter()
+        .map(|phrase| {
+            format!("lower(COALESCE(json_extract(payload_json, '$.detail'), '')) LIKE '%{phrase}%'")
+        })
+        .collect::<Vec<_>>()
+        .join("\n               OR ");
+    // Exclude transient `provider.user-input.respond.failed` entries BEFORE ranking so a late
+    // transient failure never reopens an already-resolved or expired question (#451, #456).
     format!(
         "SELECT request_id FROM (
            SELECT json_extract(payload_json, '$.requestId') AS request_id, kind,
-             lower(COALESCE(json_extract(payload_json, '$.detail'), '')) AS detail,
              ROW_NUMBER() OVER (PARTITION BY json_extract(payload_json, '$.requestId') ORDER BY COALESCE(sequence, 0) DESC, created_at DESC, activity_id DESC) AS position
            FROM projection_thread_activities WHERE thread_id = {thread_expr}
              AND json_extract(payload_json, '$.requestId') IS NOT NULL
-             AND kind IN ('user-input.requested', 'user-input.resolved', 'user-input.expired', 'provider.user-input.respond.failed')
-         ) WHERE position = 1 AND (kind = 'user-input.requested' OR (kind = 'provider.user-input.respond.failed'
-           AND detail NOT LIKE '%stale pending user-input request%'
-           AND detail NOT LIKE '%unknown pending user-input request%'
-           AND detail NOT LIKE '%unknown pending user input request%'
-           AND detail NOT LIKE '%unknown pending codex user input request%'))"
+             AND (
+               kind IN ('user-input.requested', 'user-input.resolved', 'user-input.expired')
+               OR (kind = 'provider.user-input.respond.failed' AND ({stale_any}))
+             )
+         ) WHERE position = 1 AND kind = 'user-input.requested'"
     )
 }
 

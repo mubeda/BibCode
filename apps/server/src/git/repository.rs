@@ -7874,7 +7874,16 @@ impl GitRepository {
         cancellation: &CancellationToken,
     ) -> Result<String, GitCommandError> {
         let mut staged_args = strings(&super::CANONICAL_DIFF_CONFIG);
-        staged_args.extend(strings(&["diff", "--cached", "--patch", "--stat"]));
+        staged_args.extend(strings(&[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--patch",
+            "--stat",
+        ]));
         let staged = self
             .run(
                 "GitVcsDriver.commitContext.staged",
@@ -7903,6 +7912,585 @@ impl GitRepository {
             )
             .await?;
         Ok(working.stdout)
+    }
+
+    /// Reads a bounded Git diff strictly limited to `file_paths` (staged + unstaged + selected
+    /// untracked files). Paths outside `file_paths` are never read from Git.
+    pub async fn commit_context_for_paths(
+        &self,
+        cwd: &Path,
+        file_paths: &[String],
+        max_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<String, GitCommandError> {
+        if file_paths.is_empty() {
+            return Ok(String::new());
+        }
+        super::validate_pathspecs("GitVcsDriver.commitContextForPaths", cwd, file_paths)?;
+        let mut requested_exact: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for rel in file_paths {
+            let trimmed = rel.trim_end_matches('/');
+            requested_exact.insert(rel.as_str());
+            requested_exact.insert(trimmed);
+        }
+        // Inspect exact index (`ls-files -s -z`) and HEAD tree (`ls-tree -r -z HEAD`) entries for
+        // the selected pathspecs:
+        // 1. Fail closed if any pathspec expands to tracked descendants (e.g., an unselected
+        //    directory or a tracked directory replaced by a regular file in the working tree).
+        // 2. Record verified `160000` gitlinks (initialized submodules) so they are allowed as
+        //    single pointer entries instead of being rejected as ordinary directories.
+        let mut gitlink_paths: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut index_check_args = strings(&["--literal-pathspecs", "ls-files", "-s", "-z", "--"]);
+        index_check_args.extend(file_paths.iter().cloned());
+        let index_entries = self
+            .execute_read(
+                "GitVcsDriver.commitContextForPaths.indexCheck",
+                cwd,
+                &index_check_args,
+                true,
+                cancellation,
+            )
+            .await?;
+        if index_entries.exit_code == 0 {
+            for record in index_entries
+                .stdout
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+            {
+                let Some((meta_part, entry_path)) = record.split_once('\t') else {
+                    continue;
+                };
+                if !requested_exact.contains(entry_path) {
+                    return Err(GitCommandError {
+                        tag: "GitCommandError",
+                        operation: "GitVcsDriver.commitContextForPaths".into(),
+                        command: "git ls-files".into(),
+                        cwd: cwd.to_string_lossy().into_owned().into(),
+                        diagnostics: None,
+                        detail: format!(
+                            "Selected path expands to tracked descendant `{entry_path}` and cannot be read safely."
+                        )
+                        .into(),
+                    });
+                }
+                if meta_part.starts_with("160000 ") {
+                    gitlink_paths.insert(entry_path.to_owned());
+                }
+            }
+        }
+        let mut head_check_args =
+            strings(&["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"]);
+        head_check_args.extend(file_paths.iter().cloned());
+        let head_entries = self
+            .execute_read(
+                "GitVcsDriver.commitContextForPaths.headCheck",
+                cwd,
+                &head_check_args,
+                true,
+                cancellation,
+            )
+            .await?;
+        if head_entries.exit_code == 0 {
+            for record in head_entries
+                .stdout
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+            {
+                let Some((meta_part, entry_path)) = record.split_once('\t') else {
+                    continue;
+                };
+                if !requested_exact.contains(entry_path) {
+                    return Err(GitCommandError {
+                        tag: "GitCommandError",
+                        operation: "GitVcsDriver.commitContextForPaths".into(),
+                        command: "git ls-tree".into(),
+                        cwd: cwd.to_string_lossy().into_owned().into(),
+                        diagnostics: None,
+                        detail: format!(
+                            "Selected path expands to tracked descendant `{entry_path}` and cannot be read safely."
+                        )
+                        .into(),
+                    });
+                }
+                if meta_part.starts_with("160000 ") {
+                    gitlink_paths.insert(entry_path.to_owned());
+                }
+            }
+        }
+        // Reject any selected working-tree directory unless it is a verified mode-160000 gitlink.
+        for rel in file_paths {
+            let trimmed = rel.trim_end_matches('/');
+            let full = cwd.join(rel);
+            if let Ok(meta) = tokio::fs::symlink_metadata(&full).await
+                && meta.file_type().is_dir()
+                && !gitlink_paths.contains(trimmed)
+                && !gitlink_paths.contains(rel.as_str())
+            {
+                return Err(GitCommandError {
+                    tag: "GitCommandError",
+                    operation: "GitVcsDriver.commitContextForPaths".into(),
+                    command: "git diff".into(),
+                    cwd: cwd.to_string_lossy().into_owned().into(),
+                    diagnostics: None,
+                    detail: format!("Selected path `{rel}` is a directory, not a file.").into(),
+                });
+            }
+        }
+        let mut combined = String::new();
+        let append_bounded = |dst: &mut String, chunk: &str| {
+            let trimmed = chunk.trim();
+            if trimmed.is_empty() || dst.len() >= max_bytes {
+                return;
+            }
+            if !dst.is_empty() {
+                if dst.len() + 2 >= max_bytes {
+                    return;
+                }
+                dst.push_str("\n\n");
+            }
+            let remaining = max_bytes.saturating_sub(dst.len());
+            dst.push_str(crate::text_generation::truncate_utf8_bytes(
+                trimmed, remaining,
+            ));
+        };
+
+        let mut staged_args = strings(&super::CANONICAL_DIFF_CONFIG);
+        staged_args.extend(strings(&[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--patch",
+            "--stat",
+            "--",
+        ]));
+        staged_args.extend(file_paths.iter().cloned());
+        let staged = self
+            .run_read(
+                "GitVcsDriver.commitContextForPaths.staged",
+                cwd,
+                &staged_args,
+                cancellation,
+            )
+            .await?;
+        append_bounded(&mut combined, &staged.stdout);
+
+        if combined.len() < max_bytes {
+            let mut working_args = strings(&super::CANONICAL_DIFF_CONFIG);
+            working_args.extend(strings(&[
+                "--literal-pathspecs",
+                "-c",
+                "diff.autoRefreshIndex=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--patch",
+                "--stat",
+                "--",
+            ]));
+            working_args.extend(file_paths.iter().cloned());
+            let working = self
+                .run_read(
+                    "GitVcsDriver.commitContextForPaths.working",
+                    cwd,
+                    &working_args,
+                    cancellation,
+                )
+                .await?;
+            append_bounded(&mut combined, &working.stdout);
+        }
+
+        if combined.len() < max_bytes {
+            let mut untracked_args = strings(&[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+            ]);
+            untracked_args.extend(file_paths.iter().cloned());
+            let untracked = self
+                .execute_read(
+                    "GitVcsDriver.commitContextForPaths.untracked",
+                    cwd,
+                    &untracked_args,
+                    true,
+                    cancellation,
+                )
+                .await?;
+            if untracked.exit_code == 0 {
+                for rel in untracked
+                    .stdout
+                    .split('\0')
+                    .filter(|entry| !entry.is_empty())
+                {
+                    if !requested_exact.contains(rel) {
+                        continue;
+                    }
+                    if combined.len() >= max_bytes {
+                        break;
+                    }
+                    let remaining = max_bytes.saturating_sub(combined.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let full_path = cwd.join(rel);
+                    let Ok(before) = tokio::fs::symlink_metadata(&full_path).await else {
+                        continue;
+                    };
+                    if before.file_type().is_symlink() {
+                        if let Ok(target) = tokio::fs::read_link(&full_path).await {
+                            let header = format!(
+                                "diff --git a/{rel} b/{rel}\nnew symlink -> {}",
+                                target.to_string_lossy()
+                            );
+                            append_bounded(&mut combined, &header);
+                        }
+                        continue;
+                    }
+                    if !before.file_type().is_file() {
+                        continue;
+                    }
+                    // Open with O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT and verify file identity
+                    // before and after reading so a concurrent symlink swap cannot redirect reads
+                    // outside the checkout.
+                    if let Ok(file) = git_metadata_open_options().open(&full_path).await
+                        && let Ok(opened) = file.metadata().await
+                        && opened.is_file()
+                        && same_prune_file_identity(&before, &opened)
+                    {
+                        use tokio::io::AsyncReadExt as _;
+                        let mut limited = file.take((remaining + 1) as u64);
+                        let mut bytes = Vec::with_capacity(remaining.min(4096));
+                        if limited.read_to_end(&mut bytes).await.is_ok()
+                            && let Ok(after) = tokio::fs::symlink_metadata(&full_path).await
+                            && after.is_file()
+                            && !after.file_type().is_symlink()
+                            && same_prune_file_identity(&opened, &after)
+                        {
+                            let preview = String::from_utf8_lossy(&bytes);
+                            let header = format!("diff --git a/{rel} b/{rel}\nnew file\n{preview}");
+                            append_bounded(&mut combined, &header);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(combined)
+    }
+
+    /// Reads ONLY the staged index diff (`git diff --cached`), bounded to `max_bytes`. Unstaged
+    /// hunks in the same file are excluded.
+    pub async fn commit_context_staged_index(
+        &self,
+        cwd: &Path,
+        max_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<String, GitCommandError> {
+        let mut staged_args = strings(&super::CANONICAL_DIFF_CONFIG);
+        staged_args.extend(strings(&[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--patch",
+            "--stat",
+        ]));
+        let staged = self
+            .run_read(
+                "GitVcsDriver.commitContextStagedIndex",
+                cwd,
+                &staged_args,
+                cancellation,
+            )
+            .await?;
+        let trimmed = staged.stdout.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(crate::text_generation::truncate_utf8_bytes(trimmed, max_bytes).to_owned())
+    }
+
+    async fn resolve_commit_oid(
+        &self,
+        cwd: &Path,
+        candidates: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        for candidate in candidates {
+            let rev = self
+                .execute_read(
+                    "GitVcsDriver.branchDiffContext.revParse",
+                    cwd,
+                    &[
+                        "rev-parse".to_owned(),
+                        "--verify".to_owned(),
+                        "--quiet".to_owned(),
+                        format!("{candidate}^{{commit}}"),
+                    ],
+                    true,
+                    cancellation,
+                )
+                .await?;
+            if rev.exit_code == 0 {
+                let oid = rev.stdout.trim();
+                if !oid.is_empty() {
+                    return Ok(Some(oid.to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves a hexadecimal commit OID directly against the Git object database without
+    /// consulting refs or tags (`rev-parse --disambiguate=<hex>` only scans ODB objects). Requires
+    /// an unambiguous match whose object type is `commit`.
+    async fn resolve_odb_commit_oid(
+        &self,
+        cwd: &Path,
+        hex: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let disambig = self
+            .execute_read(
+                "GitVcsDriver.branchDiffContext.disambiguateOid",
+                cwd,
+                &["rev-parse".to_owned(), format!("--disambiguate={hex}")],
+                true,
+                cancellation,
+            )
+            .await?;
+        if disambig.exit_code != 0 {
+            return Ok(None);
+        }
+        let mut matches = disambig
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty());
+        let Some(oid) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some() {
+            // Ambiguous prefix -> fail closed.
+            return Ok(None);
+        }
+        let obj_type = self
+            .execute_read(
+                "GitVcsDriver.branchDiffContext.objectType",
+                cwd,
+                &["cat-file".to_owned(), "-t".to_owned(), oid.to_owned()],
+                true,
+                cancellation,
+            )
+            .await?;
+        if obj_type.exit_code == 0 && obj_type.stdout.trim() == "commit" {
+            Ok(Some(oid.to_owned()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn resolve_branch_or_odb_commit_oid(
+        &self,
+        cwd: &Path,
+        reference: &str,
+        prefer_remote_first: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, GitCommandError> {
+        let is_hex_oid = reference.len() >= 7
+            && reference.len() <= 64
+            && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if reference == "HEAD" || reference.starts_with("refs/") {
+            return self
+                .resolve_commit_oid(cwd, &[reference.to_owned()], cancellation)
+                .await;
+        }
+        if reference.starts_with("origin/") {
+            return self
+                .resolve_commit_oid(cwd, &[format!("refs/remotes/{reference}")], cancellation)
+                .await;
+        }
+        // Always try explicit branch refs first (even for hexadecimal branch names like
+        // `deadbeef`) so a local tag can never shadow the branch.
+        let branch_candidates = if prefer_remote_first {
+            vec![
+                format!("refs/remotes/origin/{reference}"),
+                format!("refs/heads/{reference}"),
+            ]
+        } else {
+            vec![
+                format!("refs/heads/{reference}"),
+                format!("refs/remotes/origin/{reference}"),
+            ]
+        };
+        if let Some(oid) = self
+            .resolve_commit_oid(cwd, &branch_candidates, cancellation)
+            .await?
+        {
+            return Ok(Some(oid));
+        }
+        // If no explicit branch matched and the caller supplied a hex commit ID, resolve ONLY
+        // against the object database so a colliding local tag can never match.
+        if is_hex_oid {
+            return self
+                .resolve_odb_commit_oid(cwd, reference, cancellation)
+                .await;
+        }
+        Ok(None)
+    }
+
+    /// Reads a bounded three-dot merge-base comparison (`base...head`) plus commit subjects
+    /// (`base..head`) so unrelated commits landed on `base` after divergence are never included.
+    /// Target branches selected from `origin` resolve to `refs/remotes/origin/<base>` first so
+    /// remote-only or fresher origin targets compare accurately, and ref/merge-base failures
+    /// propagate instead of collapsing to an empty diff.
+    pub async fn branch_diff_context(
+        &self,
+        cwd: &Path,
+        base_branch: Option<&str>,
+        head_branch: Option<&str>,
+        max_bytes: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<String, GitCommandError> {
+        let head_ref = head_branch
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("HEAD")
+            .to_owned();
+        let current = self.current_ref(cwd, cancellation).await?;
+        let base_ref = match base_branch.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(explicit) => explicit.to_owned(),
+            None => match self
+                .default_ref(cwd, current.as_deref(), cancellation)
+                .await?
+            {
+                Some(default_ref) => default_ref,
+                None => return Ok(String::new()),
+            },
+        };
+
+        let Some(base_oid) = self
+            .resolve_branch_or_odb_commit_oid(cwd, &base_ref, true, cancellation)
+            .await?
+        else {
+            return Err(GitCommandError {
+                tag: "GitCommandError",
+                operation: "GitVcsDriver.branchDiffContext".into(),
+                command: format!("git rev-parse --verify {base_ref}").into(),
+                cwd: cwd.to_string_lossy().into_owned().into(),
+                diagnostics: None,
+                detail: format!("Target branch `{base_ref}` could not be resolved to a commit.")
+                    .into(),
+            });
+        };
+
+        let Some(head_oid) = self
+            .resolve_branch_or_odb_commit_oid(cwd, &head_ref, false, cancellation)
+            .await?
+        else {
+            return Err(GitCommandError {
+                tag: "GitCommandError",
+                operation: "GitVcsDriver.branchDiffContext".into(),
+                command: format!("git rev-parse --verify {head_ref}").into(),
+                cwd: cwd.to_string_lossy().into_owned().into(),
+                diagnostics: None,
+                detail: format!("Source branch `{head_ref}` could not be resolved to a commit.")
+                    .into(),
+            });
+        };
+
+        if base_oid == head_oid {
+            return Ok(String::new());
+        }
+
+        let merge_base = self
+            .run_read(
+                "GitVcsDriver.branchDiffContext.mergeBase",
+                cwd,
+                &[
+                    "merge-base".to_owned(),
+                    "--".to_owned(),
+                    base_oid.clone(),
+                    head_oid.clone(),
+                ],
+                cancellation,
+            )
+            .await?;
+        let merge_base_oid = merge_base.stdout.trim();
+        if merge_base_oid.is_empty() || merge_base_oid == head_oid {
+            return Ok(String::new());
+        }
+
+        let mut combined = String::new();
+        let two_dot = format!("{base_oid}..{head_oid}");
+        let log = self
+            .run_read(
+                "GitVcsDriver.branchDiffContext.log",
+                cwd,
+                &[
+                    "log".to_owned(),
+                    "--no-show-signature".to_owned(),
+                    "--no-color".to_owned(),
+                    "--no-decorate".to_owned(),
+                    "--oneline".to_owned(),
+                    "--max-count=30".to_owned(),
+                    two_dot,
+                ],
+                cancellation,
+            )
+            .await?;
+        if !log.stdout.trim().is_empty() {
+            let section = format!("Commits:\n{}", log.stdout.trim());
+            combined.push_str(crate::text_generation::truncate_utf8_bytes(
+                &section, max_bytes,
+            ));
+        }
+
+        if combined.len() < max_bytes {
+            let three_dot = format!("{base_oid}...{head_oid}");
+            let mut diff_args = strings(&super::CANONICAL_DIFF_CONFIG);
+            diff_args.extend(strings(&[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--patch",
+                "--stat",
+            ]));
+            diff_args.push(three_dot);
+            let diff = self
+                .run_read(
+                    "GitVcsDriver.branchDiffContext.diff",
+                    cwd,
+                    &diff_args,
+                    cancellation,
+                )
+                .await?;
+            if !diff.stdout.trim().is_empty() {
+                if !combined.is_empty() && combined.len() + 2 < max_bytes {
+                    combined.push_str("\n\n");
+                }
+                let remaining = max_bytes.saturating_sub(combined.len());
+                combined.push_str(crate::text_generation::truncate_utf8_bytes(
+                    diff.stdout.trim(),
+                    remaining,
+                ));
+            }
+        }
+        Ok(combined)
     }
 
     pub(super) async fn current_ref(

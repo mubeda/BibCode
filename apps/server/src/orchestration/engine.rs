@@ -768,6 +768,12 @@ pub enum OrchestrationCommand {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
+        #[serde(
+            rename = "openingActivityId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        opening_activity_id: Option<String>,
         decision: String,
         #[serde(rename = "createdAt")]
         created_at: String,
@@ -780,6 +786,12 @@ pub enum OrchestrationCommand {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
+        #[serde(
+            rename = "openingActivityId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        opening_activity_id: Option<String>,
         answers: Value,
         #[serde(
             default,
@@ -1010,6 +1022,43 @@ fn default_interaction_mode() -> String {
     "default".to_owned()
 }
 
+/// Prefix for synthetic `openingActivityId` fences used when a legacy pending approval exists
+/// in `projection_pending_approvals` without a corresponding `approval.requested` activity row.
+pub const LEGACY_PENDING_OPENING_PREFIX: &str = "legacy:";
+
+/// Builds a unique synthetic opening activity ID for a legacy pending approval row that has no
+/// `approval.requested` activity, including `request_id` so two approvals created in the same
+/// timestamp never collide in client history merges (#451, #456).
+#[must_use]
+pub fn legacy_pending_opening_id(request_id: &str, created_at: &str) -> String {
+    format!("{LEGACY_PENDING_OPENING_PREFIX}{request_id}:{created_at}")
+}
+
+/// Identity of an open pending approval or user-input request captured atomically at command
+/// admission so a delayed stale reply cannot settle a replacement request that reused the same
+/// `request_id` (#451, #456).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingRequestOpeningFence {
+    ActivityId(String),
+    LegacyPendingCreatedAt {
+        request_id: String,
+        created_at: String,
+    },
+}
+
+impl PendingRequestOpeningFence {
+    #[must_use]
+    pub fn matches_expected(&self, expected: &str) -> bool {
+        match self {
+            Self::ActivityId(activity_id) => activity_id == expected,
+            Self::LegacyPendingCreatedAt {
+                request_id,
+                created_at,
+            } => expected == legacy_pending_opening_id(request_id, created_at),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchResult {
@@ -1023,6 +1072,13 @@ pub struct DispatchResult {
     /// The engine judged this interrupt stale in its commit, so it must reach no provider.
     #[serde(skip)]
     pub stale_interrupt: bool,
+    /// Observed session `updated_at` captured atomically inside the admission worker for
+    /// pending-request replies and interrupts (#451, #456).
+    #[serde(skip)]
+    pub observed_session_updated_at: Option<String>,
+    /// Observed opening identity of the admitted pending approval or user-input request (#451, #456).
+    #[serde(skip)]
+    pub observed_request_opening: Option<PendingRequestOpeningFence>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1805,11 +1861,15 @@ struct CommandEnvelope {
     ownership: Option<WorkspaceOwnershipLease>,
     response: oneshot::Sender<Result<DispatchResult, OrchestrationError>>,
     on_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
+    provider_delivery_pending: bool,
+    preserve_open_requests: bool,
 }
 
 struct CommandDispatchOptions<'a> {
     on_commit: Option<Box<dyn FnOnce() + Send + 'static>>,
     handoff_cancellation: Option<&'a CancellationToken>,
+    provider_delivery_pending: bool,
+    preserve_open_requests: bool,
 }
 
 #[derive(Clone, Default)]
@@ -2367,9 +2427,38 @@ struct DeliveryTransitionEnvelope {
     response: oneshot::Sender<Result<bool, OrchestrationError>>,
 }
 
+/// Atomic fence for settling a stale pending request inside the engine's serialized write
+/// transaction so a delayed stale reply cannot settle a newer replacement request that reused
+/// the same `request_id` (#451, #456).
+#[derive(Clone, Debug)]
+pub struct StaleRequestSettlement {
+    pub activity: ActivityInput,
+    pub is_user_input: bool,
+    pub expected_opening: Option<PendingRequestOpeningFence>,
+}
+
+/// Atomic fence for settling a lost provider session inside the engine's serialized write
+/// transaction, preventing delayed Stops or stale-session replies from interrupting a newer
+/// replacement turn or committing half a repair (#451, #456).
+#[derive(Clone, Debug)]
+pub struct LostSessionFence {
+    pub expected_turn_id: Option<String>,
+    pub expected_updated_at: Option<String>,
+    pub expire_remaining_requests: bool,
+}
+
+struct AtomicSettlementEnvelope {
+    thread_id: String,
+    command_id: String,
+    stale_request: Option<StaleRequestSettlement>,
+    lost_session_fence: Option<LostSessionFence>,
+    response: oneshot::Sender<Result<bool, OrchestrationError>>,
+}
+
 enum WorkerEnvelope {
     Command(Box<CommandEnvelope>),
     DeliveryTransition(DeliveryTransitionEnvelope),
+    AtomicSettlement(Box<AtomicSettlementEnvelope>),
 }
 
 /// Receives the working directory of a provider command that may have created a pull request.
@@ -2645,6 +2734,8 @@ impl OrchestrationEngine {
             project_id: None,
             disposition: Some(disposition),
             stale_interrupt: false,
+            observed_session_updated_at: None,
+            observed_request_opening: None,
         }))
     }
 
@@ -2917,6 +3008,8 @@ impl OrchestrationEngine {
             CommandDispatchOptions {
                 on_commit: None,
                 handoff_cancellation: Some(cancellation),
+                provider_delivery_pending: false,
+                preserve_open_requests: false,
             },
         )
         .await
@@ -2946,6 +3039,8 @@ impl OrchestrationEngine {
             CommandDispatchOptions {
                 on_commit: None,
                 handoff_cancellation: Some(cancellation),
+                provider_delivery_pending: false,
+                preserve_open_requests: false,
             },
         )
         .await
@@ -2968,6 +3063,8 @@ impl OrchestrationEngine {
             CommandDispatchOptions {
                 on_commit: None,
                 handoff_cancellation: Some(cancellation),
+                provider_delivery_pending: false,
+                preserve_open_requests: false,
             },
         )
         .await
@@ -2992,6 +3089,52 @@ impl OrchestrationEngine {
         .await
     }
 
+    pub(crate) async fn dispatch_with_pending_provider_admission_and_command_claim(
+        &self,
+        command: OrchestrationCommand,
+        admission: CommandAdmission,
+        command_claim: CommandAdmissionClaim,
+        on_commit: impl FnOnce() + Send + 'static,
+    ) -> Result<DispatchResult, OrchestrationError> {
+        self.dispatch_plain_with_commit(
+            command,
+            Some(admission),
+            None,
+            Some(command_claim),
+            None,
+            CommandDispatchOptions {
+                on_commit: Some(Box::new(on_commit)),
+                handoff_cancellation: None,
+                provider_delivery_pending: true,
+                preserve_open_requests: false,
+            },
+        )
+        .await
+    }
+
+    /// Dispatches a session-settlement command while preserving open requests on the thread
+    /// (used during startup reconciliation when `StartupProcessOwnership` proves an external
+    /// server may still hold the thread's live asks, even if `session.provider_name` was NULL).
+    pub(crate) async fn dispatch_preserving_open_requests(
+        &self,
+        command: OrchestrationCommand,
+    ) -> Result<DispatchResult, OrchestrationError> {
+        self.dispatch_plain_with_commit(
+            command,
+            None,
+            None,
+            None,
+            None,
+            CommandDispatchOptions {
+                on_commit: None,
+                handoff_cancellation: None,
+                provider_delivery_pending: false,
+                preserve_open_requests: true,
+            },
+        )
+        .await
+    }
+
     async fn dispatch_inner(
         &self,
         command: OrchestrationCommand,
@@ -3010,6 +3153,8 @@ impl OrchestrationEngine {
             CommandDispatchOptions {
                 on_commit,
                 handoff_cancellation: None,
+                provider_delivery_pending: false,
+                preserve_open_requests: false,
             },
         )
         .await
@@ -3028,6 +3173,8 @@ impl OrchestrationEngine {
             CommandDispatchOptions {
                 on_commit: None,
                 handoff_cancellation: None,
+                provider_delivery_pending: false,
+                preserve_open_requests: false,
             },
         )
         .await
@@ -3045,6 +3192,8 @@ impl OrchestrationEngine {
         let CommandDispatchOptions {
             on_commit,
             handoff_cancellation,
+            provider_delivery_pending,
+            preserve_open_requests,
         } = options;
         if self.shutdown.is_cancelled() {
             return Err(OrchestrationError::Cancelled);
@@ -3100,6 +3249,8 @@ impl OrchestrationEngine {
                 ownership,
                 response: response_tx,
                 on_commit,
+                provider_delivery_pending,
+                preserve_open_requests,
             })));
         if let Some(cancellation) = handoff_cancellation {
             tokio::select! {
@@ -3625,11 +3776,32 @@ impl OrchestrationEngine {
                 // so crash recovery expires unsettled non-blocking asks without scanning unrelated history.
                 let threads = connection
                     .prepare(
-                        "SELECT thread.thread_id, COALESCE(session.provider_name, ''),
-                                session.provider_instance_id
+                        "SELECT thread.thread_id,
+                                CASE
+                                  WHEN NULLIF(TRIM(session.provider_name), '') IS NOT NULL
+                                    THEN TRIM(session.provider_name)
+                                  WHEN NULLIF(TRIM(session.provider_instance_id), '') IS NOT NULL
+                                       OR NULLIF(TRIM(runtime.provider_instance_id), '') IS NOT NULL
+                                    THEN ''
+                                  WHEN NULLIF(TRIM(runtime.provider_name), '') IS NOT NULL
+                                    THEN TRIM(runtime.provider_name)
+                                  ELSE COALESCE(NULLIF(TRIM(json_extract(thread.model_selection_json, '$.provider')), ''), '')
+                                END,
+                                CASE
+                                  WHEN NULLIF(TRIM(runtime.provider_instance_id), '') IS NOT NULL
+                                    THEN TRIM(runtime.provider_instance_id)
+                                  WHEN NULLIF(TRIM(session.provider_instance_id), '') IS NOT NULL
+                                    THEN TRIM(session.provider_instance_id)
+                                  WHEN NULLIF(TRIM(session.provider_name), '') IS NULL
+                                       AND NULLIF(TRIM(runtime.provider_name), '') IS NULL
+                                    THEN NULLIF(TRIM(json_extract(thread.model_selection_json, '$.instanceId')), '')
+                                  ELSE NULL
+                                END
                            FROM projection_threads AS thread
                            LEFT JOIN projection_thread_sessions AS session
                              ON session.thread_id = thread.thread_id
+                           LEFT JOIN provider_session_runtime AS runtime
+                             ON runtime.thread_id = thread.thread_id
                           WHERE thread.deleted_at IS NULL
                             AND COALESCE(session.status, 'idle') NOT IN ('running', 'starting')
                             AND (thread.pending_approval_count > 0
@@ -3637,7 +3809,7 @@ impl OrchestrationEngine {
                                  OR thread.thread_id IN (
                                      SELECT DISTINCT thread_id
                                        FROM projection_thread_activities
-                                      WHERE kind = 'user-input.requested'
+                                      WHERE kind IN ('user-input.requested', 'approval.requested')
                                  ))",
                     )?
                     .query_map([], |row| {
@@ -3647,19 +3819,49 @@ impl OrchestrationEngine {
                             row.get::<_, Option<String>>(2)?,
                         ))
                     })?
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .filter(|(thread_id, provider, instance)| {
-                        !ownership.work_may_outlive_bibcode(
-                            thread_id,
-                            provider,
-                            instance.as_deref(),
-                        )
-                    })
-                    .map(|(thread_id, _, _)| thread_id)
-                    .collect::<Vec<_>>();
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                // Repair any prematurely-resolved projection_pending_approvals rows whose
+                // authoritative thread_activities still have an unsettled approval.requested.
                 let mut requests = Vec::new();
-                for thread_id in threads {
+                for (thread_id, provider, instance) in threads {
+                    let may_outlive = ownership.work_may_outlive_bibcode(
+                        &thread_id,
+                        &provider,
+                        instance.as_deref(),
+                    );
+                    let unsettled_from_activities =
+                        unsettled_activity_approvals_of_thread(connection, &thread_id)?;
+                    if !unsettled_from_activities.is_empty() {
+                        for (request_id, turn_id, created_at) in &unsettled_from_activities {
+                            connection.execute(
+                                "INSERT INTO projection_pending_approvals (
+                                   request_id, thread_id, turn_id, status, decision, created_at, resolved_at
+                                 ) VALUES (?1, ?2, ?3, 'pending', NULL, ?4, NULL)
+                                 ON CONFLICT (thread_id, request_id) DO UPDATE SET
+                                   turn_id = COALESCE(projection_pending_approvals.turn_id, excluded.turn_id),
+                                   status = 'pending',
+                                   decision = NULL,
+                                   resolved_at = NULL
+                                 WHERE projection_pending_approvals.status != 'pending'",
+                                params![request_id, &thread_id, turn_id, created_at],
+                            )?;
+                        }
+                        connection.execute(
+                            "UPDATE projection_threads
+                             SET pending_approval_count = COALESCE((
+                               SELECT COUNT(*) FROM projection_pending_approvals
+                               WHERE thread_id = ?1 AND status = 'pending'
+                             ), 0)
+                             WHERE thread_id = ?1",
+                            [&thread_id],
+                        )?;
+                    }
+                    if may_outlive {
+                        // Externally owned servers (e.g. OpenCode) keep live approvals across
+                        // restarts: restore pending row/count above, do NOT expire here.
+                        continue;
+                    }
                     for (kind, request_id, turn_id) in
                         open_requests_of_thread(connection, &thread_id)?
                     {
@@ -3705,26 +3907,93 @@ impl OrchestrationEngine {
         let open = self
             .repositories()
             .database()
+            .call(move |connection| {
+                let mut fenced = Vec::new();
+                for (kind, request_id, turn_id) in open_requests_of_thread(connection, &thread)? {
+                    let is_user_input = kind == "user-input.expired";
+                    let opening = current_open_request_opening_fence_on(
+                        connection,
+                        &thread,
+                        &request_id,
+                        is_user_input,
+                    )?;
+                    fenced.push((kind, request_id, turn_id, opening));
+                }
+                Ok(fenced)
+            })
+            .await
+            .map_err(|error| OrchestrationError::Persistence(Arc::new(error)))?;
+        let created_at = now_rfc3339();
+        let mut expired = 0;
+        for (kind, request_id, turn_id, opening) in open {
+            if listed.contains(&request_id) {
+                continue;
+            }
+            let Some(expected_opening) = opening else {
+                continue;
+            };
+            let is_user_input = kind == "user-input.expired";
+            let committed = self
+                .settle_pending_request_and_lost_session(
+                    thread_id.to_owned(),
+                    format!("provider:unlisted-expiry:{listing_id}:{kind}:{request_id}"),
+                    Some(StaleRequestSettlement {
+                        activity: ActivityInput {
+                            id: format!("{kind}:{request_id}:{listing_id}"),
+                            tone: "approval".to_owned(),
+                            kind: kind.to_owned(),
+                            summary: request_expiry_summary(kind).to_owned(),
+                            payload: json!({
+                                "requestId": request_id,
+                                "reason": "provider-unlisted",
+                            }),
+                            turn_id,
+                            sequence: None,
+                            created_at: created_at.clone(),
+                        },
+                        is_user_input,
+                        expected_opening: Some(expected_opening),
+                    }),
+                    None,
+                )
+                .await?;
+            if committed {
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Expire any requests still open on `thread_id` when a non-externally-resumable provider
+    /// runtime is cleanly shut down or relaunched without resuming pending requests (#451, #456).
+    pub async fn expire_open_requests_for_session_shutdown(
+        &self,
+        thread_id: &str,
+        session_status: &str,
+        shutdown_id: &str,
+    ) -> Result<usize, OrchestrationError> {
+        let thread = thread_id.to_owned();
+        let open = self
+            .repositories()
+            .database()
             .call(move |connection| Ok(open_requests_of_thread(connection, &thread)?))
             .await
             .map_err(|error| OrchestrationError::Persistence(Arc::new(error)))?;
         let created_at = now_rfc3339();
         let mut expired = 0;
         for (kind, request_id, turn_id) in open {
-            if listed.contains(&request_id) {
-                continue;
-            }
             self.dispatch_plain(request_expiry_command(
-                format!("provider:unlisted-expiry:{listing_id}:{kind}:{request_id}"),
+                format!("provider:shutdown-expiry:{shutdown_id}:{kind}:{request_id}"),
                 thread_id,
                 kind,
                 turn_id,
                 json!({
                     "requestId": request_id,
-                    "reason": "provider-unlisted",
+                    "reason": "session-ended",
+                    "sessionStatus": session_status,
                 }),
                 &created_at,
-                format!("{kind}:{request_id}:{listing_id}"),
+                format!("{kind}:{request_id}:{shutdown_id}"),
             ))
             .await?;
             expired += 1;
@@ -3805,6 +4074,39 @@ impl OrchestrationEngine {
             .map_err(|_| OrchestrationError::ResponseDropped)?
     }
 
+    /// Atomically commits an optional fenced stale-request failure activity AND an optional fenced
+    /// lost-session transition (`running`/`starting`/`connecting` -> `interrupted`) inside a
+    /// single serialized engine SQLite transaction. Returns `Ok(true)` iff at least one event
+    /// committed; returns `Ok(false)` when fenced out (e.g. a replacement request opened with the
+    /// same ID or the session generation moved on) (#451, #456).
+    pub async fn settle_pending_request_and_lost_session(
+        &self,
+        thread_id: String,
+        command_id: String,
+        stale_request: Option<StaleRequestSettlement>,
+        lost_session_fence: Option<LostSessionFence>,
+    ) -> Result<bool, OrchestrationError> {
+        if self.shutdown.is_cancelled() {
+            return Err(OrchestrationError::Cancelled);
+        }
+        let (response, receive) = oneshot::channel();
+        self.sender
+            .send(WorkerEnvelope::AtomicSettlement(Box::new(
+                AtomicSettlementEnvelope {
+                    thread_id,
+                    command_id,
+                    stale_request,
+                    lost_session_fence,
+                    response,
+                },
+            )))
+            .await
+            .map_err(|_| OrchestrationError::WorkerClosed)?;
+        receive
+            .await
+            .map_err(|_| OrchestrationError::ResponseDropped)?
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         if let Some(worker) = self.worker.lock().await.take() {
@@ -3842,6 +4144,8 @@ fn spawn_worker(
                                 ownership,
                                 response,
                                 on_commit,
+                                provider_delivery_pending,
+                                preserve_open_requests,
                             } = *envelope;
                             let has_admission = admission.is_some();
                             let failed_turn_reservation = admission
@@ -3885,6 +4189,8 @@ fn spawn_worker(
                                     command_claim: &command_claim,
                                     cancellation: cancellation.as_ref(),
                                     commit_fence,
+                                    provider_delivery_pending,
+                                    preserve_open_requests,
                                 },
                             )
                             .await;
@@ -3936,6 +4242,27 @@ fn spawn_worker(
                                 wake.notify_one();
                             }
                             let _ = response.send(result);
+                        }
+                        WorkerEnvelope::AtomicSettlement(envelope) => {
+                            let result = persist_atomic_pending_request_and_lost_session(
+                                &repositories,
+                                &events,
+                                &hooks,
+                                envelope.thread_id,
+                                envelope.command_id,
+                                envelope.stale_request,
+                                envelope.lost_session_fence,
+                            )
+                            .await;
+                            if matches!(result, Ok(true))
+                                && let Some(wake) = turn_delivery_wake
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .as_ref()
+                            {
+                                wake.notify_one();
+                            }
+                            let _ = envelope.response.send(result);
                         }
                     }
                 }
@@ -4010,6 +4337,8 @@ struct ProcessEnvelopeInput<'a> {
     command_claim: &'a CommandAdmissionClaim,
     cancellation: Option<&'a CancellationToken>,
     commit_fence: Option<CommitFence>,
+    provider_delivery_pending: bool,
+    preserve_open_requests: bool,
 }
 
 async fn process_envelope(
@@ -4026,6 +4355,8 @@ async fn process_envelope(
         command_claim,
         cancellation,
         commit_fence,
+        provider_delivery_pending,
+        preserve_open_requests,
     } = input;
     ensure_command_active(cancellation)?;
     let command_id = command.command_id().to_owned();
@@ -4073,6 +4404,8 @@ async fn process_envelope(
                     project_id,
                     disposition: replay_adoption.map(|result| result.1),
                     stale_interrupt: false,
+                    observed_session_updated_at: None,
+                    observed_request_opening: None,
                 },
                 accepted_new: false,
             });
@@ -4134,6 +4467,8 @@ async fn process_envelope(
                         project_id: None,
                         disposition: None,
                         stale_interrupt: false,
+                        observed_session_updated_at: None,
+                        observed_request_opening: None,
                     },
                     accepted_new: true,
                 });
@@ -4207,6 +4542,8 @@ async fn process_envelope(
                     project_id: Some(existing_project_id),
                     disposition: None,
                     stale_interrupt: false,
+                    observed_session_updated_at: None,
+                    observed_request_opening: None,
                 },
                 accepted_new: true,
             });
@@ -4328,6 +4665,8 @@ async fn process_envelope(
         admission,
         commit_fence,
         projection_mode,
+        provider_delivery_pending,
+        preserve_open_requests,
     )
     .await?;
     let adoption_result = worktree_adoption_result(&command, &persisted.committed)?;
@@ -4356,6 +4695,8 @@ async fn process_envelope(
             project_id,
             disposition: adoption_result.map(|result| result.1),
             stale_interrupt: persisted.stale_interrupt,
+            observed_session_updated_at: persisted.observed_session_updated_at,
+            observed_request_opening: persisted.observed_request_opening,
         },
         accepted_new: true,
     })
@@ -5881,10 +6222,41 @@ async fn plan_command(
             command_id,
             thread_id,
             request_id,
+            opening_activity_id,
             decision,
             created_at,
         } => {
             require_thread(model, command, thread_id)?;
+            let tid = thread_id.clone();
+            let rid = request_id.clone();
+            let expected_opening = opening_activity_id.clone();
+            let open_state = repositories
+                .database()
+                .call(move |connection| {
+                    let is_open =
+                        crate::persistence::pending_approval_is_open_on(connection, &tid, &rid)?;
+                    if !is_open {
+                        return Ok(Err(format!(
+                            "Pending approval request {rid} is not open on thread {tid}."
+                        )));
+                    }
+                    if let Some(expected_id) = expected_opening {
+                        let current =
+                            current_open_request_opening_fence_on(connection, &tid, &rid, false)?;
+                        if !current
+                            .as_ref()
+                            .is_some_and(|fence| fence.matches_expected(&expected_id))
+                        {
+                            return Ok(Err(STALE_PENDING_REQUEST_OPENING.to_owned()));
+                        }
+                    }
+                    Ok(Ok(()))
+                })
+                .await
+                .map_err(wrap_persistence)?;
+            if let Err(detail) = open_state {
+                return invariant(command, detail);
+            }
             Ok(vec![make_event(
                 "thread.approval-response-requested",
                 "thread",
@@ -5899,6 +6271,7 @@ async fn plan_command(
             command_id,
             thread_id,
             request_id,
+            opening_activity_id,
             answers,
             disposition,
             created_at,
@@ -5909,6 +6282,36 @@ async fn plan_command(
                     command,
                     "User-input answers must be a JSON object.".to_owned(),
                 );
+            }
+            let tid = thread_id.clone();
+            let rid = request_id.clone();
+            let expected_opening = opening_activity_id.clone();
+            let open_state = repositories
+                .database()
+                .call(move |connection| {
+                    let is_open =
+                        crate::persistence::user_input_request_is_open_on(connection, &tid, &rid)?;
+                    if !is_open {
+                        return Ok(Err(format!(
+                            "Pending user-input request {rid} is not open on thread {tid}."
+                        )));
+                    }
+                    if let Some(expected_id) = expected_opening {
+                        let current =
+                            current_open_request_opening_fence_on(connection, &tid, &rid, true)?;
+                        if !current
+                            .as_ref()
+                            .is_some_and(|fence| fence.matches_expected(&expected_id))
+                        {
+                            return Ok(Err(STALE_PENDING_REQUEST_OPENING.to_owned()));
+                        }
+                    }
+                    Ok(Ok(()))
+                })
+                .await
+                .map_err(wrap_persistence)?;
+            if let Err(detail) = open_state {
+                return invariant(command, detail);
             }
             let persisted_answers = match disposition {
                 Some(crate::provider::UserInputResponseDisposition::Cancelled) => json!({}),
@@ -6568,9 +6971,13 @@ struct PersistCommandOutcome {
     committed: VecDeque<OrchestrationEvent>,
     result_sequence: i64,
     stale_interrupt: bool,
+    observed_session_updated_at: Option<String>,
+    observed_request_opening: Option<PendingRequestOpeningFence>,
 }
 
 const STALE_QUEUED_DELIVERY: &str = "Queued delivery changed before promotion or steering.";
+pub(crate) const STALE_PENDING_REQUEST_OPENING: &str =
+    "Pending request was already settled or replaced by a newer opening.";
 const STALE_AGENT_MESSAGE_RELINK: &str = "agent-message-relink-stale";
 const AGENT_MESSAGE_WAITS_FOR_ANSWER: &str =
     "An agent message waits for the open approval or question to be answered.";
@@ -6588,6 +6995,8 @@ async fn persist_command(
     admission: Option<CommandAdmission>,
     commit_fence: Option<CommitFence>,
     projection_mode: ProjectionMode,
+    provider_delivery_pending: bool,
+    preserve_open_requests: bool,
 ) -> Result<PersistCommandOutcome, OrchestrationError> {
     let repositories = repositories.clone();
     let hooks = hooks.clone();
@@ -6595,6 +7004,30 @@ async fn persist_command(
     let command_id = command_id.to_owned();
     let aggregate_kind = aggregate.0.to_owned();
     let aggregate_id = aggregate.1.to_owned();
+    let fence_capture = match command {
+        OrchestrationCommand::ThreadApprovalRespond {
+            thread_id,
+            request_id,
+            opening_activity_id,
+            ..
+        } => Some((
+            thread_id.clone(),
+            Some((request_id.clone(), false, opening_activity_id.clone())),
+        )),
+        OrchestrationCommand::ThreadUserInputRespond {
+            thread_id,
+            request_id,
+            opening_activity_id,
+            ..
+        } => Some((
+            thread_id.clone(),
+            Some((request_id.clone(), true, opening_activity_id.clone())),
+        )),
+        OrchestrationCommand::ThreadTurnInterrupt { thread_id, .. } => {
+            Some((thread_id.clone(), None))
+        }
+        _ => None,
+    };
     let promotion = match command {
         OrchestrationCommand::ThreadTurnPromote {
             thread_id,
@@ -6778,7 +7211,9 @@ async fn persist_command(
                             "delivery":delivery_value(&state, &provider, &provider_instance_id, &mode, true, detail.as_deref())})));
                 }
             }
-            if let Some((thread_id, cause, created_at)) = &expiry {
+            if !preserve_open_requests
+                && let Some((thread_id, cause, created_at)) = &expiry
+            {
                 event_list.extend(expire_open_requests_tx(
                     &transaction,
                     thread_id,
@@ -6888,7 +7323,11 @@ async fn persist_command(
                     aggregate_id,
                     accepted_at,
                     result_sequence,
-                    status: "accepted".to_owned(),
+                    status: if provider_delivery_pending {
+                        "provider_pending".to_owned()
+                    } else {
+                        "accepted".to_owned()
+                    },
                     error: None,
                     payload_digest: admission.as_ref().map(|value| value.payload_digest.clone()),
                 },
@@ -6940,6 +7379,41 @@ async fn persist_command(
                     None => {}
                 }
             }
+            // Capture session generation and opening-activity fence INSIDE the admission
+            // transaction before commit so a read failure rolls back the `provider_pending`
+            // receipt instead of stranding it (#451, #456).
+            let (observed_session_updated_at, observed_request_opening) =
+                if let Some((tid, request_spec)) = fence_capture {
+                    let updated_at = transaction
+                        .query_row(
+                            "SELECT updated_at FROM projection_thread_sessions WHERE thread_id = ?1",
+                            [&tid],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    let opening = match request_spec {
+                        Some((rid, is_user_input, expected_opening_id)) => {
+                            let current = current_open_request_opening_fence_on(
+                                &transaction,
+                                &tid,
+                                &rid,
+                                is_user_input,
+                            )?;
+                            if let Some(expected_id) = expected_opening_id
+                                && !current
+                                    .as_ref()
+                                    .is_some_and(|fence| fence.matches_expected(&expected_id))
+                            {
+                                return Ok(Err(STALE_PENDING_REQUEST_OPENING));
+                            }
+                            current
+                        }
+                        None => None,
+                    };
+                    (updated_at, opening)
+                } else {
+                    (None, None)
+                };
             hooks.maybe_pause_before_command_finalization();
             let _commit_permit = commit_fence
                 .as_ref()
@@ -6951,6 +7425,8 @@ async fn persist_command(
                 committed,
                 result_sequence,
                 stale_interrupt,
+                observed_session_updated_at,
+                observed_request_opening,
             }))
         })
         .await
@@ -8383,16 +8859,73 @@ fn record_agent_status_evidence_tx(
 }
 
 /// A `provider.approval.respond.failed` detail saying the provider no longer holds the request,
-/// read as migration 025 and the client's `derivePendingApprovals` read it.
+/// read as migration 025/080 and the client's `derivePendingApprovals` read it.
 fn is_stale_approval_failure(detail: &str) -> bool {
-    let detail = detail.to_lowercase();
-    [
-        "stale pending approval request",
-        "unknown pending approval request",
-        "unknown pending permission request",
-    ]
-    .iter()
-    .any(|phrase| detail.contains(phrase))
+    crate::persistence::is_stale_pending_request_failure_detail(detail)
+}
+
+fn unsettled_activity_approvals_of_thread(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+) -> Result<Vec<(String, Option<String>, String)>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT activity_id, turn_id, kind, payload_json, created_at
+         FROM projection_thread_activities
+         WHERE thread_id = ?1
+           AND kind IN (
+             'approval.requested',
+             'approval.resolved',
+             'approval.expired',
+             'provider.approval.respond.failed'
+           )
+         ORDER BY COALESCE(sequence, 0) ASC, created_at ASC, activity_id ASC",
+    )?;
+    let rows = statement
+        .query_map([thread_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut open: std::collections::BTreeMap<String, (Option<String>, String)> =
+        std::collections::BTreeMap::new();
+    for (_id, turn_id, kind, payload_json, created_at) in rows {
+        let Ok(payload) = serde_json::from_str::<Value>(&payload_json) else {
+            continue;
+        };
+        let Some(request_id) = payload
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        match kind.as_str() {
+            "approval.requested" => {
+                open.insert(request_id.to_owned(), (turn_id, created_at));
+            }
+            "approval.resolved" | "approval.expired" => {
+                open.remove(request_id);
+            }
+            "provider.approval.respond.failed"
+                if payload
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_stale_approval_failure) =>
+            {
+                open.remove(request_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(open
+        .into_iter()
+        .map(|(request_id, (turn_id, created_at))| (request_id, turn_id, created_at))
+        .collect())
 }
 
 /// Why the requests still open on a thread expire in a commit (#187).
@@ -8510,6 +9043,311 @@ fn active_turn_of_tx(
         )
         .optional()?
         .flatten())
+}
+
+pub(crate) fn current_open_request_opening_fence_on(
+    connection: &rusqlite::Connection,
+    thread_id: &str,
+    request_id: &str,
+    is_user_input: bool,
+) -> Result<Option<PendingRequestOpeningFence>, PersistenceError> {
+    if is_user_input {
+        if !crate::persistence::user_input_request_is_open_on(connection, thread_id, request_id)? {
+            return Ok(None);
+        }
+        let activity_id = connection
+            .query_row(
+                "SELECT activity_id
+                 FROM projection_thread_activities
+                 WHERE thread_id = ?1
+                   AND kind = 'user-input.requested'
+                   AND json_extract(payload_json, '$.requestId') = ?2
+                 ORDER BY COALESCE(sequence, 0) DESC, created_at DESC, activity_id DESC
+                 LIMIT 1",
+                params![thread_id, request_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        return Ok(activity_id.map(PendingRequestOpeningFence::ActivityId));
+    }
+    if !crate::persistence::pending_approval_is_open_on(connection, thread_id, request_id)? {
+        return Ok(None);
+    }
+    if let Some(activity_id) = connection
+        .query_row(
+            "SELECT activity_id
+             FROM projection_thread_activities
+             WHERE thread_id = ?1
+               AND kind = 'approval.requested'
+               AND json_extract(payload_json, '$.requestId') = ?2
+             ORDER BY COALESCE(sequence, 0) DESC, created_at DESC, activity_id DESC
+             LIMIT 1",
+            params![thread_id, request_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(PendingRequestOpeningFence::ActivityId(activity_id)));
+    }
+    let created_at = connection
+        .query_row(
+            "SELECT created_at
+             FROM projection_pending_approvals
+             WHERE thread_id = ?1 AND request_id = ?2 AND status = 'pending'",
+            params![thread_id, request_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(created_at.map(
+        |created_at| PendingRequestOpeningFence::LegacyPendingCreatedAt {
+            request_id: request_id.to_owned(),
+            created_at,
+        },
+    ))
+}
+
+async fn persist_atomic_pending_request_and_lost_session(
+    repositories: &Repositories,
+    events: &broadcast::Sender<OrchestrationEvent>,
+    hooks: &TestHooks,
+    thread_id: String,
+    command_id: String,
+    stale_request: Option<StaleRequestSettlement>,
+    lost_session_fence: Option<LostSessionFence>,
+) -> Result<bool, OrchestrationError> {
+    let hooks = hooks.clone();
+    let created_at = now_rfc3339();
+    let committed = repositories
+        .database()
+        .call(move |connection| {
+            let transaction = connection.transaction()?;
+            let mut event_list = Vec::new();
+            let mut settled_request_id: Option<String> = None;
+            if let Some(stale) = stale_request {
+                let req_id = stale
+                    .activity
+                    .payload
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                let opening_matches = match (req_id.as_deref(), stale.expected_opening.as_ref()) {
+                    (Some(req_id), Some(expected)) => {
+                        current_open_request_opening_fence_on(
+                            &transaction,
+                            &thread_id,
+                            req_id,
+                            stale.is_user_input,
+                        )?
+                        .as_ref()
+                            == Some(expected)
+                    }
+                    _ => false,
+                };
+                if !opening_matches {
+                    return Ok(Vec::new());
+                }
+                settled_request_id = req_id;
+                let metadata = match &settled_request_id {
+                    Some(req_id) => json!({ "requestId": req_id }),
+                    None => json!({}),
+                };
+                event_list.push(make_event(
+                    "thread.activity-appended",
+                    "thread",
+                    &thread_id,
+                    &stale.activity.created_at,
+                    &command_id,
+                    metadata,
+                    json!({
+                        "threadId": thread_id,
+                        "activity": stale.activity,
+                    }),
+                ));
+            }
+            if let Some(fence) = lost_session_fence {
+                let row = transaction
+                    .query_row(
+                        "SELECT status, provider_name, provider_instance_id, runtime_mode, active_turn_id, updated_at
+                         FROM projection_thread_sessions
+                         WHERE thread_id = ?1",
+                        [&thread_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, String>(5)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some(expected_updated_at) = fence.expected_updated_at.as_deref()
+                    && let Some((
+                        status,
+                        provider_name,
+                        provider_instance_id,
+                        runtime_mode,
+                        active_turn_id,
+                        updated_at,
+                    )) = row
+                    && updated_at == expected_updated_at
+                {
+                    let status_matches =
+                        matches!(status.as_str(), "running" | "starting" | "connecting");
+                    let turn_matches = fence
+                        .expected_turn_id
+                        .as_deref()
+                        .is_none_or(|expected| active_turn_id.as_deref() == Some(expected));
+                    let settled_status = if status_matches && turn_matches {
+                        let session_input = SessionInput {
+                            thread_id: thread_id.clone(),
+                            status: "interrupted".to_owned(),
+                            provider_name,
+                            provider_instance_id,
+                            runtime_mode,
+                            active_turn_id: None,
+                            last_error: None,
+                            last_error_class: None,
+                            last_error_reason: None,
+                            updated_at: created_at.clone(),
+                        };
+                        event_list.push(make_event(
+                            "thread.session-set",
+                            "thread",
+                            &thread_id,
+                            &created_at,
+                            &command_id,
+                            json!({}),
+                            json!({
+                                "threadId": thread_id,
+                                "session": session_input,
+                            }),
+                        ));
+                        // Hold queued follow-ups on lost-session interruption, matching
+                        // `ThreadTurnInterrupt` / `ThreadSessionSet(interrupted)` (#451, #456).
+                        for delivery_id in
+                            hold_queued_provider_turns(&transaction, &thread_id, &created_at)?
+                        {
+                            let (message_id, provider, mode, detail, state, provider_instance_id) =
+                                transaction.query_row(
+                                    "SELECT message_id, provider_kind, mode, last_error, state, provider_instance_id FROM provider_turn_outbox WHERE command_id = ?",
+                                    [&delivery_id],
+                                    |row| {
+                                        Ok((
+                                            row.get::<_, String>(0)?,
+                                            row.get::<_, String>(1)?,
+                                            row.get::<_, String>(2)?,
+                                            row.get::<_, Option<String>>(3)?,
+                                            row.get::<_, String>(4)?,
+                                            row.get::<_, String>(5)?,
+                                        ))
+                                    },
+                                )?;
+                            event_list.push(make_event(
+                                "thread.turn-delivery-updated",
+                                "thread",
+                                &thread_id,
+                                &created_at,
+                                &command_id,
+                                json!({ "deliveryCommandId": delivery_id }),
+                                json!({
+                                    "threadId": thread_id,
+                                    "messageId": message_id,
+                                    "state": state,
+                                    "provider": provider,
+                                    "mode": mode,
+                                    "held": true,
+                                    "detail": detail,
+                                    "updatedAt": created_at,
+                                    "delivery": delivery_value(
+                                        &state,
+                                        &provider,
+                                        &provider_instance_id,
+                                        &mode,
+                                        true,
+                                        detail.as_deref(),
+                                    ),
+                                }),
+                            ));
+                        }
+                        "interrupted"
+                    } else {
+                        status.as_str()
+                    };
+                    if fence.expire_remaining_requests {
+                        // A confirmed-absent non-resumable driver cannot answer ANY other open
+                        // ask on this generation — even when the session was already `ready`.
+                        for (kind, req_id, turn_id) in
+                            open_requests_of_thread(&transaction, &thread_id)?
+                        {
+                            if settled_request_id.as_deref() == Some(req_id.as_str()) {
+                                continue;
+                            }
+                            event_list.push(make_event(
+                                "thread.activity-appended",
+                                "thread",
+                                &thread_id,
+                                &created_at,
+                                &command_id,
+                                json!({ "requestId": req_id }),
+                                json!({
+                                    "threadId": thread_id,
+                                    "activity": {
+                                        "id": format!("{kind}:{req_id}:{command_id}"),
+                                        "tone": "approval",
+                                        "kind": kind,
+                                        "summary": request_expiry_summary(kind),
+                                        "payload": {
+                                            "requestId": req_id,
+                                            "reason": "session-ended",
+                                            "sessionStatus": settled_status,
+                                        },
+                                        "turnId": turn_id,
+                                        "createdAt": created_at,
+                                    },
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+            if event_list.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut committed = Vec::with_capacity(event_list.len());
+            for planned in event_list {
+                let saved = append_event_tx(&transaction, planned)?;
+                let mut projection_context = ProjectionContext::new(ProjectionMode::Legacy);
+                for projector in PROJECTOR_NAMES {
+                    hooks
+                        .maybe_fail(projector, &saved.event.event_type)
+                        .map_err(projector_failure_to_persistence)?;
+                    apply_projector_tx(&transaction, projector, &saved, &mut projection_context)?;
+                    upsert_projection_state_tx(
+                        &transaction,
+                        projector,
+                        saved.sequence,
+                        &saved.event.occurred_at,
+                    )?;
+                }
+                if saved.event.aggregate_kind == "thread" {
+                    rebuild_thread_derived_fields_tx(&transaction, &saved.event.aggregate_id)?;
+                }
+                committed.push(saved);
+            }
+            transaction.commit()?;
+            Ok(committed)
+        })
+        .await
+        .map_err(|error| OrchestrationError::Persistence(Arc::new(error)))?;
+    let did_commit = !committed.is_empty();
+    for saved in committed {
+        let _ = events.send(saved);
+    }
+    Ok(did_commit)
 }
 
 /// Activities expiring every request still open on `thread_id` when `cause` proves nobody can
@@ -8927,7 +9765,23 @@ fn apply_activities_projector_tx(
             kind,
             required_str(activity, "summary")?,
             {
-                let activity_payload = activity.get("payload").cloned().unwrap_or(Value::Null);
+                let mut activity_payload = activity.get("payload").cloned().unwrap_or(Value::Null);
+                if matches!(
+                    kind.as_str(),
+                    "approval.requested"
+                        | "approval.resolved"
+                        | "approval.expired"
+                        | "provider.approval.respond.failed"
+                        | "user-input.requested"
+                        | "user-input.resolved"
+                        | "user-input.expired"
+                        | "provider.user-input.respond.failed"
+                ) {
+                    crate::persistence::merge_pending_request_activity_metadata(
+                        &mut activity_payload,
+                        &event.event.metadata,
+                    );
+                }
                 json_string(&activity_payload)?
             },
             activity.get("sequence").and_then(Value::as_i64).unwrap_or(event.sequence),
@@ -9321,35 +10175,48 @@ fn apply_pending_approvals_projector_tx(
         .event_type
         .as_str()
     {
-        "thread.approval-response-requested" => (
-            required_str(payload, "requestId")?,
-            required_str(payload, "threadId")?,
-            None,
-            "resolved".to_owned(),
-            optional_string(payload.get("decision")),
-            required_str(payload, "createdAt")?,
-            Some(required_str(payload, "createdAt")?),
-        ),
+        // Do NOT prematurely settle `projection_pending_approvals` on
+        // `thread.approval-response-requested` before provider delivery succeeds; only
+        // authoritative `approval.resolved`, `approval.expired`, or stale
+        // `provider.approval.respond.failed` activities settle the projection row.
+        "thread.approval-response-requested" => return Ok(()),
         "thread.activity-appended" => {
             let activity = payload
                 .get("activity")
                 .ok_or_else(|| PersistenceError::Corrupt("missing activity payload".to_owned()))?;
             let kind = required_str(activity, "kind")?;
+            let thread_id = required_str(payload, "threadId")?;
             // A refused answer the provider calls stale settles the request while the
             // session still runs; an expiry settles it once the session left `running`.
             let settles = match kind.as_str() {
                 "approval.requested" | "approval.resolved" => false,
                 "approval.expired" => true,
-                "provider.approval.respond.failed" => activity
-                    .pointer("/payload/detail")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_stale_approval_failure),
+                // Non-stale response failures fall through to `_ => return Ok(())` so they keep
+                // existing pending/resolved state intact without reopening a resolved approval or
+                // rewriting its created_at fence.
+                "provider.approval.respond.failed"
+                    if activity
+                        .pointer("/payload/detail")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_stale_approval_failure) =>
+                {
+                    true
+                }
                 _ => return Ok(()),
             };
             if settles {
                 let Some(request_id) = activity
                     .pointer("/payload/requestId")
                     .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        event
+                            .event
+                            .metadata
+                            .get("requestId")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    })
                 else {
                     return Ok(());
                 };
@@ -9359,20 +10226,28 @@ fn apply_pending_approvals_projector_tx(
                     ("resolved", Some("stale"))
                 };
                 transaction.execute(
-                        "UPDATE projection_pending_approvals SET status = ?, decision = COALESCE(?, decision), resolved_at = ? WHERE request_id = ? AND status = 'pending'",
-                        params![status, decision, required_str(activity, "createdAt")?, request_id],
-                    )?;
+                    "UPDATE projection_pending_approvals SET status = ?, decision = COALESCE(?, decision), resolved_at = ? WHERE thread_id = ? AND request_id = ? AND status = 'pending'",
+                    params![
+                        status,
+                        decision,
+                        required_str(activity, "createdAt")?,
+                        thread_id,
+                        request_id
+                    ],
+                )?;
                 return Ok(());
             }
             let request_id = activity
                 .pointer("/payload/requestId")
                 .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
                 .or_else(|| {
                     event
                         .event
                         .metadata
                         .get("requestId")
                         .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
                 })
                 .ok_or_else(|| {
                     PersistenceError::Corrupt("approval activity missing requestId".to_owned())
@@ -9382,7 +10257,7 @@ fn apply_pending_approvals_projector_tx(
             let resolved = kind == "approval.resolved";
             (
                 request_id,
-                required_str(payload, "threadId")?,
+                thread_id,
                 optional_string(activity.get("turnId")),
                 if resolved { "resolved" } else { "pending" }.to_owned(),
                 if resolved {
@@ -9398,27 +10273,32 @@ fn apply_pending_approvals_projector_tx(
     };
     let existing = transaction
         .query_row(
-            "SELECT thread_id, turn_id, status, created_at FROM projection_pending_approvals WHERE request_id = ?",
-            [&request_id],
+            "SELECT thread_id, turn_id, status, created_at FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
+            params![&thread_id, &request_id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
         )
         .optional()?;
-    if status == "pending" && existing.as_ref().is_some_and(|row| row.2 == "resolved") {
-        return Ok(());
-    }
+    let (next_turn_id, next_created_at) = if status == "pending" {
+        (turn_id, created_at)
+    } else {
+        (
+            existing.as_ref().and_then(|row| row.1.clone()).or(turn_id),
+            existing.as_ref().map_or(created_at, |row| row.3.clone()),
+        )
+    };
     transaction.execute(
         "INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (request_id) DO UPDATE SET \
-           thread_id = excluded.thread_id, turn_id = excluded.turn_id, status = excluded.status, decision = excluded.decision, \
+         ON CONFLICT (thread_id, request_id) DO UPDATE SET \
+           turn_id = excluded.turn_id, status = excluded.status, decision = excluded.decision, \
            created_at = excluded.created_at, resolved_at = excluded.resolved_at",
         params![
             request_id,
             existing.as_ref().map_or(thread_id, |row| row.0.clone()),
-            existing.as_ref().and_then(|row| row.1.clone()).or(turn_id),
+            next_turn_id,
             status,
             decision,
-            existing.as_ref().map_or(created_at, |row| row.3.clone()),
+            next_created_at,
             resolved_at,
         ],
     )?;
@@ -10137,6 +11017,10 @@ pub async fn load_thread_snapshot(
         .map_err(wrap_persistence)?
         .into_iter()
         .collect();
+    snapshot.approvals = repositories
+        .list_pending_approvals_by_thread(thread_id.clone())
+        .await
+        .map_err(wrap_persistence)?;
     snapshot.proposed_plans = repositories
         .list_proposed_plans_by_thread(thread_id.clone())
         .await
@@ -15364,16 +16248,45 @@ mod tests {
                 apply_pending_approvals_projector_tx(
                     &transaction,
                     &projector_event(
-                        "thread.approval-response-requested",
+                        "thread.activity-appended",
                         json!({
-                            "requestId":"resolved-request",
                             "threadId":"projector-thread",
-                            "decision":"approved",
-                            "createdAt":CREATED_AT
+                            "activity":{
+                                "id":"approval-resolved-activity",
+                                "kind":"approval.resolved",
+                                "createdAt":CREATED_AT,
+                                "payload":{"decision":"accept"}
+                            }
+                        }),
+                        json!({"requestId":"resolved-request"}),
+                    ),
+                )?;
+                // A non-stale response failure must never reopen a resolved approval or overwrite
+                // its created_at fence (Claude Opus 5.5 review finding).
+                apply_pending_approvals_projector_tx(
+                    &transaction,
+                    &projector_event(
+                        "thread.activity-appended",
+                        json!({
+                            "threadId":"projector-thread",
+                            "activity":{
+                                "id":"approval-non-stale-failure",
+                                "kind":"provider.approval.respond.failed",
+                                "createdAt":"2026-07-10T10:05:00.000Z",
+                                "payload":{"requestId":"resolved-request","detail":"HTTP 500"}
+                            }
                         }),
                         json!({}),
                     ),
                 )?;
+                let (status_after_failure, created_after_failure): (String, String) = transaction
+                    .query_row(
+                        "SELECT status, created_at FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
+                        params!["projector-thread", "resolved-request"],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                assert_eq!(status_after_failure, "resolved");
+                assert_eq!(created_after_failure, CREATED_AT);
                 apply_pending_approvals_projector_tx(
                     &transaction,
                     &projector_event(
@@ -15390,12 +16303,14 @@ mod tests {
                         json!({"requestId":"resolved-request"}),
                     ),
                 )?;
+                // A later approval.requested in sequence order reusing the same (thread_id, request_id)
+                // reopens the row to pending (#451, #456).
                 let status: String = transaction.query_row(
-                    "SELECT status FROM projection_pending_approvals WHERE request_id = ?",
-                    ["resolved-request"],
+                    "SELECT status FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
+                    params!["projector-thread", "resolved-request"],
                     |row| row.get(0),
                 )?;
-                assert_eq!(status, "resolved");
+                assert_eq!(status, "pending");
 
                 let missing_request_id = apply_pending_approvals_projector_tx(
                     &transaction,
@@ -16581,6 +17496,26 @@ mod timestamp_tie_tests {
             )
             .await
             .expect("thread created");
+        engine
+            .dispatch(
+                serde_json::from_value(json!({
+                    "type": "thread.activity.append",
+                    "commandId": "ask-req-1",
+                    "threadId": "thread-1",
+                    "activity": {
+                        "id": "ask-req-1",
+                        "tone": "info",
+                        "kind": "user-input.requested",
+                        "summary": "Need input",
+                        "payload": { "requestId": "req-1", "questions": [] },
+                        "createdAt": "2026-11-28T00:00:01.500Z"
+                    },
+                    "createdAt": "2026-11-28T00:00:01.500Z"
+                }))
+                .expect("ask req-1"),
+            )
+            .await
+            .expect("req-1 appended");
         engine
             .dispatch(
                 serde_json::from_value(json!({

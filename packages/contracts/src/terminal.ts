@@ -137,10 +137,19 @@ export type TerminalAttachInput = typeof TerminalAttachInput.Type;
  */
 const TerminalUserInputClaim = Schema.optional(Schema.NullOr(TerminalSizeClaimSchema));
 
+export const TerminalInputEncoding = Schema.Literals(["utf8", "base64"]);
+export type TerminalInputEncoding = typeof TerminalInputEncoding.Type;
+
 export const TerminalWriteInput = Schema.Struct({
   ...TerminalSessionInput.fields,
   data: Schema.String.check(Schema.isNonEmpty()).check(Schema.isMaxLength(65_536)),
   userInputClaim: TerminalUserInputClaim,
+  /**
+   * Optional payload encoding (`"utf8"` default, or `"base64"` for raw byte-preserving PTY
+   * input such as xterm `onBinary` mouse reports). Sent only to servers advertising
+   * `terminalBinaryInput` (#461).
+   */
+  encoding: Schema.optional(TerminalInputEncoding),
 });
 export type TerminalWriteInput = Schema.Codec.Encoded<typeof TerminalWriteInput>;
 
@@ -172,6 +181,12 @@ export const TerminalWriteInputFrame = Schema.Struct({
    * `"commit"` writes the assembled paste atomically to the PTY.
    */
   pasteStage: Schema.optional(TerminalPasteStage),
+  /**
+   * Optional payload encoding (`"utf8"` default, or `"base64"` for raw byte-preserving PTY
+   * input such as xterm `onBinary` mouse reports). Sent only to servers advertising
+   * `terminalBinaryInput` (#461).
+   */
+  encoding: Schema.optional(TerminalInputEncoding),
 });
 export type TerminalWriteInputFrame = typeof TerminalWriteInputFrame.Type;
 

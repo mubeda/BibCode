@@ -1,5 +1,12 @@
-import { type TurnId } from "@bibcode/contracts";
-import { memo, useCallback, useMemo, useState } from "react";
+import { type EnvironmentId, type ScopedThreadRef, type TurnId } from "@bibcode/contracts";
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { type TurnDiffFileChange } from "../../types";
 import {
   buildTurnDiffTree,
@@ -8,6 +15,11 @@ import {
 } from "../../lib/turnDiffTree";
 import { ChevronRightIcon, FolderIcon, FolderClosedIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
+import { joinWorkspacePath } from "../files/FileTreeContextMenu.logic";
+import {
+  isContextMenuKeyboardShortcut,
+  useWorkspaceFileContextMenu,
+} from "../files/useWorkspaceFileContextMenu";
 import { DiffStatLabel, hasNonZeroStat } from "./DiffStatLabel";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { Button } from "../ui/button";
@@ -21,6 +33,10 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
   resolvedTheme: "light" | "dark";
   onToggleAllDirectories: () => void;
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
+  environmentId?: EnvironmentId | undefined;
+  threadRef?: ScopedThreadRef | undefined;
+  workspaceRoot?: string | undefined;
+  isPrimaryEnvironment?: boolean | undefined;
 }) {
   const {
     turnId,
@@ -29,6 +45,10 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
     resolvedTheme,
     onToggleAllDirectories,
     onOpenTurnDiff,
+    environmentId,
+    threadRef,
+    workspaceRoot,
+    isPrimaryEnvironment,
   } = props;
   const summaryStat = useMemo(() => summarizeTurnDiffStats(files), [files]);
 
@@ -74,20 +94,115 @@ export const ChangedFilesCard = memo(function ChangedFilesCard(props: {
           allDirectoriesExpanded={allDirectoriesExpanded}
           resolvedTheme={resolvedTheme}
           onOpenTurnDiff={onOpenTurnDiff}
+          environmentId={environmentId}
+          threadRef={threadRef}
+          workspaceRoot={workspaceRoot}
+          isPrimaryEnvironment={isPrimaryEnvironment}
         />
       </div>
     </div>
   );
 });
 
-export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
+interface ChangedFilesTreeProps {
   turnId: TurnId;
   files: ReadonlyArray<TurnDiffFileChange>;
   allDirectoriesExpanded: boolean;
   resolvedTheme: "light" | "dark";
   onOpenTurnDiff: (turnId: TurnId, filePath?: string) => void;
-}) {
-  const { files, allDirectoriesExpanded, onOpenTurnDiff, resolvedTheme, turnId } = props;
+  environmentId?: EnvironmentId | undefined;
+  threadRef?: ScopedThreadRef | undefined;
+  workspaceRoot?: string | undefined;
+  isPrimaryEnvironment?: boolean | undefined;
+}
+
+export const ChangedFilesTree = memo(function ChangedFilesTree(props: ChangedFilesTreeProps) {
+  const resolvedEnvironmentId = props.environmentId ?? props.threadRef?.environmentId;
+  if (resolvedEnvironmentId !== undefined) {
+    return (
+      <ChangedFilesTreeWithContextMenu {...props} resolvedEnvironmentId={resolvedEnvironmentId} />
+    );
+  }
+  return <ChangedFilesTreeInner {...props} />;
+});
+
+function ChangedFilesTreeWithContextMenu(
+  props: ChangedFilesTreeProps & { resolvedEnvironmentId: EnvironmentId },
+) {
+  const {
+    resolvedEnvironmentId,
+    threadRef,
+    workspaceRoot,
+    isPrimaryEnvironment,
+    turnId,
+    onOpenTurnDiff,
+  } = props;
+  const { showWorkspaceFileContextMenu, openFromKeyboard } = useWorkspaceFileContextMenu({
+    environmentId: resolvedEnvironmentId,
+    threadRef: threadRef ?? null,
+    workspaceRoot: workspaceRoot ?? null,
+    hasWorkspace: Boolean(workspaceRoot && workspaceRoot.trim().length > 0),
+    ...(isPrimaryEnvironment !== undefined ? { isPrimaryEnvironment } : {}),
+  });
+
+  const buildRequest = useCallback(
+    (relativePath: string) => ({
+      target: {
+        fullPath: workspaceRoot ? joinWorkspacePath(workspaceRoot, relativePath) : relativePath,
+        relativePath,
+      },
+      includeViewDiff: true,
+      onViewDiff: () => onOpenTurnDiff(turnId, relativePath),
+    }),
+    [onOpenTurnDiff, turnId, workspaceRoot],
+  );
+
+  const handleFileContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>, relativePath: string) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void showWorkspaceFileContextMenu({
+        ...buildRequest(relativePath),
+        position: { x: event.clientX, y: event.clientY },
+      });
+    },
+    [buildRequest, showWorkspaceFileContextMenu],
+  );
+
+  const handleFileKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>, relativePath: string) => {
+      if (!isContextMenuKeyboardShortcut(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void openFromKeyboard(event.currentTarget, buildRequest(relativePath));
+    },
+    [buildRequest, openFromKeyboard],
+  );
+
+  return (
+    <ChangedFilesTreeInner
+      {...props}
+      onFileContextMenu={handleFileContextMenu}
+      onFileKeyDown={handleFileKeyDown}
+    />
+  );
+}
+
+const ChangedFilesTreeInner = memo(function ChangedFilesTreeInner(
+  props: ChangedFilesTreeProps & {
+    onFileContextMenu?: (event: ReactMouseEvent<HTMLButtonElement>, path: string) => void;
+    onFileKeyDown?: (event: ReactKeyboardEvent<HTMLButtonElement>, path: string) => void;
+  },
+) {
+  const {
+    files,
+    allDirectoriesExpanded,
+    onOpenTurnDiff,
+    resolvedTheme,
+    turnId,
+    onFileContextMenu,
+    onFileKeyDown,
+  } = props;
   const treeNodes = useMemo(() => buildTurnDiffTree(files), [files]);
   const hasDirectoryNodes = treeNodes.some((node) => node.kind === "directory");
   const expansionStateKey = `${turnId}\u0000${allDirectoriesExpanded ? "expanded" : "collapsed"}`;
@@ -172,6 +287,10 @@ export const ChangedFilesTree = memo(function ChangedFilesTree(props: {
         className="group flex w-full items-center gap-1.5 rounded-xl py-1 pr-3 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
         style={{ paddingLeft: `${leftPadding}px` }}
         onClick={() => onOpenTurnDiff(turnId, node.path)}
+        onContextMenu={
+          onFileContextMenu ? (event) => onFileContextMenu(event, node.path) : undefined
+        }
+        onKeyDown={onFileKeyDown ? (event) => onFileKeyDown(event, node.path) : undefined}
       >
         {hasDirectoryNodes || depth > 0 ? (
           <span aria-hidden="true" className="size-3.5 shrink-0" />

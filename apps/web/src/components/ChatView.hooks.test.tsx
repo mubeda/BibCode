@@ -6506,11 +6506,12 @@ describe("ChatView pending user input", () => {
     )("question-1", "custom answer", 13, 13, false);
 
     // Both handlers wrote draft answers for the request; in-card editing does not hijack composer focus.
+    const openingKey = `${threadKey}::request-1::event-1`;
     const answerWrites = h.setStateCalls.filter(
       (call) =>
         typeof call.applied === "object" &&
         call.applied !== null &&
-        "request-1" in (call.applied as Record<string, unknown>),
+        openingKey in (call.applied as Record<string, unknown>),
     );
     expect(answerWrites.length).toBeGreaterThanOrEqual(2);
     expect(focusAtCalls).toEqual([]);
@@ -6519,7 +6520,9 @@ describe("ChatView pending user input", () => {
   it("advances through questions and submits answers on the last one", async () => {
     seedConnectedServerThread(threadWithQuestions(1));
     seedHostState("pendingUserInputAnswersByRequestId", {
-      "request-1": { "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] } },
+      [`${threadKey}::request-1::event-1`]: {
+        "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] },
+      },
     });
     renderServerRoute();
     installComposerHandle();
@@ -6544,10 +6547,12 @@ describe("ChatView pending user input", () => {
   it("decouples onSend from pending clarifying questions and preserves question picks (#430 D9)", async () => {
     seedConnectedServerThread(threadWithQuestions(2));
     seedHostState("pendingUserInputAnswersByRequestId", {
-      "request-1": { "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] } },
+      [`${threadKey}::request-1::event-1`]: {
+        "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] },
+      },
     });
     seedHostState("pendingUserInputCollapsedByRequestId", {
-      "request-1": true,
+      [`${threadKey}::request-1::event-1`]: true,
     });
     renderServerRoute();
     const { promptRef } = installComposerHandle();
@@ -6563,7 +6568,9 @@ describe("ChatView pending user input", () => {
   it("dispatches skipped and cancelled dispositions from card Skip and Close actions (#430)", async () => {
     seedConnectedServerThread(threadWithQuestions(2));
     seedHostState("pendingUserInputAnswersByRequestId", {
-      "request-1": { "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] } },
+      [`${threadKey}::request-1::event-1`]: {
+        "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] },
+      },
     });
     renderServerRoute();
     installComposerHandle();
@@ -6621,6 +6628,209 @@ describe("ChatView pending user input", () => {
     });
   });
 
+  it("dispatches skipped on X for non-cancellable providers and recomputes two-blocker settlement per requestId (#451, #456)", async () => {
+    const twoQuestionsThread = makeThread({
+      activities: [
+        {
+          id: EventId.make("act-q1"),
+          tone: "info",
+          kind: "user-input.requested",
+          summary: "Q1",
+          turnId: TurnId.make("turn-1"),
+          sequence: 1,
+          createdAt: "2026-12-04T00:00:01.000Z",
+          payload: {
+            requestId: "req-1",
+            questions: [
+              {
+                id: "q1",
+                header: "H1",
+                question: "First?",
+                options: [{ label: "Yes", description: "y" }],
+              },
+            ],
+          },
+        },
+        {
+          id: EventId.make("act-q2"),
+          tone: "info",
+          kind: "user-input.requested",
+          summary: "Q2",
+          turnId: TurnId.make("turn-1"),
+          sequence: 2,
+          createdAt: "2026-12-04T00:00:02.000Z",
+          payload: {
+            requestId: "req-2",
+            questions: [
+              {
+                id: "q2",
+                header: "H2",
+                question: "Second?",
+                options: [{ label: "No", description: "n" }],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    seedConnectedServerThread(twoQuestionsThread);
+
+    // 1. responseInFlight preserves req-1 (never clears the card).
+    h.commandResults["thread.respondToUserInput"] = () =>
+      AsyncResult.failure(
+        Cause.fail({
+          _tag: "OrchestrationDispatchCommandError",
+          message: "Response already in flight",
+          pendingRequestDisposition: "responseInFlight",
+        }),
+      );
+    renderServerRoute();
+    installComposerHandle();
+    const initialComposer = capturedProps("chatComposer");
+    expect(initialComposer["activePendingUserInputCanCancel"]).toBe(false);
+    expect(initialComposer["activePendingUserInputCanSkipAll"]).toBe(true);
+
+    // Clicking X on non-cancellable provider with canSkipAll dispatches disposition: "skipped".
+    (initialComposer["onCancelActivePendingUserInput"] as () => void)();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(commandCallsFor("thread.respondToUserInput")).toHaveLength(1);
+    expect(commandCallsFor("thread.respondToUserInput")[0]?.input).toMatchObject({
+      input: { requestId: "req-1", disposition: "skipped", answers: {} },
+    });
+    renderServerRoute();
+    expect(
+      (
+        capturedProps("chatComposer")["pendingUserInputs"] as ReadonlyArray<{ requestId: string }>
+      ).map((entry) => entry.requestId),
+    ).toEqual(["req-1", "req-2"]);
+
+    // 2. staleRequestSettled clears ONLY req-1, exposes req-2, and keeps composer hold active.
+    h.commandResults["thread.respondToUserInput"] = () =>
+      AsyncResult.failure(
+        Cause.fail({
+          _tag: "OrchestrationDispatchCommandError",
+          message: "Unknown pending user-input request req-1",
+          pendingRequestDisposition: "staleRequestSettled",
+        }),
+      );
+    (capturedProps("chatComposer")["onCancelActivePendingUserInput"] as () => void)();
+    await Promise.resolve();
+    await Promise.resolve();
+    const firstSettleWrite = h.setStateCalls.find(
+      (call) =>
+        Array.isArray(call.applied) &&
+        (call.applied as ReadonlyArray<unknown>).includes(`${threadKey}::req-1::act-q1`),
+    );
+    expect(firstSettleWrite).toBeDefined();
+    h.stateSeeds.set(firstSettleWrite!.index, {
+      value: firstSettleWrite!.applied,
+      expectInitial: (v) => Array.isArray(v) && v.length === 0,
+    });
+    renderServerRoute();
+    const afterFirstSettled = capturedProps("chatComposer");
+    expect(
+      (afterFirstSettled["pendingUserInputs"] as ReadonlyArray<{ requestId: string }>).map(
+        (entry) => entry.requestId,
+      ),
+    ).toEqual(["req-2"]);
+
+    // 3. Settling req-2 clears the last blocker and unlocks composer immediately.
+    (afterFirstSettled["onCancelActivePendingUserInput"] as () => void)();
+    await Promise.resolve();
+    await Promise.resolve();
+    const secondSettleWrite = h.setStateCalls.find(
+      (call) =>
+        call.index === firstSettleWrite!.index &&
+        Array.isArray(call.applied) &&
+        (call.applied as ReadonlyArray<unknown>).includes(`${threadKey}::req-2::act-q2`),
+    );
+    expect(secondSettleWrite).toBeDefined();
+    h.stateSeeds.set(firstSettleWrite!.index, {
+      value: secondSettleWrite!.applied,
+      expectInitial: (v) => Array.isArray(v) && v.length === 0,
+    });
+    renderServerRoute();
+    expect(
+      capturedProps("chatComposer")["pendingUserInputs"] as ReadonlyArray<{ requestId: string }>,
+    ).toEqual([]);
+  });
+
+  it("settles lost-session approval on Cancel turn when interrupt returns staleRequestSettled (#451, #456)", async () => {
+    const approvalThread = makeThread({
+      activities: [
+        {
+          id: EventId.make("act-apr-1"),
+          tone: "approval",
+          kind: "approval.requested",
+          summary: "Approve?",
+          turnId: TurnId.make("turn-1"),
+          sequence: 1,
+          createdAt: "2026-12-04T00:00:01.000Z",
+          payload: { requestId: "apr-1", requestKind: "command" },
+        },
+      ],
+    });
+    seedConnectedServerThread(approvalThread);
+    h.commandResults["thread.interruptTurn"] = () =>
+      AsyncResult.failure(
+        Cause.fail({
+          _tag: "OrchestrationDispatchCommandError",
+          message: "Session stale",
+          pendingRequestDisposition: "staleRequestSettled",
+        }),
+      );
+    renderServerRoute();
+    const composer = capturedProps("chatComposer");
+    expect(composer["activePendingApproval"]).toMatchObject({ requestId: "apr-1" });
+    await (
+      composer["onRespondToApproval"] as (
+        id: ApprovalRequestId,
+        decision: string,
+      ) => Promise<unknown>
+    )(ApprovalRequestId.make("apr-1"), "cancel");
+    const cancelSettleWrite = h.setStateCalls.find(
+      (call) =>
+        Array.isArray(call.applied) &&
+        (call.applied as ReadonlyArray<unknown>).includes(`${threadKey}::apr-1::act-apr-1`),
+    );
+    expect(cancelSettleWrite).toBeDefined();
+    h.stateSeeds.set(cancelSettleWrite!.index, {
+      value: cancelSettleWrite!.applied,
+      expectInitial: (v) => Array.isArray(v) && v.length === 0,
+    });
+    renderServerRoute();
+    expect(capturedProps("chatComposer")["activePendingApproval"]).toBeNull();
+  });
+
+  it("question card Stop turn interrupts without cancelling queued messages (#451, #456)", async () => {
+    seedConnectedServerThread(
+      makeThread({
+        activities: threadWithQuestions(1).activities,
+        messages: [
+          {
+            id: MessageId.make("queued-1"),
+            role: "user",
+            text: "follow up",
+            turnId: null,
+            streaming: false,
+            createdAt: "2026-12-04T00:00:05.000Z",
+            updatedAt: "2026-12-04T00:00:05.000Z",
+            delivery: {
+              state: "queued",
+              provider: ProviderDriverKind.make("claudeAgent"),
+              held: true,
+            },
+          },
+        ],
+      }),
+    );
+    renderServerRoute();
+    await (capturedProps("chatComposer")["onStopTurnForPendingUserInput"] as () => Promise<void>)();
+    expect(commandCallsFor("thread.interruptTurn")).toHaveLength(1);
+    expect(commandCallsFor("thread.resolveDelivery")).toHaveLength(0);
+  });
+
   it("keeps the active question index stable while typing in a multi-question card and gates disposition on older servers", () => {
     // 1. Typing 1 character into question 1 locks activePendingQuestionIndex at 0 (no mid-answer jump).
     seedConnectedServerThread(threadWithQuestions(2));
@@ -6638,7 +6848,7 @@ describe("ChatView pending user input", () => {
         call.index === 13 &&
         typeof call.applied === "object" &&
         call.applied !== null &&
-        (call.applied as Record<string, unknown>)["request-1"] === 0,
+        (call.applied as Record<string, unknown>)[`${threadKey}::request-1::event-1`] === 0,
     );
     expect(indexWrites.length).toBeGreaterThanOrEqual(1);
 
@@ -6751,7 +6961,9 @@ describe("ChatView pending user input", () => {
   it("reports user-input submission failures as thread errors", async () => {
     seedConnectedServerThread(threadWithQuestions(1));
     seedHostState("pendingUserInputAnswersByRequestId", {
-      "request-1": { "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] } },
+      [`${threadKey}::request-1::event-1`]: {
+        "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] },
+      },
     });
     h.commandResults["thread.respondToUserInput"] = () =>
       AsyncResult.failure(Cause.fail(new Error("input rejected")));
@@ -6857,7 +7069,9 @@ describe("ChatView pending user input", () => {
   it("uses generic messages for opaque approval and user-input failures", async () => {
     seedConnectedServerThread(threadWithQuestions(1));
     seedHostState("pendingUserInputAnswersByRequestId", {
-      "request-1": { "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] } },
+      [`${threadKey}::request-1::event-1`]: {
+        "question-1": { customAnswer: "", selectedOptionLabels: ["Yes"] },
+      },
     });
     h.commandResults["thread.interruptTurn"] = () =>
       AsyncResult.failure(Cause.fail("opaque cancel"));

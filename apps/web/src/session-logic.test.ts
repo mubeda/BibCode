@@ -14,6 +14,7 @@ import {
   derivePhase,
   derivePendingApprovals,
   derivePendingUserInputs,
+  STALE_PENDING_REQUEST_FAILURE_PHRASES,
   deriveTimelineEntries,
   deriveWorkLogEntries,
   findLatestProposedPlan,
@@ -90,6 +91,7 @@ describe("derivePendingApprovals", () => {
     expect(derivePendingApprovals(activities)).toEqual([
       {
         requestId: "req-1",
+        activityId: "approval-open",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
         detail: "bun run lint",
@@ -116,6 +118,7 @@ describe("derivePendingApprovals", () => {
     expect(derivePendingApprovals(activities)).toEqual([
       {
         requestId: "req-request-type",
+        activityId: "approval-open-request-type",
         requestKind: "command",
         createdAt: "2026-02-23T00:00:01.000Z",
         detail: "pwd",
@@ -385,6 +388,7 @@ describe("derivePendingUserInputs", () => {
     expect(derivePendingUserInputs(activities)).toEqual([
       {
         requestId: "req-user-input-1",
+        activityId: "user-input-open",
         createdAt: "2026-02-23T00:00:01.000Z",
         questions: [
           {
@@ -1990,7 +1994,7 @@ describe("session display helpers", () => {
 });
 
 describe("malformed orchestration payload handling", () => {
-  it("ignores approvals without complete request identity and kind", () => {
+  it("ignores approvals without valid requestId and preserves unknown-kind approvals visibly (#451, #456)", () => {
     const activities = [
       makeActivity({ kind: "approval.requested", payload: {} }),
       makeActivity({
@@ -2017,10 +2021,46 @@ describe("malformed orchestration payload handling", () => {
     ];
 
     expect(derivePendingApprovals(activities)).toEqual([
+      expect.objectContaining({ requestId: "missing-kind", requestKind: "unknown" }),
       expect.objectContaining({ requestId: "dynamic", requestKind: "command" }),
       expect.objectContaining({ requestId: "read", requestKind: "file-read" }),
       expect.objectContaining({ requestId: "change", requestKind: "file-change" }),
+      expect.objectContaining({ requestId: "unknown", requestKind: "unknown" }),
     ]);
+  });
+
+  it("clears stale approval and user-input cards on every canonical stale-request phrase (#451, #456)", () => {
+    for (const [idx, phrase] of STALE_PENDING_REQUEST_FAILURE_PHRASES.entries()) {
+      const aprId = `apr-lost-${idx}`;
+      const qId = `q-lost-${idx}`;
+      const activities = [
+        makeActivity({
+          id: `a1-${idx}`,
+          kind: "approval.requested",
+          payload: { requestId: aprId, requestKind: "command" },
+        }),
+        makeActivity({
+          id: `a2-${idx}`,
+          kind: "provider.approval.respond.failed",
+          payload: { requestId: aprId, detail: `Detail: ${phrase}` },
+        }),
+        makeActivity({
+          id: `q1-${idx}`,
+          kind: "user-input.requested",
+          payload: {
+            requestId: qId,
+            questions: [{ id: "k", header: "H", question: "Q?", options: [] }],
+          },
+        }),
+        makeActivity({
+          id: `q2-${idx}`,
+          kind: "provider.user-input.respond.failed",
+          payload: { requestId: qId, detail: `Detail: ${phrase}` },
+        }),
+      ];
+      expect(derivePendingApprovals(activities)).toEqual([]);
+      expect(derivePendingUserInputs(activities)).toEqual([]);
+    }
   });
 
   it("keeps only fully structured user-input questions and options", () => {
@@ -2056,6 +2096,7 @@ describe("malformed orchestration payload handling", () => {
     expect(derivePendingUserInputs(activities)).toEqual([
       {
         requestId: "mixed",
+        activityId: "activity-8",
         createdAt: "2026-02-23T00:00:00.000Z",
         questions: [
           {
@@ -2102,6 +2143,7 @@ describe("malformed orchestration payload handling", () => {
     expect(derivePendingUserInputs(activities)).toEqual([
       {
         requestId: "req-optionless",
+        activityId: "activity-9",
         createdAt: "2026-02-23T00:00:00.000Z",
         questions: [
           {

@@ -52,8 +52,14 @@ serves both the chat and the terminal.
 
 ## Chat
 
-BiBCode starts `agy acp` in the thread's checkout and streams replies, tool
-activity, and approval requests like the other chat providers.
+BiBCode starts `agy acp` in the thread's checkout (passing
+`--process-per-session` when BiBCode's built-in HTTP MCP server is configured so
+Antigravity exposes HTTP MCP support) and streams replies, tool activity, and
+approval requests like the other chat providers. When `agy acp` advertises HTTP
+MCP support (`agentCapabilities.mcpCapabilities.http: true`), BiBCode passes its
+built-in `bibcode` HTTP MCP server in `session/new`, `session/resume`, and
+`session/load`; when the CLI does not advertise HTTP MCP capability, BiBCode
+sends an empty `mcpServers` list and starts the session normally.
 
 - **Approval required:** BiBCode sets the CLI's `default` mode and refuses to
   start the session if the CLI does not confirm it.
@@ -88,13 +94,29 @@ an Antigravity Terminal once before the first chat.
 
 ## Quota and usage-limit notices
 
-Antigravity does not show a status-bar usage meter and BiBCode never spawns
-`agy -p "/usage"` or a usage-only `agy --version` probe. Instead, when the
-active `agy acp` chat session reports a quota or capacity limit (either as a
-single-line `⚠` quota notice or as a `session/prompt` quota error), BiBCode
-classifies it into an in-chat usage-limit notice showing the parsed reset time
-when present. ACP `usage_update` notifications continue to report the
-conversation's context-window tokens only.
+Antigravity supports both an **opt-in** status-bar usage meter and in-chat
+usage-limit notices:
+
+- **Opt-in status-bar usage meter:** Off by default. Enable **Show Antigravity
+  usage** in **Settings → Status bar** and grant **Antigravity usage access**
+  for the target environment (defaults to `ask`). BiBCode probes `agy --version`
+  (CLI 1.1.11+) and `agy --help` for `--settings` support, then runs
+  `agy --settings '{"disableSlashCommands":false}' -p "/usage" --output-format json`
+  in an isolated scratch directory so a persistent `disableSlashCommands: true`
+  setting can never fall back to a model prompt. If `--settings` is unsupported,
+  BiBCode skips `-p` and reports usage as unavailable. Refreshes obey a
+  server-enforced five-minute floor across automatic and manual refreshes and
+  poll only while the window is visible and focused. BiBCode never reads
+  Antigravity OAuth tokens, keyrings, or credential files and never calls
+  private quota HTTP endpoints. Servers that do not advertise
+  `antigravityUsageAccess` render the meter as unavailable and receive zero
+  Antigravity usage refresh RPCs.
+- **In-chat usage-limit notices:** When an active `agy acp` chat session reports
+  a quota or capacity limit (either as a single-line `⚠` quota notice or as a
+  `session/prompt` quota error), BiBCode classifies it into a single in-chat
+  usage-limit notice showing the parsed reset time when present. ACP
+  `usage_update` notifications continue to report the conversation's
+  context-window tokens only.
 
 ## Skills and slash commands
 
@@ -113,6 +135,38 @@ Reading the model list opens and closes one session in your account. BiBCode
 does that when you change Antigravity's settings, when you refresh providers by
 hand, and otherwise at most every five minutes.
 
+## Text generation
+
+When Antigravity is selected in **Settings → Text Generation** (defaulting to a
+Flash model), BiBCode supports user-clicked one-shot generation for:
+
+- **Commit messages** (`vcs.generateCommitMessage`) — strictly scoped to the
+  explicitly selected files (`filePaths` must be non-empty; empty or omitted
+  file selections are rejected with zero spawns).
+- **Pull request title and body** (`vcs.generatePullRequestContent`) — uses a
+  three-dot merge-base branch diff (`base...head`) plus the explicit pending
+  commit scope (`stagedIndex` or selected `paths`).
+- **Thread titles** (`orchestration.generateThreadTitle`) — accepts only
+  `{ threadId }` and reads persisted messages on the server.
+
+Each generation runs **at most one** supervised CLI process with
+`agy --input-format stream-json --output-format stream-json --mode plan --sandbox --disable-slash-commands --print-timeout 30s`,
+delivering a single fixed-template NDJSON user line over `stdin` (zero prompt
+or diff bytes in CLI arguments) from a canonical scratch directory outside every
+Git worktree. Clicking **Stop** cancels the RPC and immediately reaps the
+subprocess. Before spawning, BiBCode runs a fail-closed isolation pre-flight
+verifying sandbox availability, checkout placement outside default-exposed
+sandbox mounts, absence of enabled global/plugin/manifest/ancestor hooks or MCP
+servers, and absence of filesystem grants covering the checkout.
+
+### Clause 6(b) boundary
+
+BiBCode never exposes `agy` as a general model proxy or arbitrary-prompt
+endpoint. No RPC or MCP tool accepts a caller-supplied prompt to forward to
+`agy`, and MCP `git_generate_commit_message` remains strictly deterministic
+with zero LLM spawns even when Antigravity is selected. BiBCode runs no
+background generation and no automatic retry loops.
+
 ## Known limits
 
 - A session that cannot be resumed starts fresh.
@@ -124,16 +178,50 @@ hand, and otherwise at most every five minutes.
 
 ## Account terms
 
-Google's position on using the CLI from another application is not settled, and
-Google was not asked about it for BiBCode. The
-[Antigravity FAQ](https://antigravity.google/docs/faq) says that tools that wrap
-`agy` are not supported on consumer plans. A reply written on Google's behalf in
-its forum says the unmodified official ACP server is supported for interactive
-development by one person, which is how BiBCode uses it: your own unmodified CLI
-with your own sign-in. These two statements have not been reconciled, and whether a desktop app such as
-BiBCode counts is not established. An API key or an enterprise plan is the route
-Google supports officially. Read the FAQ and the
-[ACP page](https://antigravity.google/docs/cli/acp), check which plan covers your
-use, and decide for yourself before relying on it. Settings → Providers repeats
-the FAQ's statement on the Antigravity card while Antigravity is enabled or
-installed; it never stops you from keeping it enabled or turning it off.
+Google's [Antigravity Terms](https://antigravity.google/terms)
+([1 Dec 2026 archive](https://web.archive.org/web/20261201050552/https://antigravity.google/terms)) and
+[Antigravity FAQ](https://antigravity.google/docs/faq)
+([1 Dec 2026 archive](https://web.archive.org/web/20261201050611/https://antigravity.google/docs/faq))
+govern CLI use under clause 6:
+
+> "Do not abuse, harm, interfere with, or disrupt the Service. This includes,
+> but is not limited to: (a) using entitlements or credentials (such as OAuth
+> tokens) provided by the Antigravity service directly within third-party
+> software, tools, or services outside the official Antigravity runtime; (b)
+> modifying or bypassing the Antigravity runtime, or repurposing the Antigravity
+> harness to act as a raw model proxy for an external agent loop or inference
+> backend; or (c) sharing, pooling, or reselling individual entitlements across
+> multiple users. However, running the unmodified Antigravity harness through
+> its supported interfaces—such as wrapping it with a third-party UI (e.g., via
+> agent client protocol), calling it as a tool or subagent from another harness,
+> using the Antigravity CLI in headless mode, or configuring it through
+> supported customization and extension mechanisms (such as custom agents, MCP
+> servers, skills, rules, hooks, plugins, or supported prompt extensions)—is
+> permitted."
+
+- **Permitted:** Driving your own unmodified official `agy` binary through the
+  documented [ACP server](https://antigravity.google/docs/cli/acp) (`agy acp`)
+  and headless mode (`agy` stream-JSON / `-p`).
+- **Prohibited (clause 6(a)–(c)):**
+  - **(a)** Reusing or extracting Antigravity OAuth credentials or tokens
+    outside the official `agy` runtime.
+  - **(b)** Modifying or bypassing the official `agy` runtime, or repurposing
+    it as a raw model proxy or API endpoint.
+  - **(c)** Sharing, pooling, or reselling one individual entitlement across
+    multiple users.
+
+Google may also gate third-party models in ACP separately by plan or product
+tier.
+
+### Host and OS-account isolation boundary
+
+BiBCode invokes `agy` under the BiBCode server process's OS account and
+configured provider environment. Pairing another client to the same BiBCode
+server shares that host-side CLI profile across chat, usage reads, and text
+generation. Multiple people relying on individual entitlements must run
+separate isolated BiBCode server instances under separate OS accounts and CLI
+profiles rather than sharing one server instance.
+
+Settings → Providers summarizes clause 6 on the Antigravity card while
+Antigravity is enabled or installed and links to this section; it never stops
+you from keeping Antigravity enabled or turning it off.

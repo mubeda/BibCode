@@ -1354,3 +1354,91 @@ async fn two_live_runs_of_one_named_client_share_one_claim() {
     );
     fixture.harness.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_git_generate_commit_message_stays_deterministic_with_zero_spawns_when_antigravity_selected()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let folders = [
+        tempfile::tempdir().expect("repository"),
+        tempfile::tempdir().expect("settings"),
+    ];
+    let repo = super::canonical(folders[0].path());
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "user@example.test"]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+
+    let sentinel = folders[1].path().join("mcp-spawned.marker");
+    let fake_agy = folders[1].path().join("fake-agy.sh");
+    std::fs::write(
+        &fake_agy,
+        format!(
+            "#!/bin/sh\necho spawned > '{}'\nprintf '{{\"type\":\"result\",\"result\":\"LLM message\"}}\\n'\n",
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        folders[1].path().join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "providers": {
+                "antigravity": {
+                    "enabled": true,
+                    "binaryPath": fake_agy.to_string_lossy()
+                }
+            },
+            "textGenerationModelSelection": {
+                "instanceId": "antigravity",
+                "model": "gemini-2.5-flash"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let vcs =
+        GitVcsRpcServices::with_repository(Arc::new(GitRepository::default()), Arc::default())
+            .with_text_generation(
+                crate::server_settings::ProviderSettingsStore::new(folders[1].path()),
+                None,
+            );
+    let harness = Harness::with_methods(move |registry| {
+        register_git_vcs_rpc(registry, vcs);
+    })
+    .await;
+    harness
+        .engine
+        .dispatch(command(json!({
+            "type": "thread.create", "commandId": "create-mcp-gen-thread", "threadId": THREAD,
+            "projectId": "p1", "title": "Git",
+            "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+            "runtimeMode": "approval-required", "interactionMode": "default", "branch": "main",
+            "worktreePath": repo, "createdAt": CREATED_AT,
+        })))
+        .await
+        .expect("thread created");
+    let (agent, _) = harness.agent(McpAccess::ApprovalRequired).await;
+    let reply = harness
+        .call(
+            &agent,
+            "git_generate_commit_message",
+            json!({ "threadId": THREAD }),
+        )
+        .await;
+    let body = structured(&reply);
+    assert_eq!(body["message"], "Update a.txt");
+    assert!(
+        !sentinel.exists(),
+        "MCP git_generate_commit_message must stay deterministic with zero LLM spawns"
+    );
+    harness.shutdown().await;
+}

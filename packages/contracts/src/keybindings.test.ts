@@ -51,6 +51,7 @@ const EXPECTED_STATIC_KEYBINDING_COMMANDS = [
   "chat.new",
   "chat.newLocal",
   "chat.find",
+  "files.find",
   "editor.openFavorite",
   "thread.steerQueuedMessage",
   "modelPicker.toggle",
@@ -99,6 +100,25 @@ it.effect("decodes a resolved list that names chat.find", () =>
       },
     ]);
     assert.strictEqual(parsed[0]?.command, "chat.find");
+  }),
+);
+
+it.effect("decodes a resolved list that names files.find", () =>
+  Effect.gen(function* () {
+    const parsed = yield* decode(ResolvedKeybindingsConfig, [
+      {
+        command: "files.find",
+        shortcut: {
+          key: "f",
+          metaKey: false,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          modKey: true,
+        },
+      },
+    ]);
+    assert.strictEqual(parsed[0]?.command, "files.find");
   }),
 );
 

@@ -2466,6 +2466,17 @@ pub async fn desktop_bridge_show_context_menu(
 }
 
 #[tauri::command]
+pub async fn desktop_bridge_write_clipboard_image(
+    app: AppHandle<DesktopRuntime>,
+    input: crate::clipboard_image::ClipboardImageInput,
+) -> Result<(), String> {
+    crate::box_desktop_command(async move {
+        crate::clipboard_image::write_clipboard_image(app, input).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn desktop_bridge_check_for_update(
     app: AppHandle<DesktopRuntime>,
     updates: State<'_, DesktopUpdateManager>,
@@ -4826,6 +4837,7 @@ mod tests {
                 desktop_bridge_confirm,
                 desktop_bridge_open_external,
                 desktop_bridge_open_in_file_manager,
+                desktop_bridge_write_clipboard_image,
             ])
             .build(context)
             .expect("mock Tauri app");
@@ -4944,6 +4956,16 @@ mod tests {
             )
             .unwrap(),
             false
+        );
+        assert!(
+            invoke(
+                "desktop_bridge_write_clipboard_image",
+                json!({"input":{"dataBase64":"","mimeType":"image/png"}}),
+            )
+            .expect_err("empty clipboard image payload must fail")
+            .as_str()
+            .unwrap_or_default()
+            .contains("empty")
         );
         assert_eq!(
             invoke("desktop_bridge_set_theme", json!({"theme":"unsupported"}))

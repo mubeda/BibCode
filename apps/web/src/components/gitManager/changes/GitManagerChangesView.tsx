@@ -1,6 +1,9 @@
 import { projectKey } from "@bibcode/client-runtime/state/entities";
 import { EnvironmentRpcUnavailableError } from "@bibcode/client-runtime/rpc";
-import { squashAtomCommandFailure } from "@bibcode/client-runtime/state/runtime";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@bibcode/client-runtime/state/runtime";
 import {
   type ContextMenuItem,
   GitManagerOperationError,
@@ -670,35 +673,46 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     pendingDiscard,
     recoveryKey,
   ]);
-  const handleGenerateCommitMessage = useCallback(async (): Promise<string | null> => {
-    if (vcsEnvironment.generateCommitMessage === undefined) return null;
-    const result = await generateCommitMessage({
-      environmentId,
-      input: {
-        cwd,
-        ...(includedPaths.length > 0 ? { filePaths: includedPaths } : {}),
-      },
-    });
-    if (result._tag === "Failure") {
-      throw new Error(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
-    }
-    const generated = result.value;
-    if (
-      generated !== null &&
-      typeof generated === "object" &&
-      "message" in generated &&
-      typeof generated.message === "string"
-    ) {
-      return generated.message;
-    }
-    return null;
-  }, [cwd, environmentId, generateCommitMessage, includedPaths]);
+  const handleGenerateCommitMessage = useCallback(
+    async (options?: { signal?: AbortSignal }): Promise<string | null> => {
+      if (vcsEnvironment.generateCommitMessage === undefined || includedPaths.length === 0) {
+        return null;
+      }
+      const result = await generateCommitMessage(
+        {
+          environmentId,
+          input: {
+            cwd,
+            filePaths: includedPaths,
+          },
+        },
+        options?.signal === undefined ? undefined : { signal: options.signal },
+      );
+      if (result._tag === "Failure") {
+        if (isAtomCommandInterrupted(result)) return null;
+        throw new Error(gitManagerMutationErrorMessage(squashAtomCommandFailure(result)));
+      }
+      const generated = result.value;
+      if (
+        generated !== null &&
+        typeof generated === "object" &&
+        "message" in generated &&
+        typeof generated.message === "string"
+      ) {
+        return generated.message;
+      }
+      return null;
+    },
+    [cwd, environmentId, generateCommitMessage, includedPaths],
+  );
   const generateCommitMessageDisabledReason =
     files.length === 0
       ? "Modify or stage files before generating a commit message."
-      : vcsEnvironment.generateCommitMessage === undefined
-        ? "Commit message generation is unavailable in this environment."
-        : null;
+      : includedPaths.length === 0
+        ? "Select at least one changed file to generate a commit message."
+        : vcsEnvironment.generateCommitMessage === undefined
+          ? "Commit message generation is unavailable in this environment."
+          : null;
 
   const resolvedOpenFileDisabledReason =
     openCheckoutFileDisabledReason !== undefined

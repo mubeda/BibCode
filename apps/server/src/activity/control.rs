@@ -995,6 +995,28 @@ pub(crate) enum ProviderActivityControlUpdate {
     },
 }
 
+impl ProviderActivityControlUpdate {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match self {
+            Self::ActorTarget { actor_id, target } => {
+                48usize.saturating_add(actor_id.len()).saturating_add(
+                    target
+                        .as_ref()
+                        .map_or(0, ProviderActivityNativeTarget::approx_bytes),
+                )
+            }
+            Self::WorkTarget {
+                work_item_id,
+                target,
+            } => 48usize.saturating_add(work_item_id.len()).saturating_add(
+                target
+                    .as_ref()
+                    .map_or(0, ProviderActivityNativeTarget::approx_bytes),
+            ),
+        }
+    }
+}
+
 /// A cancellation dispatch candidate. The cancellation layer owns populating these after it has
 /// installed an operation fence; observation alone never dispatches provider cancellation.
 #[derive(Clone)]

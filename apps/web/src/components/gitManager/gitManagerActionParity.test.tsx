@@ -323,7 +323,8 @@ vi.mock("../../state/query", () => ({
       data,
       emission: cachedEmission(data),
       error: null,
-      isPending: false,
+      // Live subscriptions (`status`, `catalog`) keep `isPending: true` between emissions in production.
+      isPending: kind === "status" || kind === "catalog",
       refresh: h.noop,
       revalidate: h.noop,
       requiresRetry: false,
@@ -585,15 +586,28 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
       expect(document.body.textContent).toContain("Also push tags");
       await act(async () => findButton("Cancel")?.click());
 
-      // Overflow menu retains Show/Hide Pull Requests, New branch, Merge into, Merge, Rebase
+      // New branch is promoted to the main toolbar before Stash; overflow menu keeps Merge/Rebase
+      const headerButtons = [...container.querySelectorAll<HTMLButtonElement>("header button")];
+      const newBranchIndex = headerButtons.findIndex(
+        (btn) => btn.getAttribute("aria-label") === "New branch",
+      );
+      const stashIndex = headerButtons.findIndex(
+        (btn) => btn.getAttribute("aria-label") === "Stash",
+      );
+      expect(newBranchIndex).toBeGreaterThan(-1);
+      expect(stashIndex).toBeGreaterThan(newBranchIndex);
+
       const moreBtn = findButton("More Git actions");
       expect(moreBtn).not.toBeUndefined();
       await act(async () => moreBtn?.click());
-      expect(document.body.textContent).toContain("Show pull requests");
-      expect(document.body.textContent).toContain("New branch");
-      expect(document.body.textContent).toContain("Merge main into");
-      expect(document.body.textContent).toContain("Merge…");
-      expect(document.body.textContent).toContain("Rebase…");
+      const overflowMenuItems = [
+        ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+      ].map((el) => el.textContent?.trim() ?? "");
+      expect(overflowMenuItems.some((text) => text.includes("Show pull requests"))).toBe(false);
+      expect(overflowMenuItems).not.toContain("New branch");
+      expect(overflowMenuItems.some((text) => text.includes("Merge main into"))).toBe(true);
+      expect(overflowMenuItems).toContain("Merge…");
+      expect(overflowMenuItems).toContain("Rebase…");
 
       // Rounded tabs include Graph, Commit (with badge), Worktrees, Stash, Reflog, Tags
       expect(findTab("Graph")).toBeDefined();
@@ -710,11 +724,11 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     expect(h.getRefsCalls).toBe(1);
     await act(async () => findTab("Commit")?.click());
     expect(h.getRefsCalls).toBe(1);
-    const moreBtn = findButton("More Git actions");
-    expect(moreBtn).toBeDefined();
-    await act(async () => moreBtn!.click());
+    const searchBtn = findButton("Search Git actions");
+    expect(searchBtn).toBeDefined();
+    await act(async () => searchBtn!.click());
     const showPrItem = [
-      ...document.body.querySelectorAll<HTMLElement>('[role="menuitem"], button'),
+      ...document.body.querySelectorAll<HTMLElement>('[role="option"], button'),
     ].find((el) => el.textContent?.includes("Show pull requests"));
     expect(showPrItem).toBeDefined();
     await act(async () => showPrItem!.click());
@@ -723,6 +737,77 @@ describe("GitManager Phase 1 action parity & layout contract", () => {
     await act(async () => createPrBtn!.click());
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
     expect(h.getRefsCalls).toBe(1);
+  });
+
+  it("resizes the inline branches sidebar via its vertical separator and persists width", async () => {
+    window.localStorage.removeItem("bibcode:git-manager-branches-width");
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    const separator = container.querySelector<HTMLElement>(
+      '[role="separator"][aria-label="Resize branches sidebar"]',
+    );
+    expect(separator).not.toBeNull();
+    expect(separator?.getAttribute("aria-orientation")).toBe("vertical");
+    const initialWidth = Number(separator?.getAttribute("aria-valuenow"));
+    expect(initialWidth).toBe(240);
+
+    await act(async () => {
+      separator?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(Number(separator?.getAttribute("aria-valuenow"))).toBe(256);
+    expect(container.querySelector<HTMLElement>('aside[aria-label="Branches"]')?.style.width).toBe(
+      "256px",
+    );
+
+    await act(async () => {
+      separator?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(Number(separator?.getAttribute("aria-valuenow"))).toBe(240);
+  });
+
+  it("shows visual refresh feedback only on refresh and stays idle with live status subscriptions", async () => {
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    const refreshBtn = findButton("Refresh repository");
+    expect(refreshBtn).toBeDefined();
+    expect(refreshBtn?.getAttribute("aria-busy")).toBeNull();
+    expect(refreshBtn?.querySelector(".motion-safe\\:animate-spin")).toBeNull();
+
+    await act(async () => refreshBtn!.click());
+    expect(refreshBtn?.getAttribute("aria-busy")).toBe("true");
+    expect(refreshBtn?.querySelector(".motion-safe\\:animate-spin")).not.toBeNull();
+  });
+
+  it("clears drag cursor and user-select when the inline branches sidebar hides mid-drag", async () => {
+    await act(async () => root.render(<GitManagerPanel projectRef={projectRef} />));
+    const separator = container.querySelector<HTMLElement>(
+      '[role="separator"][aria-label="Resize branches sidebar"]',
+    );
+    expect(separator).not.toBeNull();
+    Object.defineProperty(separator!, "setPointerCapture", {
+      value: vi.fn(),
+      configurable: true,
+    });
+    Object.defineProperty(separator!, "hasPointerCapture", {
+      value: vi.fn(() => true),
+      configurable: true,
+    });
+    Object.defineProperty(separator!, "releasePointerCapture", {
+      value: vi.fn(),
+      configurable: true,
+    });
+
+    await act(async () => {
+      separator!.dispatchEvent(
+        new PointerEvent("pointerdown", { button: 0, pointerId: 7, clientX: 240, bubbles: true }),
+      );
+    });
+    expect(document.body.style.cursor).toBe("col-resize");
+    expect(document.body.style.userSelect).toBe("none");
+
+    const hideBtn = findButton("Hide Branches sidebar");
+    expect(hideBtn).toBeDefined();
+    await act(async () => hideBtn!.click());
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
   });
 
   it("defines derived --git-lane-1..8 tokens in both light and dark blocks of index.css", () => {
