@@ -290,6 +290,7 @@ vi.mock("../keybindings", () => ({
     return testState.shortcutCommand;
   },
   chatFindShortcutLabel: () => "Mod+F label",
+  filesFindShortcutLabel: () => "Mod+F file label",
 }));
 
 vi.mock("./chat/threadFind/useThreadFind", () => ({
@@ -828,6 +829,32 @@ describe("root actions", () => {
     testState.activeThread = null;
     rerender();
     expect(itemByValue("action:find-in-thread")).toBeUndefined();
+  });
+
+  it("lists Find in file only while a searchable file is open and opens it on selection", async () => {
+    const { registerSearchableFileFind } = await import("./files/filesFindBridge");
+    openPalette();
+    expect(itemByValue("action:find-in-file")).toBeUndefined();
+
+    const open = vi.fn();
+    const focus = vi.fn();
+    const unregister = registerSearchableFileFind({ open, focus });
+    try {
+      rerender();
+      expect(itemByValue("action:find-in-file")).toMatchObject({
+        title: "Find in file",
+        shortcutLabel: "Mod+F file label",
+      });
+
+      executeValue("action:find-in-file");
+      await flushPromises();
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+
+    openPalette();
+    expect(itemByValue("action:find-in-file")).toBeUndefined();
   });
 
   it("offers the device preview only while device previews are on", async () => {

@@ -31,14 +31,24 @@ import {
 import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
+import { useCenterPanelStore } from "~/centerPanelStore";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { selectThreadHasTerminalSurface } from "~/terminalSurfaceState";
 import { useTheme } from "~/hooks/useTheme";
 import { getLocalStorageItem, setLocalStorageItem } from "~/hooks/useLocalStorage";
 import { resolveDiffThemeName } from "~/lib/diffRendering";
+import { isTerminalFocused } from "~/lib/terminalFocus";
 import { cn } from "~/lib/utils";
 import { canPreviewAnyUrlInRuntime } from "~/previewStateStore";
 import { resolvePathLinkTarget } from "~/terminal-links";
+import {
+  FILES_EDITOR_SURFACE_ATTRIBUTE,
+  filesFindShortcutLabel,
+  isFilesEditorFocus,
+  resolveShortcutCommand,
+  shouldOpenFilesFind,
+} from "~/keybindings";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { Button } from "~/components/ui/button";
 import { Toggle } from "~/components/ui/toggle";
@@ -72,6 +82,19 @@ import { FileDiskConflictBar, fileDiskConflictSaveReason } from "./FileDiskConfl
 import { FileDiskWatcher } from "./fileDiskWatcher";
 import { installFileEditorDismissal } from "./fileEditorDismissal";
 import { FileEditorToolbar } from "./FileEditorToolbar";
+import { FileFindBar } from "./FileFindBar";
+import {
+  applyRenderedMarkdownFindHighlights,
+  clearRenderedMarkdownFindHighlights,
+  findRenderedMarkdownMatches,
+} from "./fileFindDom";
+import {
+  clearPierreSourceHighlights,
+  findSourceMatches,
+  highlightPierreSourceMatches,
+  type SourceFindMatch,
+} from "./fileFindSource";
+import { registerSearchableFileFind } from "./filesFindBridge";
 import { FileEditingSession, type FileEditingSessionSnapshot } from "./fileEditingSession";
 import { FileEditingSessionRegistry } from "./fileEditingSessionRegistry";
 import { LocalCommentAnnotation } from "./LocalCommentAnnotation";
@@ -165,6 +188,32 @@ const FILE_LINK_REVEAL_UNSAFE_CSS = `
       )
     ) !important;
     color: var(--diffs-selection-number-fg) !important;
+  }
+
+  ::highlight(bibcode-file-find) {
+    background-color: var(--find-match, rgba(250, 204, 21, 0.35));
+    color: var(--find-match-foreground, inherit);
+  }
+
+  ::highlight(bibcode-file-find-active) {
+    background-color: var(--find-match-active, rgba(249, 115, 22, 0.55));
+    color: var(--find-match-active-foreground, inherit);
+  }
+
+  [data-file-find-match][data-line] {
+    background-color: color-mix(
+      in lab,
+      var(--diffs-computed-diff-line-bg) 88%,
+      var(--find-match, rgba(250, 204, 21, 0.35))
+    );
+  }
+
+  [data-file-find-active-line][data-line] {
+    background-color: color-mix(
+      in lab,
+      var(--diffs-computed-diff-line-bg) 78%,
+      var(--find-match-active, rgba(249, 115, 22, 0.55))
+    ) !important;
   }
 `;
 type FilePostRender = NonNullable<FileOptions<unknown>["onPostRender"]>;
@@ -305,6 +354,7 @@ interface EditableFileSurfaceProps {
   revealRequestId: number;
   wordWrap: boolean;
   onPostRender: FilePostRender;
+  onContentsChange?: () => void;
 }
 
 interface FileSelectionOverride {
@@ -452,6 +502,7 @@ function EditableFileSurface({
   revealRequestId,
   wordWrap,
   onPostRender,
+  onContentsChange,
 }: EditableFileSurfaceProps) {
   const relativePath = session.relativePath;
   const addReviewComment = useComposerDraftStore((store) => store.addReviewComment);
@@ -486,6 +537,7 @@ function EditableFileSurface({
   }, [session]);
   useEffect(() => {
     session.setEditorChangeHandler((nextFile, nextLineAnnotations) => {
+      onContentsChange?.();
       if (!nextLineAnnotations) return;
       const remapped = remapFileCommentAnnotations(
         nextLineAnnotations as FileCommentLineAnnotation[],
@@ -509,7 +561,7 @@ function EditableFileSurface({
       }
     });
     return () => session.setEditorChangeHandler(null);
-  }, [addReviewComment, composerDraftTarget, session]);
+  }, [addReviewComment, composerDraftTarget, onContentsChange, session]);
 
   const removeAnnotationEntry = useCallback(
     (entryId: string) => {
@@ -735,6 +787,7 @@ function RenderedMarkdownSurface({
   contents,
   threadRef,
   notice = null,
+  onContainerChange,
 }: {
   session: FileEditingSession<FileCommentAnnotationGroup>;
   environmentId: EnvironmentId;
@@ -742,6 +795,7 @@ function RenderedMarkdownSurface({
   contents: string;
   threadRef: ScopedThreadRef;
   notice?: string | null;
+  onContainerChange?: (element: HTMLDivElement | null) => void;
 }) {
   const relativePath = session.relativePath;
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -761,23 +815,25 @@ function RenderedMarkdownSurface({
           {notice}
         </p>
       ) : null}
-      <ChatMarkdown
-        text={session.unsavedContents ?? contents}
-        cwd={cwd}
-        threadRef={threadRef}
-        markdownPath={relativePath}
-        className="mx-auto max-w-4xl px-6 py-5"
-        onTaskListChange={({ markerOffset, checked }) => {
-          const currentContents =
-            session.unsavedContents ??
-            getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ??
-            contents;
-          const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
-          if (nextContents === currentContents) return;
-          setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
-          session.changeFromRichEditor(nextContents);
-        }}
-      />
+      <div ref={onContainerChange}>
+        <ChatMarkdown
+          text={session.unsavedContents ?? contents}
+          cwd={cwd}
+          threadRef={threadRef}
+          markdownPath={relativePath}
+          className="mx-auto max-w-4xl px-6 py-5"
+          onTaskListChange={({ markerOffset, checked }) => {
+            const currentContents =
+              session.unsavedContents ??
+              getOptimisticProjectFileQueryData(environmentId, cwd, relativePath)?.contents ??
+              contents;
+            const nextContents = setMarkdownTaskChecked(currentContents, markerOffset, checked);
+            if (nextContents === currentContents) return;
+            setProjectFileQueryData(environmentId, cwd, relativePath, nextContents);
+            session.changeFromRichEditor(nextContents);
+          }}
+        />
+      </div>
     </ScrollArea>
   );
 }
@@ -937,7 +993,448 @@ export default function FilePreviewPanel({
     (path: string) => useRightPanelStore.getState().revealInFiles(threadRef, path),
     [threadRef],
   );
-  const onFilePostRender = useFileLineReveal(relativePath, revealLine, revealRequestId);
+  const onFileLineReveal = useFileLineReveal(relativePath, revealLine, revealRequestId);
+
+  const isSearchableFile =
+    relativePath !== null &&
+    mediaKind === null &&
+    !deletedOnDisk &&
+    file.failure !== "binary_file" &&
+    file.data !== null;
+  const [findState, setFindState] = useState<{
+    open: boolean;
+    query: string;
+    activeIndex: number;
+    stepSeq: number;
+    sourceEditRev: number;
+    nonSourceMatchCount: number;
+    path: string | null;
+    renderedMarkdownEl: HTMLDivElement | null;
+  }>({
+    open: false,
+    query: "",
+    activeIndex: 0,
+    stepSeq: 0,
+    sourceEditRev: 0,
+    nonSourceMatchCount: 0,
+    path: relativePath,
+    renderedMarkdownEl: null,
+  });
+  const findOpen = findState.open;
+  const findQuery = findState.query;
+  const findActiveIndex = findState.activeIndex;
+  const findStepSeq = findState.stepSeq;
+  const sourceEditRev = findState.sourceEditRev;
+  const nonSourceMatchCount = findState.nonSourceMatchCount;
+  const renderedMarkdownEl = findState.renderedMarkdownEl;
+  const setRenderedMarkdownEl = useCallback((el: HTMLDivElement | null) => {
+    setFindState((prev) =>
+      prev.renderedMarkdownEl === el ? prev : { ...prev, renderedMarkdownEl: el },
+    );
+  }, []);
+  const setNonSourceMatchCount = useCallback((count: number) => {
+    setFindState((prev) =>
+      prev.nonSourceMatchCount === count ? prev : { ...prev, nonSourceMatchCount: count },
+    );
+  }, []);
+  const [findHandles] = useState(() => ({
+    inputRef: { current: null as HTMLInputElement | null },
+    previousFocus: null as Element | null,
+    pierreContainer: null as HTMLElement | null,
+    pierreInstance: null as VirtualizedFile<unknown> | null,
+    lastScrolledStepSeq: -1,
+    pierreFind: {
+      active: false,
+      matches: [] as readonly SourceFindMatch[],
+      activeIndex: 0,
+    },
+  }));
+
+  const showsRenderedMarkdown = isMarkdown && renderMarkdown && session !== null;
+  const activeFindSurface: "none" | "tiptap" | "rendered-dom" | "source" = !isSearchableFile
+    ? "none"
+    : showsRenderedMarkdown && activeRichEditor
+      ? "tiptap"
+      : showsRenderedMarkdown
+        ? "rendered-dom"
+        : "source";
+
+  // Close the find bar when the open file changes or becomes non-searchable (binary/media/deleted).
+  if (findState.path !== relativePath) {
+    setFindState((prev) => ({
+      ...prev,
+      path: relativePath,
+      open: false,
+      activeIndex: 0,
+    }));
+  }
+  const showFindBar = findOpen && isSearchableFile;
+
+  // Read the exact source string displayed by Pierre (including unversioned servers and cached reads).
+  const sourceContents =
+    activeFindSurface === "source"
+      ? truncatedPreview
+        ? (file.data?.contents ?? "")
+        : session
+          ? (session.retainedContents ??
+            (file.data?.truncated ? session.documentContents : (file.data?.contents ?? "")))
+          : (file.data?.contents ?? "")
+      : "";
+  const sourceMatches = useMemo<readonly SourceFindMatch[]>(
+    () =>
+      showFindBar && activeFindSurface === "source"
+        ? findSourceMatches(sourceContents, findQuery)
+        : [],
+    // sessionSnapshot + sourceEditRev refresh counts on consecutive in-place source edits.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+    [activeFindSurface, findQuery, sessionSnapshot, showFindBar, sourceContents, sourceEditRev],
+  );
+  const handleSourceContentsChange = useCallback(() => {
+    if (!findHandles.pierreFind.active) return;
+    setFindState((prev) => ({ ...prev, sourceEditRev: prev.sourceEditRev + 1 }));
+  }, [findHandles]);
+  const findMatchCount =
+    activeFindSurface === "source" ? sourceMatches.length : nonSourceMatchCount;
+  const clampedFindActiveIndex =
+    findMatchCount > 0 ? ((findActiveIndex % findMatchCount) + findMatchCount) % findMatchCount : 0;
+
+  useLayoutEffect(() => {
+    findHandles.pierreFind = {
+      active: showFindBar && activeFindSurface === "source",
+      matches: sourceMatches,
+      activeIndex: clampedFindActiveIndex,
+    };
+  }, [activeFindSurface, clampedFindActiveIndex, findHandles, showFindBar, sourceMatches]);
+
+  const onFilePostRender = useCallback<FilePostRender>(
+    (fileContainer, instance, phase) => {
+      onFileLineReveal(fileContainer, instance, phase);
+      if (phase === "unmount") {
+        clearPierreSourceHighlights(fileContainer.shadowRoot ?? fileContainer);
+        if (findHandles.pierreContainer === fileContainer) {
+          findHandles.pierreContainer = null;
+          findHandles.pierreInstance = null;
+        }
+        return;
+      }
+      findHandles.pierreContainer = fileContainer;
+      findHandles.pierreInstance =
+        instance instanceof VirtualizedFile ? (instance as VirtualizedFile<unknown>) : null;
+      const current = findHandles.pierreFind;
+      if (current.active && current.matches.length > 0) {
+        highlightPierreSourceMatches(
+          fileContainer.shadowRoot ?? fileContainer,
+          current.matches,
+          current.activeIndex,
+        );
+      } else {
+        clearPierreSourceHighlights(fileContainer.shadowRoot ?? fileContainer);
+      }
+    },
+    [findHandles, onFileLineReveal],
+  );
+
+  const focusFindInput = useCallback(() => {
+    const focusNow = () => {
+      const input = findHandles.inputRef.current;
+      if (!input) return;
+      input.focus();
+      input.select();
+    };
+    if (findHandles.inputRef.current) {
+      focusNow();
+    } else {
+      requestAnimationFrame(focusNow);
+    }
+  }, [findHandles]);
+
+  const openFind = useCallback(() => {
+    if (!isSearchableFile) return;
+    setFindState((prev) => {
+      if (!prev.open) {
+        let currentActive: Element | null =
+          typeof document === "undefined" ? null : document.activeElement;
+        while (currentActive?.shadowRoot?.activeElement) {
+          currentActive = currentActive.shadowRoot.activeElement;
+        }
+        if (currentActive && !currentActive.closest?.("[data-file-find-bar]")) {
+          findHandles.previousFocus = currentActive;
+        }
+        return { ...prev, open: true };
+      }
+      return prev;
+    });
+    focusFindInput();
+  }, [findHandles, focusFindInput, isSearchableFile]);
+
+  const closeFind = useCallback(() => {
+    setFindState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    const previous = findHandles.previousFocus;
+    findHandles.previousFocus = null;
+    if (
+      previous &&
+      typeof HTMLElement !== "undefined" &&
+      previous instanceof HTMLElement &&
+      previous.isConnected &&
+      typeof previous.focus === "function"
+    ) {
+      previous.focus();
+      return;
+    }
+    const pierreEditable = findHandles.pierreContainer?.shadowRoot?.querySelector<HTMLElement>(
+      "[contenteditable], [role='textbox']",
+    );
+    if (pierreEditable && pierreEditable.isConnected) {
+      pierreEditable.focus();
+      return;
+    }
+    editRegionRef.current?.focus?.();
+  }, [findHandles]);
+
+  const handleFindQueryChange = useCallback((nextQuery: string) => {
+    setFindState((prev) => ({
+      ...prev,
+      query: nextQuery,
+      activeIndex: 0,
+      stepSeq: prev.stepSeq + 1,
+    }));
+  }, []);
+
+  const stepFind = useCallback(
+    (delta: 1 | -1) => {
+      if (findMatchCount <= 0) return;
+      setFindState((prev) => {
+        const normalized = ((prev.activeIndex % findMatchCount) + findMatchCount) % findMatchCount;
+        return {
+          ...prev,
+          activeIndex: (normalized + delta + findMatchCount) % findMatchCount,
+          stepSeq: prev.stepSeq + 1,
+        };
+      });
+    },
+    [findMatchCount],
+  );
+
+  // Register this open searchable file for CommandPalette ("Find in file").
+  useEffect(() => {
+    if (!isSearchableFile) return;
+    return registerSearchableFileFind({ open: openFind, focus: focusFindInput });
+  }, [focusFindInput, isSearchableFile, openFind]);
+
+  // Scoped Mod+F / custom `files.find` routing while focus is inside `[data-files-editor-surface]`.
+  useEffect(() => {
+    if (!isSearchableFile || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const filesEditorFocus = isFilesEditorFocus(event.target, document.activeElement, event);
+      const terminalFocus = isTerminalFocused();
+      const terminalOpen = selectThreadHasTerminalSurface(
+        useCenterPanelStore.getState().byThreadKey,
+        useRightPanelStore.getState().byThreadKey,
+        threadRef,
+      );
+      const chatFocus =
+        document.activeElement === null ||
+        document.activeElement === document.body ||
+        (typeof (event.target as { closest?: (selector: string) => unknown } | null)?.closest ===
+          "function" &&
+          (event.target as Element).closest("[data-chat-surface]") !== null);
+      const command = resolveShortcutCommand(event, keybindings, {
+        context: { terminalFocus, terminalOpen, chatFocus },
+      });
+      if (!shouldOpenFilesFind(command, event, keybindings, { filesEditorFocus })) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openFind();
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [isSearchableFile, keybindings, openFind, threadRef]);
+
+  // Surface 1: TipTap ProseMirror cross-mark search & inline decorations.
+  useEffect(() => {
+    if (activeFindSurface !== "tiptap" || !activeRichEditor) return;
+    if (!showFindBar || findQuery.length === 0) {
+      activeRichEditor.setFind?.("", 0);
+      setNonSourceMatchCount(0);
+      return;
+    }
+    const result = activeRichEditor.setFind?.(findQuery, findActiveIndex);
+    const count = result?.count ?? 0;
+    setNonSourceMatchCount(count);
+    if (result && result.count > 0) {
+      activeRichEditor.scrollToFindMatch?.(result.activeIndex);
+    }
+    const unsubscribe = activeRichEditor.subscribe(() => {
+      const latestCount = activeRichEditor.getFindCount?.() ?? 0;
+      setNonSourceMatchCount(latestCount);
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [activeFindSurface, activeRichEditor, findActiveIndex, findQuery, findStepSeq, showFindBar]);
+
+  useEffect(() => {
+    if (!activeRichEditor) return;
+    return () => {
+      activeRichEditor.setFind?.("", 0);
+    };
+  }, [activeRichEditor]);
+
+  // Surface 2: Read-only RenderedMarkdownSurface DOM nearest-block search & CSS highlights.
+  useEffect(() => {
+    if (activeFindSurface !== "rendered-dom" || !renderedMarkdownEl) return;
+    if (!showFindBar || findQuery.length === 0) {
+      clearRenderedMarkdownFindHighlights(renderedMarkdownEl);
+      setNonSourceMatchCount(0);
+      return;
+    }
+    const scan = (scrollActive: boolean) => {
+      const matches = findRenderedMarkdownMatches(renderedMarkdownEl, findQuery);
+      setNonSourceMatchCount(matches.length);
+      const normalized =
+        matches.length > 0
+          ? ((findActiveIndex % matches.length) + matches.length) % matches.length
+          : 0;
+      applyRenderedMarkdownFindHighlights(renderedMarkdownEl, matches, normalized, {
+        scrollActive,
+      });
+    };
+    scan(true);
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver === "function") {
+      observer = new MutationObserver((records) => {
+        const relevant = records.some(
+          (record) =>
+            record.type !== "attributes" ||
+            !(record.attributeName?.startsWith("data-file-find-") ?? false),
+        );
+        if (relevant) {
+          scan(false);
+        }
+      });
+      observer.observe(renderedMarkdownEl, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["hidden", "open", "style", "data-markdown-details-open"],
+      });
+    }
+    return () => {
+      observer?.disconnect();
+      clearRenderedMarkdownFindHighlights(renderedMarkdownEl);
+    };
+  }, [
+    activeFindSurface,
+    file.data?.contents,
+    findActiveIndex,
+    findQuery,
+    findStepSeq,
+    renderedMarkdownEl,
+    sessionSnapshot,
+    setNonSourceMatchCount,
+    showFindBar,
+  ]);
+
+  // Surface 3: Virtualized Pierre source measured getLinePosition reveal + shadow-root highlights.
+  useEffect(() => {
+    if (activeFindSurface !== "source") return;
+    const container = findHandles.pierreContainer;
+    if (!showFindBar || sourceMatches.length === 0) {
+      if (container) {
+        clearPierreSourceHighlights(container.shadowRoot ?? container);
+      }
+      return;
+    }
+    const activeMatch = sourceMatches[clampedFindActiveIndex];
+    if (!container || !activeMatch) return;
+
+    const scrollHorizontalIfNeeded = (targetContainer: HTMLElement, range: Range | null) => {
+      if (wordWrap || !range || typeof range.getBoundingClientRect !== "function") return;
+      const scrollContainer =
+        targetContainer.shadowRoot?.querySelector<HTMLElement>("[data-code]") ??
+        targetContainer.closest<HTMLElement>(".file-preview-virtualizer");
+      if (!scrollContainer) return;
+      const rect = range.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) return;
+      const containerRect = scrollContainer.getBoundingClientRect();
+      if (rect.left < containerRect.left || rect.right > containerRect.right) {
+        const offsetLeft = scrollContainer.scrollLeft + (rect.left - containerRect.left);
+        const centeredLeft = Math.max(
+          0,
+          offsetLeft - Math.max(0, (scrollContainer.clientWidth - rect.width) / 2),
+        );
+        scrollContainer.scrollLeft = Math.min(
+          centeredLeft,
+          Math.max(0, scrollContainer.scrollWidth - scrollContainer.clientWidth),
+        );
+      }
+    };
+
+    const shouldScroll = findHandles.lastScrolledStepSeq !== findStepSeq;
+    findHandles.lastScrolledStepSeq = findStepSeq;
+
+    const instance = findHandles.pierreInstance;
+    if (shouldScroll && container.isConnected && instance) {
+      const scrollContainer = container.closest<HTMLElement>(".file-preview-virtualizer");
+      const linePosition = instance.getLinePosition(activeMatch.line);
+      if (scrollContainer && linePosition) {
+        container.style.minHeight = `${Math.ceil(
+          Math.max(instance.height, scrollContainer.clientHeight),
+        )}px`;
+        const fileTop =
+          scrollContainer.scrollTop +
+          container.getBoundingClientRect().top -
+          scrollContainer.getBoundingClientRect().top;
+        const centeredTop = Math.max(
+          0,
+          fileTop +
+            linePosition.top -
+            Math.max(0, (scrollContainer.clientHeight - linePosition.height) / 2),
+        );
+        const maxScrollTop = Math.max(
+          0,
+          scrollContainer.scrollHeight - scrollContainer.clientHeight,
+        );
+        scrollContainer.scrollTop = Math.min(centeredTop, maxScrollTop);
+      }
+    }
+
+    const immediate = highlightPierreSourceMatches(
+      container.shadowRoot ?? container,
+      sourceMatches,
+      clampedFindActiveIndex,
+    );
+    if (shouldScroll) {
+      scrollHorizontalIfNeeded(container, immediate.activeRange);
+    }
+
+    const frameId = requestAnimationFrame(() => {
+      const latestContainer = findHandles.pierreContainer;
+      if (!latestContainer || !latestContainer.isConnected) return;
+      const painted = highlightPierreSourceMatches(
+        latestContainer.shadowRoot ?? latestContainer,
+        sourceMatches,
+        clampedFindActiveIndex,
+      );
+      if (shouldScroll) {
+        scrollHorizontalIfNeeded(latestContainer, painted.activeRange);
+      }
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [
+    activeFindSurface,
+    clampedFindActiveIndex,
+    findHandles,
+    findStepSeq,
+    showFindBar,
+    sourceMatches,
+    wordWrap,
+  ]);
+
+  const findShortcut = useMemo(() => filesFindShortcutLabel(keybindings), [keybindings]);
 
   useEffect(() => {
     if (!relativePath) return;
@@ -1067,74 +1564,92 @@ export default function FilePreviewPanel({
         </div>
       ) : null}
       {relativePath !== null && mediaKind === null ? (
-        <FileEditorToolbar
-          savePhase={
-            sessionSnapshot.editPending && sessionSnapshot.save.phase === "clean"
-              ? "pending"
-              : sessionSnapshot.save.phase
-          }
-          confirmedRevision={sessionSnapshot.save.confirmedRevision}
-          canSave={sessionSnapshot.save.canSave || sessionSnapshot.editPending}
-          canUndo={
-            !deletedOnDisk &&
-            (renderMarkdown ? (activeRichEditor?.canUndo ?? false) : sessionSnapshot.canUndo)
-          }
-          canRedo={
-            !deletedOnDisk &&
-            (renderMarkdown ? (activeRichEditor?.canRedo ?? false) : sessionSnapshot.canRedo)
-          }
-          cleanStatus={
-            truncatedPreview || (file.error && file.data === null)
-              ? "Editing unavailable"
-              : workspaceUnavailable
-          }
-          saveBlockedReason={diskConflict ? fileDiskConflictSaveReason(diskConflict) : null}
-          formatting={
-            isMarkdown ? (
-              <RichMarkdownFormatting
-                cwd={cwd}
-                environmentId={environmentId}
-                markdownPath={relativePath}
-                editor={activeRichEditor}
-                onLink={() => setLinkDialogOpen(true)}
-              />
-            ) : undefined
-          }
-          markdownView={
-            isMarkdown
-              ? {
-                  rendered: renderMarkdown,
-                  onRenderedChange: (rendered) => {
-                    // The rendered visit reaches the source editor's history as one step.
-                    if (!rendered) session?.commitRichEdits();
-                    setSourceView({
-                      path: rendered ? null : relativePath,
-                      revealRequestId: rendered ? null : revealRequestId,
-                    });
-                  },
-                }
-              : previewKind === "svg"
+        <div {...{ [FILES_EDITOR_SURFACE_ATTRIBUTE]: "true" }}>
+          <FileEditorToolbar
+            savePhase={
+              sessionSnapshot.editPending && sessionSnapshot.save.phase === "clean"
+                ? "pending"
+                : sessionSnapshot.save.phase
+            }
+            confirmedRevision={sessionSnapshot.save.confirmedRevision}
+            canSave={sessionSnapshot.save.canSave || sessionSnapshot.editPending}
+            canUndo={
+              !deletedOnDisk &&
+              (renderMarkdown ? (activeRichEditor?.canUndo ?? false) : sessionSnapshot.canUndo)
+            }
+            canRedo={
+              !deletedOnDisk &&
+              (renderMarkdown ? (activeRichEditor?.canRedo ?? false) : sessionSnapshot.canRedo)
+            }
+            cleanStatus={
+              truncatedPreview || (file.error && file.data === null)
+                ? "Editing unavailable"
+                : workspaceUnavailable
+            }
+            saveBlockedReason={diskConflict ? fileDiskConflictSaveReason(diskConflict) : null}
+            formatting={
+              isMarkdown ? (
+                <RichMarkdownFormatting
+                  cwd={cwd}
+                  environmentId={environmentId}
+                  markdownPath={relativePath}
+                  editor={activeRichEditor}
+                  onLink={() => setLinkDialogOpen(true)}
+                />
+              ) : undefined
+            }
+            markdownView={
+              isMarkdown
                 ? {
-                    rendered: false,
-                    // The image reads the file from disk, so wait for edits to be saved; if the
-                    // save fails, stay on the source with the edits (the toolbar says so).
-                    onRenderedChange: () => {
-                      void (async () => {
-                        if ((await session?.settle()) === "failed") return;
-                        setSourceView({ path: null, revealRequestId });
-                      })();
+                    rendered: renderMarkdown,
+                    onRenderedChange: (rendered) => {
+                      // The rendered visit reaches the source editor's history as one step.
+                      if (!rendered) session?.commitRichEdits();
+                      setSourceView({
+                        path: rendered ? null : relativePath,
+                        revealRequestId: rendered ? null : revealRequestId,
+                      });
                     },
-                    showSourceLabel: "Show SVG source",
-                    showRenderedLabel: "Show SVG as image",
                   }
-                : undefined
-          }
-          onSave={() => {
-            if (session) saveFile(session);
-          }}
-          onUndo={() => editHistory?.undo()}
-          onRedo={() => editHistory?.redo()}
-        />
+                : previewKind === "svg"
+                  ? {
+                      rendered: false,
+                      // The image reads the file from disk, so wait for edits to be saved; if the
+                      // save fails, stay on the source with the edits (the toolbar says so).
+                      onRenderedChange: () => {
+                        void (async () => {
+                          if ((await session?.settle()) === "failed") return;
+                          setSourceView({ path: null, revealRequestId });
+                        })();
+                      },
+                      showSourceLabel: "Show SVG source",
+                      showRenderedLabel: "Show SVG as image",
+                    }
+                  : undefined
+            }
+            onSave={() => {
+              if (session) saveFile(session);
+            }}
+            onUndo={() => editHistory?.undo()}
+            onRedo={() => editHistory?.redo()}
+            onFind={isSearchableFile ? openFind : undefined}
+            findShortcutLabel={findShortcut}
+            findOpen={showFindBar}
+          />
+          {showFindBar ? (
+            <FileFindBar
+              query={findQuery}
+              matchCount={findMatchCount}
+              activeIndex={clampedFindActiveIndex}
+              isTruncated={truncatedPreview}
+              inputRef={findHandles.inputRef}
+              onQueryChange={handleFindQueryChange}
+              onNext={() => stepFind(1)}
+              onPrevious={() => stepFind(-1)}
+              onClose={closeFind}
+            />
+          ) : null}
+        </div>
       ) : null}
       {activeRichEditor && linkDialogOpen ? (
         <RichMarkdownLinkPopover editor={activeRichEditor} open onOpenChange={setLinkDialogOpen} />
@@ -1164,6 +1679,7 @@ export default function FilePreviewPanel({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={editRegionRef}
+          {...(isSearchableFile ? { [FILES_EDITOR_SURFACE_ATTRIBUTE]: "true" } : {})}
           className={cn(
             "min-w-0 flex-1 flex-col overflow-hidden",
             relativePath ? "flex" : "hidden",
@@ -1227,6 +1743,7 @@ export default function FilePreviewPanel({
                       cwd={cwd}
                       threadRef={threadRef}
                       contents={file.data.contents}
+                      onContainerChange={setRenderedMarkdownEl}
                     />
                   }
                 />
@@ -1237,6 +1754,7 @@ export default function FilePreviewPanel({
                   cwd={cwd}
                   threadRef={threadRef}
                   contents={file.data.contents}
+                  onContainerChange={setRenderedMarkdownEl}
                   notice={
                     richMode?.editable === false && richMode.reason === "too-large"
                       ? TOO_LARGE_MARKDOWN_NOTICE
@@ -1283,6 +1801,7 @@ export default function FilePreviewPanel({
                 revealRequestId={revealRequestId}
                 wordWrap={wordWrap}
                 onPostRender={onFilePostRender}
+                onContentsChange={handleSourceContentsChange}
               />
             ) : (
               <Virtualizer className="file-preview-virtualizer min-h-0 flex-1 overflow-auto">

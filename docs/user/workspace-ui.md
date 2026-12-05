@@ -2758,13 +2758,23 @@ The Files surface is a full file manager for the active workspace:
   parent folder rebuilds it.
 - Expanded folders stay expanded. Refreshing, and creating, renaming, deleting,
   duplicating, or moving an entry, does not collapse the tree.
-- Every selected file shows a Save, Undo, and Redo toolbar below its
-  breadcrumbs. Markdown files also show their rendered/source toggle in this
-  toolbar. While a file is active, edits remain pending until Save or
+- Every selected file shows a Save, Undo, Redo, and **Find in file** toolbar
+  below its breadcrumbs. Markdown files also show their rendered/source toggle
+  in this toolbar. While a file is active, edits remain pending until Save or
   Ctrl/Cmd+S is used. Switching to any other right-panel surface or hiding the
   panel saves pending edits in the background. Undo and Redo use independent
   native history for each open source file. Read-only views keep unavailable
   actions visible but disabled.
+- **Find in file** searches the open text or Markdown file (in editable rendered
+  Markdown, read-only rendered Markdown, and virtualized source view). Open it
+  from the toolbar's Find button, with **Cmd+F** / **Ctrl+F** while focus is
+  inside the file editor (customizable via the `files.find` command in
+  **Settings → Keybindings**), or from the Command Palette (**Find in file**).
+  Press **Enter** / **Cmd+G** / **F3** for the next match, **Shift+Enter** /
+  **Shift+Cmd+G** / **Shift+F3** for the previous match, and **Esc** to close
+  and return focus. Switching between rendered and source view keeps the find
+  bar open with your query. On files larger than 1 MB, the find bar shows a
+  **Partial preview** badge to note that search covers the loaded 1 MB prefix.
 - The rendered Markdown view shows source edits that are not saved yet, and
   ticking a task there changes that text, so the edits are kept. Once they are
   saved, it shows the file as last read from disk, so a task toggle also keeps

@@ -26,6 +26,7 @@ import {
   useReducer,
   useRef,
   useState,
+  useSyncExternalStore,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -71,8 +72,18 @@ import { CommandPaletteResults } from "./CommandPaletteResults";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { ThreadRowLeadingStatus, ThreadRowTrailingStatus } from "./ThreadStatusIndicators";
 import { primaryServerKeybindingsAtom } from "../state/server";
-import { chatFindShortcutLabel, resolveShortcutCommand } from "../keybindings";
+import {
+  chatFindShortcutLabel,
+  filesFindShortcutLabel,
+  resolveShortcutCommand,
+} from "../keybindings";
 import { focusThreadFindInput, openThreadFindForTarget } from "./chat/threadFind/useThreadFind";
+import {
+  focusFilesFindInput,
+  hasOpenSearchableFile,
+  requestOpenFilesFind,
+  subscribeSearchableFileFind,
+} from "./files/filesFindBridge";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useDevicePreviewsAvailability } from "./device/deviceAvailability";
 import {
@@ -540,6 +551,30 @@ function OpenCommandPaletteDialog(props: {
       // Typing right after choosing the action goes into the find bar.
       finalFocus: () => {
         focusThreadFindInput(openerElement);
+      },
+    });
+  }
+
+  const searchableFileOpen = useSyncExternalStore(
+    subscribeSearchableFileFind,
+    hasOpenSearchableFile,
+    hasOpenSearchableFile,
+  );
+
+  if (searchableFileOpen) {
+    const fileFindShortcut = filesFindShortcutLabel(keybindings);
+    actionItems.push({
+      kind: "action",
+      value: "action:find-in-file",
+      searchTerms: ["find", "search", "file", "editor", "match", "text"],
+      title: "Find in file",
+      icon: <SearchIcon className={ITEM_ICON_CLASS} />,
+      ...(fileFindShortcut ? { shortcutLabel: fileFindShortcut } : {}),
+      run: async () => {
+        requestOpenFilesFind();
+      },
+      finalFocus: () => {
+        focusFilesFindInput();
       },
     });
   }
