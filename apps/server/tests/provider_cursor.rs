@@ -311,11 +311,15 @@ async fn cursor_runtime_matches_approval_and_cancel_traces() {
         .expect("approval id");
     assert!(approval_request_id.starts_with("approval:"));
     assert!(approval_request_id.ends_with(":1001"));
-    let scope = approval_request_id
+    let scope_and_seq = approval_request_id
         .strip_prefix("approval:")
         .and_then(|id| id.strip_suffix(":1001"))
         .expect("scoped approval id");
+    let (scope, seq) = scope_and_seq
+        .split_once(':')
+        .expect("scoped approval id includes per-scope sequence");
     uuid::Uuid::parse_str(scope).expect("connection scope UUID");
+    seq.parse::<u64>().expect("monotonic per-scope sequence");
     let approval_turn = timeout(Duration::from_millis(100), &mut approval_task)
         .await
         .expect("send_turn should return while approval is pending")

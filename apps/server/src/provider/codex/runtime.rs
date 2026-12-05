@@ -234,6 +234,8 @@ pub enum RuntimeError {
     MissingProviderThreadId,
     #[error("Unknown pending request id {request_id}")]
     PendingRequestNotFound { request_id: String },
+    #[error("A response for pending request {request_id} is already in flight")]
+    ResponseInFlight { request_id: String },
     #[error("Invalid Codex payload: {message}")]
     InvalidPayload { message: String },
     /// Codex's model list refuses the turn: it does not offer the session's model, or the model
@@ -264,6 +266,11 @@ impl OptionRefusal for RuntimeError {
     }
 }
 
+type WireIdGenerationEntry = (u64, CancellationToken, Option<String>, Option<String>, bool);
+type WireIdGenerationMap = HashMap<(RequestScope, String), WireIdGenerationEntry>;
+type StopCancelledGenerationMap =
+    HashMap<(RequestScope, String, u64), (Option<String>, Option<String>)>;
+
 #[derive(Clone)]
 pub struct CodexSessionRuntime {
     inner: Arc<RuntimeInner>,
@@ -272,12 +279,55 @@ pub struct CodexSessionRuntime {
 struct RuntimeInner {
     options: CodexSessionOptions,
     turn_options: Mutex<CodexTurnOptions>,
-    connection: Mutex<JsonRpcConnection>,
+    connection: Mutex<(JsonRpcConnection, RequestScope)>,
     session: Mutex<ProviderSession>,
     events_tx: mpsc::UnboundedSender<RuntimeEvent>,
     events_rx: Mutex<mpsc::UnboundedReceiver<RuntimeEvent>>,
     event_counter: Mutex<u64>,
+    next_reply_hold_id: std::sync::atomic::AtomicU64,
+    /// Temporary event buffer active ONLY while the writer task is writing/flushing a hooked
+    /// user reply (`respond_to_request` / `respond_to_user_input`). Scoped to the originating
+    /// connection's `RequestScope` and bounded by `MAX_REPLY_EVENT_HOLD_BYTES` so `incoming_task`
+    /// and `stdout_task` stay unblocked while guaranteeing `request.resolved` /
+    /// `user-input.resolved` strictly precede peer output triggered by the reply (#451, #456).
+    active_request_scope: StdMutex<Option<RequestScope>>,
+    reply_event_hold: StdMutex<Option<ReplyEventHold>>,
     pending_requests: Mutex<HashMap<String, PendingRequest>>,
+    /// Request ids currently being delivered (e.g. async question steer/follow-up) so a concurrent
+    /// duplicate answer returns `ResponseInFlight` instead of `PendingRequestNotFound` (#451, #456).
+    answering_requests: StdMutex<HashSet<String>>,
+    /// Generation, cancellation token, owning provider thread + turn, and whether a reply has been
+    /// claimed per `(RequestScope, wire_id)` so a superseded, withdrawn, or turn-ended reply can
+    /// never flush onto a reused wire ID, while Stop only cancels already-claimed replies
+    /// (#451, #456).
+    wire_id_generations: StdMutex<WireIdGenerationMap>,
+    /// Claimed generations cancelled specifically by targeted child Stop (`interrupt_targeted_turn`),
+    /// keyed with their owning `(provider_thread_id, turn_id)`. If Codex rejects the child
+    /// interrupt, the reply handler sees this marker under `pending_requests`, restores the
+    /// pending entry with a fresh token (and re-arms any auto-resolution deadline), and returns a
+    /// transient error instead of expiring a live child card (#451, #456).
+    stop_cancelled_generations: StdMutex<StopCancelledGenerationMap>,
+    /// Claimed wire generations cancelled by root `interrupt_turn` for requests that have no
+    /// covering root `turn/interrupt` (either because the root turn already completed or because
+    /// the request belongs to a child thread). If the cancelled reply handler observes
+    /// `superseded_request` (proving byte 0 was never written), it consumes this marker and sends
+    /// exactly one wire refusal so the child is never stranded (#451, #456).
+    root_stop_decline_generations: StdMutex<StopCancelledGenerationMap>,
+    /// Monotonic counter incremented under `pending_requests` on every non-ignored root
+    /// `interrupt_turn` so an in-flight `AsyncQuestion` answer whose delivery fails after Stop
+    /// never reinserts the expired question and strands `holds_unsettled_work()` (#451, #456).
+    stop_generation: std::sync::atomic::AtomicU64,
+    stop_notify: tokio::sync::Notify,
+    /// Bounded set of `(RequestScope, turn_id)` pairs explicitly stopped by `interrupt_turn` or
+    /// follow-up cleanup so a late request or queued `item/completed` `AsyncQuestion` for an
+    /// already-stopped turn cannot open a card after Stop, without affecting a reconnected scope
+    /// (#451, #456).
+    stopped_turn_ids: StdMutex<VecDeque<(RequestScope, String)>>,
+    /// Most recently completed root turn ID (with its originating `RequestScope`) so an unnamed
+    /// Stop after `turn/completed` can also reject any late `AsyncQuestion` for that turn without
+    /// leaking across reconnects (#451, #456).
+    last_completed_turn_id: StdMutex<Option<(RequestScope, String)>>,
+    next_wire_id_generation: std::sync::atomic::AtomicU64,
     next_pending_instance_id: std::sync::atomic::AtomicU64,
     task: StdMutex<Option<JoinHandle<()>>>,
     reconciliation_hint_tx: mpsc::Sender<()>,
@@ -303,6 +353,21 @@ struct RuntimeInner {
     mcp_status_completion_barrier: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     #[cfg(test)]
     startup_response_events: StdMutex<Option<(Arc<FixtureEvent>, Arc<FixtureEvent>)>>,
+}
+
+struct InFlightRequestGuard {
+    answering: Arc<RuntimeInner>,
+    request_id: String,
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        self.answering
+            .answering_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.request_id);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -654,10 +719,18 @@ struct PendingRequest {
     instance_id: u64,
     kind: PendingRequestKind,
     scope: RequestScope,
+    /// Originating JSON-RPC connection bound at registration so a reconnect between claim and
+    /// send can never route an old reply onto the replacement connection's matching wire ID
+    /// (`None` for local `AsyncQuestion` entries) (#451, #456).
+    connection: Option<JsonRpcConnection>,
     wire_id: Value,
+    generation: u64,
+    cancel_token: CancellationToken,
+    provider_thread_id: Option<String>,
     turn_id: Option<String>,
     questions: Vec<Value>,
     auto_resolve_cancel: Option<CancellationToken>,
+    auto_resolve_deadline: Option<tokio::time::Instant>,
 }
 
 impl PendingRequest {
@@ -872,15 +945,28 @@ impl CodexSessionRuntime {
             resume_cursor: options.resume_cursor.clone(),
             active_turn_id: None,
         };
+        let initial_scope = RequestScope::new();
         let inner = Arc::new(RuntimeInner {
             options,
             turn_options: Mutex::new(turn_options),
-            connection: Mutex::new(connection.clone()),
+            connection: Mutex::new((connection.clone(), initial_scope)),
             session: Mutex::new(session),
             events_tx,
             events_rx: Mutex::new(events_rx),
             event_counter: Mutex::new(0),
+            next_reply_hold_id: std::sync::atomic::AtomicU64::new(1),
+            active_request_scope: StdMutex::new(Some(initial_scope)),
+            reply_event_hold: StdMutex::new(None),
             pending_requests: Mutex::new(HashMap::new()),
+            answering_requests: StdMutex::new(HashSet::new()),
+            wire_id_generations: StdMutex::new(HashMap::new()),
+            stop_cancelled_generations: StdMutex::new(HashMap::new()),
+            root_stop_decline_generations: StdMutex::new(HashMap::new()),
+            stop_generation: std::sync::atomic::AtomicU64::new(0),
+            stop_notify: tokio::sync::Notify::new(),
+            stopped_turn_ids: StdMutex::new(VecDeque::new()),
+            last_completed_turn_id: StdMutex::new(None),
+            next_wire_id_generation: std::sync::atomic::AtomicU64::new(1),
             next_pending_instance_id: std::sync::atomic::AtomicU64::new(1),
             task: StdMutex::new(None),
             reconciliation_hint_tx,
@@ -952,7 +1038,7 @@ impl CodexSessionRuntime {
             .lock()
             .expect("Codex MCP status effect task mutex poisoned") = Some(effect_task);
         runtime.start_reconciliation_worker(reconciliation_hint_rx);
-        let previous = runtime.attach_incoming(connection, incoming);
+        let previous = runtime.attach_incoming_with_scope(connection, incoming, initial_scope);
         debug_assert!(previous.is_none());
         runtime
     }
@@ -1024,7 +1110,7 @@ impl CodexSessionRuntime {
             .ok_or_else(|| RuntimeError::InvalidPayload {
                 message: "Codex did not report the initialized model".to_owned(),
             })?;
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let mut data = Vec::new();
         let mut cursor = None;
         loop {
@@ -1130,6 +1216,7 @@ impl CodexSessionRuntime {
             .connection
             .lock()
             .await
+            .0
             .observe_request_queued_for_test("initialize", event);
     }
 
@@ -1181,7 +1268,7 @@ impl CodexSessionRuntime {
         mcp_completion: McpOpenCompletion,
     ) -> Result<ProviderSession, RuntimeError> {
         self.emit("session.connecting", None, None, json!({})).await;
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let open_payload = json!({
             "cwd": self.inner.options.cwd,
             "approvalPolicy": match self.inner.options.runtime_mode {
@@ -1353,13 +1440,30 @@ impl CodexSessionRuntime {
             activity.reconciliation_pass_cancellation = CancellationToken::new();
             activity.hint_source_versions.clear();
         }
+        // Retire `active_request_scope` under `session` BEFORE detaching the old incoming task so
+        // any concurrent `send_turn_inner` / `steer_turn_inner` holding `session` either finishes
+        // enqueueing before detach or observes the retired scope before enqueueing (#451, #456).
+        {
+            let _session = self.inner.session.lock().await;
+            *self
+                .inner
+                .active_request_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.inner.stop_notify.notify_waiters();
+        }
         if let Some(previous) = self.detach_incoming() {
             let _ = previous.await;
         }
+        self.retire_reply_event_hold().await;
         let mcp_completion = self.claim_mcp_opening().await?;
-        let previous = self.attach_incoming(connection.clone(), incoming);
-        debug_assert!(previous.is_none());
-        *self.inner.connection.lock().await = connection;
+        let new_scope = RequestScope::new();
+        {
+            let mut conn_slot = self.inner.connection.lock().await;
+            *conn_slot = (connection.clone(), new_scope);
+            let previous = self.attach_incoming_with_scope(connection, incoming, new_scope);
+            debug_assert!(previous.is_none());
+        }
         let resume_cursor = self.inner.session.lock().await.resume_cursor.clone();
         self.inner.options_resume_cursor_set(resume_cursor).await;
         let session = self.start_with_mcp_opening(mcp_completion).await?;
@@ -1369,6 +1473,12 @@ impl CodexSessionRuntime {
 
     pub async fn has_pending_requests(&self) -> bool {
         !self.inner.pending_requests.lock().await.is_empty()
+            || !self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
     }
 
     fn next_pending_instance_id(&self) -> u64 {
@@ -1390,10 +1500,266 @@ impl CodexSessionRuntime {
             interaction_mode,
             client_user_message_id,
             true,
+            None,
+            None,
         )
         .await
+        .map_err(SendTurnOutcomeError::into_runtime_error)
     }
 
+    async fn current_connection(&self) -> JsonRpcConnection {
+        self.inner.connection.lock().await.0.clone()
+    }
+
+    async fn current_connection_with_scope(&self) -> (JsonRpcConnection, RequestScope) {
+        self.inner.connection.lock().await.clone()
+    }
+
+    async fn cleanup_stopped_followup_turn(
+        &self,
+        scope: RequestScope,
+        connection: &JsonRpcConnection,
+        provider_thread_id: &str,
+        turn_id: &str,
+    ) -> tokio::task::JoinHandle<bool> {
+        let wire_requests_to_decline = {
+            let mut pending = self.inner.pending_requests.lock().await;
+            self.record_stopped_turn(scope, turn_id);
+            let matching_ids = pending
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.scope == scope && entry.turn_id.as_deref() == Some(turn_id)
+                })
+                .map(|(request_id, _)| request_id.clone())
+                .collect::<Vec<_>>();
+            let drained = matching_ids
+                .into_iter()
+                .filter_map(|request_id| {
+                    pending.remove(&request_id).map(|entry| (request_id, entry))
+                })
+                .collect::<Vec<_>>();
+            let mut keep_wire_keys = std::collections::HashSet::new();
+            let mut wire_requests_to_decline = Vec::new();
+            for (request_id, entry) in drained {
+                entry.cancel_auto_resolve();
+                let kind = entry.kind;
+                let entry_turn_id = entry.turn_id.clone();
+                if kind == PendingRequestKind::AsyncQuestion {
+                    entry.cancel_token.cancel();
+                } else {
+                    keep_wire_keys.insert((
+                        entry.scope,
+                        entry.wire_id.to_string(),
+                        entry.generation,
+                    ));
+                    wire_requests_to_decline.push(entry);
+                }
+                match kind {
+                    PendingRequestKind::CommandApproval
+                    | PendingRequestKind::FileChangeApproval => {
+                        self.emit(
+                            "request.resolved",
+                            entry_turn_id,
+                            Some(request_id),
+                            json!({
+                                "requestType": request_type(kind),
+                                "decision": "expired",
+                                "reason": "interrupted",
+                            }),
+                        )
+                        .await;
+                    }
+                    PendingRequestKind::UserInput | PendingRequestKind::AsyncQuestion => {
+                        self.emit(
+                            "user-input.expired",
+                            entry_turn_id,
+                            Some(request_id),
+                            json!({ "reason": "interrupted" }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut root_stop_declines = self
+                .inner
+                .root_stop_decline_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Cancel ONLY already-claimed user replies for `(scope, turn_id)` (never unclaimed
+            // incoming requests whose `handle_request` is about to inspect `is_turn_stopped` and
+            // send the sole wire decline!). Record cancelled claimed generations in
+            // `root_stop_decline_generations` so their reply handler emits a replacement decline
+            // if cancelled before byte 0 (#451, #456).
+            let to_cancel = gens
+                .iter()
+                .filter(|(key, (gen_id, _, _, entry_turn_id, claimed))| {
+                    *claimed
+                        && key.0 == scope
+                        && entry_turn_id.as_deref() == Some(turn_id)
+                        && !keep_wire_keys.contains(&(key.0, key.1.clone(), *gen_id))
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            for key in to_cancel {
+                if let Some((gen_id, token, entry_thread_id, entry_turn_id, _)) = gens.remove(&key)
+                {
+                    root_stop_declines
+                        .insert((key.0, key.1, gen_id), (entry_thread_id, entry_turn_id));
+                    token.cancel();
+                }
+            }
+            wire_requests_to_decline
+        };
+        // Decline any drained wire requests directly on the originating connection so even if
+        // Codex rejects or times out on `turn/interrupt`, the peer is never left blocked on a
+        // locally expired card (#451, #456).
+        for entry in wire_requests_to_decline {
+            let wire_key = entry.wire_id.to_string();
+            let reply = match entry.kind {
+                PendingRequestKind::CommandApproval | PendingRequestKind::FileChangeApproval => {
+                    json!({ "decision": "decline" })
+                }
+                PendingRequestKind::UserInput => json!({ "answers": {} }),
+                PendingRequestKind::AsyncQuestion => continue,
+            };
+            let entry_connection = entry.connection.as_ref().unwrap_or(connection);
+            match entry_connection
+                .respond_cancellable(entry.wire_id, reply, Some(entry.cancel_token))
+                .await
+            {
+                Ok(rx) => {
+                    self.spawn_wire_id_generation_cleanup(
+                        entry.scope,
+                        wire_key,
+                        entry.generation,
+                        rx,
+                    );
+                }
+                Err(_) => {
+                    self.clear_wire_id_generation_if_current(
+                        entry.scope,
+                        &wire_key,
+                        entry.generation,
+                    );
+                }
+            }
+        }
+        // Enqueue `turn/interrupt` synchronously onto the originating connection and await its
+        // acknowledgement with a bounded timeout in a detached task so neither `followup_guard`
+        // nor the answer handler can hang on a stalled peer, while rejections and timeouts are
+        // surfaced explicitly (#451, #456).
+        let pending_interrupt = match connection
+            .enqueue_request(
+                "turn/interrupt",
+                json!({
+                    "threadId": provider_thread_id,
+                    "turnId": turn_id,
+                }),
+            )
+            .await
+        {
+            Ok(pending) => pending,
+            Err(ProtocolError::Closed { .. }) => {
+                // Transport is already closed: treat as indeterminate so reconciliation never
+                // reinserts an undeliverable card onto a dead connection (#451, #456).
+                return tokio::spawn(async { false });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider = PROVIDER,
+                    turn_id,
+                    error = %error,
+                    "failed to enqueue turn/interrupt for stopped Codex follow-up turn"
+                );
+                return tokio::spawn(async { false });
+            }
+        };
+        let runtime = self.clone();
+        let conn = connection.clone();
+        let turn_id_owned = turn_id.to_owned();
+        tokio::spawn(async move {
+            match tokio::time::timeout(FOLLOWUP_INTERRUPT_TIMEOUT, pending_interrupt.wait(None))
+                .await
+            {
+                Ok(Ok(_)) => true,
+                Ok(Err(ProtocolError::Closed { .. })) => false,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        provider = PROVIDER,
+                        turn_id = %turn_id_owned,
+                        error = %error,
+                        "Codex rejected turn/interrupt for stopped follow-up turn"
+                    );
+                    if runtime.is_request_scope_active(scope) {
+                        runtime
+                            .emit(
+                                "runtime.warning",
+                                Some(turn_id_owned),
+                                None,
+                                json!({
+                                    "message": format!(
+                                        "Codex rejected interrupting a stopped follow-up turn: {error}"
+                                    ),
+                                }),
+                            )
+                            .await;
+                    }
+                    false
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        provider = PROVIDER,
+                        turn_id = %turn_id_owned,
+                        timeout_secs = FOLLOWUP_INTERRUPT_TIMEOUT.as_secs(),
+                        "Codex timed out while interrupting a stopped follow-up turn"
+                    );
+                    if runtime.is_request_scope_active(scope) {
+                        runtime
+                            .emit(
+                                "runtime.warning",
+                                Some(turn_id_owned),
+                                None,
+                                json!({
+                                    "message": "Codex timed out while interrupting a stopped follow-up turn; closing connection.",
+                                }),
+                            )
+                            .await;
+                    }
+                    // Fail-close the hung originating connection so `IncomingEvent::Closed` is
+                    // delivered and the runtime clears any active follow-up turn state even if
+                    // reconnect already moved `active_request_scope` (#451, #456).
+                    conn.close_with_failure(
+                        "Codex timed out while interrupting a stopped follow-up turn".to_owned(),
+                    )
+                    .await;
+                    false
+                }
+            }
+        })
+    }
+
+    fn is_async_fence_stale(
+        &self,
+        fence: &AsyncQuestionFence<'_>,
+        current_scope: Option<RequestScope>,
+    ) -> bool {
+        self.inner
+            .stop_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != fence.stop_gen
+            || current_scope.is_some_and(|scope| scope != fence.scope)
+            || !self.is_request_scope_active(fence.scope)
+            || fence
+                .owning_turn_id
+                .is_some_and(|tid| self.is_turn_stopped(fence.scope, tid))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_turn_inner(
         &self,
         input: Option<String>,
@@ -1401,7 +1767,9 @@ impl CodexSessionRuntime {
         interaction_mode: Option<String>,
         client_user_message_id: Option<String>,
         expire_async_questions: bool,
-    ) -> Result<TurnStartResult, RuntimeError> {
+        async_fence: Option<AsyncQuestionFence<'_>>,
+        response_timeout: Option<Duration>,
+    ) -> Result<TurnStartResult, SendTurnOutcomeError> {
         let superseded_ids = if expire_async_questions {
             self.inner
                 .pending_requests
@@ -1414,35 +1782,86 @@ impl CodexSessionRuntime {
         } else {
             Vec::new()
         };
-        let provider_thread_id = self.provider_thread_id().await?;
-        let session = self.inner.session.lock().await.clone();
-        let turn_options = self.inner.turn_options.lock().await.clone();
-        let payload = build_turn_start_params(&BuildTurnStartInput {
-            thread_id: provider_thread_id.clone(),
-            runtime_mode: self.inner.options.runtime_mode,
-            client_user_message_id,
-            prompt: input,
-            attachments,
-            model: self.inner.options.model.clone(),
-            reported_model: session.model.clone(),
-            service_tier: turn_options.service_tier,
-            effort: turn_options.effort,
-            interaction_mode,
-        });
-        let response = self
-            .inner
-            .connection
-            .lock()
+        let provider_thread_id = self
+            .provider_thread_id()
             .await
-            .clone()
-            .request("turn/start", payload)
-            .await?;
+            .map_err(SendTurnOutcomeError::Runtime)?;
+        let turn_options = self.inner.turn_options.lock().await.clone();
+        let (connection, scope) = self.current_connection_with_scope().await;
+        // Check `async_fence` (Stop generation, originating RequestScope, and owning turn
+        // termination) AND enqueue `"turn/start"` while holding `session` so Stop, reconnect, or
+        // failed/interrupted completion cannot slip in between check and wire enqueue (#451, #456).
+        let pending_response = {
+            let session_guard = self.inner.session.lock().await;
+            if let Some(ref fence) = async_fence
+                && self.is_async_fence_stale(fence, Some(scope))
+            {
+                return Err(SendTurnOutcomeError::Runtime(
+                    RuntimeError::PendingRequestNotFound {
+                        request_id: fence.request_id.to_owned(),
+                    },
+                ));
+            }
+            let payload = build_turn_start_params(&BuildTurnStartInput {
+                thread_id: provider_thread_id.clone(),
+                runtime_mode: self.inner.options.runtime_mode,
+                client_user_message_id,
+                prompt: input,
+                attachments,
+                model: self.inner.options.model.clone(),
+                reported_model: session_guard.model.clone(),
+                service_tier: turn_options.service_tier,
+                effort: turn_options.effort,
+                interaction_mode,
+            });
+            connection
+                .enqueue_request("turn/start", payload)
+                .await
+                .map_err(|err| SendTurnOutcomeError::Runtime(err.into()))?
+        };
+        let response = if let Some(timeout_dur) = response_timeout {
+            // Keep ownership of `rx` across `tokio::time::timeout(..., &mut rx)` so even if
+            // `tx.send(result)` lands right at the deadline, the timeout branch still consumes
+            // `rx` and never loses a late `turn.id` (#451, #456).
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = pending_response.wait(None).await;
+                let _ = tx.send(result);
+            });
+            match tokio::time::timeout(timeout_dur, &mut rx).await {
+                Ok(Ok(result)) => {
+                    result.map_err(|err| SendTurnOutcomeError::Runtime(err.into()))?
+                }
+                Ok(Err(_)) => {
+                    return Err(SendTurnOutcomeError::Runtime(
+                        RuntimeError::InvalidPayload {
+                            message: "Codex follow-up turn watcher exited unexpectedly.".to_owned(),
+                        },
+                    ));
+                }
+                Err(_) => {
+                    return Err(SendTurnOutcomeError::TimedOut(PendingFollowupTimeout {
+                        rx,
+                        scope,
+                        connection,
+                        provider_thread_id,
+                    }));
+                }
+            }
+        } else {
+            pending_response
+                .wait(None)
+                .await
+                .map_err(|err| SendTurnOutcomeError::Runtime(err.into()))?
+        };
         let turn_id = response
             .get("turn")
             .and_then(|turn| turn.get("id"))
             .and_then(Value::as_str)
-            .ok_or_else(|| RuntimeError::InvalidPayload {
-                message: "turn/start response missing turn.id".to_owned(),
+            .ok_or_else(|| {
+                SendTurnOutcomeError::Runtime(RuntimeError::InvalidPayload {
+                    message: "turn/start response missing turn.id".to_owned(),
+                })
             })?
             .to_owned();
         if !superseded_ids.is_empty() {
@@ -1464,6 +1883,12 @@ impl CodexSessionRuntime {
             };
             for (request_id, entry) in superseded {
                 entry.cancel_auto_resolve();
+                entry.cancel_token.cancel();
+                self.clear_wire_id_generation_if_current(
+                    entry.scope,
+                    &entry.wire_id.to_string(),
+                    entry.generation,
+                );
                 self.emit(
                     "user-input.expired",
                     entry.turn_id,
@@ -1473,7 +1898,31 @@ impl CodexSessionRuntime {
                 .await;
             }
         }
+        // Check `async_fence` AND install `active_turn_id` under ONE `session` lock so Stop,
+        // reconnect, or failed completion cannot run in between and miss `turn_id` (#451, #456).
         let mut session = self.inner.session.lock().await;
+        if let Some(ref fence) = async_fence
+            && self.is_async_fence_stale(fence, Some(scope))
+        {
+            drop(session);
+            // Stop/reconnect/failure ran while `turn/start` was awaiting its `turn.id`: record
+            // `(scope, turn_id)` as stopped, expire & decline any already-opened pending requests
+            // for it, and enqueue a bounded `turn/interrupt` (#451, #456).
+            drop(
+                self.cleanup_stopped_followup_turn(
+                    scope,
+                    &connection,
+                    &provider_thread_id,
+                    &turn_id,
+                )
+                .await,
+            );
+            return Err(SendTurnOutcomeError::Runtime(
+                RuntimeError::PendingRequestNotFound {
+                    request_id: fence.request_id.to_owned(),
+                },
+            ));
+        }
         if session.status != "running" || session.active_turn_id.is_none() {
             session.active_turn_id = Some(turn_id.clone());
         }
@@ -1492,6 +1941,24 @@ impl CodexSessionRuntime {
         expected_turn_id: String,
         client_user_message_id: Option<String>,
     ) -> Result<String, RuntimeError> {
+        self.steer_turn_inner(
+            input,
+            attachments,
+            expected_turn_id,
+            client_user_message_id,
+            None,
+        )
+        .await
+    }
+
+    async fn steer_turn_inner(
+        &self,
+        input: Option<String>,
+        attachments: Vec<Value>,
+        expected_turn_id: String,
+        client_user_message_id: Option<String>,
+        async_fence: Option<AsyncQuestionFence<'_>>,
+    ) -> Result<String, RuntimeError> {
         let thread_id = self.provider_thread_id().await?;
         let payload = build_turn_steer_params(
             &thread_id,
@@ -1500,14 +1967,19 @@ impl CodexSessionRuntime {
             &expected_turn_id,
             client_user_message_id.as_deref(),
         );
-        let response = self
-            .inner
-            .connection
-            .lock()
-            .await
-            .clone()
-            .request("turn/steer", payload)
-            .await?;
+        let (connection, scope) = self.current_connection_with_scope().await;
+        let pending_response = {
+            let _session_guard = self.inner.session.lock().await;
+            if let Some(ref fence) = async_fence
+                && self.is_async_fence_stale(fence, Some(scope))
+            {
+                return Err(RuntimeError::PendingRequestNotFound {
+                    request_id: fence.request_id.to_owned(),
+                });
+            }
+            connection.enqueue_request("turn/steer", payload).await?
+        };
+        let response = pending_response.wait(None).await?;
         response
             .get("turnId")
             .and_then(Value::as_str)
@@ -1523,7 +1995,7 @@ impl CodexSessionRuntime {
     /// a delivered message is never sent twice.
     pub async fn delivery_exists(&self, delivery_key: &str) -> Result<bool, RuntimeError> {
         let provider_thread_id = self.provider_thread_id().await?;
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let invalid = |message| RuntimeError::InvalidPayload { message };
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
@@ -1565,11 +2037,8 @@ impl CodexSessionRuntime {
             });
         }
         let provider_thread_id = self.provider_thread_id().await?;
-        self.inner
-            .connection
-            .lock()
+        self.current_connection()
             .await
-            .clone()
             .request(
                 "thread/goal/set",
                 json!({
@@ -1604,11 +2073,8 @@ impl CodexSessionRuntime {
     pub async fn compact_thread(&self) -> Result<Option<String>, RuntimeError> {
         let provider_thread_id = self.provider_thread_id().await?;
         let active_before = self.inner.session.lock().await.active_turn_id.clone();
-        self.inner
-            .connection
-            .lock()
+        self.current_connection()
             .await
-            .clone()
             .request(
                 "thread/compact/start",
                 json!({ "threadId": provider_thread_id }),
@@ -1620,19 +2086,202 @@ impl CodexSessionRuntime {
 
     pub async fn interrupt_turn(&self, turn_id: Option<String>) -> Result<(), RuntimeError> {
         let provider_thread_id = self.provider_thread_id().await?;
-        let active_turn_id = if let Some(turn_id) = turn_id {
-            Some(turn_id)
-        } else {
-            self.inner.session.lock().await.active_turn_id.clone()
+        // Check the live root turn under `session` + `pending_requests` before draining so:
+        //  1. A delayed named Stop for an earlier turn A after turn B started never drains B's
+        //     pending requests or sends `turn/interrupt` for A.
+        //  2. An explicit Stop drains every open local pending entry (including `AsyncQuestion`,
+        //     which SQLite already expired at admission so `holds_unsettled_work()` cannot stay
+        //     stuck true).
+        //  3. Any drained wire request not covered by a root `turn/interrupt` (either because the
+        //     root turn already completed so `active_turn_id` is `None`, or because the request
+        //     belongs to a child subagent thread) is explicitly declined on its wire ID so the
+        //     child never stays blocked waiting for an expired card (#451, #456).
+        let (active_turn_id, wire_requests_to_decline) = {
+            let session = self.inner.session.lock().await;
+            let live_turn_id = session.active_turn_id.clone();
+            let targeting_other_turn = matches!(
+                (turn_id.as_deref(), live_turn_id.as_deref()),
+                (Some(requested), Some(live)) if requested != live
+            );
+            let active_turn_id = turn_id.clone().or(live_turn_id);
+            let mut pending = self.inner.pending_requests.lock().await;
+            let drained: Vec<(String, PendingRequest)> = if targeting_other_turn {
+                let target_id = turn_id.as_deref();
+                let matching_ids = pending
+                    .iter()
+                    .filter(|(_, entry)| entry.turn_id.as_deref() == target_id)
+                    .map(|(request_id, _)| request_id.clone())
+                    .collect::<Vec<_>>();
+                matching_ids
+                    .into_iter()
+                    .filter_map(|request_id| {
+                        pending.remove(&request_id).map(|entry| (request_id, entry))
+                    })
+                    .collect()
+            } else {
+                self.inner
+                    .stop_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.inner.stop_notify.notify_waiters();
+                if let Some(current_scope) = self.current_request_scope() {
+                    if let Some(ref tid) = active_turn_id {
+                        self.record_stopped_turn(current_scope, tid);
+                    } else if let Some((last_scope, last_tid)) = self
+                        .inner
+                        .last_completed_turn_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                        && last_scope == current_scope
+                    {
+                        self.record_stopped_turn(current_scope, &last_tid);
+                    }
+                }
+                pending.drain().collect()
+            };
+            let mut drained_wire_keys = std::collections::HashSet::with_capacity(drained.len());
+            let mut keep_wire_keys = std::collections::HashSet::new();
+            let mut wire_requests_to_decline = Vec::new();
+            let mut terminated_events = Vec::with_capacity(drained.len());
+            for (request_id, entry) in drained {
+                entry.cancel_auto_resolve();
+                terminated_events.push((request_id, entry.kind, entry.turn_id.clone()));
+                if entry.kind == PendingRequestKind::AsyncQuestion {
+                    entry.cancel_token.cancel();
+                    continue;
+                }
+                let is_child_request = entry
+                    .provider_thread_id
+                    .as_deref()
+                    .is_some_and(|tid| tid != provider_thread_id);
+                let wire_key_tuple = (entry.scope, entry.wire_id.to_string(), entry.generation);
+                if active_turn_id.is_none() || is_child_request {
+                    keep_wire_keys.insert(wire_key_tuple);
+                    wire_requests_to_decline.push(entry);
+                } else {
+                    entry.cancel_token.cancel();
+                    drained_wire_keys.insert(wire_key_tuple);
+                }
+            }
+            {
+                // Lock `wire_id_generations` BEFORE `stop_cancelled_generations` (matching
+                // `interrupt_targeted_turn`'s exact lock order) so an overlapping targeted child
+                // Stop cannot move a claimed generation between our two reads and let the reply
+                // handler restore a card after root Stop (#451, #456).
+                let mut gens = self
+                    .inner
+                    .wire_id_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut root_stop_declines = self
+                    .inner
+                    .root_stop_decline_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !targeting_other_turn {
+                    let mut stop_cancelled = self
+                        .inner
+                        .stop_cancelled_generations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (k, v) in stop_cancelled.drain() {
+                        root_stop_declines.insert(k, v);
+                    }
+                }
+                let to_cancel = gens
+                    .iter()
+                    .filter(|(key, (gen_id, _, _, entry_turn_id, claimed))| {
+                        let wire_key_tuple = (key.0, key.1.clone(), *gen_id);
+                        if keep_wire_keys.contains(&wire_key_tuple) {
+                            return false;
+                        }
+                        if targeting_other_turn {
+                            (*claimed && entry_turn_id.as_deref() == turn_id.as_deref())
+                                || drained_wire_keys.contains(&wire_key_tuple)
+                        } else {
+                            *claimed || drained_wire_keys.contains(&wire_key_tuple)
+                        }
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in to_cancel {
+                    if let Some((gen_id, token, entry_thread_id, entry_turn_id, claimed)) =
+                        gens.remove(&key)
+                    {
+                        let is_child_request = entry_thread_id
+                            .as_deref()
+                            .is_some_and(|tid| tid != provider_thread_id);
+                        if claimed && (active_turn_id.is_none() || is_child_request) {
+                            root_stop_declines
+                                .insert((key.0, key.1, gen_id), (entry_thread_id, entry_turn_id));
+                        }
+                        token.cancel();
+                    }
+                }
+            }
+            drop(session);
+            // Emit ordered, idempotent termination events while still holding `pending_requests`
+            // so a concurrent `request.opened` / `user-input.requested` (which also holds
+            // `pending_requests` while emitting) can never appear after Stop's expiry (#451, #456).
+            for (request_id, kind, turn_id) in terminated_events {
+                match kind {
+                    PendingRequestKind::CommandApproval
+                    | PendingRequestKind::FileChangeApproval => {
+                        self.emit(
+                            "request.resolved",
+                            turn_id,
+                            Some(request_id),
+                            json!({
+                                "requestType": request_type(kind),
+                                "decision": "expired",
+                            }),
+                        )
+                        .await;
+                    }
+                    PendingRequestKind::UserInput | PendingRequestKind::AsyncQuestion => {
+                        self.emit("user-input.expired", turn_id, Some(request_id), json!({}))
+                            .await;
+                    }
+                }
+            }
+            (active_turn_id, wire_requests_to_decline)
         };
+        let connection = self.current_connection().await;
+        for entry in wire_requests_to_decline {
+            let wire_key = entry.wire_id.to_string();
+            let reply = match entry.kind {
+                PendingRequestKind::CommandApproval | PendingRequestKind::FileChangeApproval => {
+                    json!({ "decision": "decline" })
+                }
+                PendingRequestKind::UserInput => json!({ "answers": {} }),
+                PendingRequestKind::AsyncQuestion => continue,
+            };
+            let entry_connection = entry.connection.as_ref().unwrap_or(&connection);
+            match entry_connection
+                .respond_cancellable(entry.wire_id, reply, Some(entry.cancel_token))
+                .await
+            {
+                Ok(rx) => {
+                    self.spawn_wire_id_generation_cleanup(
+                        entry.scope,
+                        wire_key,
+                        entry.generation,
+                        rx,
+                    );
+                }
+                Err(_) => {
+                    self.clear_wire_id_generation_if_current(
+                        entry.scope,
+                        &wire_key,
+                        entry.generation,
+                    );
+                }
+            }
+        }
         let Some(active_turn_id) = active_turn_id else {
             return Ok(());
         };
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
+        connection
             .request(
                 "turn/interrupt",
                 json!({
@@ -1674,7 +2323,39 @@ impl CodexSessionRuntime {
                 message: "the targeted child turn is not the current active turn".to_owned(),
             });
         }
-        let connection = self.inner.connection.lock().await.clone();
+        // Cancel only already-claimed in-flight unwritten replies for this child turn before
+        // enqueueing `turn/interrupt`, preserving unclaimed entries (including any incoming
+        // request still between generation registration and `pending_requests` insertion) so a
+        // failed or rejected interrupt never invalidates a live child approval card (#451, #456).
+        {
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let to_cancel = gens
+                .iter()
+                .filter(|(_, (_, _, entry_thread_id, entry_turn_id, claimed))| {
+                    *claimed
+                        && entry_turn_id.as_deref() == Some(turn_id)
+                        && (entry_thread_id.is_none()
+                            || entry_thread_id.as_deref() == Some(thread_id))
+                })
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            for key in to_cancel {
+                if let Some((gen_id, token, entry_thread_id, entry_turn_id, _)) = gens.remove(&key)
+                {
+                    self.inner
+                        .stop_cancelled_generations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((key.0, key.1, gen_id), (entry_thread_id, entry_turn_id));
+                    token.cancel();
+                }
+            }
+        }
+        let connection = self.current_connection().await;
         connection
             .request(
                 "turn/interrupt",
@@ -1700,7 +2381,7 @@ impl CodexSessionRuntime {
             Some(_) => return Err(RuntimeError::RewindNeedsNewThread),
             None => return Err(RuntimeError::RewindNeedsNewerCodex),
         }
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let rewind = async {
             let before_turn_id =
                 oldest_rolled_back_turn_id(&connection, &provider_thread_id, num_turns).await?;
@@ -1732,6 +2413,33 @@ impl CodexSessionRuntime {
 
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         *self.inner.explicit_close.lock().await = true;
+        // Retire the active scope and drain any in-flight reply-event hold atomically under
+        // `session` -> `event_counter` BEFORE aborting the incoming reader so neither an
+        // in-flight follow-up `turn/start` nor an explicit-close `Closed` guard can leave the
+        // scope active or strand buffered events (#451, #456).
+        {
+            let mut session = self.inner.session.lock().await;
+            session.active_turn_id = None;
+            session.status = "closed".to_owned();
+            let mut counter = self.inner.event_counter.lock().await;
+            let taken = {
+                *self
+                    .inner
+                    .active_request_scope
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                self.inner.stop_notify.notify_waiters();
+                self.inner
+                    .reply_event_hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            };
+            drop(session);
+            if let Some(entry) = taken {
+                self.drain_reply_event_hold_locked(&mut counter, entry, true);
+            }
+        }
         let task = self
             .inner
             .task
@@ -1777,7 +2485,7 @@ impl CodexSessionRuntime {
         if let Some(task) = mcp_effect_task {
             let _ = task.await;
         }
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let _ = connection.request("shutdown", Value::Null).await;
         connection.close().await;
         Ok(())
@@ -1788,38 +2496,135 @@ impl CodexSessionRuntime {
         request_id: &str,
         decision: &str,
     ) -> Result<(), RuntimeError> {
-        let pending = self
-            .inner
-            .pending_requests
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| RuntimeError::PendingRequestNotFound {
-                request_id: request_id.to_owned(),
+        let (pending, _in_flight_guard) = {
+            let mut pending_map = self.inner.pending_requests.lock().await;
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if answering.contains(request_id) {
+                return Err(RuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let pending = pending_map.remove(request_id).ok_or_else(|| {
+                RuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
             })?;
+            self.mark_wire_id_claimed(
+                pending.scope,
+                &pending.wire_id.to_string(),
+                pending.generation,
+            );
+            answering.insert(request_id.to_owned());
+            let guard = InFlightRequestGuard {
+                answering: Arc::clone(&self.inner),
+                request_id: request_id.to_owned(),
+            };
+            (pending, guard)
+        };
         pending.cancel_auto_resolve();
-        self.emit(
-            "request.resolved",
-            pending.turn_id.clone(),
-            Some(request_id.to_owned()),
-            json!({
+        let Some(connection) = pending.connection.clone() else {
+            return Err(RuntimeError::PendingRequestNotFound {
+                request_id: request_id.to_owned(),
+            });
+        };
+        let scope = pending.scope;
+        let wire_key = pending.wire_id.to_string();
+        let generation = pending.generation;
+        let resolved_event = RuntimeEvent {
+            event_id: String::new(),
+            provider: PROVIDER.to_owned(),
+            created_at: FIXED_EVENT_TIME.to_owned(),
+            event_type: "request.resolved".to_owned(),
+            thread_id: self.inner.options.thread_id.clone(),
+            turn_id: pending.turn_id.clone(),
+            item_id: None,
+            request_id: Some(request_id.to_owned()),
+            payload: json!({
                 "requestType": request_type(pending.kind),
                 "decision": decision,
             }),
-        )
-        .await;
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
-            .respond(
-                pending.wire_id,
+            native_event_id: None,
+            activity: Vec::new(),
+            activity_controls: Vec::new(),
+        };
+        let begin_runtime = self.clone();
+        let begin_connection = connection.clone();
+        let finish_runtime = self.clone();
+        let hold_id = self.next_reply_hold_id();
+        let flush_res = connection
+            .respond_flushed_cancellable_with_hook(
+                pending.wire_id.clone(),
                 json!({
                     "decision": decision,
                 }),
+                Some(pending.cancel_token.clone()),
+                Some(crate::provider::codex::protocol::ReplyPublishHook {
+                    begin: Box::new(move || {
+                        begin_runtime.begin_reply_event_hold(hold_id, scope, begin_connection);
+                    }),
+                    finish: Box::new(move |committed| {
+                        Box::pin(async move {
+                            finish_runtime
+                                .finish_reply_event_hold(
+                                    hold_id,
+                                    scope,
+                                    committed.then_some(resolved_event),
+                                )
+                                .await
+                        })
+                    }),
+                }),
             )
-            .await?;
+            .await;
+        self.clear_wire_id_generation_if_current(scope, &wire_key, generation);
+        match flush_res {
+            Ok(()) => {
+                self.inner
+                    .root_stop_decline_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(scope, wire_key, generation));
+            }
+            Err(ProtocolError::InvalidMessage { message }) if message == "superseded_request" => {
+                if self
+                    .restore_stop_cancelled_pending(
+                        request_id,
+                        pending.clone(),
+                        scope,
+                        &wire_key,
+                        generation,
+                    )
+                    .await
+                {
+                    return Err(RuntimeError::Protocol(ProtocolError::InvalidMessage {
+                        message: "Pending request reply cancelled by turn interrupt; retry if the turn is still active.".to_owned(),
+                    }));
+                }
+                self.send_root_stop_replacement_decline(
+                    &connection,
+                    &pending,
+                    scope,
+                    &wire_key,
+                    generation,
+                )
+                .await;
+                return Err(RuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            Err(error) => {
+                self.inner
+                    .root_stop_decline_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(scope, wire_key, generation));
+                return Err(error.into());
+            }
+        }
         Ok(())
     }
 
@@ -1855,30 +2660,47 @@ impl CodexSessionRuntime {
 
     async fn start_async_followup_turn(
         &self,
+        fence: AsyncQuestionFence<'_>,
         steer_text: String,
         answer_timeout: Duration,
         followup_guard: Option<&FollowupTurnGuardFn>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), SendTurnOutcomeError> {
         let _guard = match followup_guard {
-            Some(guard) => Some(
-                guard()
-                    .await
-                    .map_err(|message| RuntimeError::InvalidPayload { message })?,
-            ),
+            Some(guard) => Some(guard().await.map_err(|message| {
+                SendTurnOutcomeError::Runtime(RuntimeError::InvalidPayload { message })
+            })?),
             None => None,
         };
-        match tokio::time::timeout(
-            answer_timeout,
-            self.send_turn_inner(Some(steer_text), Vec::new(), None, None, false),
+        if self.is_async_fence_stale(&fence, None) {
+            return Err(SendTurnOutcomeError::Runtime(
+                RuntimeError::PendingRequestNotFound {
+                    request_id: fence.request_id.to_owned(),
+                },
+            ));
+        }
+        self.send_turn_inner(
+            Some(steer_text),
+            Vec::new(),
+            None,
+            None,
+            false,
+            Some(fence),
+            Some(answer_timeout),
         )
         .await
-        {
-            Ok(res) => res.map(|_| ()),
-            Err(_) => Err(RuntimeError::InvalidPayload {
-                message: "Codex timed out while starting a follow-up turn for your answer."
-                    .to_owned(),
-            }),
-        }
+        .map(|_| ())
+    }
+
+    fn is_async_question_stopped(&self, pending: &PendingRequest, stop_gen_at_claim: u64) -> bool {
+        self.inner
+            .stop_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != stop_gen_at_claim
+            || !self.is_request_scope_active(pending.scope)
+            || pending
+                .turn_id
+                .as_deref()
+                .is_some_and(|tid| self.is_turn_stopped(pending.scope, tid))
     }
 
     async fn respond_to_user_input_internal(
@@ -1888,15 +2710,39 @@ impl CodexSessionRuntime {
         disposition: Option<crate::provider::UserInputResponseDisposition>,
         followup_guard: Option<FollowupTurnGuardFn>,
     ) -> Result<(), RuntimeError> {
-        let pending = self
-            .inner
-            .pending_requests
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| RuntimeError::PendingRequestNotFound {
-                request_id: request_id.to_owned(),
+        let (pending, stop_gen_at_claim, _in_flight_guard) = {
+            let mut pending_map = self.inner.pending_requests.lock().await;
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if answering.contains(request_id) {
+                return Err(RuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let pending = pending_map.remove(request_id).ok_or_else(|| {
+                RuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
             })?;
+            let stop_gen_at_claim = self
+                .inner
+                .stop_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            self.mark_wire_id_claimed(
+                pending.scope,
+                &pending.wire_id.to_string(),
+                pending.generation,
+            );
+            answering.insert(request_id.to_owned());
+            let guard = InFlightRequestGuard {
+                answering: Arc::clone(&self.inner),
+                request_id: request_id.to_owned(),
+            };
+            (pending, stop_gen_at_claim, guard)
+        };
         pending.cancel_auto_resolve();
         let answers =
             if disposition == Some(crate::provider::UserInputResponseDisposition::Cancelled) {
@@ -1909,60 +2755,248 @@ impl CodexSessionRuntime {
             if !skip_all {
                 let steer_text = format_async_question_steer_prompt(&pending.questions, &answers);
                 if steer_text.is_empty() {
-                    self.inner
-                        .pending_requests
-                        .lock()
-                        .await
-                        .insert(request_id.to_owned(), pending);
+                    let mut pending_map = self.inner.pending_requests.lock().await;
+                    let stopped = self.is_async_question_stopped(&pending, stop_gen_at_claim);
+                    if !stopped {
+                        pending_map.insert(request_id.to_owned(), pending);
+                    }
+                    drop(pending_map);
+                    drop(_in_flight_guard);
+                    if stopped {
+                        return Err(RuntimeError::PendingRequestNotFound {
+                            request_id: request_id.to_owned(),
+                        });
+                    }
                     return Err(RuntimeError::InvalidPayload {
                         message: "Answer did not match any pending question.".to_owned(),
                     });
                 }
                 let answer_timeout = Duration::from_secs(15);
-                let active_turn_id = self.inner.session.lock().await.active_turn_id.clone();
-                let delivery_result = if let Some(expected_turn_id) = active_turn_id {
-                    match tokio::time::timeout(
-                        answer_timeout,
-                        self.steer_turn(
-                            Some(steer_text.clone()),
-                            Vec::new(),
-                            expected_turn_id,
-                            None,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(steer_error)) if is_codex_steer_turn_ended_error(&steer_error) => {
-                            // Codex confirmed the turn already ended on `turn/steer`; guard and
-                            // start a follow-up turn with the answers instead of failing the card.
-                            self.start_async_followup_turn(
-                                steer_text,
-                                answer_timeout,
-                                followup_guard.as_ref(),
-                            )
-                            .await
-                        }
-                        Ok(Err(steer_error)) => Err(steer_error),
-                        Err(_) => Err(RuntimeError::InvalidPayload {
-                            message: "Codex timed out while delivering your answer.".to_owned(),
-                        }),
+                let active_turn_id = {
+                    let session_guard = self.inner.session.lock().await;
+                    if self.is_async_question_stopped(&pending, stop_gen_at_claim) {
+                        return Err(RuntimeError::PendingRequestNotFound {
+                            request_id: request_id.to_owned(),
+                        });
                     }
-                } else {
-                    self.start_async_followup_turn(
-                        steer_text,
-                        answer_timeout,
-                        followup_guard.as_ref(),
-                    )
-                    .await
+                    // Never steer a turn that was already recorded as stopped/failed in this scope
+                    // (e.g. a timed-out follow-up turn whose `turn/started` beat `turn/completed`).
+                    session_guard
+                        .active_turn_id
+                        .clone()
+                        .filter(|tid| !self.is_turn_stopped(pending.scope, tid))
                 };
-                if let Err(error) = delivery_result {
-                    self.inner
-                        .pending_requests
-                        .lock()
+                let async_fence = AsyncQuestionFence {
+                    stop_gen: stop_gen_at_claim,
+                    request_id,
+                    scope: pending.scope,
+                    owning_turn_id: pending.turn_id.as_deref(),
+                };
+                let delivery_result: Result<(), SendTurnOutcomeError> =
+                    if let Some(expected_turn_id) = active_turn_id {
+                        match tokio::time::timeout(
+                            answer_timeout,
+                            self.steer_turn_inner(
+                                Some(steer_text.clone()),
+                                Vec::new(),
+                                expected_turn_id,
+                                None,
+                                Some(async_fence),
+                            ),
+                        )
                         .await
-                        .insert(request_id.to_owned(), pending);
-                    return Err(error);
+                        {
+                            Ok(Ok(_)) => Ok(()),
+                            Ok(Err(steer_error))
+                                if is_codex_steer_turn_ended_error(&steer_error) =>
+                            {
+                                // Codex confirmed the turn already ended on `turn/steer`; guard and
+                                // start a follow-up turn with the answers instead of failing the card.
+                                self.start_async_followup_turn(
+                                    async_fence,
+                                    steer_text,
+                                    answer_timeout,
+                                    followup_guard.as_ref(),
+                                )
+                                .await
+                            }
+                            Ok(Err(steer_error)) => Err(SendTurnOutcomeError::Runtime(steer_error)),
+                            Err(_) => Err(SendTurnOutcomeError::Runtime(
+                                RuntimeError::InvalidPayload {
+                                    message: "Codex timed out while delivering your answer."
+                                        .to_owned(),
+                                },
+                            )),
+                        }
+                    } else {
+                        self.start_async_followup_turn(
+                            async_fence,
+                            steer_text,
+                            answer_timeout,
+                            followup_guard.as_ref(),
+                        )
+                        .await
+                    };
+                match delivery_result {
+                    Ok(()) => {}
+                    Err(SendTurnOutcomeError::TimedOut(mut timed_out)) => {
+                        // Keep `request_id` in `answering_requests` (holding `_in_flight_guard`)
+                        // until the original `turn/start` reconciles OR Stop/reconnect fires, so a
+                        // concurrent retry cannot steer the same half-started turn while the
+                        // reconciliation task is about to interrupt it (#451, #456).
+                        let runtime = self.clone();
+                        let request_id_owned = request_id.to_owned();
+                        tokio::spawn(async move {
+                            let mut pending_slot = Some(pending);
+                            let mut guard_slot = Some(_in_flight_guard);
+                            let late_result = loop {
+                                let notified = runtime.inner.stop_notify.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                if let Some(ref pending_ref) = pending_slot
+                                    && runtime
+                                        .is_async_question_stopped(pending_ref, stop_gen_at_claim)
+                                {
+                                    pending_slot = None;
+                                    guard_slot = None;
+                                    break timed_out.rx.await;
+                                }
+                                if guard_slot.is_none() {
+                                    break timed_out.rx.await;
+                                }
+                                tokio::select! {
+                                    res = &mut timed_out.rx => break res,
+                                    () = notified => {}
+                                }
+                            };
+                            let mut allow_restore = true;
+                            match late_result {
+                                Ok(Ok(late_response)) => {
+                                    if let Some(late_turn_id) = late_response
+                                        .get("turn")
+                                        .and_then(|turn| turn.get("id"))
+                                        .and_then(Value::as_str)
+                                        .filter(|id| usable_native_id(id))
+                                        .map(str::to_owned)
+                                    {
+                                        let mut interrupt_handle = runtime
+                                            .cleanup_stopped_followup_turn(
+                                                timed_out.scope,
+                                                &timed_out.connection,
+                                                &timed_out.provider_thread_id,
+                                                &late_turn_id,
+                                            )
+                                            .await;
+                                        // Keep `guard_slot` alive until the bounded `turn/interrupt`
+                                        // finishes (or Stop/reconnect fires) so a retry cannot steer
+                                        // the half-stopped follow-up turn or double-deliver the
+                                        // answer if Codex rejected the interrupt (#451, #456).
+                                        let interrupt_succeeded = loop {
+                                            let notified = runtime.inner.stop_notify.notified();
+                                            tokio::pin!(notified);
+                                            notified.as_mut().enable();
+                                            if let Some(ref pending_ref) = pending_slot
+                                                && runtime.is_async_question_stopped(
+                                                    pending_ref,
+                                                    stop_gen_at_claim,
+                                                )
+                                            {
+                                                pending_slot = None;
+                                                guard_slot = None;
+                                                break false;
+                                            }
+                                            if guard_slot.is_none() {
+                                                break false;
+                                            }
+                                            tokio::select! {
+                                                res = &mut interrupt_handle => {
+                                                    break res.unwrap_or(false);
+                                                }
+                                                () = notified => {}
+                                            }
+                                        };
+                                        if !interrupt_succeeded {
+                                            allow_restore = false;
+                                            if let Some(expired_pending) = pending_slot.take() {
+                                                runtime
+                                                    .emit(
+                                                        "user-input.expired",
+                                                        expired_pending.turn_id,
+                                                        Some(request_id_owned.clone()),
+                                                        json!({ "reason": "interrupted" }),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    } else {
+                                        // Codex accepted `turn/start` without a usable `turn.id`:
+                                        // indeterminate delivery; expire the card instead of
+                                        // restoring it for double delivery (#451, #456).
+                                        allow_restore = false;
+                                        if let Some(expired_pending) = pending_slot.take() {
+                                            runtime
+                                                .emit(
+                                                    "user-input.expired",
+                                                    expired_pending.turn_id,
+                                                    Some(request_id_owned.clone()),
+                                                    json!({ "reason": "interrupted" }),
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                }
+                                Ok(Err(ProtocolError::Closed { .. })) | Err(_) => {
+                                    // Transport closed before `turn/start` settled: expire the
+                                    // card instead of reinserting it onto a dead connection.
+                                    allow_restore = false;
+                                    if let Some(expired_pending) = pending_slot.take() {
+                                        runtime
+                                            .emit(
+                                                "user-input.expired",
+                                                expired_pending.turn_id,
+                                                Some(request_id_owned.clone()),
+                                                json!({ "reason": "interrupted" }),
+                                            )
+                                            .await;
+                                    }
+                                }
+                                Ok(Err(_)) => {
+                                    // Explicit RPC rejection (e.g. validation error): no turn
+                                    // started; safe to restore if still live.
+                                }
+                            }
+                            if allow_restore && let Some(pending_to_restore) = pending_slot {
+                                let mut pending_map = runtime.inner.pending_requests.lock().await;
+                                if !runtime.is_async_question_stopped(
+                                    &pending_to_restore,
+                                    stop_gen_at_claim,
+                                ) {
+                                    pending_map.insert(request_id_owned, pending_to_restore);
+                                }
+                            }
+                            drop(guard_slot);
+                        });
+                        return Err(RuntimeError::InvalidPayload {
+                            message:
+                                "Codex timed out while starting a follow-up turn for your answer."
+                                    .to_owned(),
+                        });
+                    }
+                    Err(SendTurnOutcomeError::Runtime(error)) => {
+                        let mut pending_map = self.inner.pending_requests.lock().await;
+                        let stopped = self.is_async_question_stopped(&pending, stop_gen_at_claim);
+                        if !stopped {
+                            pending_map.insert(request_id.to_owned(), pending);
+                        }
+                        drop(pending_map);
+                        drop(_in_flight_guard);
+                        if stopped {
+                            return Err(RuntimeError::PendingRequestNotFound {
+                                request_id: request_id.to_owned(),
+                            });
+                        }
+                        return Err(error);
+                    }
                 }
             }
             let resolved_answers = if skip_all { json!({}) } else { answers };
@@ -2012,19 +3046,15 @@ impl CodexSessionRuntime {
                 }
             }
         }
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
-            .respond(
-                pending.wire_id,
-                json!({
-                    "answers": Value::Object(wire_answers.clone()),
-                }),
-            )
-            .await?;
-        let normalized_answers = normalize_user_input_answers(Value::Object(wire_answers));
+        let Some(connection) = pending.connection.clone() else {
+            return Err(RuntimeError::PendingRequestNotFound {
+                request_id: request_id.to_owned(),
+            });
+        };
+        let scope = pending.scope;
+        let wire_key = pending.wire_id.to_string();
+        let generation = pending.generation;
+        let normalized_answers = normalize_user_input_answers(Value::Object(wire_answers.clone()));
         let resolved_payload = match disposition {
             Some(disp) => crate::provider::build_user_input_resolved_payload(
                 if skip_all {
@@ -2037,13 +3067,94 @@ impl CodexSessionRuntime {
             ),
             None => json!({ "answers": normalized_answers }),
         };
-        self.emit(
-            "user-input.resolved",
-            pending.turn_id,
-            Some(request_id.to_owned()),
-            resolved_payload,
-        )
-        .await;
+        let resolved_event = RuntimeEvent {
+            event_id: String::new(),
+            provider: PROVIDER.to_owned(),
+            created_at: FIXED_EVENT_TIME.to_owned(),
+            event_type: "user-input.resolved".to_owned(),
+            thread_id: self.inner.options.thread_id.clone(),
+            turn_id: pending.turn_id.clone(),
+            item_id: None,
+            request_id: Some(request_id.to_owned()),
+            payload: resolved_payload,
+            native_event_id: None,
+            activity: Vec::new(),
+            activity_controls: Vec::new(),
+        };
+        let begin_runtime = self.clone();
+        let begin_connection = connection.clone();
+        let finish_runtime = self.clone();
+        let hold_id = self.next_reply_hold_id();
+        let flush_res = connection
+            .respond_flushed_cancellable_with_hook(
+                pending.wire_id.clone(),
+                json!({
+                    "answers": Value::Object(wire_answers),
+                }),
+                Some(pending.cancel_token.clone()),
+                Some(crate::provider::codex::protocol::ReplyPublishHook {
+                    begin: Box::new(move || {
+                        begin_runtime.begin_reply_event_hold(hold_id, scope, begin_connection);
+                    }),
+                    finish: Box::new(move |committed| {
+                        Box::pin(async move {
+                            finish_runtime
+                                .finish_reply_event_hold(
+                                    hold_id,
+                                    scope,
+                                    committed.then_some(resolved_event),
+                                )
+                                .await
+                        })
+                    }),
+                }),
+            )
+            .await;
+        self.clear_wire_id_generation_if_current(scope, &wire_key, generation);
+        match flush_res {
+            Ok(()) => {
+                self.inner
+                    .root_stop_decline_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(scope, wire_key, generation));
+            }
+            Err(ProtocolError::InvalidMessage { message }) if message == "superseded_request" => {
+                if self
+                    .restore_stop_cancelled_pending(
+                        request_id,
+                        pending.clone(),
+                        scope,
+                        &wire_key,
+                        generation,
+                    )
+                    .await
+                {
+                    return Err(RuntimeError::Protocol(ProtocolError::InvalidMessage {
+                        message: "Pending request reply cancelled by turn interrupt; retry if the turn is still active.".to_owned(),
+                    }));
+                }
+                self.send_root_stop_replacement_decline(
+                    &connection,
+                    &pending,
+                    scope,
+                    &wire_key,
+                    generation,
+                )
+                .await;
+                return Err(RuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            Err(error) => {
+                self.inner
+                    .root_stop_decline_generations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&(scope, wire_key, generation));
+                return Err(error.into());
+            }
+        }
         Ok(())
     }
 
@@ -2062,15 +3173,31 @@ impl CodexSessionRuntime {
         events
     }
 
+    #[cfg(test)]
     fn attach_incoming(
         &self,
         connection: JsonRpcConnection,
+        incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+    ) -> Option<JoinHandle<()>> {
+        self.attach_incoming_with_scope(connection, incoming, RequestScope::new())
+    }
+
+    fn attach_incoming_with_scope(
+        &self,
+        connection: JsonRpcConnection,
         mut incoming: mpsc::UnboundedReceiver<IncomingEvent>,
+        request_scope: RequestScope,
     ) -> Option<JoinHandle<()>> {
         let previous = self.detach_incoming();
         let runtime = self.clone();
-        let request_scope = RequestScope::new();
+        *self
+            .inner
+            .active_request_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request_scope);
+        self.inner.stop_notify.notify_waiters();
         let task = tokio::spawn(async move {
+            runtime.flush_stale_reply_event_hold(request_scope).await;
             // Retire any pending requests belonging to a previous connection scope so reused wire
             // IDs across reconnects can never settle or collide with the new connection.
             {
@@ -2084,9 +3211,13 @@ impl CodexSessionRuntime {
                 });
             }
             while let Some(event) = incoming.recv().await {
+                let is_closed = matches!(event, IncomingEvent::Closed { .. });
                 runtime
                     .handle_incoming(connection.clone(), request_scope, event)
                     .await;
+                if is_closed {
+                    break;
+                }
             }
         });
         *self
@@ -2248,7 +3379,7 @@ impl CodexSessionRuntime {
             cancellation,
             observed_control_revision,
         };
-        let connection = self.inner.connection.lock().await.clone();
+        let connection = self.current_connection().await;
         let pending_hinted_descendants = self
             .inner
             .activity
@@ -2872,12 +4003,10 @@ impl CodexSessionRuntime {
             }
             IncomingEvent::Closed { reason } => {
                 if *self.inner.explicit_close.lock().await {
+                    let _ = self.retire_scope_and_drain_hold(request_scope, false).await;
                     return;
                 }
-                let mut session = self.inner.session.lock().await;
-                let active_turn_id = session.active_turn_id.take();
-                session.status = "closed".to_owned();
-                drop(session);
+                let active_turn_id = self.retire_scope_and_drain_hold(request_scope, true).await;
                 if let Some(turn_id) = active_turn_id {
                     self.emit(
                         "turn.completed",
@@ -2993,8 +4122,38 @@ impl CodexSessionRuntime {
         // filtering child-thread notifications so resolved child requests are never stranded.
         if method == "serverRequest/resolved" {
             if let Some(wire_request_id) = params.get("requestId") {
+                let wire_key = wire_request_id.to_string();
                 let resolved = {
                     let mut pending = self.inner.pending_requests.lock().await;
+                    // Clear any Stop-cancellation recovery marker and cancel any in-flight
+                    // unwritten reply for this wire ID under `pending_requests` so a resolved
+                    // request can never be restored by a racing reply handler (#451, #456).
+                    {
+                        let mut gens = self
+                            .inner
+                            .wire_id_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some((_, token, _, _, _)) =
+                            gens.remove(&(request_scope, wire_key.clone()))
+                        {
+                            token.cancel();
+                        }
+                        self.inner
+                            .stop_cancelled_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|(scope, key, _), _| {
+                                !(*scope == request_scope && key == &wire_key)
+                            });
+                        self.inner
+                            .root_stop_decline_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|(scope, key, _), _| {
+                                !(*scope == request_scope && key == &wire_key)
+                            });
+                    }
                     let matched_key = pending
                         .iter()
                         .find(|(_, entry)| {
@@ -3033,10 +4192,104 @@ impl CodexSessionRuntime {
             }
             return;
         }
-        if is_verified_child {
-            return;
-        }
-        if notification_thread_id.is_some() && !is_root {
+        if is_verified_child || (notification_thread_id.is_some() && !is_root) {
+            // A completed child turn must still revoke its own wire-ID generations, pending
+            // requests, and Stop recovery markers even when Chat Activity tracking is disabled
+            // (`is_verified_child == false`), matching by `(scope, thread_id, turn_id)` (#451, #456).
+            if method == "turn/completed"
+                && let Some(child_turn_id) = params
+                    .get("turn")
+                    .and_then(|turn| turn.get("id"))
+                    .and_then(Value::as_str)
+            {
+                let matches_thread = |entry_thread_id: Option<&str>| {
+                    notification_thread_id.is_none()
+                        || entry_thread_id.is_none()
+                        || entry_thread_id == notification_thread_id
+                };
+                let expired_child = {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    let mut gens = self
+                        .inner
+                        .wire_id_generations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let to_cancel = gens
+                        .iter()
+                        .filter(|(key, (_, _, entry_thread_id, entry_turn_id, _))| {
+                            key.0 == request_scope
+                                && matches_thread(entry_thread_id.as_deref())
+                                && entry_turn_id.as_deref() == Some(child_turn_id)
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect::<Vec<_>>();
+                    for key in to_cancel {
+                        if let Some((_, token, _, _, _)) = gens.remove(&key) {
+                            token.cancel();
+                        }
+                    }
+                    self.inner
+                        .stop_cancelled_generations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|(scope, _, _), (entry_thread_id, entry_turn_id)| {
+                            !(*scope == request_scope
+                                && matches_thread(entry_thread_id.as_deref())
+                                && entry_turn_id.as_deref() == Some(child_turn_id))
+                        });
+                    self.inner
+                        .root_stop_decline_generations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .retain(|(scope, _, _), (entry_thread_id, entry_turn_id)| {
+                            !(*scope == request_scope
+                                && matches_thread(entry_thread_id.as_deref())
+                                && entry_turn_id.as_deref() == Some(child_turn_id))
+                        });
+                    let matching_ids = pending
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry.scope == request_scope
+                                && matches_thread(entry.provider_thread_id.as_deref())
+                                && entry.turn_id.as_deref() == Some(child_turn_id)
+                        })
+                        .map(|(request_id, _)| request_id.clone())
+                        .collect::<Vec<_>>();
+                    matching_ids
+                        .into_iter()
+                        .filter_map(|request_id| {
+                            pending.remove(&request_id).map(|entry| (request_id, entry))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for (request_id, entry) in expired_child {
+                    entry.cancel_auto_resolve();
+                    entry.cancel_token.cancel();
+                    if matches!(
+                        entry.kind,
+                        PendingRequestKind::UserInput | PendingRequestKind::AsyncQuestion
+                    ) {
+                        self.emit(
+                            "user-input.expired",
+                            entry.turn_id,
+                            Some(request_id),
+                            json!({ "reason": "turn_completed" }),
+                        )
+                        .await;
+                    } else {
+                        self.emit(
+                            "request.resolved",
+                            entry.turn_id,
+                            Some(request_id),
+                            json!({
+                                "requestType": request_type(entry.kind),
+                                "decision": "cancel",
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
             return;
         }
         match method.as_str() {
@@ -3130,6 +4383,20 @@ impl CodexSessionRuntime {
                 let mut session = self.inner.session.lock().await;
                 session.status = if state == "failed" { "error" } else { "ready" }.to_owned();
                 session.active_turn_id = None;
+                if let Some(ref tid) = turn_id {
+                    *self
+                        .inner
+                        .last_completed_turn_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((request_scope, tid.clone()));
+                    if state != "completed" {
+                        // Record failed/interrupted completion BEFORE dropping `session` so a
+                        // claimed `AsyncQuestion` cannot acquire `session` in the gap, pass the
+                        // fence, and launch a follow-up turn (#451, #456).
+                        self.record_stopped_turn(request_scope, tid);
+                    }
+                }
                 drop(session);
                 // Expire any unanswered blocking requests (and non-blocking async questions if the
                 // turn was interrupted or failed). A normal `completed` turn keeps `AsyncQuestion`
@@ -3137,6 +4404,54 @@ impl CodexSessionRuntime {
                 // waits for the user's card answers to arrive in the next turn.
                 let expired_pending = {
                     let mut pending = self.inner.pending_requests.lock().await;
+                    // Clear Stop-cancellation recovery markers and cancel any already-claimed
+                    // in-flight unwritten replies for this turn under `pending_requests` so a
+                    // completed turn's cancelled reply can never be restored (#451, #456).
+                    {
+                        let mut gens = self
+                            .inner
+                            .wire_id_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let to_cancel = gens
+                            .iter()
+                            .filter(|(key, (_, _, entry_thread_id, entry_turn_id, _))| {
+                                key.0 == request_scope
+                                    && (notification_thread_id.is_none()
+                                        || entry_thread_id.is_none()
+                                        || entry_thread_id.as_deref() == notification_thread_id)
+                                    && (entry_turn_id.is_none() || *entry_turn_id == turn_id)
+                            })
+                            .map(|(key, _)| key.clone())
+                            .collect::<Vec<_>>();
+                        for key in to_cancel {
+                            if let Some((_, token, _, _, _)) = gens.remove(&key) {
+                                token.cancel();
+                            }
+                        }
+                        self.inner
+                            .stop_cancelled_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|(scope, _, _), (entry_thread_id, entry_turn_id)| {
+                                !(*scope == request_scope
+                                    && (notification_thread_id.is_none()
+                                        || entry_thread_id.is_none()
+                                        || entry_thread_id.as_deref() == notification_thread_id)
+                                    && (entry_turn_id.is_none() || *entry_turn_id == turn_id))
+                            });
+                        self.inner
+                            .root_stop_decline_generations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|(scope, _, _), (entry_thread_id, entry_turn_id)| {
+                                !(*scope == request_scope
+                                    && (notification_thread_id.is_none()
+                                        || entry_thread_id.is_none()
+                                        || entry_thread_id.as_deref() == notification_thread_id)
+                                    && (entry_turn_id.is_none() || *entry_turn_id == turn_id))
+                            });
+                    }
                     let matching_ids = pending
                         .iter()
                         .filter(|(_, entry)| {
@@ -3155,6 +4470,12 @@ impl CodexSessionRuntime {
                 };
                 for (request_id, entry) in expired_pending {
                     entry.cancel_auto_resolve();
+                    entry.cancel_token.cancel();
+                    self.clear_wire_id_generation_if_current(
+                        entry.scope,
+                        &entry.wire_id.to_string(),
+                        entry.generation,
+                    );
                     let resolved_turn_id = entry.turn_id.or_else(|| turn_id.clone());
                     if matches!(
                         entry.kind,
@@ -3336,30 +4657,39 @@ impl CodexSessionRuntime {
                         let questions = normalize_async_agent_message_questions(raw_questions);
                         if !questions.is_empty() {
                             let request_id =
-                                request_scope.user_input_id(&format!("async:{item_id}"));
+                                request_scope.next_user_input_id(&format!("async:{item_id}"));
                             let instance_id = self.next_pending_instance_id();
-                            self.inner.pending_requests.lock().await.insert(
-                                request_id.clone(),
-                                PendingRequest {
-                                    instance_id,
-                                    kind: PendingRequestKind::AsyncQuestion,
-                                    scope: request_scope,
-                                    wire_id: Value::Null,
-                                    turn_id: Some(turn_id.clone()),
-                                    questions: questions.clone(),
-                                    auto_resolve_cancel: None,
-                                },
-                            );
-                            self.emit(
-                                "user-input.requested",
-                                Some(turn_id),
-                                Some(request_id),
-                                json!({
-                                    "questions": questions,
-                                    "isBlocking": false,
-                                }),
-                            )
-                            .await;
+                            let mut pending = self.inner.pending_requests.lock().await;
+                            if !self.is_turn_stopped(request_scope, &turn_id) {
+                                pending.insert(
+                                    request_id.clone(),
+                                    PendingRequest {
+                                        instance_id,
+                                        kind: PendingRequestKind::AsyncQuestion,
+                                        scope: request_scope,
+                                        connection: None,
+                                        wire_id: Value::Null,
+                                        generation: 0,
+                                        cancel_token: CancellationToken::new(),
+                                        provider_thread_id: notification_thread_id
+                                            .map(str::to_owned),
+                                        turn_id: Some(turn_id.clone()),
+                                        questions: questions.clone(),
+                                        auto_resolve_cancel: None,
+                                        auto_resolve_deadline: None,
+                                    },
+                                );
+                                self.emit(
+                                    "user-input.requested",
+                                    Some(turn_id),
+                                    Some(request_id),
+                                    json!({
+                                        "questions": questions,
+                                        "isBlocking": false,
+                                    }),
+                                )
+                                .await;
+                            }
                         }
                     }
                 } else if let Some((turn_id, item_id)) = context_compaction_item(&params) {
@@ -3424,6 +4754,346 @@ impl CodexSessionRuntime {
         }
     }
 
+    async fn restore_stop_cancelled_pending(
+        &self,
+        request_id: &str,
+        mut pending: PendingRequest,
+        scope: RequestScope,
+        wire_key: &str,
+        generation: u64,
+    ) -> bool {
+        let rearm = {
+            let mut pending_map = self.inner.pending_requests.lock().await;
+            let was_stop_cancelled = self
+                .inner
+                .stop_cancelled_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(scope, wire_key.to_owned(), generation))
+                .is_some();
+            if !was_stop_cancelled {
+                return false;
+            }
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (scope, wire_key.to_owned());
+            if gens.contains_key(&key) {
+                return false;
+            }
+            let next_gen = self
+                .inner
+                .next_wire_id_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let new_token = CancellationToken::new();
+            gens.insert(
+                key,
+                (
+                    next_gen,
+                    new_token.clone(),
+                    pending.provider_thread_id.clone(),
+                    pending.turn_id.clone(),
+                    false,
+                ),
+            );
+            pending.generation = next_gen;
+            pending.cancel_token = new_token;
+            let rearm = pending.auto_resolve_deadline.map(|deadline| {
+                let new_cancel = CancellationToken::new();
+                pending.auto_resolve_cancel = Some(new_cancel.clone());
+                (
+                    pending.instance_id,
+                    deadline,
+                    new_cancel,
+                    pending.connection.clone(),
+                )
+            });
+            pending_map.insert(request_id.to_owned(), pending);
+            rearm
+        };
+        if let Some((instance_id, deadline, cancel, pending_connection)) = rearm {
+            let connection = match pending_connection {
+                Some(conn) => conn,
+                None => self.current_connection().await,
+            };
+            self.spawn_auto_resolve_timer(
+                connection,
+                request_id.to_owned(),
+                instance_id,
+                deadline,
+                cancel,
+            );
+        }
+        true
+    }
+
+    async fn send_root_stop_replacement_decline(
+        &self,
+        connection: &JsonRpcConnection,
+        pending: &PendingRequest,
+        scope: RequestScope,
+        wire_key: &str,
+        generation: u64,
+    ) {
+        let reply = match pending.kind {
+            PendingRequestKind::CommandApproval | PendingRequestKind::FileChangeApproval => {
+                json!({ "decision": "decline" })
+            }
+            PendingRequestKind::UserInput => json!({ "answers": {} }),
+            PendingRequestKind::AsyncQuestion => return,
+        };
+        let replacement = {
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = self
+                .inner
+                .root_stop_decline_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(scope, wire_key.to_owned(), generation))
+                .is_some();
+            if !removed {
+                return;
+            }
+            let key = (scope, wire_key.to_owned());
+            if gens.contains_key(&key) {
+                return;
+            }
+            let next_gen = self
+                .inner
+                .next_wire_id_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let token = CancellationToken::new();
+            gens.insert(
+                key,
+                (
+                    next_gen,
+                    token.clone(),
+                    pending.provider_thread_id.clone(),
+                    pending.turn_id.clone(),
+                    false,
+                ),
+            );
+            (next_gen, token)
+        };
+        let (decline_gen, decline_token) = replacement;
+        match connection
+            .respond_cancellable(pending.wire_id.clone(), reply, Some(decline_token))
+            .await
+        {
+            Ok(rx) => {
+                self.spawn_wire_id_generation_cleanup(scope, wire_key.to_owned(), decline_gen, rx);
+            }
+            Err(_) => {
+                self.clear_wire_id_generation_if_current(scope, wire_key, decline_gen);
+            }
+        }
+    }
+
+    fn spawn_auto_resolve_timer(
+        &self,
+        connection: JsonRpcConnection,
+        req_id: String,
+        instance_id: u64,
+        deadline: tokio::time::Instant,
+        cancel: CancellationToken,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+            let expired = {
+                let mut pending = runtime.inner.pending_requests.lock().await;
+                let matches_instance = pending
+                    .get(&req_id)
+                    .is_some_and(|entry| entry.instance_id == instance_id);
+                if matches_instance {
+                    // Keep `claimed = false`: this timer emits an automatic empty-answer reply
+                    // (never an approval), so a rejected child Stop must not cancel it and strand
+                    // Codex with no card, while wire-ID reuse, `serverRequest/resolved`, and
+                    // `turn/completed` still cancel it before byte 0 (#451, #456).
+                    pending.remove(&req_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = expired {
+                let mut empty_answers = serde_json::Map::new();
+                for question in &entry.questions {
+                    if let Some(question_id) = question
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        empty_answers.insert(question_id.to_owned(), json!({ "answers": [] }));
+                    }
+                }
+                let entry_wire_key = entry.wire_id.to_string();
+                if let Ok(rx) = connection
+                    .respond_cancellable(
+                        entry.wire_id,
+                        json!({ "answers": Value::Object(empty_answers) }),
+                        Some(entry.cancel_token),
+                    )
+                    .await
+                {
+                    runtime.spawn_wire_id_generation_cleanup(
+                        entry.scope,
+                        entry_wire_key,
+                        entry.generation,
+                        rx,
+                    );
+                }
+                runtime
+                    .emit(
+                        "user-input.expired",
+                        entry.turn_id,
+                        Some(req_id),
+                        json!({ "reason": "auto_resolved" }),
+                    )
+                    .await;
+            }
+        });
+    }
+
+    fn mark_wire_id_claimed(&self, request_scope: RequestScope, wire_key: &str, expected_gen: u64) {
+        let mut gens = self
+            .inner
+            .wire_id_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request_scope, wire_key.to_owned());
+        if let Some((gen_id, _, _, _, claimed)) = gens.get_mut(&key)
+            && *gen_id == expected_gen
+        {
+            *claimed = true;
+        }
+    }
+
+    fn clear_wire_id_generation_if_current(
+        &self,
+        request_scope: RequestScope,
+        wire_key: &str,
+        expected_gen: u64,
+    ) {
+        let mut gens = self
+            .inner
+            .wire_id_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request_scope, wire_key.to_owned());
+        if gens
+            .get(&key)
+            .is_some_and(|(gen_id, _, _, _, _)| *gen_id == expected_gen)
+            && let Some((_, token, _, _, _)) = gens.remove(&key)
+        {
+            token.cancel();
+        }
+    }
+
+    fn spawn_wire_id_generation_cleanup(
+        &self,
+        request_scope: RequestScope,
+        wire_key: String,
+        generation: u64,
+        rx: tokio::sync::oneshot::Receiver<Result<(), ProtocolError>>,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _ = rx.await;
+            runtime.clear_wire_id_generation_if_current(request_scope, &wire_key, generation);
+        });
+    }
+
+    async fn advance_wire_id_generation(
+        &self,
+        request_scope: RequestScope,
+        wire_id: &Value,
+        provider_thread_id: Option<String>,
+        turn_id: Option<String>,
+    ) -> (u64, CancellationToken) {
+        let (retired, next_gen, token) = {
+            let mut pending = self.inner.pending_requests.lock().await;
+            let retired_ids = pending
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.scope == request_scope
+                        && entry.wire_id == *wire_id
+                        && entry.kind != PendingRequestKind::AsyncQuestion
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            let retired = retired_ids
+                .into_iter()
+                .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
+                .collect::<Vec<_>>();
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (request_scope, wire_id.to_string());
+            if let Some((_, prev_token, _, _, _)) = gens.get(&key) {
+                prev_token.cancel();
+            }
+            self.inner
+                .stop_cancelled_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(scope, k, _), _| !(*scope == request_scope && k == &key.1));
+            self.inner
+                .root_stop_decline_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(scope, k, _), _| !(*scope == request_scope && k == &key.1));
+            let next_gen = self
+                .inner
+                .next_wire_id_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let token = CancellationToken::new();
+            gens.insert(
+                key,
+                (next_gen, token.clone(), provider_thread_id, turn_id, false),
+            );
+            (retired, next_gen, token)
+        };
+        for (old_request_id, old_entry) in retired {
+            old_entry.cancel_auto_resolve();
+            match old_entry.kind {
+                PendingRequestKind::CommandApproval | PendingRequestKind::FileChangeApproval => {
+                    self.emit(
+                        "request.resolved",
+                        old_entry.turn_id,
+                        Some(old_request_id),
+                        json!({
+                            "requestType": request_type(old_entry.kind),
+                            "decision": "expired",
+                        }),
+                    )
+                    .await;
+                }
+                PendingRequestKind::UserInput | PendingRequestKind::AsyncQuestion => {
+                    self.emit(
+                        "user-input.expired",
+                        old_entry.turn_id,
+                        Some(old_request_id),
+                        json!({}),
+                    )
+                    .await;
+                }
+            }
+        }
+        (next_gen, token)
+    }
+
     async fn handle_request(
         &self,
         connection: JsonRpcConnection,
@@ -3433,6 +5103,23 @@ impl CodexSessionRuntime {
         method: String,
         params: Value,
     ) -> Result<(), RuntimeError> {
+        let wire_key = wire_id.to_string();
+        let request_provider_thread_id = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let request_turn_id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (generation, cancel_token) = self
+            .advance_wire_id_generation(
+                request_scope,
+                &wire_id,
+                request_provider_thread_id.clone(),
+                request_turn_id,
+            )
+            .await;
         match method.as_str() {
             // A code review runs on its own (#376): nobody answers a card, so it is declined at
             // once and never recorded as pending, and the turn goes on.
@@ -3451,82 +5138,140 @@ impl CodexSessionRuntime {
                     method = method.as_str(),
                     "declined a Codex request in a code review"
                 );
-                connection.respond(wire_id, reply).await?;
+                // Keep `claimed = false`: this is an automatic decline/empty-answer (never an
+                // approval), so a rejected Stop must not cancel it and strand Codex, while
+                // wire-ID reuse, `serverRequest/resolved`, and `turn/completed` still cancel it.
+                let rx = connection
+                    .respond_cancellable(wire_id, reply, Some(cancel_token))
+                    .await?;
+                self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                 Ok(())
             }
             "item/commandExecution/requestApproval" => {
-                let request_id = request_scope.approval_id(&correlation_id);
+                let request_id = request_scope.next_approval_id(&correlation_id);
                 let turn_id = params
                     .get("turnId")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let instance_id = self.next_pending_instance_id();
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        instance_id,
-                        kind: PendingRequestKind::CommandApproval,
-                        scope: request_scope,
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        questions: Vec::new(),
-                        auto_resolve_cancel: None,
-                    },
-                );
                 let detail = params
                     .get("reason")
                     .and_then(Value::as_str)
                     .or_else(|| params.get("command").and_then(Value::as_str))
                     .unwrap_or_default();
-                self.emit(
-                    "request.opened",
-                    turn_id,
-                    Some(request_id),
-                    json!({
-                        "requestType": request_type(PendingRequestKind::CommandApproval),
-                        "detail": detail,
-                    }),
-                )
-                .await;
+                let mut decline_stopped = false;
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    if turn_id
+                        .as_deref()
+                        .is_some_and(|tid| self.is_turn_stopped(request_scope, tid))
+                    {
+                        decline_stopped = true;
+                    } else {
+                        pending.insert(
+                            request_id.clone(),
+                            PendingRequest {
+                                instance_id,
+                                kind: PendingRequestKind::CommandApproval,
+                                scope: request_scope,
+                                connection: Some(connection.clone()),
+                                wire_id: wire_id.clone(),
+                                generation,
+                                cancel_token: cancel_token.clone(),
+                                provider_thread_id: request_provider_thread_id,
+                                turn_id: turn_id.clone(),
+                                questions: Vec::new(),
+                                auto_resolve_cancel: None,
+                                auto_resolve_deadline: None,
+                            },
+                        );
+                        self.emit(
+                            "request.opened",
+                            turn_id,
+                            Some(request_id),
+                            json!({
+                                "requestType": request_type(PendingRequestKind::CommandApproval),
+                                "detail": detail,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                if decline_stopped {
+                    let rx = connection
+                        .respond_cancellable(
+                            wire_id,
+                            json!({ "decision": "decline" }),
+                            Some(cancel_token),
+                        )
+                        .await?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
+                }
                 Ok(())
             }
             "item/fileChange/requestApproval" => {
-                let request_id = request_scope.approval_id(&correlation_id);
+                let request_id = request_scope.next_approval_id(&correlation_id);
                 let turn_id = params
                     .get("turnId")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let instance_id = self.next_pending_instance_id();
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        instance_id,
-                        kind: PendingRequestKind::FileChangeApproval,
-                        scope: request_scope,
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        questions: Vec::new(),
-                        auto_resolve_cancel: None,
-                    },
-                );
                 let detail = params
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                self.emit(
-                    "request.opened",
-                    turn_id,
-                    Some(request_id),
-                    json!({
-                        "requestType": request_type(PendingRequestKind::FileChangeApproval),
-                        "detail": detail,
-                    }),
-                )
-                .await;
+                let mut decline_stopped = false;
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    if turn_id
+                        .as_deref()
+                        .is_some_and(|tid| self.is_turn_stopped(request_scope, tid))
+                    {
+                        decline_stopped = true;
+                    } else {
+                        pending.insert(
+                            request_id.clone(),
+                            PendingRequest {
+                                instance_id,
+                                kind: PendingRequestKind::FileChangeApproval,
+                                scope: request_scope,
+                                connection: Some(connection.clone()),
+                                wire_id: wire_id.clone(),
+                                generation,
+                                cancel_token: cancel_token.clone(),
+                                provider_thread_id: request_provider_thread_id,
+                                turn_id: turn_id.clone(),
+                                questions: Vec::new(),
+                                auto_resolve_cancel: None,
+                                auto_resolve_deadline: None,
+                            },
+                        );
+                        self.emit(
+                            "request.opened",
+                            turn_id,
+                            Some(request_id),
+                            json!({
+                                "requestType": request_type(PendingRequestKind::FileChangeApproval),
+                                "detail": detail,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                if decline_stopped {
+                    let rx = connection
+                        .respond_cancellable(
+                            wire_id,
+                            json!({ "decision": "decline" }),
+                            Some(cancel_token),
+                        )
+                        .await?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
+                }
                 Ok(())
             }
             "item/tool/requestUserInput" => {
-                let request_id = request_scope.user_input_id(&correlation_id);
+                let request_id = request_scope.next_user_input_id(&correlation_id);
                 let turn_id = params
                     .get("turnId")
                     .and_then(Value::as_str)
@@ -3548,13 +5293,18 @@ impl CodexSessionRuntime {
                             empty_answers.insert(question_id.to_owned(), json!({ "answers": [] }));
                         }
                     }
-                    self.inner
-                        .connection
-                        .lock()
-                        .await
-                        .clone()
-                        .respond(wire_id, json!({ "answers": Value::Object(empty_answers) }))
+                    // Keep `claimed = false`: this is an automatic empty-answer refusal (never an
+                    // approval), so a rejected Stop must not cancel it and strand Codex waiting
+                    // with no card, while wire-ID reuse, `serverRequest/resolved`, and
+                    // `turn/completed` still cancel it before byte 0 (#451, #456).
+                    let rx = connection
+                        .respond_cancellable(
+                            wire_id,
+                            json!({ "answers": Value::Object(empty_answers) }),
+                            Some(cancel_token),
+                        )
                         .await?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                     self.emit(
                         "runtime.warning",
                         turn_id,
@@ -3580,100 +5330,417 @@ impl CodexSessionRuntime {
                 let effective_non_blocking = !is_blocking_flag && auto_resolution_ms.is_some();
                 let instance_id = self.next_pending_instance_id();
                 let auto_resolve_cancel = effective_non_blocking.then(CancellationToken::new);
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        instance_id,
-                        kind: PendingRequestKind::UserInput,
-                        scope: request_scope,
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        questions: question_list,
-                        auto_resolve_cancel: auto_resolve_cancel.clone(),
-                    },
-                );
+                let auto_resolve_deadline = auto_resolution_ms
+                    .filter(|_| effective_non_blocking)
+                    .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
                 let mut payload = json!({
                     "questions": questions,
                 });
                 if effective_non_blocking {
                     payload["isBlocking"] = json!(false);
                 }
-                self.emit(
-                    "user-input.requested",
-                    turn_id,
-                    Some(request_id.clone()),
-                    payload,
-                )
-                .await;
-                if let (Some(ms), Some(cancel)) = (
-                    auto_resolution_ms.filter(|_| effective_non_blocking),
-                    auto_resolve_cancel,
-                ) {
-                    let runtime = self.clone();
-                    let connection = connection.clone();
-                    let req_id = request_id;
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => return,
-                            () = tokio::time::sleep(Duration::from_millis(ms)) => {}
-                        }
-                        let expired = {
-                            let mut pending = runtime.inner.pending_requests.lock().await;
-                            let matches_instance = pending
-                                .get(&req_id)
-                                .is_some_and(|entry| entry.instance_id == instance_id);
-                            if matches_instance {
-                                pending.remove(&req_id)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(entry) = expired {
-                            let mut empty_answers = serde_json::Map::new();
-                            for question in &entry.questions {
-                                if let Some(question_id) = question
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .filter(|value| !value.is_empty())
-                                {
-                                    empty_answers
-                                        .insert(question_id.to_owned(), json!({ "answers": [] }));
-                                }
-                            }
-                            let _ = connection
-                                .respond(
-                                    entry.wire_id,
-                                    json!({ "answers": Value::Object(empty_answers) }),
-                                )
-                                .await;
-                            runtime
-                                .emit(
-                                    "user-input.expired",
-                                    entry.turn_id,
-                                    Some(req_id),
-                                    json!({ "reason": "auto_resolved" }),
-                                )
-                                .await;
-                        }
-                    });
+                let mut decline_stopped = false;
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    if turn_id
+                        .as_deref()
+                        .is_some_and(|tid| self.is_turn_stopped(request_scope, tid))
+                    {
+                        decline_stopped = true;
+                    } else {
+                        pending.insert(
+                            request_id.clone(),
+                            PendingRequest {
+                                instance_id,
+                                kind: PendingRequestKind::UserInput,
+                                scope: request_scope,
+                                connection: Some(connection.clone()),
+                                wire_id: wire_id.clone(),
+                                generation,
+                                cancel_token: cancel_token.clone(),
+                                provider_thread_id: request_provider_thread_id,
+                                turn_id: turn_id.clone(),
+                                questions: question_list,
+                                auto_resolve_cancel: auto_resolve_cancel.clone(),
+                                auto_resolve_deadline,
+                            },
+                        );
+                        self.emit(
+                            "user-input.requested",
+                            turn_id,
+                            Some(request_id.clone()),
+                            payload,
+                        )
+                        .await;
+                    }
+                }
+                if decline_stopped {
+                    let rx = connection
+                        .respond_cancellable(wire_id, json!({ "answers": {} }), Some(cancel_token))
+                        .await?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
+                    return Ok(());
+                }
+                if let (Some(deadline), Some(cancel)) = (auto_resolve_deadline, auto_resolve_cancel)
+                {
+                    self.spawn_auto_resolve_timer(
+                        connection.clone(),
+                        request_id,
+                        instance_id,
+                        deadline,
+                        cancel,
+                    );
                 }
                 Ok(())
             }
             _ => {
-                connection
-                    .respond_error(
+                let rx = connection
+                    .respond_error_cancellable(
                         wire_id,
                         super::protocol::JsonRpcErrorShape {
                             code: -32601,
                             message: format!("Method not found: {method}"),
                             data: None,
                         },
+                        Some(cancel_token),
                     )
                     .await?;
+                self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                 Ok(())
             }
         }
+    }
+
+    fn current_request_scope(&self) -> Option<RequestScope> {
+        *self
+            .inner
+            .active_request_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_request_scope_active(&self, scope: RequestScope) -> bool {
+        self.current_request_scope() == Some(scope)
+    }
+
+    fn next_reply_hold_id(&self) -> u64 {
+        self.inner
+            .next_reply_hold_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record_stopped_turn(&self, scope: RequestScope, turn_id: &str) {
+        let mut stopped = self
+            .inner
+            .stopped_turn_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stopped.iter().any(|(existing_scope, existing_turn)| {
+            *existing_scope == scope && existing_turn == turn_id
+        }) {
+            return;
+        }
+        if stopped.len() >= 64 {
+            stopped.pop_front();
+        }
+        stopped.push_back((scope, turn_id.to_owned()));
+        self.inner.stop_notify.notify_waiters();
+    }
+
+    fn is_turn_stopped(&self, scope: RequestScope, turn_id: &str) -> bool {
+        self.inner
+            .stopped_turn_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(existing_scope, existing_turn)| {
+                *existing_scope == scope && existing_turn == turn_id
+            })
+    }
+
+    fn begin_reply_event_hold(
+        &self,
+        hold_id: u64,
+        scope: RequestScope,
+        connection: JsonRpcConnection,
+    ) {
+        let active = self
+            .inner
+            .active_request_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *active != Some(scope) {
+            return;
+        }
+        let mut hold = self
+            .inner
+            .reply_event_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if hold.is_none() {
+            *hold = Some(ReplyEventHold {
+                hold_id,
+                scope,
+                connection,
+                resolved: None,
+                published: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                events: Vec::new(),
+                buffered_bytes: 0,
+            });
+        }
+    }
+
+    async fn finish_reply_event_hold(
+        &self,
+        hold_id: u64,
+        scope: RequestScope,
+        resolved: Option<RuntimeEvent>,
+    ) -> bool {
+        // Arbitrate with overflow synchronously before awaiting `event_counter`: if this hold is
+        // still active and owned by this writer, attach `resolved` inside it and retain its
+        // `published` flag so even if overflow publishes `resolved` and reconnect subsequently
+        // retires the scope before we acquire `event_counter`, we still report the exact
+        // publication outcome (#451, #456).
+        let published = {
+            let active = self
+                .inner
+                .active_request_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_active = *active == Some(scope);
+            let mut hold = self
+                .inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_active
+                && let Some(active_hold) = hold.as_mut()
+                && active_hold.hold_id == hold_id
+                && active_hold.scope == scope
+            {
+                active_hold.resolved = resolved;
+                Some(Arc::clone(&active_hold.published))
+            } else {
+                None
+            }
+        };
+        let Some(published) = published else {
+            return false;
+        };
+        let mut counter = self.inner.event_counter.lock().await;
+        let (is_active, taken) = {
+            let active = self
+                .inner
+                .active_request_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_active = *active == Some(scope);
+            let mut hold = self
+                .inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let taken = if hold
+                .as_ref()
+                .is_some_and(|entry| entry.hold_id == hold_id && entry.scope == scope)
+            {
+                hold.take()
+            } else {
+                None
+            };
+            (is_active, taken)
+        };
+        let Some(entry) = taken else {
+            return published.load(std::sync::atomic::Ordering::Acquire);
+        };
+        if is_active && let Some(mut event) = entry.resolved {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+            published.store(true, std::sync::atomic::Ordering::Release);
+        }
+        for mut event in entry.events {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+        published.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn retire_reply_event_hold(&self) {
+        let mut counter = self.inner.event_counter.lock().await;
+        let buffered = {
+            let mut active = self
+                .inner
+                .active_request_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *active = None;
+            self.inner.stop_notify.notify_waiters();
+            self.inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map_or_else(Vec::new, |entry| entry.events)
+        };
+        for mut event in buffered {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+    }
+
+    fn drain_reply_event_hold_locked(
+        &self,
+        counter: &mut u64,
+        entry: ReplyEventHold,
+        publish_resolved: bool,
+    ) {
+        if publish_resolved && let Some(mut event) = entry.resolved {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+            entry
+                .published
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        for mut event in entry.events {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+    }
+
+    /// Atomically retires `target_scope` and takes its `reply_event_hold` under
+    /// `session` -> `event_counter` so:
+    /// 1. A concurrent follow-up `turn/start` cannot slip between `session.status = "closed"` and
+    ///    scope retirement.
+    /// 2. A concurrent `finish_reply_event_hold` that already attached `resolved` and is awaiting
+    ///    `event_counter` either acquires `event_counter` first (while the scope is still active)
+    ///    or arrives second (after this drain already published `entry.resolved` and marked
+    ///    `entry.published = true`), never losing a committed resolution (#451, #456).
+    async fn retire_scope_and_drain_hold(
+        &self,
+        target_scope: RequestScope,
+        close_session: bool,
+    ) -> Option<String> {
+        let mut session = self.inner.session.lock().await;
+        let active_turn_id = if close_session {
+            session.status = "closed".to_owned();
+            session.active_turn_id.take()
+        } else {
+            None
+        };
+        let mut counter = self.inner.event_counter.lock().await;
+        let taken = {
+            let mut active = self
+                .inner
+                .active_request_scope
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *active == Some(target_scope) {
+                *active = None;
+                self.inner.stop_notify.notify_waiters();
+            }
+            let mut hold = self
+                .inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hold
+                .as_ref()
+                .is_some_and(|entry| entry.scope == target_scope)
+            {
+                hold.take()
+            } else {
+                None
+            }
+        };
+        drop(session);
+        if let Some(entry) = taken {
+            self.drain_reply_event_hold_locked(&mut counter, entry, true);
+        }
+        active_turn_id
+    }
+
+    async fn flush_stale_reply_event_hold(&self, current_scope: RequestScope) {
+        let mut counter = self.inner.event_counter.lock().await;
+        let buffered = {
+            let mut hold = self
+                .inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if hold
+                .as_ref()
+                .is_some_and(|entry| entry.scope != current_scope)
+            {
+                hold.take().map_or_else(Vec::new, |entry| entry.events)
+            } else {
+                Vec::new()
+            }
+        };
+        for mut event in buffered {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+    }
+
+    fn dispatch_event_locked(&self, counter: &mut u64, mut event: RuntimeEvent) -> bool {
+        let overflow = {
+            let mut hold = self
+                .inner
+                .reply_event_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(active_hold) = hold.as_mut() {
+                let event_bytes = runtime_event_approx_bytes(&event);
+                if active_hold.buffered_bytes.saturating_add(event_bytes)
+                    <= MAX_REPLY_EVENT_HOLD_BYTES
+                {
+                    active_hold.buffered_bytes =
+                        active_hold.buffered_bytes.saturating_add(event_bytes);
+                    active_hold.events.push(event);
+                    return !self.inner.events_tx.is_closed();
+                }
+                hold.take()
+            } else {
+                None
+            }
+        };
+        if let Some(stalled) = overflow {
+            let connection = stalled.connection;
+            tokio::spawn(async move {
+                connection
+                    .close_with_failure(
+                        "Codex reply flush stalled beyond reply event hold buffer budget"
+                            .to_owned(),
+                    )
+                    .await;
+            });
+            if let Some(mut resolved_event) = stalled.resolved {
+                *counter += 1;
+                resolved_event.event_id = format!("evt-{}", *counter);
+                if self.inner.events_tx.send(resolved_event).is_err() {
+                    return false;
+                }
+                stalled
+                    .published
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            for mut buffered_event in stalled.events {
+                *counter += 1;
+                buffered_event.event_id = format!("evt-{}", *counter);
+                if self.inner.events_tx.send(buffered_event).is_err() {
+                    return false;
+                }
+            }
+        }
+        *counter += 1;
+        event.event_id = format!("evt-{}", *counter);
+        self.inner.events_tx.send(event).is_ok()
     }
 
     async fn emit(
@@ -3696,9 +5763,8 @@ impl CodexSessionRuntime {
         payload: Value,
     ) {
         let mut counter = self.inner.event_counter.lock().await;
-        *counter += 1;
         let event = RuntimeEvent {
-            event_id: format!("evt-{}", *counter),
+            event_id: String::new(),
             provider: PROVIDER.to_owned(),
             created_at: FIXED_EVENT_TIME.to_owned(),
             event_type: event_type.to_owned(),
@@ -3711,7 +5777,7 @@ impl CodexSessionRuntime {
             activity: Vec::new(),
             activity_controls: Vec::new(),
         };
-        let _ = self.inner.events_tx.send(event);
+        self.dispatch_event_locked(&mut counter, event);
     }
 
     async fn emit_activity(
@@ -3726,9 +5792,8 @@ impl CodexSessionRuntime {
         if !state.agent_activity_enabled || state.reconciliation_epoch != activity_epoch {
             return;
         }
-        *counter += 1;
         let event = RuntimeEvent {
-            event_id: format!("evt-{}", *counter),
+            event_id: String::new(),
             provider: PROVIDER.to_owned(),
             created_at: FIXED_EVENT_TIME.to_owned(),
             event_type: "activity.native".to_owned(),
@@ -3741,7 +5806,7 @@ impl CodexSessionRuntime {
             activity,
             activity_controls,
         };
-        let _ = self.inner.events_tx.send(event);
+        self.dispatch_event_locked(&mut counter, event);
     }
 
     fn reconciliation_is_current_locked(
@@ -3776,23 +5841,25 @@ impl CodexSessionRuntime {
         {
             activity_state.capabilities = capabilities;
             if !activity_state.pending_reconciliation_topology_valid {
-                *counter += 1;
-                let _ = self.inner.events_tx.send(RuntimeEvent {
-                    event_id: format!("evt-{}", *counter),
-                    provider: PROVIDER.to_owned(),
-                    created_at: FIXED_EVENT_TIME.to_owned(),
-                    event_type: "runtime.warning".to_owned(),
-                    thread_id: self.inner.options.thread_id.clone(),
-                    turn_id: None,
-                    item_id: None,
-                    request_id: None,
-                    payload: json!({
-                        "message": "Codex activity reconciliation cannot safely order staged topology"
-                    }),
-                    native_event_id: None,
-                    activity: Vec::new(),
-                    activity_controls: Vec::new(),
-                });
+                let _ = self.dispatch_event_locked(
+                    &mut counter,
+                    RuntimeEvent {
+                        event_id: String::new(),
+                        provider: PROVIDER.to_owned(),
+                        created_at: FIXED_EVENT_TIME.to_owned(),
+                        event_type: "runtime.warning".to_owned(),
+                        thread_id: self.inner.options.thread_id.clone(),
+                        turn_id: None,
+                        item_id: None,
+                        request_id: None,
+                        payload: json!({
+                            "message": "Codex activity reconciliation cannot safely order staged topology"
+                        }),
+                        native_event_id: None,
+                        activity: Vec::new(),
+                        activity_controls: Vec::new(),
+                    },
+                );
                 return;
             }
             let mut scope_mutations = Some(mutations);
@@ -3815,9 +5882,8 @@ impl CodexSessionRuntime {
                     return;
                 };
                 activity_state.next_reconciliation_sequence = next;
-                *counter += 1;
                 let event = RuntimeEvent {
-                    event_id: format!("evt-{}", *counter),
+                    event_id: String::new(),
                     provider: PROVIDER.to_owned(),
                     created_at: FIXED_EVENT_TIME.to_owned(),
                     event_type: "activity.native".to_owned(),
@@ -3834,7 +5900,7 @@ impl CodexSessionRuntime {
                         Vec::new()
                     },
                 };
-                if self.inner.events_tx.send(event).is_err() {
+                if !self.dispatch_event_locked(&mut counter, event) {
                     return;
                 }
                 activity_state
@@ -3873,9 +5939,8 @@ impl CodexSessionRuntime {
                 Vec::new(),
             ),
         };
-        *counter += 1;
         let event = RuntimeEvent {
-            event_id: format!("evt-{}", *counter),
+            event_id: String::new(),
             provider: PROVIDER.to_owned(),
             created_at: FIXED_EVENT_TIME.to_owned(),
             event_type: event_type.to_owned(),
@@ -3888,7 +5953,7 @@ impl CodexSessionRuntime {
             activity,
             activity_controls: Vec::new(),
         };
-        let _ = self.inner.events_tx.send(event);
+        let _ = self.dispatch_event_locked(&mut counter, event);
     }
 
     async fn provider_thread_id(&self) -> Result<String, RuntimeError> {
@@ -3900,6 +5965,96 @@ impl CodexSessionRuntime {
             .clone()
             .ok_or(RuntimeError::MissingProviderThreadId)
     }
+}
+
+const MAX_REPLY_EVENT_HOLD_BYTES: usize = 8 * 1024 * 1024;
+const FOLLOWUP_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+struct AsyncQuestionFence<'a> {
+    stop_gen: u64,
+    request_id: &'a str,
+    scope: RequestScope,
+    owning_turn_id: Option<&'a str>,
+}
+
+struct PendingFollowupTimeout {
+    rx: tokio::sync::oneshot::Receiver<Result<Value, ProtocolError>>,
+    scope: RequestScope,
+    connection: JsonRpcConnection,
+    provider_thread_id: String,
+}
+
+enum SendTurnOutcomeError {
+    Runtime(RuntimeError),
+    TimedOut(PendingFollowupTimeout),
+}
+
+impl SendTurnOutcomeError {
+    fn into_runtime_error(self) -> RuntimeError {
+        match self {
+            Self::Runtime(err) => err,
+            Self::TimedOut(_) => RuntimeError::InvalidPayload {
+                message: "Codex timed out while starting a follow-up turn for your answer."
+                    .to_owned(),
+            },
+        }
+    }
+}
+
+struct ReplyEventHold {
+    hold_id: u64,
+    scope: RequestScope,
+    connection: JsonRpcConnection,
+    resolved: Option<RuntimeEvent>,
+    published: Arc<std::sync::atomic::AtomicBool>,
+    events: Vec<RuntimeEvent>,
+    buffered_bytes: usize,
+}
+
+fn runtime_event_approx_bytes(event: &RuntimeEvent) -> usize {
+    let activity_bytes = event
+        .activity
+        .iter()
+        .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes()));
+    let control_bytes = event
+        .activity_controls
+        .iter()
+        .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes()));
+    128usize
+        .saturating_add(event.event_type.len())
+        .saturating_add(event.thread_id.len())
+        .saturating_add(event.turn_id.as_ref().map_or(0, String::len))
+        .saturating_add(event.item_id.as_ref().map_or(0, String::len))
+        .saturating_add(event.request_id.as_ref().map_or(0, String::len))
+        .saturating_add(event.native_event_id.as_ref().map_or(0, String::len))
+        .saturating_add(json_value_approx_bytes(&event.payload))
+        .saturating_add(activity_bytes)
+        .saturating_add(control_bytes)
+}
+
+fn json_value_approx_bytes(value: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        total = total.saturating_add(32);
+        match current {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => total = total.saturating_add(text.len()),
+            Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    total = total.saturating_add(key.len().saturating_add(24));
+                    stack.push(item);
+                }
+            }
+        }
+    }
+    total
 }
 
 /// Which root turn runs the compaction BiBCode asked for.
@@ -10490,5 +12645,526 @@ mod tests {
             .expect("retry succeeds once guard admits");
         assert_eq!(guard_calls.load(Ordering::SeqCst), 2);
         assert!(!runtime.has_pending_requests().await);
+    }
+
+    #[tokio::test]
+    async fn interrupt_without_root_turn_declines_child_wire_request_and_clears_async_question() {
+        let (connection, incoming, mut server_write, server_read, _stderr) =
+            runtime_test_connection();
+        let runtime = CodexSessionRuntime::new(reconciliation_test_options(), connection, incoming);
+        let mut reader = BufReader::new(server_read);
+
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "thread/started",
+                "params": { "thread": { "id": "codex-root-stop" } }
+            }),
+        )
+        .await;
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "codex-root-stop", "turn": { "id": "turn-root-1" } }
+            }),
+        )
+        .await;
+        let _started = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("turn started timeout")
+            .expect("turn started");
+
+        // Open an AsyncQuestion on the root turn, then complete the root turn (which preserves it).
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "item/completed",
+                "params": {
+                    "threadId": "codex-root-stop",
+                    "turnId": "turn-root-1",
+                    "item": {
+                        "id": "msg-async-1",
+                        "type": "agentMessage",
+                        "delivery": "async",
+                        "text": "Pick one",
+                        "questions": [{ "title": "Mode?", "options": ["Fast", "Safe"] }]
+                    }
+                }
+            }),
+        )
+        .await;
+        let _msg = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("msg timeout")
+            .expect("msg");
+        let async_q = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("async q timeout")
+            .expect("async q");
+        assert_eq!(async_q.event_type, "user-input.requested");
+
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "codex-root-stop",
+                    "turn": { "id": "turn-root-1", "status": "completed" }
+                }
+            }),
+        )
+        .await;
+        let _done = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("turn completed timeout")
+            .expect("turn completed");
+        assert!(runtime.has_pending_requests().await);
+
+        // A child subagent asks for command approval after the root turn completed (`active_turn_id == None`).
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "codex-child-91",
+                    "turnId": "turn-child-91",
+                    "command": "rm -rf /tmp/demo"
+                }
+            }),
+        )
+        .await;
+        let child_req = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("child approval timeout")
+            .expect("child approval");
+        assert_eq!(child_req.event_type, "request.opened");
+
+        // Explicit root Stop with no turn ID must decline the child request on wire ID 91 AND
+        // clear the preserved AsyncQuestion so `has_pending_requests()` becomes false.
+        runtime
+            .interrupt_turn(None)
+            .await
+            .expect("interrupt_turn succeeds");
+        let wire_reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = read_runtime_test_json(&mut reader).await;
+                if frame["id"] == 91 {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("child wire decline timeout");
+        assert_eq!(wire_reply["id"], 91);
+        assert_eq!(wire_reply["result"]["decision"], "decline");
+        assert!(
+            !runtime.has_pending_requests().await,
+            "explicit Stop must drain AsyncQuestion and child approvals so idle suspension is unblocked"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_precedes_peer_output_even_while_flush_is_held() {
+        use std::{
+            pin::Pin,
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Context, Poll},
+        };
+        use tokio::io::AsyncWrite;
+
+        struct HoldFlushWriter {
+            inner: tokio::io::DuplexStream,
+            armed: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            waker: Arc<StdMutex<Option<std::task::Waker>>>,
+        }
+
+        impl AsyncWrite for HoldFlushWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.armed.load(Ordering::Acquire) && !self.release.load(Ordering::Acquire) {
+                    *self
+                        .waker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (stdout_client, mut server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, stdin_client) = tokio::io::duplex(64 * 1024);
+        let (stderr_client, _stderr_write) = tokio::io::duplex(1024);
+        let arm_flush = Arc::new(AtomicBool::new(false));
+        let release_flush = Arc::new(AtomicBool::new(false));
+        let flush_waker: Arc<StdMutex<Option<std::task::Waker>>> = Arc::new(StdMutex::new(None));
+        let writer = HoldFlushWriter {
+            inner: stdin_client,
+            armed: Arc::clone(&arm_flush),
+            release: Arc::clone(&release_flush),
+            waker: Arc::clone(&flush_waker),
+        };
+        let (connection, incoming) = JsonRpcConnection::spawn(
+            stdout_client,
+            writer,
+            stderr_client,
+            ConnectionConfig::default(),
+        );
+        let runtime = CodexSessionRuntime::new(reconciliation_test_options(), connection, incoming);
+        let mut reader = BufReader::new(server_read);
+
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "thread/started",
+                "params": { "thread": { "id": "codex-flush-order" } }
+            }),
+        )
+        .await;
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/started",
+                "params": { "threadId": "codex-flush-order", "turn": { "id": "turn-flush-1" } }
+            }),
+        )
+        .await;
+        let _started = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("turn started timeout")
+            .expect("turn started");
+
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "codex-flush-order",
+                    "turnId": "turn-flush-1",
+                    "command": "echo hi"
+                }
+            }),
+        )
+        .await;
+        let opened = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("opened timeout")
+            .expect("opened");
+        let req_id = opened.request_id.expect("request id");
+
+        arm_flush.store(true, Ordering::Release);
+        let runtime_reply = runtime.clone();
+        let req_id_clone = req_id.clone();
+        let reply_task = tokio::spawn(async move {
+            runtime_reply
+                .respond_to_request(&req_id_clone, "accept")
+                .await
+        });
+
+        // Wait until the reply frame is visible on stdin WHILE poll_flush is still held!
+        let wire_reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let frame = read_runtime_test_json(&mut reader).await;
+                if frame["id"] == 77 {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("reply visible before flush completes");
+        assert_eq!(wire_reply["result"]["decision"], "accept");
+
+        // Immediately push peer output + turn completion BEFORE releasing poll_flush!
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": "codex-flush-order",
+                    "turnId": "turn-flush-1",
+                    "itemId": "item-77",
+                    "delta": "after approval"
+                }
+            }),
+        )
+        .await;
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "codex-flush-order",
+                    "turn": { "id": "turn-flush-1", "status": "completed" }
+                }
+            }),
+        )
+        .await;
+        // Deterministically wait until the incoming handler has processed and buffered BOTH
+        // `content.delta` and `turn.completed` inside `reply_event_hold` while flush is held!
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let buffered_len = runtime
+                    .inner
+                    .reply_event_hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map_or(0, |hold| hold.events.len());
+                if buffered_len >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("incoming handler buffered peer output while flush held");
+
+        // Release poll_flush and verify request.resolved strictly precedes content.delta & turn.completed.
+        release_flush.store(true, Ordering::Release);
+        if let Some(waker) = flush_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            waker.wake();
+        }
+        reply_task
+            .await
+            .expect("reply task join")
+            .expect("reply succeeds");
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let ev = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+                .await
+                .expect("event timeout")
+                .expect("event");
+            seen.push(ev.event_type);
+        }
+        assert_eq!(
+            seen,
+            vec!["request.resolved", "content.delta", "turn.completed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn full_stdin_allows_incoming_wire_reuse_to_cancel_unwritten_approval() {
+        use std::{
+            pin::Pin,
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Context, Poll},
+        };
+        use tokio::io::AsyncWrite;
+
+        struct HoldWriteWriter {
+            inner: tokio::io::DuplexStream,
+            armed: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            waker: Arc<StdMutex<Option<std::task::Waker>>>,
+        }
+
+        impl AsyncWrite for HoldWriteWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.armed.load(Ordering::Acquire) && !self.release.load(Ordering::Acquire) {
+                    *self
+                        .waker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (stdout_client, mut server_write) = tokio::io::duplex(64 * 1024);
+        let (server_read, stdin_client) = tokio::io::duplex(64 * 1024);
+        let (stderr_client, _stderr_write) = tokio::io::duplex(1024);
+        let arm_write = Arc::new(AtomicBool::new(false));
+        let release_write = Arc::new(AtomicBool::new(false));
+        let write_waker: Arc<StdMutex<Option<std::task::Waker>>> = Arc::new(StdMutex::new(None));
+        let writer = HoldWriteWriter {
+            inner: stdin_client,
+            armed: Arc::clone(&arm_write),
+            release: Arc::clone(&release_write),
+            waker: Arc::clone(&write_waker),
+        };
+        let (connection, incoming) = JsonRpcConnection::spawn(
+            stdout_client,
+            writer,
+            stderr_client,
+            ConnectionConfig::default(),
+        );
+        let runtime = CodexSessionRuntime::new(reconciliation_test_options(), connection, incoming);
+        let mut reader = BufReader::new(server_read);
+
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "thread/started",
+                "params": { "thread": { "id": "codex-full-stdin" } }
+            }),
+        )
+        .await;
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 88,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "codex-full-stdin",
+                    "turnId": "turn-stdin-1",
+                    "command": "first"
+                }
+            }),
+        )
+        .await;
+        let first_open = tokio::time::timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("first open timeout")
+            .expect("first open");
+        let first_id = first_open.request_id.expect("first id");
+
+        // Block stdin BEFORE byte 0 of the first approval reply.
+        arm_write.store(true, Ordering::Release);
+        let rt_reply = runtime.clone();
+        let first_id_clone = first_id.clone();
+        let old_reply =
+            tokio::spawn(
+                async move { rt_reply.respond_to_request(&first_id_clone, "accept").await },
+            );
+
+        // Wait until the writer task actually holds the reply buffer (blocked in poll_write).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let holding = runtime
+                    .inner
+                    .reply_event_hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some();
+                if holding {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer entered hold before byte 0");
+
+        // While stdin is full, peer reuses wire ID 88 for a brand new approval request.
+        write_runtime_test_json(
+            &mut server_write,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 88,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "codex-full-stdin",
+                    "turnId": "turn-stdin-1",
+                    "command": "second"
+                }
+            }),
+        )
+        .await;
+
+        // Incoming handler MUST NOT block on the writer: it cancels the old token immediately,
+        // so the old reply fails with PendingRequestNotFound and writes ZERO bytes even when
+        // stdin subsequently drains!
+        let old_err = tokio::time::timeout(Duration::from_secs(2), old_reply)
+            .await
+            .expect("old reply must cancel while stdin is still full")
+            .expect("join")
+            .expect_err("old reply must fail as superseded");
+        assert!(matches!(
+            old_err,
+            RuntimeError::PendingRequestNotFound { .. }
+        ));
+
+        // Unblock stdin and verify the new request opened and NO reply for wire ID 88 was written!
+        release_write.store(true, Ordering::Release);
+        if let Some(waker) = write_waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            waker.wake();
+        }
+        let second_open = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = runtime.next_event().await.expect("event");
+                if ev.event_type == "request.opened" {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("second open must flush once old reply cancels");
+        assert_ne!(second_open.request_id.as_deref(), Some(first_id.as_str()));
+        let stray_wire = tokio::time::timeout(Duration::from_millis(40), async {
+            loop {
+                let frame = read_runtime_test_json(&mut reader).await;
+                if frame["id"] == 88 {
+                    break frame;
+                }
+            }
+        })
+        .await;
+        assert!(
+            stray_wire.is_err(),
+            "old approval must write zero bytes onto reused wire ID 88, got {stray_wire:?}"
+        );
     }
 }

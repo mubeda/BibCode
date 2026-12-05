@@ -287,7 +287,7 @@ async fn a_stale_refused_approval_settles_while_the_session_runs() {
     assert_eq!(
         engine
             .repositories()
-            .get_pending_approval("a1".to_owned())
+            .get_pending_approval(thread_id.clone(), "a1".to_owned())
             .await
             .expect("approval")
             .expect("row")
@@ -347,7 +347,7 @@ async fn leaving_running_expires_open_requests_once_and_a_new_ask_reopens_them()
     assert_eq!(
         engine
             .repositories()
-            .get_pending_approval("a1".to_owned())
+            .get_pending_approval(thread_id.clone(), "a1".to_owned())
             .await
             .expect("approval")
             .expect("row")
@@ -754,7 +754,7 @@ async fn startup_expires_a_legacy_pending_approval_without_an_ask_activity() {
     assert_eq!(
         engine
             .repositories()
-            .get_pending_approval("approval:legacy".to_owned())
+            .get_pending_approval(thread_id.clone(), "approval:legacy".to_owned())
             .await
             .expect("approval")
             .expect("row")
@@ -792,7 +792,7 @@ async fn two_scoped_approval_requests_keep_independent_pending_rows() {
         assert_eq!(open_requests(&engine, thread_id).await, (1, 0));
         let row = engine
             .repositories()
-            .get_pending_approval(request_id.clone())
+            .get_pending_approval(thread_id.to_owned(), request_id.clone())
             .await
             .expect("approval")
             .expect("row");
@@ -811,7 +811,7 @@ async fn two_scoped_approval_requests_keep_independent_pending_rows() {
     assert_eq!(
         engine
             .repositories()
-            .get_pending_approval(second_id)
+            .get_pending_approval(second.to_owned(), second_id)
             .await
             .expect("second approval")
             .expect("row")
@@ -1182,4 +1182,832 @@ async fn a_restart_settles_or_keeps_an_opencode_threads_requests_and_subagents_t
             }
         }
     }
+}
+
+#[tokio::test]
+async fn colliding_metadata_only_approvals_survive_full_projection_rebuild_and_settle_independently()
+ {
+    let (engine, first) = engine().await;
+    let second = "approval-collision-second";
+    engine
+        .dispatch(command(json!({
+            "type":"thread.create", "commandId":"approval-collision-second", "threadId":second,
+            "projectId":"status-project", "title":"Second",
+            "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+            "runtimeMode":"approval-required", "interactionMode":"default",
+            "branch":null, "worktreePath":null, "createdAt":AT
+        })))
+        .await
+        .expect("second thread");
+    for (idx, thread_id) in [first.as_str(), second].into_iter().enumerate() {
+        session(&engine, thread_id, "running", AT).await;
+        // Inject a metadata-only approval.requested event (empty activity payload) just like legacy events.
+        let activity_id = format!("meta-act-{idx}");
+        let event = crate::persistence::NewOrchestrationEvent {
+            event_id: format!("meta-evt-{idx}"),
+            aggregate_kind: "thread".to_owned(),
+            aggregate_id: thread_id.to_owned(),
+            event_type: "thread.activity-appended".to_owned(),
+            occurred_at: AT.to_owned(),
+            command_id: Some(format!("meta-cmd-{idx}")),
+            causation_event_id: None,
+            correlation_id: None,
+            payload: json!({
+                "threadId": thread_id,
+                "activity": {
+                    "id": activity_id,
+                    "tone": "approval",
+                    "kind": "approval.requested",
+                    "summary": "Approval needed",
+                    // Thread 0 tests missing requestId; thread 1 tests empty-string "" requestId.
+                    "payload": if idx == 0 { json!({}) } else { json!({ "requestId": "" }) },
+                    "turnId": "turn-1",
+                    "createdAt": AT
+                }
+            }),
+            metadata: json!({ "requestId": "req-1" }),
+        };
+        engine
+            .repositories()
+            .append_event(event)
+            .await
+            .expect("append metadata-only approval");
+    }
+
+    // Full projection rebuild: reset activities, pending approvals, pending_approval_count, and all owning cursors.
+    engine
+        .repositories()
+        .database()
+        .call(|connection| {
+            connection.execute_batch(
+                "DELETE FROM projection_thread_activities;
+                 DELETE FROM projection_pending_approvals;
+                 UPDATE projection_threads SET pending_approval_count = 0, pending_user_input_count = 0;
+                 DELETE FROM projection_state WHERE projector IN (
+                   'projection.thread-activities',
+                   'projection.pending-approvals',
+                   'projection.threads'
+                 );",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("reset projections");
+
+    super::bootstrap_projectors(&engine.repositories(), &super::TestHooks::default())
+        .await
+        .expect("full projection rebuild");
+
+    for thread_id in [first.as_str(), second] {
+        assert_eq!(open_requests(&engine, thread_id).await, (1, 0));
+        let activities = engine
+            .repositories()
+            .list_activities_by_thread(thread_id.to_owned())
+            .await
+            .expect("activities");
+        let requested = activities
+            .iter()
+            .find(|item| item.kind == "approval.requested")
+            .expect("rebuilt approval activity");
+        assert_eq!(
+            requested.payload.get("requestId").and_then(Value::as_str),
+            Some("req-1"),
+            "projection replay must preserve metadata-only requestId for {thread_id}"
+        );
+    }
+
+    // Settling first thread leaves second thread open and untouched.
+    activity(
+        &engine,
+        &first,
+        "approval.resolved",
+        json!({"requestId":"req-1","decision":"accept"}),
+    )
+    .await;
+    assert_eq!(open_requests(&engine, &first).await, (0, 0));
+    assert_eq!(open_requests(&engine, second).await, (1, 0));
+}
+
+#[tokio::test]
+async fn approval_response_requested_keeps_pending_and_admission_rejects_wrong_thread_or_settled() {
+    let (engine, first) = engine().await;
+    let second = "ownership-second";
+    engine
+        .dispatch(command(json!({
+            "type":"thread.create", "commandId":"ownership-second", "threadId":second,
+            "projectId":"status-project", "title":"Second",
+            "modelSelection":{"instanceId":"codex","model":"gpt-5"},
+            "runtimeMode":"approval-required", "interactionMode":"default",
+            "branch":null, "worktreePath":null, "createdAt":AT
+        })))
+        .await
+        .expect("second thread");
+    session(&engine, &first, "running", AT).await;
+    session(&engine, second, "running", AT).await;
+    ask_both(&engine, &first).await;
+
+    // Wrong-thread approval and user-input responses must be rejected before persisting anything.
+    let wrong_approval = engine
+        .dispatch(command(json!({
+            "type":"thread.approval.respond", "commandId":"wrong-apr",
+            "threadId":second, "requestId":"a1", "decision":"accept", "createdAt":AT
+        })))
+        .await;
+    assert!(wrong_approval.is_err(), "wrong-thread approval must fail");
+    let wrong_input = engine
+        .dispatch(command(json!({
+            "type":"thread.user-input.respond", "commandId":"wrong-q",
+            "threadId":second, "requestId":"q1", "answers":{"q":"a"}, "createdAt":AT
+        })))
+        .await;
+    assert!(wrong_input.is_err(), "wrong-thread user-input must fail");
+    assert_eq!(open_requests(&engine, &first).await, (1, 1));
+
+    // Valid thread.approval.respond must NOT prematurely mark projection_pending_approvals resolved.
+    engine
+        .dispatch(command(json!({
+            "type":"thread.approval.respond", "commandId":"ok-apr",
+            "threadId":first, "requestId":"a1", "decision":"accept", "createdAt":AT
+        })))
+        .await
+        .expect("valid approval respond");
+    assert_eq!(
+        open_requests(&engine, &first).await,
+        (1, 1),
+        "approval must stay pending until authoritative resolution/expiry/stale failure"
+    );
+
+    // Once resolved, another response to the already-settled request must be rejected.
+    activity(
+        &engine,
+        &first,
+        "approval.resolved",
+        json!({"requestId":"a1","decision":"accept"}),
+    )
+    .await;
+    let settled_approval = engine
+        .dispatch(command(json!({
+            "type":"thread.approval.respond", "commandId":"late-apr",
+            "threadId":first, "requestId":"a1", "decision":"accept", "createdAt":AT
+        })))
+        .await;
+    assert!(
+        settled_approval.is_err(),
+        "already-settled approval response must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn upgraded_prematurely_resolved_approval_expires_in_process_and_restores_external_opencode()
+{
+    let (engine, in_process_thread) = engine().await;
+    let opencode_thread = "upgraded-opencode";
+    engine
+        .dispatch(command(json!({
+            "type":"thread.create", "commandId":"upgraded-opencode", "threadId":opencode_thread,
+            "projectId":"status-project", "title":"OpenCode",
+            "modelSelection":{"instanceId":"opencode","model":"model"},
+            "runtimeMode":"approval-required", "interactionMode":"default",
+            "branch":null, "worktreePath":null, "createdAt":AT
+        })))
+        .await
+        .expect("opencode thread");
+    session_as(&engine, &in_process_thread, "ready", AT, "claudeAgent").await;
+    session_as(&engine, opencode_thread, "error", AT, "opencode").await;
+
+    for (thread_id, req_id) in [
+        (&in_process_thread[..], "upg-inproc"),
+        (opencode_thread, "upg-oc"),
+    ] {
+        activity(
+            &engine,
+            thread_id,
+            "approval.requested",
+            json!({"requestId":req_id,"requestKind":"command"}),
+        )
+        .await;
+        // Simulate v0.19.0 premature resolution in projection_pending_approvals.
+        let tid = thread_id.to_owned();
+        let rid = req_id.to_owned();
+        engine
+            .repositories()
+            .database()
+            .call(move |connection| {
+                connection.execute(
+                    "UPDATE projection_pending_approvals SET status = 'resolved', decision = 'accept', resolved_at = ?1 WHERE thread_id = ?2 AND request_id = ?3",
+                    rusqlite::params![AT, tid, rid],
+                )?;
+                connection.execute(
+                    "UPDATE projection_threads SET pending_approval_count = 0 WHERE thread_id = ?1",
+                    [&tid],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("simulate v0.19.0 premature resolution");
+    }
+
+    let external_payload = json!({ "transport": "http" });
+    let ownership = StartupProcessOwnership::new(
+        [(opencode_thread, Some("opencode"), Some(&external_payload))],
+        Some("opencode".to_owned()),
+    );
+    engine
+        .expire_requests_of_settled_sessions(&ownership)
+        .await
+        .expect("startup recovery");
+
+    // Non-resumable in-process provider must have its approval expired durably.
+    assert_eq!(open_requests(&engine, &in_process_thread).await, (0, 0));
+    let inproc_activities = engine
+        .repositories()
+        .list_activities_by_thread(in_process_thread.clone())
+        .await
+        .expect("inproc activities");
+    assert!(
+        inproc_activities
+            .iter()
+            .any(|a| a.kind == "approval.expired"),
+        "expected approval.expired for upgraded in-process thread"
+    );
+
+    // Externally owned OpenCode server must have its pending row and queue hold restored (NOT expired).
+    assert_eq!(open_requests(&engine, opencode_thread).await, (1, 0));
+    let oc_activities = engine
+        .repositories()
+        .list_activities_by_thread(opencode_thread.to_owned())
+        .await
+        .expect("oc activities");
+    assert!(
+        !oc_activities.iter().any(|a| a.kind == "approval.expired"),
+        "external OpenCode approval must NOT expire on startup without reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn reused_approval_id_reopens_stale_transitions_appear_in_feed_and_rebuild_repairs_empty_kind()
+ {
+    let (engine, thread_id) = engine().await;
+    session(&engine, &thread_id, "running", AT).await;
+
+    // 1. Finding #6: requested -> resolved -> requested reusing the same ID must reopen pending
+    // so admission accepts answering the second ask, both live and after a full rebuild.
+    activity(
+        &engine,
+        &thread_id,
+        "approval.requested",
+        json!({"requestId":"reuse-1","requestKind":"command"}),
+    )
+    .await;
+    activity(
+        &engine,
+        &thread_id,
+        "approval.resolved",
+        json!({"requestId":"reuse-1","decision":"accept"}),
+    )
+    .await;
+    assert_eq!(open_requests(&engine, &thread_id).await, (0, 0));
+    activity(
+        &engine,
+        &thread_id,
+        "approval.requested",
+        json!({"requestId":"reuse-1","requestType":"file_change_approval"}),
+    )
+    .await;
+    assert_eq!(open_requests(&engine, &thread_id).await, (1, 0));
+    let listed =
+        crate::mcp::tools::threads::read_pending_requests(&engine.repositories(), &thread_id)
+            .await
+            .expect("read_pending_requests");
+    let listed_reused = listed
+        .approvals
+        .iter()
+        .find(|item| item["requestId"] == "reuse-1")
+        .expect("reused approval listed");
+    assert_eq!(
+        listed_reused["kind"], "file-change",
+        "MCP list_pending_requests must read the latest reopened approval's kind, not the previous opening's: {listed_reused}"
+    );
+    let admitted = engine
+        .dispatch(command(json!({
+            "type":"thread.approval.respond", "commandId":"answer-reused-live",
+            "threadId":thread_id, "requestId":"reuse-1", "decision":"accept", "createdAt":AT
+        })))
+        .await;
+    assert!(
+        admitted.is_ok(),
+        "reused approval ID must be answerable live: {admitted:?}"
+    );
+
+    // 2. Finding #9: metadata-only / empty requestKind & non-object payload repair survives full rebuild.
+    engine
+        .repositories()
+        .append_event(crate::persistence::NewOrchestrationEvent {
+            event_id: "evt-empty-kind".to_owned(),
+            event_type: "thread.activity-appended".to_owned(),
+            aggregate_kind: "thread".to_owned(),
+            aggregate_id: thread_id.clone(),
+            occurred_at: AT.to_owned(),
+            command_id: Some("cmd-empty-kind".to_owned()),
+            causation_event_id: None,
+            correlation_id: Some("cmd-empty-kind".to_owned()),
+            metadata: json!({"requestId":"kind-1","requestKind":"command"}),
+            payload: json!({
+                "threadId": thread_id,
+                "activity": {
+                    "id": "act-empty-kind",
+                    "tone": "approval",
+                    "kind": "approval.requested",
+                    "summary": "Run build",
+                    "payload": { "requestId": "kind-1", "requestKind": "" },
+                    "turnId": "turn-1",
+                    "createdAt": AT
+                }
+            }),
+        })
+        .await
+        .expect("append empty-kind event");
+    engine
+        .repositories()
+        .append_event(crate::persistence::NewOrchestrationEvent {
+            event_id: "evt-non-obj".to_owned(),
+            event_type: "thread.activity-appended".to_owned(),
+            aggregate_kind: "thread".to_owned(),
+            aggregate_id: thread_id.clone(),
+            occurred_at: AT.to_owned(),
+            command_id: Some("cmd-non-obj".to_owned()),
+            causation_event_id: None,
+            correlation_id: Some("cmd-non-obj".to_owned()),
+            metadata: json!({"requestId":"nonobj-1","requestKind":"file-change"}),
+            payload: json!({
+                "threadId": thread_id,
+                "activity": {
+                    "id": "act-non-obj",
+                    "tone": "approval",
+                    "kind": "approval.requested",
+                    "summary": "Edit file",
+                    "payload": "legacy-string",
+                    "turnId": "turn-1",
+                    "createdAt": AT
+                }
+            }),
+        })
+        .await
+        .expect("append non-object event");
+    engine
+        .repositories()
+        .database()
+        .call(|connection| {
+            connection.execute_batch(
+                "DELETE FROM projection_thread_activities;
+                 DELETE FROM projection_pending_approvals;
+                 UPDATE projection_threads SET pending_approval_count = 0, pending_user_input_count = 0;
+                 DELETE FROM projection_state WHERE projector IN (
+                   'projection.thread-activities',
+                   'projection.pending-approvals',
+                   'projection.threads'
+                 );",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("reset projections");
+    super::bootstrap_projectors(&engine.repositories(), &super::TestHooks::default())
+        .await
+        .expect("full projection rebuild");
+    // Reused approval ID is STILL pending after rebuild.
+    let reused_row = engine
+        .repositories()
+        .get_pending_approval(thread_id.clone(), "reuse-1".to_owned())
+        .await
+        .expect("get reused")
+        .expect("reused row exists");
+    assert_eq!(reused_row.status, "pending");
+    // A delayed reply carrying a superseded openingActivityId MUST be rejected at admission
+    // with STALE_PENDING_REQUEST_OPENING without touching the replacement opening.
+    let stale_opening_err = engine
+        .dispatch(OrchestrationCommand::ThreadApprovalRespond {
+            command_id: "cmd-stale-opening-reuse".to_owned(),
+            thread_id: thread_id.clone(),
+            request_id: "reuse-1".to_owned(),
+            opening_activity_id: Some("act-superseded-opening".to_owned()),
+            decision: "accept".to_owned(),
+            created_at: AT.to_owned(),
+        })
+        .await
+        .expect_err("mismatched openingActivityId must be rejected at admission");
+    assert!(
+        matches!(
+            stale_opening_err,
+            super::OrchestrationError::Invariant { ref detail, .. }
+                if detail == super::STALE_PENDING_REQUEST_OPENING
+        ),
+        "expected STALE_PENDING_REQUEST_OPENING, got {stale_opening_err:?}"
+    );
+    let reused_row_after = engine
+        .repositories()
+        .get_pending_approval(thread_id.clone(), "reuse-1".to_owned())
+        .await
+        .expect("get reused after")
+        .expect("reused row still exists");
+    assert_eq!(reused_row_after.status, "pending");
+    let rebuilt_activities = engine
+        .repositories()
+        .list_activities_by_thread(thread_id.clone())
+        .await
+        .expect("rebuilt activities");
+    let empty_kind_act = rebuilt_activities
+        .iter()
+        .find(|item| item.activity_id == "act-empty-kind")
+        .expect("empty-kind activity");
+    assert_eq!(
+        empty_kind_act
+            .payload
+            .get("requestKind")
+            .and_then(Value::as_str),
+        Some("command"),
+        "rebuild must replace empty requestKind with metadata.requestKind"
+    );
+    let non_obj_act = rebuilt_activities
+        .iter()
+        .find(|item| item.activity_id == "act-non-obj")
+        .expect("non-obj activity");
+    assert_eq!(
+        non_obj_act.payload.get("requestId").and_then(Value::as_str),
+        Some("nonobj-1")
+    );
+    assert_eq!(
+        non_obj_act
+            .payload
+            .get("requestKind")
+            .and_then(Value::as_str),
+        Some("file-change")
+    );
+
+    // 3. Finding #8: change-feed transition filter selects confirmed stale failures while
+    // excluding retryable failures.
+    activity(
+        &engine,
+        &thread_id,
+        "provider.approval.respond.failed",
+        json!({"requestId":"reuse-1","detail":"Temporary HTTP 503 while contacting provider"}),
+    )
+    .await;
+    activity(
+        &engine,
+        &thread_id,
+        "provider.approval.respond.failed",
+        json!({"requestId":"reuse-1","detail":"Unknown pending approval request reuse-1"}),
+    )
+    .await;
+    activity(
+        &engine,
+        &thread_id,
+        "provider.user-input.respond.failed",
+        json!({"requestId":"q-feed-1","detail":"Stale pending user-input request q-feed-1: no active session"}),
+    )
+    .await;
+    let feed = engine
+        .repositories()
+        .read_change_feed(crate::persistence::ChangeFeedQuery {
+            after_sequence: 0,
+            scan_limit: 500,
+            parse_budget: 1_000_000,
+            thread_id: Some(thread_id.clone()),
+            after_activity: 0,
+            activity_limit: 50,
+        })
+        .await
+        .expect("read change feed");
+    let failed_transitions: Vec<(&str, Option<&str>)> = feed
+        .transitions
+        .iter()
+        .filter_map(|row| {
+            let kind = row.activity_kind.as_deref()?;
+            kind.ends_with(".respond.failed")
+                .then_some((kind, row.request_id.as_deref()))
+        })
+        .collect();
+    assert_eq!(
+        failed_transitions,
+        vec![
+            ("provider.approval.respond.failed", Some("reuse-1")),
+            ("provider.user-input.respond.failed", Some("q-feed-1")),
+        ],
+        "change feed must include only confirmed stale failures and exclude retryable HTTP 503"
+    );
+}
+
+#[tokio::test]
+async fn startup_reconciliation_and_expiry_preserve_custom_external_opencode_with_null_provider_name()
+ {
+    let (engine, thread_id) = engine().await;
+    // Explicitly seed a legacy thread `model_selection_json` naming `codex` alongside the
+    // session's `provider_name: None, provider_instance_id: Some("team-opencode")` so both
+    // startup reconciliation and expiry must agree on the external OpenCode instance.
+    let tid = thread_id.clone();
+    engine
+        .repositories()
+        .database()
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE projection_threads
+                 SET model_selection_json = '{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"gpt-5\"}'
+                 WHERE thread_id = ?1",
+                [&tid],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed legacy codex model_selection");
+    // Persisted running session with `provider_name: None` and a custom external OpenCode instance.
+    engine
+        .dispatch(OrchestrationCommand::ThreadSessionSet {
+            command_id: "custom-oc-run".to_owned(),
+            thread_id: thread_id.clone(),
+            session: super::SessionInput {
+                thread_id: thread_id.clone(),
+                status: "running".to_owned(),
+                provider_name: None,
+                provider_instance_id: Some("team-opencode".to_owned()),
+                runtime_mode: "approval-required".to_owned(),
+                active_turn_id: Some("turn-oc-1".to_owned()),
+                last_error: None,
+                last_error_class: None,
+                last_error_reason: None,
+                updated_at: AT.to_owned(),
+            },
+            compaction_id: None,
+            context_limit: None,
+            created_at: AT.to_owned(),
+        })
+        .await
+        .expect("running custom opencode session");
+    ask_both(&engine, &thread_id).await;
+
+    // Production startup order: compute StartupProcessOwnership -> reconcile abandoned sessions ->
+    // expire requests of settled sessions. Live asks on the external OpenCode server must survive!
+    let ownership = StartupProcessOwnership::new([], ["team-opencode".to_owned()]);
+    crate::production::provider_runtime::reconcile_abandoned_provider_sessions_with_ownership(
+        &engine,
+        Some(&ownership),
+    )
+    .await
+    .expect("reconcile abandoned");
+    let expired = engine
+        .expire_requests_of_settled_sessions(&ownership)
+        .await
+        .expect("expire settled");
+    assert_eq!(expired, 0, "external custom OpenCode asks must not expire");
+    assert_eq!(
+        open_requests(&engine, &thread_id).await,
+        (1, 1),
+        "both approval and question must remain open after startup reconciliation + expiry"
+    );
+
+    // Also verify the case where BOTH session.provider_name AND session.provider_instance_id are
+    // None while provider_session_runtime carries the external OpenCode instance and
+    // model_selection_json still names `codex`: startup must NOT fall back to `codex` and expire.
+    let (engine2, thread_id2) = self::engine().await;
+    let tid2 = thread_id2.clone();
+    engine2
+        .repositories()
+        .database()
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE projection_threads
+                 SET model_selection_json = '{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"gpt-5\"}'
+                 WHERE thread_id = ?1",
+                [&tid2],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed legacy codex model_selection 2");
+    engine2
+        .repositories()
+        .upsert_provider_session_runtime(crate::persistence::ProviderSessionRuntime {
+            thread_id: thread_id2.clone(),
+            provider_name: "opencode".to_owned(),
+            provider_instance_id: Some("team-opencode".to_owned()),
+            adapter_key: "opencode".to_owned(),
+            runtime_mode: "approval-required".to_owned(),
+            status: "running".to_owned(),
+            last_seen_at: AT.to_owned(),
+            resume_cursor: None,
+            runtime_payload: Some(json!({ "processOwner": "external" })),
+        })
+        .await
+        .expect("seed external runtime row");
+    engine2
+        .dispatch(OrchestrationCommand::ThreadSessionSet {
+            command_id: "runtime-only-oc-run".to_owned(),
+            thread_id: thread_id2.clone(),
+            session: super::SessionInput {
+                thread_id: thread_id2.clone(),
+                status: "running".to_owned(),
+                provider_name: None,
+                provider_instance_id: None,
+                runtime_mode: "approval-required".to_owned(),
+                active_turn_id: Some("turn-oc-2".to_owned()),
+                last_error: None,
+                last_error_class: None,
+                last_error_reason: None,
+                updated_at: AT.to_owned(),
+            },
+            compaction_id: None,
+            context_limit: None,
+            created_at: AT.to_owned(),
+        })
+        .await
+        .expect("running session with null provider + null instance");
+    ask_both(&engine2, &thread_id2).await;
+    let payload2 = json!({ "processOwner": "external" });
+    let ownership2 = StartupProcessOwnership::new(
+        [(thread_id2.as_str(), Some("team-opencode"), Some(&payload2))],
+        ["team-opencode".to_owned()],
+    );
+    crate::production::provider_runtime::reconcile_abandoned_provider_sessions_with_ownership(
+        &engine2,
+        Some(&ownership2),
+    )
+    .await
+    .expect("reconcile abandoned 2");
+    let expired2 = engine2
+        .expire_requests_of_settled_sessions(&ownership2)
+        .await
+        .expect("expire settled 2");
+    assert_eq!(
+        expired2, 0,
+        "runtime-identified external OpenCode asks must not expire"
+    );
+    assert_eq!(
+        open_requests(&engine2, &thread_id2).await,
+        (1, 1),
+        "runtime-identified external OpenCode asks must remain open"
+    );
+
+    // Also verify when session.provider_name, session.provider_instance_id, AND
+    // runtime.provider_instance_id are ALL None, while runtime.provider_name = "opencode" and
+    // runtime_payload has processOwner: "external" alongside conflicting codex modelSelection.
+    let (engine3, thread_id3) = self::engine().await;
+    let tid3 = thread_id3.clone();
+    engine3
+        .repositories()
+        .database()
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE projection_threads
+                 SET model_selection_json = '{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"gpt-5\"}'
+                 WHERE thread_id = ?1",
+                [&tid3],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed legacy codex model_selection 3");
+    engine3
+        .repositories()
+        .upsert_provider_session_runtime(crate::persistence::ProviderSessionRuntime {
+            thread_id: thread_id3.clone(),
+            provider_name: "opencode".to_owned(),
+            provider_instance_id: None,
+            adapter_key: "opencode".to_owned(),
+            runtime_mode: "approval-required".to_owned(),
+            status: "running".to_owned(),
+            last_seen_at: AT.to_owned(),
+            resume_cursor: None,
+            runtime_payload: Some(json!({ "processOwner": "external" })),
+        })
+        .await
+        .expect("seed runtime-provider-only external row");
+    engine3
+        .dispatch(OrchestrationCommand::ThreadSessionSet {
+            command_id: "runtime-provider-only-oc-run".to_owned(),
+            thread_id: thread_id3.clone(),
+            session: super::SessionInput {
+                thread_id: thread_id3.clone(),
+                status: "running".to_owned(),
+                provider_name: None,
+                provider_instance_id: None,
+                runtime_mode: "approval-required".to_owned(),
+                active_turn_id: Some("turn-oc-3".to_owned()),
+                last_error: None,
+                last_error_class: None,
+                last_error_reason: None,
+                updated_at: AT.to_owned(),
+            },
+            compaction_id: None,
+            context_limit: None,
+            created_at: AT.to_owned(),
+        })
+        .await
+        .expect("running session 3");
+    ask_both(&engine3, &thread_id3).await;
+    let payload3 = json!({ "processOwner": "external" });
+    let ownership3 = StartupProcessOwnership::new(
+        [(thread_id3.as_str(), None, Some(&payload3))],
+        Vec::<String>::new(),
+    );
+    crate::production::provider_runtime::reconcile_abandoned_provider_sessions_with_ownership(
+        &engine3,
+        Some(&ownership3),
+    )
+    .await
+    .expect("reconcile abandoned 3");
+    let expired3 = engine3
+        .expire_requests_of_settled_sessions(&ownership3)
+        .await
+        .expect("expire settled 3");
+    assert_eq!(
+        expired3, 0,
+        "runtime.provider_name=opencode external owner must not expire despite codex modelSelection"
+    );
+    assert_eq!(
+        open_requests(&engine3, &thread_id3).await,
+        (1, 1),
+        "asks on runtime.provider_name=opencode external server must remain open"
+    );
+
+    // Also verify a legacy row WITHOUT `processOwner` (runtime_payload: None) when
+    // runtime.provider_name = "opencode", session/runtime instance IDs are NULL, and
+    // model_selection_json carries a conflicting `codex` instanceId: startup must NOT pair
+    // provider `opencode` with instanceId `codex` and falsely expire the asks.
+    let (engine4, thread_id4) = self::engine().await;
+    let tid4 = thread_id4.clone();
+    engine4
+        .repositories()
+        .database()
+        .call(move |connection| {
+            connection.execute(
+                "UPDATE projection_threads
+                 SET model_selection_json = '{\"provider\":\"codex\",\"instanceId\":\"codex\",\"model\":\"gpt-5\"}'
+                 WHERE thread_id = ?1",
+                [&tid4],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed legacy codex model_selection 4");
+    engine4
+        .repositories()
+        .upsert_provider_session_runtime(crate::persistence::ProviderSessionRuntime {
+            thread_id: thread_id4.clone(),
+            provider_name: "opencode".to_owned(),
+            provider_instance_id: Some(String::new()),
+            adapter_key: "opencode".to_owned(),
+            runtime_mode: "approval-required".to_owned(),
+            status: "running".to_owned(),
+            last_seen_at: AT.to_owned(),
+            resume_cursor: None,
+            runtime_payload: None,
+        })
+        .await
+        .expect("seed legacy runtime row without processOwner");
+    engine4
+        .dispatch(OrchestrationCommand::ThreadSessionSet {
+            command_id: "legacy-runtime-provider-oc-run".to_owned(),
+            thread_id: thread_id4.clone(),
+            session: super::SessionInput {
+                thread_id: thread_id4.clone(),
+                status: "running".to_owned(),
+                provider_name: Some(String::new()),
+                provider_instance_id: Some(String::new()),
+                runtime_mode: "approval-required".to_owned(),
+                active_turn_id: Some("turn-oc-4".to_owned()),
+                last_error: None,
+                last_error_class: None,
+                last_error_reason: None,
+                updated_at: AT.to_owned(),
+            },
+            compaction_id: None,
+            context_limit: None,
+            created_at: AT.to_owned(),
+        })
+        .await
+        .expect("running session 4");
+    ask_both(&engine4, &thread_id4).await;
+    let ownership4 = StartupProcessOwnership::new(
+        [(thread_id4.as_str(), Some(""), None)],
+        ["team-opencode".to_owned()],
+    );
+    crate::production::provider_runtime::reconcile_abandoned_provider_sessions_with_ownership(
+        &engine4,
+        Some(&ownership4),
+    )
+    .await
+    .expect("reconcile abandoned 4");
+    let expired4 = engine4
+        .expire_requests_of_settled_sessions(&ownership4)
+        .await
+        .expect("expire settled 4");
+    assert_eq!(
+        expired4, 0,
+        "legacy opencode runtime row must not pair with conflicting codex modelSelection.instanceId"
+    );
+    assert_eq!(
+        open_requests(&engine4, &thread_id4).await,
+        (1, 1),
+        "legacy opencode asks must remain open when an external server is configured"
+    );
 }

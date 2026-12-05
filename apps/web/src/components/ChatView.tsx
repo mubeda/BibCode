@@ -12,6 +12,7 @@ import {
   type ModelSelection,
   type ProjectScript,
   type ProjectId,
+  type PendingRequestDisposition,
   type ProviderApprovalDecision,
   ProviderInstanceId,
   type PullRequestsProviderKind,
@@ -165,6 +166,10 @@ import {
   derivePendingUserInputProgress,
   findFirstUnansweredPendingUserInputQuestionIndex,
   loadPendingUserInputDraft,
+  migrateLegacyPendingUserInputDraftsForThread,
+  pendingUserInputDraftKey,
+  pendingUserInputOpeningId,
+  pendingUserInputStateKey,
   providerSupportsPendingUserInputCancel,
   prunePendingUserInputDraftsForThread,
   savePendingUserInputDraft,
@@ -1214,6 +1219,14 @@ const LiveCenterPanelWorkspace = memo(function LiveCenterPanelWorkspace({
     />
   );
 });
+
+function readPendingRequestDisposition(error: unknown): PendingRequestDisposition | undefined {
+  if (!error || typeof error !== "object") {
+    return undefined;
+  }
+  const value = (error as { pendingRequestDisposition?: unknown }).pendingRequestDisposition;
+  return value === "staleRequestSettled" || value === "responseInFlight" ? value : undefined;
+}
 
 function ChatViewContent(props: ChatViewProps) {
   // In "panel" variant, thread identity comes from panelThreadRef (always a
@@ -2496,15 +2509,80 @@ function ChatViewContent(props: ChatViewProps) {
     ],
     [threadActivities, threadReasoning],
   );
-  const pendingApprovals = useMemo(
+  const [settledPendingRequestTokens, setSettledPendingRequestTokens] = useState<
+    ReadonlyArray<string>
+  >([]);
+  const settledPendingRequestTokenSet = useMemo(
+    () => new Set(settledPendingRequestTokens),
+    [settledPendingRequestTokens],
+  );
+  const markPendingRequestSettled = useCallback(
+    (threadKey: string, requestId: ApprovalRequestId, openingId: string) => {
+      const token = pendingUserInputStateKey(threadKey, requestId, openingId);
+      setSettledPendingRequestTokens((existing) =>
+        existing.includes(token) ? existing : [...existing, token],
+      );
+    },
+    [],
+  );
+  const rawPendingApprovals = useMemo(
     () => derivePendingApprovals(threadActivities),
     [threadActivities],
   );
-  const pendingUserInputs = useMemo(
+  const rawPendingUserInputs = useMemo(
     () => derivePendingUserInputs(threadActivities),
     [threadActivities],
   );
+  const pendingApprovals = useMemo(
+    () =>
+      rawPendingApprovals.filter(
+        (entry) =>
+          !settledPendingRequestTokenSet.has(
+            pendingUserInputStateKey(
+              routeThreadKey,
+              entry.requestId,
+              pendingUserInputOpeningId(entry),
+            ),
+          ),
+      ),
+    [rawPendingApprovals, routeThreadKey, settledPendingRequestTokenSet],
+  );
+  const pendingUserInputs = useMemo(
+    () =>
+      rawPendingUserInputs.filter(
+        (entry) =>
+          !settledPendingRequestTokenSet.has(
+            pendingUserInputStateKey(
+              routeThreadKey,
+              entry.requestId,
+              pendingUserInputOpeningId(entry),
+            ),
+          ),
+      ),
+    [rawPendingUserInputs, routeThreadKey, settledPendingRequestTokenSet],
+  );
   const activePendingUserInput = pendingUserInputs[0] ?? null;
+  const activePendingOpeningId = activePendingUserInput
+    ? pendingUserInputOpeningId(activePendingUserInput)
+    : undefined;
+  const activePendingStateKey =
+    activePendingUserInput && activePendingOpeningId
+      ? pendingUserInputStateKey(
+          routeThreadKey,
+          activePendingUserInput.requestId,
+          activePendingOpeningId,
+        )
+      : null;
+  const activePendingQuestionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!activePendingUserInput) {
+      return ids;
+    }
+    for (const question of activePendingUserInput.questions) {
+      ids.add(question.id);
+    }
+    return ids;
+  }, [activePendingUserInput]);
   const activePendingSecretQuestionIds = useMemo(() => {
     const ids = new Set<string>();
     if (!activePendingUserInput) {
@@ -2517,17 +2595,67 @@ function ChatViewContent(props: ChatViewProps) {
     }
     return ids;
   }, [activePendingUserInput]);
+  const reopenedUserInputRequestIds = useMemo(() => {
+    const requestCounts = new Map<string, number>();
+    const settledBefore = new Set<string>();
+    for (const activity of threadActivities) {
+      const payload =
+        activity.payload && typeof activity.payload === "object"
+          ? (activity.payload as Record<string, unknown>)
+          : null;
+      const reqId = payload && typeof payload.requestId === "string" ? payload.requestId : null;
+      if (!reqId) continue;
+      if (activity.kind === "user-input.requested") {
+        requestCounts.set(reqId, (requestCounts.get(reqId) ?? 0) + 1);
+      } else if (
+        activity.kind === "user-input.resolved" ||
+        activity.kind === "user-input.expired"
+      ) {
+        settledBefore.add(reqId);
+      }
+    }
+    const reopened = new Set<string>();
+    for (const [reqId, count] of requestCounts) {
+      if (count > 1 || settledBefore.has(reqId)) {
+        reopened.add(reqId);
+      }
+    }
+    return reopened;
+  }, [threadActivities]);
+  const activePendingAllowLegacyFallback = activePendingUserInput
+    ? !reopenedUserInputRequestIds.has(activePendingUserInput.requestId)
+    : false;
   const activePendingDraftAnswers = useMemo(() => {
-    if (!activePendingUserInput) {
+    if (!activePendingUserInput || !activePendingStateKey) {
       return EMPTY_PENDING_USER_INPUT_ANSWERS;
     }
     return (
-      pendingUserInputAnswersByRequestId[activePendingUserInput.requestId] ??
-      loadPendingUserInputDraft(routeThreadKey, activePendingUserInput.requestId) ??
+      pendingUserInputAnswersByRequestId[activePendingStateKey] ??
+      loadPendingUserInputDraft(
+        routeThreadKey,
+        activePendingUserInput.requestId,
+        activePendingOpeningId,
+        activePendingSecretQuestionIds,
+        activePendingQuestionIds,
+        {
+          allowLegacyFallback: activePendingAllowLegacyFallback,
+          openingCreatedAt: activePendingUserInput.createdAt,
+        },
+      ) ??
       EMPTY_PENDING_USER_INPUT_ANSWERS
     );
-  }, [activePendingUserInput, pendingUserInputAnswersByRequestId, routeThreadKey]);
+  }, [
+    activePendingAllowLegacyFallback,
+    activePendingOpeningId,
+    activePendingQuestionIds,
+    activePendingSecretQuestionIds,
+    activePendingStateKey,
+    activePendingUserInput,
+    pendingUserInputAnswersByRequestId,
+    routeThreadKey,
+  ]);
   const activePendingRequestId = activePendingUserInput?.requestId ?? null;
+  const activePendingCreatedAt = activePendingUserInput?.createdAt;
   const activePendingQuestions = activePendingUserInput?.questions ?? null;
   // Compute the initial first-unanswered index only when a request opens or restores;
   // live edits lock the index in `pendingUserInputQuestionIndexByRequestId` so typing or
@@ -2537,16 +2665,34 @@ function ChatViewContent(props: ChatViewProps) {
       return 0;
     }
     const restoredDraft =
-      loadPendingUserInputDraft(routeThreadKey, activePendingRequestId) ??
-      EMPTY_PENDING_USER_INPUT_ANSWERS;
+      loadPendingUserInputDraft(
+        routeThreadKey,
+        activePendingRequestId,
+        activePendingOpeningId,
+        activePendingSecretQuestionIds,
+        activePendingQuestionIds,
+        {
+          allowLegacyFallback: activePendingAllowLegacyFallback,
+          openingCreatedAt: activePendingCreatedAt,
+        },
+      ) ?? EMPTY_PENDING_USER_INPUT_ANSWERS;
     return findFirstUnansweredPendingUserInputQuestionIndex(activePendingQuestions, restoredDraft);
-  }, [activePendingQuestions, activePendingRequestId, routeThreadKey]);
-  const activePendingQuestionIndex = activePendingRequestId
-    ? (pendingUserInputQuestionIndexByRequestId[activePendingRequestId] ??
+  }, [
+    activePendingAllowLegacyFallback,
+    activePendingCreatedAt,
+    activePendingOpeningId,
+    activePendingQuestionIds,
+    activePendingQuestions,
+    activePendingRequestId,
+    activePendingSecretQuestionIds,
+    routeThreadKey,
+  ]);
+  const activePendingQuestionIndex = activePendingStateKey
+    ? (pendingUserInputQuestionIndexByRequestId[activePendingStateKey] ??
       initialPendingQuestionIndex)
     : 0;
-  const activePendingCollapsed = activePendingUserInput
-    ? Boolean(pendingUserInputCollapsedByRequestId[activePendingUserInput.requestId])
+  const activePendingCollapsed = activePendingStateKey
+    ? Boolean(pendingUserInputCollapsedByRequestId[activePendingStateKey])
     : false;
   const supportsUserInputDisposition =
     providerBinding.status?.supportsUserInputDisposition === true;
@@ -2569,9 +2715,26 @@ function ChatViewContent(props: ChatViewProps) {
     if (!activeThreadIsLive) {
       return;
     }
-    const openIds = new Set(pendingUserInputs.map((entry) => entry.requestId));
-    prunePendingUserInputDraftsForThread(routeThreadKey, openIds);
-  }, [activeThreadIsLive, pendingUserInputs, routeThreadKey]);
+    migrateLegacyPendingUserInputDraftsForThread(
+      routeThreadKey,
+      pendingUserInputs.map((entry) => ({
+        requestId: entry.requestId,
+        openingId: pendingUserInputOpeningId(entry),
+        openingCreatedAt: entry.createdAt,
+        allowLegacyMigration: !reopenedUserInputRequestIds.has(entry.requestId),
+        questionIds: new Set(entry.questions.map((question) => question.id)),
+        secretQuestionIds: new Set(
+          entry.questions.filter((question) => question.isSecret).map((question) => question.id),
+        ),
+      })),
+    );
+    const openDraftKeys = new Set(
+      pendingUserInputs.map((entry) =>
+        pendingUserInputDraftKey(entry.requestId, pendingUserInputOpeningId(entry)),
+      ),
+    );
+    prunePendingUserInputDraftsForThread(routeThreadKey, openDraftKeys);
+  }, [activeThreadIsLive, pendingUserInputs, reopenedUserInputRequestIds, routeThreadKey]);
   const activePendingProgress = useMemo(
     () =>
       activePendingUserInput
@@ -7665,10 +7828,30 @@ function ChatViewContent(props: ChatViewProps) {
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        writeThreadError(
-          errorTarget,
-          error instanceof Error ? error.message : "Failed to interrupt the current turn.",
-        );
+        const disposition = readPendingRequestDisposition(error);
+        if (disposition === "staleRequestSettled") {
+          for (const approval of pendingApprovals) {
+            markPendingRequestSettled(
+              routeThreadKey,
+              approval.requestId,
+              pendingUserInputOpeningId(approval),
+            );
+          }
+          for (const input of pendingUserInputs) {
+            markPendingRequestSettled(
+              routeThreadKey,
+              input.requestId,
+              pendingUserInputOpeningId(input),
+            );
+          }
+          writeThreadError(errorTarget, null);
+          resetLocalDispatch();
+        } else {
+          writeThreadError(
+            errorTarget,
+            error instanceof Error ? error.message : "Failed to interrupt the current turn.",
+          );
+        }
       }
     } finally {
       stoppingQueueRef.current = false;
@@ -7682,6 +7865,9 @@ function ChatViewContent(props: ChatViewProps) {
       if (refuseWhileEnvironmentUnavailable()) return;
       // Resolved before the first await: a failure lands on the thread it was for.
       const errorTarget = resolveThreadErrorTarget(activeThreadId);
+      const draftThreadKey = routeThreadKey;
+      const targetApproval =
+        pendingApprovals.find((entry) => entry.requestId === requestId) ?? null;
 
       setRespondingRequestIds((existing) =>
         existing.includes(requestId) ? existing : [...existing, requestId],
@@ -7697,19 +7883,52 @@ function ChatViewContent(props: ChatViewProps) {
               input: {
                 threadId: activeThreadId,
                 requestId,
+                ...(targetApproval?.activityId
+                  ? { openingActivityId: targetApproval.activityId }
+                  : {}),
                 decision,
               },
             });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        writeThreadError(
-          errorTarget,
-          error instanceof Error
-            ? error.message
-            : decision === "cancel"
-              ? "Failed to cancel the current turn."
-              : "Failed to submit approval decision.",
-        );
+        const disposition = readPendingRequestDisposition(error);
+        if (disposition === "staleRequestSettled") {
+          if (decision === "cancel") {
+            for (const approval of pendingApprovals) {
+              markPendingRequestSettled(
+                draftThreadKey,
+                approval.requestId,
+                pendingUserInputOpeningId(approval),
+              );
+            }
+            for (const input of pendingUserInputs) {
+              markPendingRequestSettled(
+                draftThreadKey,
+                input.requestId,
+                pendingUserInputOpeningId(input),
+              );
+            }
+            resetLocalDispatch();
+          } else if (targetApproval) {
+            markPendingRequestSettled(
+              draftThreadKey,
+              requestId,
+              pendingUserInputOpeningId(targetApproval),
+            );
+          }
+          writeThreadError(errorTarget, null);
+        } else if (disposition === "responseInFlight") {
+          writeThreadError(errorTarget, "Your previous response is still being sent.");
+        } else {
+          writeThreadError(
+            errorTarget,
+            error instanceof Error
+              ? error.message
+              : decision === "cancel"
+                ? "Failed to cancel the current turn."
+                : "Failed to submit approval decision.",
+          );
+        }
       }
       setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
       return result;
@@ -7719,9 +7938,14 @@ function ChatViewContent(props: ChatViewProps) {
       activeThreadId,
       environmentId,
       interruptThreadTurn,
+      markPendingRequestSettled,
+      pendingApprovals,
+      pendingUserInputs,
       refuseWhileEnvironmentUnavailable,
+      resetLocalDispatch,
       respondToThreadApproval,
       resolveThreadErrorTarget,
+      routeThreadKey,
       writeThreadError,
     ],
   );
@@ -7738,6 +7962,8 @@ function ChatViewContent(props: ChatViewProps) {
       // Resolved before the first await: a failure lands on the thread it was for.
       const errorTarget = resolveThreadErrorTarget(activeThreadId);
       const draftThreadKey = routeThreadKey;
+      const targetUserInput =
+        pendingUserInputs.find((entry) => entry.requestId === requestId) ?? null;
 
       setRespondingUserInputRequestIds((existing) =>
         existing.includes(requestId) ? existing : [...existing, requestId],
@@ -7747,18 +7973,37 @@ function ChatViewContent(props: ChatViewProps) {
         input: {
           threadId: activeThreadId,
           requestId,
+          ...(targetUserInput?.activityId ? { openingActivityId: targetUserInput.activityId } : {}),
           answers,
           ...(disposition ? { disposition } : {}),
         },
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        writeThreadError(
-          errorTarget,
-          error instanceof Error ? error.message : "Failed to submit user input.",
-        );
+        const wireDisposition = readPendingRequestDisposition(error);
+        const targetOpeningId = targetUserInput
+          ? pendingUserInputOpeningId(targetUserInput)
+          : undefined;
+        if (wireDisposition === "staleRequestSettled") {
+          if (targetOpeningId) {
+            markPendingRequestSettled(draftThreadKey, requestId, targetOpeningId);
+          }
+          clearPendingUserInputDraft(draftThreadKey, requestId, targetOpeningId);
+          writeThreadError(errorTarget, null);
+        } else if (wireDisposition === "responseInFlight") {
+          writeThreadError(errorTarget, "Your previous response is still being sent.");
+        } else {
+          writeThreadError(
+            errorTarget,
+            error instanceof Error ? error.message : "Failed to submit user input.",
+          );
+        }
       } else if (result._tag === "Success") {
-        clearPendingUserInputDraft(draftThreadKey, requestId);
+        clearPendingUserInputDraft(
+          draftThreadKey,
+          requestId,
+          targetUserInput ? pendingUserInputOpeningId(targetUserInput) : undefined,
+        );
       }
       setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
       return result;
@@ -7766,6 +8011,8 @@ function ChatViewContent(props: ChatViewProps) {
     [
       activeThreadId,
       environmentId,
+      markPendingRequestSettled,
+      pendingUserInputs,
       refuseWhileEnvironmentUnavailable,
       respondToThreadUserInput,
       resolveThreadErrorTarget,
@@ -7776,28 +8023,30 @@ function ChatViewContent(props: ChatViewProps) {
 
   const setActivePendingUserInputQuestionIndex = useCallback(
     (nextQuestionIndex: number) => {
-      if (!activePendingUserInput) {
+      if (!activePendingUserInput || !activePendingStateKey) {
         return;
       }
       setPendingUserInputQuestionIndexByRequestId((existing) => ({
         ...existing,
-        [activePendingUserInput.requestId]: nextQuestionIndex,
+        [activePendingStateKey]: nextQuestionIndex,
       }));
     },
-    [activePendingUserInput],
+    [activePendingStateKey, activePendingUserInput],
   );
 
   const onSelectActivePendingUserInputOption = useCallback(
     (questionId: string, optionLabel: string) => {
-      if (!activePendingUserInput) {
+      if (!activePendingUserInput || !activePendingOpeningId || !activePendingStateKey) {
         return;
       }
       const activeQuestion = activePendingProgress?.activeQuestion;
       const requestId = activePendingUserInput.requestId;
+      const openingId = activePendingOpeningId;
+      const stateKey = activePendingStateKey;
       setPendingUserInputQuestionIndexByRequestId((existing) =>
-        existing[requestId] !== undefined
+        existing[stateKey] !== undefined
           ? existing
-          : { ...existing, [requestId]: activePendingQuestionIndex },
+          : { ...existing, [stateKey]: activePendingQuestionIndex },
       );
       setPendingUserInputAnswersByRequestId((existing) => {
         const question =
@@ -7807,7 +8056,19 @@ function ChatViewContent(props: ChatViewProps) {
           return existing;
         }
         const baseAnswers =
-          existing[requestId] ?? loadPendingUserInputDraft(routeThreadKey, requestId) ?? {};
+          existing[stateKey] ??
+          loadPendingUserInputDraft(
+            routeThreadKey,
+            requestId,
+            openingId,
+            activePendingSecretQuestionIds,
+            activePendingQuestionIds,
+            {
+              allowLegacyFallback: activePendingAllowLegacyFallback,
+              openingCreatedAt: activePendingUserInput.createdAt,
+            },
+          ) ??
+          {};
         const nextForRequest = {
           ...baseAnswers,
           [questionId]: togglePendingUserInputOptionSelection(
@@ -7821,17 +8082,23 @@ function ChatViewContent(props: ChatViewProps) {
           requestId,
           nextForRequest,
           activePendingSecretQuestionIds,
+          openingId,
+          activePendingQuestionIds,
         );
         return {
           ...existing,
-          [requestId]: nextForRequest,
+          [stateKey]: nextForRequest,
         };
       });
     },
     [
+      activePendingAllowLegacyFallback,
+      activePendingOpeningId,
       activePendingProgress?.activeQuestion,
+      activePendingQuestionIds,
       activePendingQuestionIndex,
       activePendingSecretQuestionIds,
+      activePendingStateKey,
       activePendingUserInput,
       routeThreadKey,
     ],
@@ -7839,18 +8106,32 @@ function ChatViewContent(props: ChatViewProps) {
 
   const onChangeActivePendingUserInputCardCustomAnswer = useCallback(
     (questionId: string, value: string) => {
-      if (!activePendingUserInput) {
+      if (!activePendingUserInput || !activePendingOpeningId || !activePendingStateKey) {
         return;
       }
       const requestId = activePendingUserInput.requestId;
+      const openingId = activePendingOpeningId;
+      const stateKey = activePendingStateKey;
       setPendingUserInputQuestionIndexByRequestId((existing) =>
-        existing[requestId] !== undefined
+        existing[stateKey] !== undefined
           ? existing
-          : { ...existing, [requestId]: activePendingQuestionIndex },
+          : { ...existing, [stateKey]: activePendingQuestionIndex },
       );
       setPendingUserInputAnswersByRequestId((existing) => {
         const baseAnswers =
-          existing[requestId] ?? loadPendingUserInputDraft(routeThreadKey, requestId) ?? {};
+          existing[stateKey] ??
+          loadPendingUserInputDraft(
+            routeThreadKey,
+            requestId,
+            openingId,
+            activePendingSecretQuestionIds,
+            activePendingQuestionIds,
+            {
+              allowLegacyFallback: activePendingAllowLegacyFallback,
+              openingCreatedAt: activePendingUserInput.createdAt,
+            },
+          ) ??
+          {};
         const targetPrompt =
           pendingUserInputs.find((item) => item.requestId === requestId) ?? activePendingUserInput;
         const targetQuestion = targetPrompt.questions.find((q) => q.id === questionId);
@@ -7865,16 +8146,22 @@ function ChatViewContent(props: ChatViewProps) {
           requestId,
           nextForRequest,
           activePendingSecretQuestionIds,
+          openingId,
+          activePendingQuestionIds,
         );
         return {
           ...existing,
-          [requestId]: nextForRequest,
+          [stateKey]: nextForRequest,
         };
       });
     },
     [
+      activePendingAllowLegacyFallback,
+      activePendingOpeningId,
+      activePendingQuestionIds,
       activePendingQuestionIndex,
       activePendingSecretQuestionIds,
+      activePendingStateKey,
       activePendingUserInput,
       pendingUserInputs,
       routeThreadKey,
@@ -7933,6 +8220,57 @@ function ChatViewContent(props: ChatViewProps) {
     );
   }, [activePendingDraftAnswers, activePendingUserInput, onRespondToUserInput]);
 
+  const onStopTurnForPendingUserInput = useCallback(async () => {
+    if (!activeThread || !activeThreadId) return;
+    if (refuseWhileEnvironmentUnavailable()) return;
+    const errorTarget = resolveThreadErrorTarget(activeThreadId);
+    const draftThreadKey = routeThreadKey;
+    const result = await interruptThreadTurn({
+      environmentId,
+      input: buildThreadTurnInterruptInput(activeThread),
+    });
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      const error = squashAtomCommandFailure(result);
+      const disposition = readPendingRequestDisposition(error);
+      if (disposition === "staleRequestSettled") {
+        for (const approval of pendingApprovals) {
+          markPendingRequestSettled(
+            draftThreadKey,
+            approval.requestId,
+            pendingUserInputOpeningId(approval),
+          );
+        }
+        for (const input of pendingUserInputs) {
+          markPendingRequestSettled(
+            draftThreadKey,
+            input.requestId,
+            pendingUserInputOpeningId(input),
+          );
+        }
+        writeThreadError(errorTarget, null);
+        resetLocalDispatch();
+      } else {
+        writeThreadError(
+          errorTarget,
+          error instanceof Error ? error.message : "Failed to interrupt the current turn.",
+        );
+      }
+    }
+  }, [
+    activeThread,
+    activeThreadId,
+    environmentId,
+    interruptThreadTurn,
+    markPendingRequestSettled,
+    pendingApprovals,
+    pendingUserInputs,
+    refuseWhileEnvironmentUnavailable,
+    resetLocalDispatch,
+    resolveThreadErrorTarget,
+    routeThreadKey,
+    writeThreadError,
+  ]);
+
   const onCancelActivePendingUserInput = useCallback(() => {
     if (!activePendingUserInput) {
       return;
@@ -7941,21 +8279,34 @@ function ChatViewContent(props: ChatViewProps) {
       void onRespondToUserInput(activePendingUserInput.requestId, {}, "cancelled");
       return;
     }
-    setPendingUserInputCollapsedByRequestId((existing) => ({
-      ...existing,
-      [activePendingUserInput.requestId]: true,
-    }));
-  }, [activePendingUserInput, activePendingUserInputCanCancel, onRespondToUserInput]);
-
-  const onToggleActivePendingUserInputCollapsed = useCallback(() => {
-    if (!activePendingUserInput) {
+    if (activePendingUserInputCanSkipAll) {
+      void onRespondToUserInput(activePendingUserInput.requestId, {}, "skipped");
+      return;
+    }
+    if (!activePendingStateKey) {
       return;
     }
     setPendingUserInputCollapsedByRequestId((existing) => ({
       ...existing,
-      [activePendingUserInput.requestId]: !existing[activePendingUserInput.requestId],
+      [activePendingStateKey]: true,
     }));
-  }, [activePendingUserInput]);
+  }, [
+    activePendingStateKey,
+    activePendingUserInput,
+    activePendingUserInputCanCancel,
+    activePendingUserInputCanSkipAll,
+    onRespondToUserInput,
+  ]);
+
+  const onToggleActivePendingUserInputCollapsed = useCallback(() => {
+    if (!activePendingUserInput || !activePendingStateKey) {
+      return;
+    }
+    setPendingUserInputCollapsedByRequestId((existing) => ({
+      ...existing,
+      [activePendingStateKey]: !existing[activePendingStateKey],
+    }));
+  }, [activePendingStateKey, activePendingUserInput]);
 
   const onPreviousActivePendingUserInputQuestion = useCallback(() => {
     if (!activePendingProgress) {
@@ -9040,6 +9391,7 @@ function ChatViewContent(props: ChatViewProps) {
                               onToggleActivePendingUserInputCollapsed
                             }
                             onCancelActivePendingUserInput={onCancelActivePendingUserInput}
+                            onStopTurnForPendingUserInput={onStopTurnForPendingUserInput}
                             onChangeActivePendingUserInputCustomAnswer={
                               onChangeActivePendingUserInputCustomAnswer
                             }

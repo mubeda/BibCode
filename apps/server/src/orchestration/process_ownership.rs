@@ -44,12 +44,17 @@ impl StartupProcessOwnership {
                 let owner = payload
                     .and_then(|payload| payload.get(PROCESS_OWNER_PAYLOAD_KEY))
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|owner| !owner.is_empty())
                     .map(str::to_owned);
                 (
                     thread_id.to_owned(),
                     RecordedRuntime {
                         owner,
-                        provider_instance_id: provider_instance_id.map(str::to_owned),
+                        provider_instance_id: provider_instance_id
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_owned),
                     },
                 )
             })
@@ -73,19 +78,24 @@ impl StartupProcessOwnership {
         provider: &str,
         provider_instance_id: Option<&str>,
     ) -> bool {
-        if !EXTERNALLY_RESUMABLE_PROVIDERS.contains(&provider) {
+        let provider = provider.trim();
+        if !provider.is_empty() && !EXTERNALLY_RESUMABLE_PROVIDERS.contains(&provider) {
             return false;
         }
+        let provider_instance_id = provider_instance_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
         let recorded = self.runtimes.get(thread_id);
+        let resolved_instance = recorded
+            .and_then(|runtime| runtime.provider_instance_id.as_deref())
+            .or(provider_instance_id);
         match recorded.and_then(|runtime| runtime.owner.as_deref()) {
             Some(PROCESS_OWNER_BIBCODE) => false,
             Some(PROCESS_OWNER_EXTERNAL) => true,
-            _ => recorded
-                .and_then(|runtime| runtime.provider_instance_id.as_deref())
-                .or(provider_instance_id)
-                .map_or(!self.external_server_instances.is_empty(), |instance| {
-                    self.external_server_instances.contains(instance)
-                }),
+            _ => match resolved_instance {
+                Some(instance) => self.external_server_instances.contains(instance),
+                None => !provider.is_empty() && !self.external_server_instances.is_empty(),
+            },
         }
     }
 }
@@ -145,5 +155,11 @@ mod tests {
         // Without a row, the caller's instance decides; with no instance known, any remote one.
         assert!(!ownership.work_may_outlive_bibcode("rowless", "opencode", Some("local-opencode")));
         assert!(ownership.work_may_outlive_bibcode("rowless", "opencode", None));
+        // Even when a settled session has an empty/missing provider_name, a configured external
+        // OpenCode instance still preserves live work (while non-external instances do not).
+        assert!(ownership.work_may_outlive_bibcode("rowless", "", Some("remote-opencode")));
+        assert!(!ownership.work_may_outlive_bibcode("rowless", "", Some("local-opencode")));
+        assert!(!ownership.work_may_outlive_bibcode("rowless", "", Some("codex")));
+        assert!(!ownership.work_may_outlive_bibcode("rowless", "", None));
     }
 }

@@ -525,19 +525,51 @@ async fn a_retry_after_a_lost_response_replays_the_accepted_call() {
     let sent = harness.call(&agent, "send_message", send.clone()).await;
     structured(&sent);
     ask(&harness, &thread_id, "q1").await;
-    let answer = json!({ "threadId": thread_id, "requestId": "q1", "answers": { "color": "Red" }, "clientRequestId": "lost-answer" });
-    // The engine accepts the answer; only the faked provider, which has no live session to
-    // take it, fails afterwards. That failure stands in for the lost response.
-    harness
+    let failed_answer = json!({ "threadId": thread_id, "requestId": "q1", "answers": { "color": "Red" }, "clientRequestId": "lost-answer-failed" });
+    // The faked provider has no live session, so provider routing fails; retrying the same
+    // clientRequestId replays that failure instead of falsely claiming `answered: true` (#451).
+    let failed_first = harness
+        .call(&agent, "answer_question", failed_answer.clone())
+        .await;
+    assert_eq!(failed_first["isError"], true, "{failed_first}");
+
+    // Now test a confirmed delivery whose response was lost: seed a fresh question `q2`, dispatch
+    // the call to record its exact stored MCP command + payload digest, mark its command receipt
+    // `accepted` (simulating a confirmed provider delivery whose HTTP/MCP response was lost),
+    // resolve `q2`, lower the ceiling, and verify the retry replays `{ answered: true }`.
+    ask(&harness, &thread_id, "q2").await;
+    let answer = json!({ "threadId": thread_id, "requestId": "q2", "answers": { "color": "Red" }, "clientRequestId": "lost-answer" });
+    let _ = harness
         .call(&agent, "answer_question", answer.clone())
         .await;
+    let q2_command_id: String = harness
+        .repositories
+        .database()
+        .call(|connection| {
+            let id: String = connection.query_row(
+                "SELECT command_id FROM orchestration_events
+                 WHERE event_type = 'thread.user-input-response-requested'
+                   AND json_extract(payload_json, '$.requestId') = 'q2'
+                 ORDER BY sequence DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            connection.execute(
+                "UPDATE orchestration_command_receipts SET status = 'accepted', error = NULL WHERE command_id = ?1",
+                [&id],
+            )?;
+            Ok(id)
+        })
+        .await
+        .expect("mark q2 receipt accepted");
+    assert!(!q2_command_id.is_empty());
     harness
         .engine
         .dispatch(command(json!({
-            "type": "thread.activity.append", "commandId": "resolve-q1", "threadId": thread_id,
+            "type": "thread.activity.append", "commandId": "resolve-q2", "threadId": thread_id,
             "activity": {
-                "id": "resolve-q1", "tone": "info", "kind": "user-input.resolved", "summary": "Answered",
-                "payload": { "requestId": "q1" }, "turnId": "turn-1", "createdAt": CREATED_AT,
+                "id": "resolve-q2", "tone": "info", "kind": "user-input.resolved", "summary": "Answered",
+                "payload": { "requestId": "q2" }, "turnId": "turn-1", "createdAt": CREATED_AT,
             },
             "createdAt": CREATED_AT,
         })))
@@ -561,10 +593,15 @@ async fn a_retry_after_a_lost_response_replays_the_accepted_call() {
         structured(&retried)["messageId"],
         structured(&sent)["messageId"]
     );
+    let retried_failed = harness.call(&agent, "answer_question", failed_answer).await;
+    assert_eq!(
+        retried_failed["isError"], true,
+        "retrying a failed answer_question must replay the provider failure: {retried_failed}"
+    );
     let retried = harness.call(&agent, "answer_question", answer).await;
     assert_eq!(
         structured(&retried),
-        &json!({ "threadId": thread_id, "requestId": "q1", "answered": true })
+        &json!({ "threadId": thread_id, "requestId": "q2", "answered": true })
     );
     harness.shutdown().await;
 }

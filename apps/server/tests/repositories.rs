@@ -1522,7 +1522,7 @@ async fn conversation_projection_repositories_round_trip_order_and_delete() {
         .expect("approval upsert");
     assert_row_eq(
         &repositories
-            .get_pending_approval("approval-b".to_owned())
+            .get_pending_approval("thread-conversation".to_owned(), "approval-b".to_owned())
             .await
             .expect("approval lookup")
             .expect("approval exists"),
@@ -1539,12 +1539,12 @@ async fn conversation_projection_repositories_round_trip_order_and_delete() {
         ["approval-a", "approval-b"]
     );
     repositories
-        .delete_pending_approval("approval-a".to_owned())
+        .delete_pending_approval("thread-conversation".to_owned(), "approval-a".to_owned())
         .await
         .expect("approval deletion");
     assert!(
         repositories
-            .get_pending_approval("approval-a".to_owned())
+            .get_pending_approval("thread-conversation".to_owned(), "approval-a".to_owned())
             .await
             .expect("deleted approval lookup")
             .is_none()

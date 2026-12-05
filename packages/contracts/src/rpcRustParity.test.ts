@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import type * as SchemaAST from "effect/SchemaAST";
 
 import {
+  OrchestrationDispatchCommandError,
   OrchestrationEvent,
   OrchestrationReadModel,
   ORCHESTRATION_WS_METHODS,
@@ -27,6 +28,8 @@ const decodeProcessDiagnostics = Schema.decodeUnknownSync(ServerProcessDiagnosti
 const decodeProcessResourceHistory = Schema.decodeUnknownSync(ServerProcessResourceHistoryResult);
 const decodeSignalProcessInput = Schema.decodeUnknownSync(ServerSignalProcessInput);
 const decodeOrchestrationReadModel = Schema.decodeUnknownSync(OrchestrationReadModel);
+const decodeDispatchCommandError = Schema.decodeUnknownSync(OrchestrationDispatchCommandError);
+const encodeDispatchCommandError = Schema.encodeUnknownSync(OrchestrationDispatchCommandError);
 
 interface Manifest {
   readonly methods: ReadonlyArray<{
@@ -465,5 +468,23 @@ describe("Rust RPC fixture parity", () => {
     for (const fixture of manifest.fixtures) {
       expect(NodeFS.existsSync(NodePath.join(fixtureDirectory, fixture))).toBe(true);
     }
+  });
+
+  it("round-trips OrchestrationDispatchCommandError pendingRequestDisposition wire payloads (#451, #456)", () => {
+    for (const disposition of ["staleRequestSettled", "responseInFlight"] as const) {
+      const wire = {
+        _tag: "OrchestrationDispatchCommandError",
+        message: `Test ${disposition}`,
+        pendingRequestDisposition: disposition,
+      };
+      const decoded = decodeDispatchCommandError(wire);
+      expect(decoded.pendingRequestDisposition).toBe(disposition);
+      expect(encodeDispatchCommandError(decoded)).toMatchObject(wire);
+    }
+    const plain = decodeDispatchCommandError({
+      _tag: "OrchestrationDispatchCommandError",
+      message: "Transient transport error",
+    });
+    expect(plain.pendingRequestDisposition).toBeUndefined();
   });
 });

@@ -66,7 +66,7 @@ export interface WorkLogEntry {
   toolTitle?: string;
   toolData?: unknown;
   itemType?: ToolLifecycleItemType;
-  requestKind?: PendingApproval["requestKind"];
+  requestKind?: "command" | "file-read" | "file-change";
   /** From runtime item / task payload `status` when present (e.g. tool.updated). */
   toolLifecycleStatus?: WorkLogToolLifecycleStatus;
   /** Originating orchestration activity kind (e.g. `user-input.requested`) for row chrome. */
@@ -83,13 +83,15 @@ interface DerivedWorkLogEntry extends WorkLogEntry {
 
 export interface PendingApproval {
   requestId: ApprovalRequestId;
-  requestKind: "command" | "file-read" | "file-change";
+  activityId?: string;
+  requestKind: "command" | "file-read" | "file-change" | "unknown";
   createdAt: string;
   detail?: string;
 }
 
 export interface PendingUserInput {
   requestId: ApprovalRequestId;
+  activityId?: string;
   createdAt: string;
   questions: ReadonlyArray<UserInputQuestion>;
   isBlocking?: boolean;
@@ -320,7 +322,9 @@ export function deriveActiveWorkStartedAt(
   return sendStartedAt;
 }
 
-function requestKindFromRequestType(requestType: unknown): PendingApproval["requestKind"] | null {
+function requestKindFromRequestType(
+  requestType: unknown,
+): "command" | "file-read" | "file-change" | null {
   switch (requestType) {
     case "command_execution_approval":
     case "exec_command_approval":
@@ -336,20 +340,38 @@ function requestKindFromRequestType(requestType: unknown): PendingApproval["requ
   }
 }
 
-function isStalePendingRequestFailureDetail(detail: string | undefined): boolean {
+/**
+ * Canonical lowercase substring phrases identifying stale/lost-session pending-request failures.
+ * Keep in exact parity with `STALE_PENDING_REQUEST_FAILURE_PHRASES` in
+ * `apps/server/src/persistence/repositories.rs` (#451, #456).
+ */
+export const STALE_PENDING_REQUEST_FAILURE_PHRASES = [
+  "stale pending approval request",
+  "stale pending user-input request",
+  "unknown pending approval request",
+  "unknown pending permission request",
+  "unknown pending request",
+  "unknown pending user-input request",
+  "unknown pending user input request",
+  "unknown pending codex user input request",
+  "unknown pending question",
+  "unknown permission",
+  "unknown question",
+  "pending request not found",
+  "stale provider session",
+  "no active session",
+  "no active provider session",
+  "session is no longer active",
+  "provider session is no longer running",
+  "was superseded or withdrawn before delivery",
+] as const;
+
+export function isStalePendingRequestFailureDetail(detail: string | undefined): boolean {
   const normalized = detail?.toLowerCase();
   if (!normalized) {
     return false;
   }
-  return (
-    normalized.includes("stale pending approval request") ||
-    normalized.includes("stale pending user-input request") ||
-    normalized.includes("unknown pending approval request") ||
-    normalized.includes("unknown pending permission request") ||
-    normalized.includes("unknown pending user-input request") ||
-    normalized.includes("unknown pending user input request") ||
-    normalized.includes("unknown pending codex user input request")
-  );
+  return STALE_PENDING_REQUEST_FAILURE_PHRASES.some((phrase) => normalized.includes(phrase));
 }
 
 export function derivePendingApprovals(
@@ -378,10 +400,11 @@ export function derivePendingApprovals(
           : null;
     const detail = payload && typeof payload.detail === "string" ? payload.detail : undefined;
 
-    if (activity.kind === "approval.requested" && requestId && requestKind) {
+    if (activity.kind === "approval.requested" && requestId) {
       openByRequestId.set(requestId, {
         requestId,
-        requestKind,
+        activityId: activity.id,
+        requestKind: requestKind ?? "unknown",
         createdAt: activity.createdAt,
         ...(detail ? { detail } : {}),
       });
@@ -490,6 +513,7 @@ export function derivePendingUserInputs(
         payload && typeof payload.isBlocking === "boolean" ? payload.isBlocking : undefined;
       openByRequestId.set(requestId, {
         requestId,
+        activityId: activity.id,
         createdAt: activity.createdAt,
         questions,
         ...(isBlocking === false ? { isBlocking: false } : {}),

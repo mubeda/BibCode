@@ -186,6 +186,8 @@ pub enum CursorRuntimeError {
     MissingProviderSessionId,
     #[error("Unknown pending request id {request_id}")]
     PendingRequestNotFound { request_id: String },
+    #[error("A response for pending request {request_id} is already in flight")]
+    ResponseInFlight { request_id: String },
     /// The session refuses a turn's options, checked against what it advertises: an option or
     /// value it does not advertise, a configuration BiBCode can't work with, or a switch to the
     /// default model when the session advertises none. The same request is refused again on
@@ -216,6 +218,24 @@ impl OptionRefusal for CursorRuntimeError {
     }
 }
 
+struct CursorInFlightRequestGuard {
+    inner: Arc<RuntimeInner>,
+    request_id: String,
+}
+
+impl Drop for CursorInFlightRequestGuard {
+    fn drop(&mut self) {
+        self.inner
+            .answering_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.request_id);
+    }
+}
+
+type WireIdGenerationEntry = (u64, tokio_util::sync::CancellationToken, Option<String>);
+type WireIdGenerationMap = HashMap<(RequestScope, String), WireIdGenerationEntry>;
+
 #[derive(Clone)]
 pub struct CursorSessionRuntime {
     inner: Arc<RuntimeInner>,
@@ -244,7 +264,16 @@ struct RuntimeInner {
     events_tx: mpsc::UnboundedSender<CursorRuntimeEvent>,
     events_rx: Mutex<mpsc::UnboundedReceiver<CursorRuntimeEvent>>,
     event_counter: Mutex<u64>,
+    next_reply_hold_id: std::sync::atomic::AtomicU64,
+    reply_event_hold: std::sync::Mutex<Option<CursorReplyEventHold>>,
     pending_requests: Mutex<HashMap<String, PendingRequest>>,
+    answering_requests: std::sync::Mutex<HashSet<String>>,
+    /// Per-`(RequestScope, wire_id_key)` monotonic generation bumped whenever a new incoming
+    /// request installs on that wire ID. Checked under `pending_requests` right as a reply is
+    /// enqueued onto the ACP writer so an in-flight reply for a superseded opening can never
+    /// reach a replacement request that reused the same wire ID (#451, #456).
+    wire_id_generations: std::sync::Mutex<WireIdGenerationMap>,
+    next_wire_id_generation: std::sync::atomic::AtomicU64,
     task: Mutex<Option<JoinHandle<()>>>,
     /// The stopped turn whose late messages are dropped before any handler runs.
     ignore_turn_output: Mutex<Option<String>>,
@@ -273,6 +302,9 @@ struct RuntimeInner {
     /// Pauses the next claim of a turn until released, for tests: (entered, release).
     #[cfg(test)]
     before_claim: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Pauses the next reply right before its final generation-checked wire enqueue, for tests.
+    #[cfg(test)]
+    before_reply_enqueue: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 struct OpenToolItem {
@@ -306,7 +338,10 @@ struct SilenceClock {
 
 #[derive(Clone)]
 struct PendingRequest {
+    scope: RequestScope,
     wire_id: Value,
+    generation: u64,
+    cancel_token: tokio_util::sync::CancellationToken,
     turn_id: Option<String>,
     accept_option_id: Option<String>,
     accept_for_session_option_id: Option<String>,
@@ -351,7 +386,12 @@ impl CursorSessionRuntime {
             events_tx,
             events_rx: Mutex::new(events_rx),
             event_counter: Mutex::new(0),
+            next_reply_hold_id: std::sync::atomic::AtomicU64::new(1),
+            reply_event_hold: std::sync::Mutex::new(None),
             pending_requests: Mutex::new(HashMap::new()),
+            answering_requests: std::sync::Mutex::new(HashSet::new()),
+            wire_id_generations: std::sync::Mutex::new(HashMap::new()),
+            next_wire_id_generation: std::sync::atomic::AtomicU64::new(1),
             task: Mutex::new(None),
             ignore_turn_output: Mutex::new(None),
             silence: Mutex::new(SilenceClock {
@@ -369,6 +409,8 @@ impl CursorSessionRuntime {
             kept_options_note: std::sync::Mutex::new(false),
             #[cfg(test)]
             before_claim: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_reply_enqueue: std::sync::Mutex::new(None),
         });
         let runtime = Self { inner };
         runtime.attach_incoming(connection, incoming);
@@ -1207,7 +1249,10 @@ impl CursorSessionRuntime {
     /// Stops the running turn. With `requested`, only when it is that turn: a late stop for a
     /// turn that already ended must not stop the next one.
     pub async fn interrupt_turn(&self, requested: Option<&str>) -> Result<(), CursorRuntimeError> {
-        let turn_id = {
+        let connection = self.inner.connection.lock().await.clone();
+        // Hold `ignore_turn_output` across pending-request drain and wire-token revocation so a
+        // late request cannot queue its refusal in a gap before revocation cancels it (#451, #456).
+        let (turn_id, pending_to_cancel) = {
             let mut ignored = self.inner.ignore_turn_output.lock().await;
             let active = self.inner.active_turn_id.lock().await;
             let Some(turn_id) = active.clone() else {
@@ -1216,33 +1261,104 @@ impl CursorSessionRuntime {
             if requested.is_some_and(|requested| requested != turn_id) {
                 return Ok(());
             }
+            if ignored.as_deref() == Some(turn_id.as_str()) {
+                // Already stopping this turn: stay idempotent so a repeated Stop never cancels
+                // the first Stop's still-queued cancellation replies (#451, #456).
+                return Ok(());
+            }
             *ignored = Some(turn_id.clone());
             // Recorded with the turn's claim, so whichever path ends the turn sees the stop.
             if let Some(stopped) = lock(&self.inner.unsettled_turns).get_mut(&turn_id) {
                 *stopped = true;
             }
-            turn_id
+            drop(active);
+            // The turn's output is ignored from here on, so its tool calls never report closing.
+            lock(&self.inner.open_tool_calls).clear();
+            let mut pending = self.inner.pending_requests.lock().await;
+            let ids = pending
+                .iter()
+                .filter_map(|(request_id, entry)| {
+                    (entry.turn_id.as_deref() == Some(turn_id.as_str()))
+                        .then_some(request_id.clone())
+                })
+                .collect::<Vec<_>>();
+            let mut claimed = Vec::with_capacity(ids.len());
+            let mut keep_wire_keys = HashSet::with_capacity(ids.len());
+            for request_id in ids {
+                if let Some(entry) = pending.remove(&request_id) {
+                    keep_wire_keys.insert((entry.scope, entry.wire_id.to_string()));
+                    claimed.push((request_id, entry));
+                }
+            }
+            {
+                let mut gens = lock(&self.inner.wire_id_generations);
+                let to_cancel = gens
+                    .iter()
+                    .filter(|(key, (_, _, entry_turn_id))| {
+                        entry_turn_id.as_deref() == Some(turn_id.as_str())
+                            && !keep_wire_keys.contains(*key)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>();
+                for key in to_cancel {
+                    if let Some((_, token, _)) = gens.remove(&key) {
+                        token.cancel();
+                    }
+                }
+            }
+            (turn_id, claimed)
         };
-        // The turn's output is ignored from here on, so its tool calls never report closing.
-        lock(&self.inner.open_tool_calls).clear();
-        let pending_ids = self
-            .inner
-            .pending_requests
-            .lock()
-            .await
-            .iter()
-            .filter_map(|(request_id, pending)| {
-                (pending.turn_id.as_deref() == Some(turn_id.as_str())).then_some(request_id.clone())
-            })
-            .collect::<Vec<_>>();
-        for request_id in pending_ids {
-            let _ = self.respond_to_request(&request_id, "cancel").await;
+        for (request_id, pending) in pending_to_cancel {
+            let wire_key = pending.wire_id.to_string();
+            let result = match pending.kind {
+                PendingRequestKind::Permission | PendingRequestKind::CursorQuestion => {
+                    json!({ "outcome": { "outcome": "cancelled" } })
+                }
+                PendingRequestKind::UserInput => json!({ "outcome": "cancelled" }),
+            };
+            if let Ok(rx) = connection.enqueue_response_cancellable(
+                pending.wire_id,
+                result,
+                Some(pending.cancel_token),
+            ) {
+                self.spawn_wire_id_generation_cleanup(
+                    pending.scope,
+                    wire_key,
+                    pending.generation,
+                    rx,
+                );
+            } else {
+                self.clear_wire_id_generation_if_current(
+                    pending.scope,
+                    &wire_key,
+                    pending.generation,
+                );
+            }
+            match pending.kind {
+                PendingRequestKind::Permission => {
+                    self.emit(
+                        "request.resolved",
+                        pending.turn_id,
+                        Some(request_id),
+                        json!({
+                            "requestType": "exec_command_approval",
+                            "decision": "cancel",
+                        }),
+                    )
+                    .await;
+                }
+                PendingRequestKind::UserInput | PendingRequestKind::CursorQuestion => {
+                    self.emit(
+                        "user-input.expired",
+                        pending.turn_id,
+                        Some(request_id),
+                        json!({}),
+                    )
+                    .await;
+                }
+            }
         }
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
+        connection
             .notify(
                 "session/cancel",
                 json!({ "sessionId": self.provider_session_id().await? }),
@@ -1257,20 +1373,47 @@ impl CursorSessionRuntime {
         Ok(())
     }
 
+    pub async fn has_pending_requests(&self) -> bool {
+        !self.inner.pending_requests.lock().await.is_empty()
+            || !self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+    }
+
     pub async fn respond_to_request(
         &self,
         request_id: &str,
         decision: &str,
     ) -> Result<(), CursorRuntimeError> {
-        let pending = self
-            .inner
-            .pending_requests
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| CursorRuntimeError::PendingRequestNotFound {
-                request_id: request_id.to_owned(),
+        let (pending, _in_flight_guard) = {
+            let mut pending_map = self.inner.pending_requests.lock().await;
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if answering.contains(request_id) {
+                return Err(CursorRuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let pending = pending_map.remove(request_id).ok_or_else(|| {
+                CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
             })?;
+            answering.insert(request_id.to_owned());
+            (
+                pending,
+                CursorInFlightRequestGuard {
+                    inner: Arc::clone(&self.inner),
+                    request_id: request_id.to_owned(),
+                },
+            )
+        };
         let result = match pending.kind {
             PendingRequestKind::Permission => {
                 let outcome = match decision {
@@ -1296,23 +1439,86 @@ impl CursorSessionRuntime {
                 json!({ "outcome": { "outcome": "cancelled" } })
             }
         };
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
-            .respond(pending.wire_id, result)
-            .await?;
-        self.emit(
-            "request.resolved",
-            pending.turn_id.clone(),
-            Some(request_id.to_owned()),
-            json!({
+        let connection = self.inner.connection.lock().await.clone();
+        #[cfg(test)]
+        {
+            let hook = self
+                .inner
+                .before_reply_enqueue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((entered, release)) = hook {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        let wire_key = pending.wire_id.to_string();
+        let scope = pending.scope;
+        let generation = pending.generation;
+        let resolved_event = CursorRuntimeEvent {
+            event_id: String::new(),
+            provider: PROVIDER.to_owned(),
+            created_at: FIXED_EVENT_TIME.to_owned(),
+            event_type: "request.resolved".to_owned(),
+            thread_id: self.inner.options.thread_id.clone(),
+            turn_id: pending.turn_id.clone(),
+            item_id: None,
+            request_id: Some(request_id.to_owned()),
+            payload: json!({
                 "requestType": "exec_command_approval",
                 "decision": decision,
             }),
-        )
-        .await;
+        };
+        let begin_runtime = self.clone();
+        let finish_runtime = self.clone();
+        let rx = {
+            let _pending_lock = self.inner.pending_requests.lock().await;
+            let current_gen = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(scope, wire_key.clone()))
+                .map(|(generation, _, _)| *generation);
+            if current_gen != Some(generation) || pending.cancel_token.is_cancelled() {
+                return Err(CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let begin_connection = connection.clone();
+            let hold_id = self.next_reply_hold_id();
+            connection.enqueue_response_cancellable_with_hook(
+                pending.wire_id,
+                result,
+                Some(pending.cancel_token.clone()),
+                Some(crate::provider::cursor::acp::AcpReplyPublishHook {
+                    begin: Box::new(move || {
+                        begin_runtime.begin_reply_event_hold(hold_id, begin_connection);
+                    }),
+                    finish: Box::new(move |committed| {
+                        Box::pin(async move {
+                            finish_runtime
+                                .finish_reply_event_hold(
+                                    hold_id,
+                                    committed.then_some(resolved_event),
+                                )
+                                .await
+                        })
+                    }),
+                }),
+            )?
+        };
+        let flush_res = connection.await_response_flushed(rx).await;
+        self.clear_wire_id_generation_if_current(scope, &wire_key, generation);
+        flush_res.map_err(|err| match err {
+            AcpProtocolError::InvalidMessage { ref message } if message == "superseded_request" => {
+                CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
+            }
+            other => CursorRuntimeError::Protocol(other),
+        })?;
         Ok(())
     }
 
@@ -1341,15 +1547,32 @@ impl CursorSessionRuntime {
         answers: Value,
         disposition: Option<crate::provider::UserInputResponseDisposition>,
     ) -> Result<(), CursorRuntimeError> {
-        let pending = self
-            .inner
-            .pending_requests
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| CursorRuntimeError::PendingRequestNotFound {
-                request_id: request_id.to_owned(),
+        let (pending, _in_flight_guard) = {
+            let mut pending_map = self.inner.pending_requests.lock().await;
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if answering.contains(request_id) {
+                return Err(CursorRuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let pending = pending_map.remove(request_id).ok_or_else(|| {
+                CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
             })?;
+            answering.insert(request_id.to_owned());
+            (
+                pending,
+                CursorInFlightRequestGuard {
+                    inner: Arc::clone(&self.inner),
+                    request_id: request_id.to_owned(),
+                },
+            )
+        };
         let answers =
             if disposition == Some(crate::provider::UserInputResponseDisposition::Cancelled) {
                 json!({})
@@ -1481,13 +1704,23 @@ impl CursorSessionRuntime {
                 answers,
             )
         };
-        self.inner
-            .connection
-            .lock()
-            .await
-            .clone()
-            .respond(pending.wire_id, response)
-            .await?;
+        let connection = self.inner.connection.lock().await.clone();
+        #[cfg(test)]
+        {
+            let hook = self
+                .inner
+                .before_reply_enqueue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((entered, release)) = hook {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        let wire_key = pending.wire_id.to_string();
+        let scope = pending.scope;
+        let generation = pending.generation;
         let resolved_payload = match disposition {
             Some(disp) => crate::provider::build_user_input_resolved_payload(
                 recorded_answers,
@@ -1496,13 +1729,66 @@ impl CursorSessionRuntime {
             ),
             None => json!({ "answers": recorded_answers }),
         };
-        self.emit(
-            "user-input.resolved",
-            pending.turn_id,
-            Some(request_id.to_owned()),
-            resolved_payload,
-        )
-        .await;
+        let resolved_event = CursorRuntimeEvent {
+            event_id: String::new(),
+            provider: PROVIDER.to_owned(),
+            created_at: FIXED_EVENT_TIME.to_owned(),
+            event_type: "user-input.resolved".to_owned(),
+            thread_id: self.inner.options.thread_id.clone(),
+            turn_id: pending.turn_id.clone(),
+            item_id: None,
+            request_id: Some(request_id.to_owned()),
+            payload: resolved_payload,
+        };
+        let begin_runtime = self.clone();
+        let finish_runtime = self.clone();
+        let rx = {
+            let _pending_lock = self.inner.pending_requests.lock().await;
+            let current_gen = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(scope, wire_key.clone()))
+                .map(|(generation, _, _)| *generation);
+            if current_gen != Some(generation) || pending.cancel_token.is_cancelled() {
+                return Err(CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            let begin_connection = connection.clone();
+            let hold_id = self.next_reply_hold_id();
+            connection.enqueue_response_cancellable_with_hook(
+                pending.wire_id,
+                response,
+                Some(pending.cancel_token.clone()),
+                Some(crate::provider::cursor::acp::AcpReplyPublishHook {
+                    begin: Box::new(move || {
+                        begin_runtime.begin_reply_event_hold(hold_id, begin_connection);
+                    }),
+                    finish: Box::new(move |committed| {
+                        Box::pin(async move {
+                            finish_runtime
+                                .finish_reply_event_hold(
+                                    hold_id,
+                                    committed.then_some(resolved_event),
+                                )
+                                .await
+                        })
+                    }),
+                }),
+            )?
+        };
+        let flush_res = connection.await_response_flushed(rx).await;
+        self.clear_wire_id_generation_if_current(scope, &wire_key, generation);
+        flush_res.map_err(|err| match err {
+            AcpProtocolError::InvalidMessage { ref message } if message == "superseded_request" => {
+                CursorRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                }
+            }
+            other => CursorRuntimeError::Protocol(other),
+        })?;
         Ok(())
     }
 
@@ -1530,9 +1816,13 @@ impl CursorSessionRuntime {
         let request_scope = RequestScope::new();
         let task = tokio::spawn(async move {
             while let Some(event) = incoming.recv().await {
+                let is_closed = matches!(event, IncomingEvent::Closed { .. });
                 runtime
                     .handle_incoming(connection.clone(), request_scope, event)
                     .await;
+                if is_closed {
+                    break;
+                }
             }
         });
         tokio::spawn({
@@ -1574,8 +1864,35 @@ impl CursorSessionRuntime {
             IncomingEvent::Request {
                 wire_id, method, ..
             } if late => {
-                if let Err(error) = refuse_late_request(&connection, wire_id, &method).await {
-                    tracing::warn!(provider = PROVIDER, %error, "could not refuse a late request");
+                let wire_key = wire_id.to_string();
+                let active_turn = self.inner.active_turn_id.lock().await.clone();
+                // Advance the wire-ID generation first so any earlier still-queued reply/cancel on
+                // a reused wire ID cancels before byte 0 and cannot flush alongside this refusal
+                // (#451, #456).
+                let (generation, cancel_token) = self
+                    .advance_wire_id_generation(request_scope, &wire_id, active_turn)
+                    .await;
+                match enqueue_late_request_refusal(&connection, wire_id, &method, cancel_token) {
+                    Ok(rx) => {
+                        self.spawn_wire_id_generation_cleanup(
+                            request_scope,
+                            wire_key,
+                            generation,
+                            rx,
+                        );
+                    }
+                    Err(error) => {
+                        self.clear_wire_id_generation_if_current(
+                            request_scope,
+                            &wire_key,
+                            generation,
+                        );
+                        tracing::warn!(
+                            provider = PROVIDER,
+                            %error,
+                            "could not refuse a late request"
+                        );
+                    }
                 }
             }
             IncomingEvent::Notification { method, params } => {
@@ -1883,6 +2200,109 @@ impl CursorSessionRuntime {
         self.inner.interaction_mode.lock().await.as_str() != "plan"
     }
 
+    fn clear_wire_id_generation_if_current(
+        &self,
+        request_scope: RequestScope,
+        wire_key: &str,
+        expected_gen: u64,
+    ) {
+        let mut gens = self
+            .inner
+            .wire_id_generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (request_scope, wire_key.to_owned());
+        if gens
+            .get(&key)
+            .is_some_and(|(gen_id, _, _)| *gen_id == expected_gen)
+            && let Some((_, token, _)) = gens.remove(&key)
+        {
+            token.cancel();
+        }
+    }
+
+    fn spawn_wire_id_generation_cleanup(
+        &self,
+        request_scope: RequestScope,
+        wire_key: String,
+        generation: u64,
+        rx: tokio::sync::oneshot::Receiver<Result<(), super::acp::AcpRequestWriteFailure>>,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _ = rx.await;
+            runtime.clear_wire_id_generation_if_current(request_scope, &wire_key, generation);
+        });
+    }
+
+    /// Retires any prior pending handle, emits an expiry event for its public ID so its UI card
+    /// closes cleanly, AND cancels any already-queued writer frame for `(request_scope, wire_id)`
+    /// before processing any new incoming server request (including auto-approved or auto-declined
+    /// requests) (#451, #456).
+    async fn advance_wire_id_generation(
+        &self,
+        request_scope: RequestScope,
+        wire_id: &Value,
+        turn_id: Option<String>,
+    ) -> (u64, tokio_util::sync::CancellationToken) {
+        let retired = {
+            let mut pending = self.inner.pending_requests.lock().await;
+            let retired_ids = pending
+                .iter()
+                .filter(|(_, entry)| entry.scope == request_scope && entry.wire_id == *wire_id)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+            retired_ids
+                .into_iter()
+                .filter_map(|id| pending.remove(&id).map(|entry| (id, entry)))
+                .collect::<Vec<_>>()
+        };
+        let (next_gen, token) = {
+            let mut gens = self
+                .inner
+                .wire_id_generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let key = (request_scope, wire_id.to_string());
+            if let Some((_, prev_token, _)) = gens.get(&key) {
+                prev_token.cancel();
+            }
+            let next_gen = self
+                .inner
+                .next_wire_id_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let token = tokio_util::sync::CancellationToken::new();
+            gens.insert(key, (next_gen, token.clone(), turn_id));
+            (next_gen, token)
+        };
+        for (old_request_id, old_entry) in retired {
+            match old_entry.kind {
+                PendingRequestKind::Permission => {
+                    self.emit(
+                        "request.resolved",
+                        old_entry.turn_id,
+                        Some(old_request_id),
+                        json!({
+                            "requestType": "exec_command_approval",
+                            "decision": "expired",
+                        }),
+                    )
+                    .await;
+                }
+                PendingRequestKind::CursorQuestion | PendingRequestKind::UserInput => {
+                    self.emit(
+                        "user-input.expired",
+                        old_entry.turn_id,
+                        Some(old_request_id),
+                        json!({}),
+                    )
+                    .await;
+                }
+            }
+        }
+        (next_gen, token)
+    }
+
     async fn handle_request(
         &self,
         connection: AcpJsonRpcConnection,
@@ -1892,15 +2312,23 @@ impl CursorSessionRuntime {
         method: String,
         params: Value,
     ) -> Result<(), CursorRuntimeError> {
+        let wire_key = wire_id.to_string();
+        let active_turn = self.inner.active_turn_id.lock().await.clone();
+        let (generation, cancel_token) = self
+            .advance_wire_id_generation(request_scope, &wire_id, active_turn)
+            .await;
         match method.as_str() {
             "cursor/ask_question" => {
                 if self.should_auto_decline_code_review().await {
-                    connection
-                        .respond(wire_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                        .await?;
+                    let rx = connection.enqueue_response_cancellable(
+                        wire_id,
+                        json!({ "outcome": { "outcome": "cancelled" } }),
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                     return Ok(());
                 }
-                let request_id = request_scope.user_input_id(&correlation_id);
+                let request_id = request_scope.next_user_input_id(&correlation_id);
                 let turn_id = self.inner.active_turn_id.lock().await.clone();
                 let mut option_mappings = HashMap::new();
                 let questions = params
@@ -1960,19 +2388,25 @@ impl CursorSessionRuntime {
                         })
                     })
                     .collect::<Vec<_>>();
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        accept_option_id: None,
-                        accept_for_session_option_id: None,
-                        reject_option_id: None,
-                        kind: PendingRequestKind::CursorQuestion,
-                        questions: questions.clone(),
-                        option_mappings,
-                    },
-                );
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    pending.insert(
+                        request_id.clone(),
+                        PendingRequest {
+                            scope: request_scope,
+                            wire_id,
+                            generation,
+                            cancel_token,
+                            turn_id: turn_id.clone(),
+                            accept_option_id: None,
+                            accept_for_session_option_id: None,
+                            reject_option_id: None,
+                            kind: PendingRequestKind::CursorQuestion,
+                            questions: questions.clone(),
+                            option_mappings,
+                        },
+                    );
+                }
                 self.emit(
                     "user-input.requested",
                     turn_id,
@@ -1996,13 +2430,16 @@ impl CursorSessionRuntime {
                     json!({ "planMarkdown": plan }),
                 )
                 .await;
-                connection
-                    .respond(wire_id, json!({ "accepted": true }))
-                    .await?;
+                let rx = connection.enqueue_response_cancellable(
+                    wire_id,
+                    json!({ "accepted": true }),
+                    Some(cancel_token),
+                )?;
+                self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                 Ok(())
             }
             "session/request_permission" => {
-                let request_id = request_scope.approval_id(&correlation_id);
+                let request_id = request_scope.next_approval_id(&correlation_id);
                 let turn_id = self.inner.active_turn_id.lock().await.clone();
                 let options = params
                     .get("options")
@@ -2013,38 +2450,47 @@ impl CursorSessionRuntime {
                     && let Some(option_id) =
                         crate::provider::acp_mode::auto_approved_option_id(&options)
                 {
-                    connection
-                        .respond(
-                            wire_id,
-                            json!({
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": option_id,
-                                }
-                            }),
-                        )
-                        .await?;
+                    let rx = connection.enqueue_response_cancellable(
+                        wire_id,
+                        json!({
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id,
+                            }
+                        }),
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                     return Ok(());
                 }
                 if self.should_auto_decline_code_review().await {
-                    connection
-                        .respond(wire_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                        .await?;
+                    let rx = connection.enqueue_response_cancellable(
+                        wire_id,
+                        json!({ "outcome": { "outcome": "cancelled" } }),
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                     return Ok(());
                 }
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        accept_option_id: find_option_id(&options, "allow_once"),
-                        accept_for_session_option_id: find_option_id(&options, "allow_always"),
-                        reject_option_id: find_option_id(&options, "reject_once"),
-                        kind: PendingRequestKind::Permission,
-                        questions: Vec::new(),
-                        option_mappings: HashMap::new(),
-                    },
-                );
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    pending.insert(
+                        request_id.clone(),
+                        PendingRequest {
+                            scope: request_scope,
+                            wire_id,
+                            generation,
+                            cancel_token,
+                            turn_id: turn_id.clone(),
+                            accept_option_id: find_option_id(&options, "allow_once"),
+                            accept_for_session_option_id: find_option_id(&options, "allow_always"),
+                            reject_option_id: find_option_id(&options, "reject_once"),
+                            kind: PendingRequestKind::Permission,
+                            questions: Vec::new(),
+                            option_mappings: HashMap::new(),
+                        },
+                    );
+                }
                 let detail = params
                     .get("toolCall")
                     .and_then(|value| value.get("title"))
@@ -2065,12 +2511,15 @@ impl CursorSessionRuntime {
             }
             "_x.ai/ask_user_question" | "x.ai/ask_user_question" => {
                 if self.should_auto_decline_code_review().await {
-                    connection
-                        .respond(wire_id, json!({ "outcome": "cancelled" }))
-                        .await?;
+                    let rx = connection.enqueue_response_cancellable(
+                        wire_id,
+                        json!({ "outcome": "cancelled" }),
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                     return Ok(());
                 }
-                let request_id = request_scope.user_input_id(&correlation_id);
+                let request_id = request_scope.next_user_input_id(&correlation_id);
                 let turn_id = self.inner.active_turn_id.lock().await.clone();
                 let questions = params
                     .get("params")
@@ -2090,19 +2539,25 @@ impl CursorSessionRuntime {
                         })
                     })
                     .collect::<Vec<_>>();
-                self.inner.pending_requests.lock().await.insert(
-                    request_id.clone(),
-                    PendingRequest {
-                        wire_id,
-                        turn_id: turn_id.clone(),
-                        accept_option_id: None,
-                        accept_for_session_option_id: None,
-                        reject_option_id: None,
-                        kind: PendingRequestKind::UserInput,
-                        questions: normalized_questions.clone(),
-                        option_mappings: HashMap::new(),
-                    },
-                );
+                {
+                    let mut pending = self.inner.pending_requests.lock().await;
+                    pending.insert(
+                        request_id.clone(),
+                        PendingRequest {
+                            scope: request_scope,
+                            wire_id,
+                            generation,
+                            cancel_token,
+                            turn_id: turn_id.clone(),
+                            accept_option_id: None,
+                            accept_for_session_option_id: None,
+                            reject_option_id: None,
+                            kind: PendingRequestKind::UserInput,
+                            questions: normalized_questions.clone(),
+                            option_mappings: HashMap::new(),
+                        },
+                    );
+                }
                 self.emit(
                     "user-input.requested",
                     turn_id,
@@ -2115,19 +2570,89 @@ impl CursorSessionRuntime {
                 Ok(())
             }
             _ => {
-                connection
-                    .respond_error(
-                        wire_id,
-                        JsonRpcErrorShape {
-                            code: -32601,
-                            message: format!("Method not found: {method}"),
-                            data: None,
-                        },
-                    )
-                    .await?;
+                let rx = connection.enqueue_response_error_cancellable(
+                    wire_id,
+                    JsonRpcErrorShape {
+                        code: -32601,
+                        message: format!("Method not found: {method}"),
+                        data: None,
+                    },
+                    Some(cancel_token),
+                )?;
+                self.spawn_wire_id_generation_cleanup(request_scope, wire_key, generation, rx);
                 Ok(())
             }
         }
+    }
+
+    fn next_reply_hold_id(&self) -> u64 {
+        self.inner
+            .next_reply_hold_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn begin_reply_event_hold(&self, hold_id: u64, connection: AcpJsonRpcConnection) {
+        let mut hold = lock(&self.inner.reply_event_hold);
+        if hold.is_none() {
+            *hold = Some(CursorReplyEventHold {
+                hold_id,
+                connection,
+                resolved: None,
+                events: Vec::new(),
+                buffered_bytes: 0,
+            });
+        }
+    }
+
+    async fn finish_reply_event_hold(
+        &self,
+        hold_id: u64,
+        resolved: Option<CursorRuntimeEvent>,
+    ) -> bool {
+        // Arbitrate with overflow synchronously before awaiting `event_counter`: if the hold is
+        // still owned by this writer, attach `resolved` inside it so even if a concurrent
+        // overflow drains the hold first, `resolved` still publishes strictly before buffered
+        // peer output. If overflow already retired the hold and scheduled close, return `false`
+        // so the writer reports indeterminate delivery instead of a silent `Ok(())` (#451, #456).
+        let still_owned = {
+            let mut hold = lock(&self.inner.reply_event_hold);
+            if let Some(active_hold) = hold.as_mut()
+                && active_hold.hold_id == hold_id
+            {
+                active_hold.resolved = resolved;
+                true
+            } else {
+                false
+            }
+        };
+        if !still_owned {
+            return false;
+        }
+        let mut counter = self.inner.event_counter.lock().await;
+        let taken = {
+            let mut hold = lock(&self.inner.reply_event_hold);
+            if hold.as_ref().is_some_and(|entry| entry.hold_id == hold_id) {
+                hold.take()
+            } else {
+                None
+            }
+        };
+        let Some(entry) = taken else {
+            // Overflow took our hold AFTER we attached `entry.resolved` and already published it
+            // strictly before buffered events.
+            return true;
+        };
+        if let Some(mut event) = entry.resolved {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+        for mut event in entry.events {
+            *counter += 1;
+            event.event_id = format!("evt-{}", *counter);
+            let _ = self.inner.events_tx.send(event);
+        }
+        true
     }
 
     async fn emit(
@@ -2138,9 +2663,8 @@ impl CursorSessionRuntime {
         payload: Value,
     ) {
         let mut counter = self.inner.event_counter.lock().await;
-        *counter += 1;
-        let _ = self.inner.events_tx.send(CursorRuntimeEvent {
-            event_id: format!("evt-{}", *counter),
+        let mut event = CursorRuntimeEvent {
+            event_id: String::new(),
             provider: PROVIDER.to_owned(),
             created_at: FIXED_EVENT_TIME.to_owned(),
             event_type: event_type.to_owned(),
@@ -2149,7 +2673,47 @@ impl CursorSessionRuntime {
             item_id: None,
             request_id,
             payload,
-        });
+        };
+        let overflow = {
+            let mut hold = lock(&self.inner.reply_event_hold);
+            if let Some(active_hold) = hold.as_mut() {
+                let event_bytes = cursor_event_approx_bytes(&event);
+                if active_hold.buffered_bytes.saturating_add(event_bytes)
+                    <= MAX_CURSOR_REPLY_EVENT_HOLD_BYTES
+                {
+                    active_hold.buffered_bytes =
+                        active_hold.buffered_bytes.saturating_add(event_bytes);
+                    active_hold.events.push(event);
+                    return;
+                }
+                hold.take()
+            } else {
+                None
+            }
+        };
+        if let Some(stalled) = overflow {
+            let connection = stalled.connection;
+            tokio::spawn(async move {
+                connection
+                    .close_with_reason(
+                        "ACP reply flush stalled beyond reply event hold buffer budget".to_owned(),
+                    )
+                    .await;
+            });
+            if let Some(mut resolved_event) = stalled.resolved {
+                *counter += 1;
+                resolved_event.event_id = format!("evt-{}", *counter);
+                let _ = self.inner.events_tx.send(resolved_event);
+            }
+            for mut buffered_event in stalled.events {
+                *counter += 1;
+                buffered_event.event_id = format!("evt-{}", *counter);
+                let _ = self.inner.events_tx.send(buffered_event);
+            }
+        }
+        *counter += 1;
+        event.event_id = format!("evt-{}", *counter);
+        let _ = self.inner.events_tx.send(event);
     }
 
     async fn provider_session_id(&self) -> Result<String, CursorRuntimeError> {
@@ -2160,6 +2724,50 @@ impl CursorSessionRuntime {
             .clone()
             .ok_or(CursorRuntimeError::MissingProviderSessionId)
     }
+}
+
+const MAX_CURSOR_REPLY_EVENT_HOLD_BYTES: usize = 8 * 1024 * 1024;
+
+struct CursorReplyEventHold {
+    hold_id: u64,
+    connection: AcpJsonRpcConnection,
+    resolved: Option<CursorRuntimeEvent>,
+    events: Vec<CursorRuntimeEvent>,
+    buffered_bytes: usize,
+}
+
+fn cursor_event_approx_bytes(event: &CursorRuntimeEvent) -> usize {
+    128usize
+        .saturating_add(event.event_type.len())
+        .saturating_add(event.thread_id.len())
+        .saturating_add(event.turn_id.as_ref().map_or(0, String::len))
+        .saturating_add(event.item_id.as_ref().map_or(0, String::len))
+        .saturating_add(event.request_id.as_ref().map_or(0, String::len))
+        .saturating_add(json_value_approx_bytes(&event.payload))
+}
+
+fn json_value_approx_bytes(value: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![value];
+    while let Some(current) = stack.pop() {
+        total = total.saturating_add(32);
+        match current {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(text) => total = total.saturating_add(text.len()),
+            Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    total = total.saturating_add(key.len().saturating_add(24));
+                    stack.push(item);
+                }
+            }
+        }
+    }
+    total
 }
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2183,11 +2791,15 @@ fn silence_message(timeout: Duration) -> String {
 
 /// A stopped turn's late request gets the refusal a cancel gives, never an approval: a
 /// permission or question is `cancelled` and a plan is not accepted.
-async fn refuse_late_request(
+fn enqueue_late_request_refusal(
     connection: &AcpJsonRpcConnection,
     wire_id: Value,
     method: &str,
-) -> Result<(), AcpProtocolError> {
+    cancel_token: tokio_util::sync::CancellationToken,
+) -> Result<
+    tokio::sync::oneshot::Receiver<Result<(), super::acp::AcpRequestWriteFailure>>,
+    AcpProtocolError,
+> {
     let refusal = match method {
         "session/request_permission" | "cursor/ask_question" => {
             json!({ "outcome": { "outcome": "cancelled" } })
@@ -2197,19 +2809,18 @@ async fn refuse_late_request(
         }
         "cursor/create_plan" => json!({ "accepted": false }),
         _ => {
-            return connection
-                .respond_error(
-                    wire_id,
-                    JsonRpcErrorShape {
-                        code: -32601,
-                        message: format!("Method not found: {method}"),
-                        data: None,
-                    },
-                )
-                .await;
+            return connection.enqueue_response_error_cancellable(
+                wire_id,
+                JsonRpcErrorShape {
+                    code: -32601,
+                    message: format!("Method not found: {method}"),
+                    data: None,
+                },
+                Some(cancel_token),
+            );
         }
     };
-    connection.respond(wire_id, refusal).await
+    connection.enqueue_response_cancellable(wire_id, refusal, Some(cancel_token))
 }
 
 fn find_option_id(options: &[Value], kind: &str) -> Option<String> {
@@ -4588,5 +5199,149 @@ mod tests {
             .unwrap()
             .expect("cursor session/load start");
         assert_eq!(resumed_id, "cursor-fatal-sess");
+    }
+
+    #[tokio::test]
+    async fn reused_wire_id_retires_previous_handle_and_writes_zero_bytes_on_old_reply() {
+        let (stdout, mut responses) = duplex(1 << 16);
+        let (stdin_peer, stdin) = duplex(1 << 16);
+        let (stderr, _stderr_peer) = duplex(4096);
+        let (conn, inc) =
+            AcpJsonRpcConnection::spawn(stdout, stdin, stderr, AcpConnectionConfig::default());
+        let runtime = CursorSessionRuntime::new(
+            CursorSessionOptions {
+                thread_id: "cursor-reuse-thread".to_owned(),
+                cwd: "/workspace".to_owned(),
+                runtime_mode: "approval-required".to_owned(),
+                interaction_mode: "default".to_owned(),
+                model: "default".to_owned(),
+                resume_session_id: None,
+                mcp_servers: Vec::new(),
+                code_review: false,
+            },
+            conn,
+            inc,
+        );
+        let mut reqs = BufReader::new(stdin_peer).lines();
+        for title in ["first cmd", "second cmd"] {
+            let line = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{{\"toolCall\":{{\"title\":\"{title}\"}},\"options\":[{{\"optionId\":\"allow\",\"kind\":\"allow_once\"}}]}}}}\n"
+            );
+            responses.write_all(line.as_bytes()).await.unwrap();
+        }
+        let first = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("first timeout")
+            .expect("first event");
+        let first_id = first.request_id.expect("first request_id");
+        // Retiring the superseded wire ID emits an expiry event for its public ID before opening
+        // the replacement so the old UI card never stays stuck open.
+        let first_expired = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("first expired timeout")
+            .expect("first expired event");
+        assert_eq!(first_expired.event_type, "request.resolved");
+        assert_eq!(first_expired.request_id.as_deref(), Some(first_id.as_str()));
+        assert_eq!(first_expired.payload["decision"], "expired");
+        let second = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("second timeout")
+            .expect("second event");
+        let second_id = second.request_id.expect("second request_id");
+        assert_ne!(first_id, second_id);
+
+        // Answering the retired handle MUST fail with PendingRequestNotFound and write ZERO bytes.
+        let err = runtime
+            .respond_to_request(&first_id, "accept")
+            .await
+            .expect_err("retired handle must fail");
+        assert!(
+            matches!(err, CursorRuntimeError::PendingRequestNotFound { ref request_id } if request_id == &first_id),
+            "expected PendingRequestNotFound, got {err:?}"
+        );
+        assert!(
+            timeout(Duration::from_millis(40), reqs.next_line())
+                .await
+                .is_err(),
+            "answering retired handle must write zero bytes to wire"
+        );
+
+        // Answering the active replacement handle writes its wire reply cleanly.
+        runtime
+            .respond_to_request(&second_id, "accept")
+            .await
+            .expect("replacement handle succeeds");
+        let reply: Value = serde_json::from_str(&reqs.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], 7);
+        let second_resolved = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("second resolved timeout")
+            .expect("second resolved event");
+        assert_eq!(second_resolved.event_type, "request.resolved");
+
+        // Now test a replacement arriving WHILE an in-flight reply is paused right between
+        // removing the old handle from `pending_requests` and enqueuing onto the ACP writer:
+        // the generation check MUST reject the stale reply with ZERO wire bytes written!
+        responses
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"cmd-a\"},\"options\":[{\"optionId\":\"allow-a\",\"kind\":\"allow_once\"}]}}\n",
+            )
+            .await
+            .unwrap();
+        let third = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("third timeout")
+            .expect("third event");
+        assert_eq!(third.event_type, "request.opened");
+        let third_id = third.request_id.expect("third request_id");
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *runtime
+            .inner
+            .before_reply_enqueue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((entered.clone(), release.clone()));
+        let rt_reply = runtime.clone();
+        let third_id_clone = third_id.clone();
+        let in_flight =
+            tokio::spawn(
+                async move { rt_reply.respond_to_request(&third_id_clone, "accept").await },
+            );
+        timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("reply reached pause before enqueue");
+
+        // While the first reply is paused in flight, Cursor reuses wire ID 8 for a new ask.
+        responses
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"title\":\"cmd-b\"},\"options\":[{\"optionId\":\"allow-b\",\"kind\":\"allow_once\"}]}}\n",
+            )
+            .await
+            .unwrap();
+        let fourth = timeout(Duration::from_secs(2), runtime.next_event())
+            .await
+            .expect("fourth timeout")
+            .expect("fourth event");
+        let fourth_id = fourth.request_id.expect("fourth request_id");
+        assert_ne!(third_id, fourth_id);
+
+        // Unpause the stale in-flight reply: it MUST fail with PendingRequestNotFound and write ZERO bytes.
+        release.notify_one();
+        let stale_err = in_flight
+            .await
+            .unwrap()
+            .expect_err("superseded in-flight reply must fail");
+        assert!(
+            matches!(stale_err, CursorRuntimeError::PendingRequestNotFound { ref request_id } if request_id == &third_id),
+            "expected PendingRequestNotFound, got {stale_err:?}"
+        );
+        assert!(
+            timeout(Duration::from_millis(40), reqs.next_line())
+                .await
+                .is_err(),
+            "superseded in-flight reply must write zero bytes to wire"
+        );
     }
 }

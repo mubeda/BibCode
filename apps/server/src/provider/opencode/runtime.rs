@@ -145,6 +145,14 @@ pub enum OpenCodeRuntimeError {
     UnknownQuestion(String),
     #[error("Unknown pending permission id {0}")]
     UnknownPermission(String),
+    #[error("A response for pending request {0} is already in flight")]
+    ResponseInFlight(String),
+    #[error("OpenCode is still reconciling pending request {0} after reconnecting; please retry")]
+    RecoveryPending(String),
+    #[error(
+        "Pending request {0} was already settled by another response while local delivery failed"
+    )]
+    SettledExternally(String),
     #[error("Session is not started")]
     MissingSession,
     /// A request failed before the turn itself was submitted, so it was not sent.
@@ -267,6 +275,7 @@ fn record_auto_decline_settlement(
     kind: AutoDeclineKind,
     request_id: &str,
 ) -> bool {
+    v2.auto_decline_unsettled_listed.remove(request_id);
     let newly_settled = v2.auto_decline_settled.insert(request_id.to_owned());
     match kind {
         AutoDeclineKind::V1Permission | AutoDeclineKind::V1Question => {
@@ -504,9 +513,20 @@ struct RuntimeInner {
     /// A reconciliation still running when the event stream ends would otherwise publish a
     /// snapshot calling the exited session live.
     events_sealed: AtomicBool,
+    /// Latest `event_counter` sequence at which each `request_id` was emitted as opened
+    /// (`request.opened` / `user-input.requested`) so `requests.listed` never expires a live
+    /// request opened via SSE after the recovery list read started (#451, #456).
+    opened_request_events: StdMutex<HashMap<String, u64>>,
+    /// Ref-counted request IDs whose reply handlers are currently transitioning from `answering`
+    /// to queueing their settlement event (`request.resolved` / `user-input.resolved`) onto
+    /// `events_tx`, checked under `event_counter` in `emit_listed_since` so `requests.listed` can
+    /// never expire an accepted reply before its settlement event enters the FIFO channel
+    /// (#451, #456).
+    settling_in_flight: StdMutex<HashMap<String, usize>>,
     pending_questions: Mutex<HashMap<String, PendingQuestion>>,
     v1_question_sync: Mutex<V1QuestionSync>,
     pending_permissions: Mutex<HashMap<String, Option<String>>>,
+    v1_permission_sync: Mutex<V1PermissionSync>,
     event_pump: Mutex<Option<JoinHandle<()>>>,
     reconciliation_hint_tx: mpsc::Sender<()>,
     reconciliation_requests: StdMutex<ReconciliationRequestState>,
@@ -519,6 +539,14 @@ struct RuntimeInner {
     activity: Mutex<OpenCodeRuntimeActivityState>,
     /// The server speaks the OpenCode 2 `/api/*` wire. Set once, before `start` or `resume`.
     protocol_v2: AtomicBool,
+    /// Coherent snapshot of resumed ask-recovery completeness AND OpenCode 1 listed ask IDs
+    /// whose session ownership is unresolved (missing/empty `sessionID` or incomplete
+    /// child-session resolution), kept behind one mutex so a responder never observes a torn
+    /// `(is_unowned == false, incomplete == false)` window during a reread (#451, #456).
+    v1_recovery_state: StdMutex<V1RecoveryState>,
+    /// Single-flight gate for bounded on-demand OpenCode 1 list rereads triggered when a user
+    /// clicks a persisted ask whose ownership was still unresolved after initial retries (#451, #456).
+    v1_reread_in_flight: AtomicBool,
     code_review: AtomicBool,
     /// Cancelled and replaced whenever a turn starts or ends so a stale auto-decline retry worker
     /// never interrupts a subsequent turn.
@@ -532,6 +560,34 @@ struct RuntimeInner {
     v2_rewind: Mutex<()>,
 }
 
+#[derive(Default)]
+struct V1RecoveryState {
+    incomplete: bool,
+    unowned_listed_ids: HashSet<String>,
+}
+
+struct SettlingRequestGuard {
+    inner: Arc<RuntimeInner>,
+    request_id: String,
+}
+
+impl Drop for SettlingRequestGuard {
+    fn drop(&mut self) {
+        let mut settling = self
+            .inner
+            .settling_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = settling.get_mut(&self.request_id) {
+            if *count <= 1 {
+                settling.remove(&self.request_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// OpenCode 2 session state: the root-turn translator, the asks waiting for an answer (keyed by
 /// request or form id, with the turn and the session that asked), and the model and agent last
 /// sent to the session.
@@ -543,6 +599,54 @@ struct SettledOutcome {
     answers: Option<Value>,
 }
 
+fn v1_extract_validated_ids(items: &[Value]) -> Option<Vec<String>> {
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = v1_request_id(item).filter(|value| !value.is_empty())?;
+        ids.push(id.to_owned());
+    }
+    Some(ids)
+}
+
+fn v2_request_id(item: &Value) -> Option<&str> {
+    item.get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn v2_extract_validated_ids(items: &[Value]) -> Option<Vec<String>> {
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let id = v2_request_id(item)?;
+        ids.push(id.to_owned());
+    }
+    Some(ids)
+}
+
+fn sse_user_input_outcome_conflicts(
+    sent_ok: bool,
+    is_skip_or_cancel_only: bool,
+    expected_sse_answers: &Value,
+    sse_outcome: Option<&SettledOutcome>,
+) -> bool {
+    let Some(outcome) = sse_outcome else {
+        return false;
+    };
+    if outcome.disposition.is_skip_or_cancel() != is_skip_or_cancel_only {
+        return true;
+    }
+    if is_skip_or_cancel_only {
+        return false;
+    }
+    if !sent_ok {
+        return outcome.answers.as_ref() != Some(expected_sse_answers);
+    }
+    outcome
+        .answers
+        .as_ref()
+        .is_some_and(|confirmed| confirmed != expected_sse_answers)
+}
+
 fn resolve_settled_user_input_outcome(
     sent_ok: bool,
     is_skip_or_cancel_only: bool,
@@ -552,6 +656,9 @@ fn resolve_settled_user_input_outcome(
     sse_outcome: Option<SettledOutcome>,
 ) -> (Value, Option<crate::provider::UserInputResponseDisposition>) {
     let Some(outcome) = sse_outcome else {
+        if !sent_ok {
+            return (json!({}), None);
+        }
         return (
             if is_skip_or_cancel_only {
                 json!({})
@@ -580,10 +687,11 @@ fn resolve_settled_user_input_outcome(
             (caller_answers, caller_disposition)
         }
         Some(confirmed) => (confirmed, Some(outcome.disposition)),
-        None => (
+        None if sent_ok => (
             caller_answers,
             caller_disposition.or(Some(outcome.disposition)),
         ),
+        None => (json!({}), Some(outcome.disposition)),
     }
 }
 
@@ -643,6 +751,9 @@ struct V2State {
     /// Asks OpenCode settled while BiBCode's reply was in flight: the reply succeeded even if its
     /// HTTP response was lost, carrying the provider-confirmed SSE outcome for forms.
     settled_while_answering: HashMap<String, Option<SettledOutcome>>,
+    /// Permissions OpenCode settled via `permission.replied` SSE while BiBCode's reply was in
+    /// flight, carrying the provider-confirmed SSE decision when present.
+    permission_settled_while_answering: HashMap<String, Option<String>>,
     synced_model: Option<(String, String, Option<String>)>,
     synced_agent: bool,
     /// The runtime mode whose permission rules the session has.
@@ -678,6 +789,14 @@ struct V2State {
     auto_decline_in_flight: HashMap<String, CancellationToken>,
     /// Asks confirmed settled (2xx, 404, or provider settlement event) in code-review auto mode.
     auto_decline_settled: BoundedIdSet,
+    /// Permissions where auto-decline received HTTP 404 (settled elsewhere, decision unknown), so
+    /// a subsequent authoritative `permission.replied` SSE with a confirmed decision can still
+    /// record that decision instead of dropping it (#451, #456).
+    auto_decline_404_pending_sse: HashSet<String>,
+    /// Asks whose code-review auto-decline exhausted retries on a still-listed 404 and whose
+    /// fallback turn interrupt did not succeed; kept retryable (`RecoveryPending`) until settled
+    /// or absent from a validated list read (#451, #456).
+    auto_decline_unsettled_listed: HashSet<String>,
     /// A resumed session reconciles its pending asks once the event stream connects.
     reconcile_asks_on_connect: bool,
     /// Root executions started or ended as the event stream reported them, so an off-pump check
@@ -755,6 +874,60 @@ struct V2PendingForm {
     session_id: String,
     fields: Vec<FormField>,
     questions: Vec<Value>,
+}
+
+#[derive(Default)]
+struct V1PermissionSync {
+    answering: HashSet<String>,
+    /// Request ids already settled and emitted by `permission.replied` SSE while local HTTP was
+    /// in flight, carrying the provider-confirmed SSE decision when present.
+    settled_while_answering: HashMap<String, Option<String>>,
+    recently_settled: std::collections::VecDeque<String>,
+}
+
+fn permission_wire_reply(decision: &str) -> &'static str {
+    match decision {
+        "acceptForSession" => "always",
+        "accept" => "once",
+        _ => "reject",
+    }
+}
+
+fn v1_permission_decision_from_event(properties: &Value) -> Option<String> {
+    let raw = properties
+        .get("reply")
+        .or_else(|| properties.get("decision"))
+        .and_then(Value::as_str)?
+        .trim();
+    match raw {
+        "always" | "acceptForSession" => Some("acceptForSession".to_owned()),
+        "once" | "accept" => Some("accept".to_owned()),
+        "reject" | "decline" => Some("decline".to_owned()),
+        "cancel" => Some("cancel".to_owned()),
+        _ => None,
+    }
+}
+
+impl V1PermissionSync {
+    fn mark_settled(&mut self, request_id: &str) {
+        if self
+            .recently_settled
+            .iter()
+            .any(|entry| entry == request_id)
+        {
+            return;
+        }
+        if self.recently_settled.len() >= 256 {
+            self.recently_settled.pop_front();
+        }
+        self.recently_settled.push_back(request_id.to_owned());
+    }
+
+    fn is_settled(&self, request_id: &str) -> bool {
+        self.recently_settled
+            .iter()
+            .any(|entry| entry == request_id)
+    }
 }
 
 #[derive(Default)]
@@ -1111,9 +1284,12 @@ impl OpenCodeSessionRuntime {
                 event_stream_ended: CancellationToken::new(),
                 event_counter: Mutex::new(0),
                 events_sealed: AtomicBool::new(false),
+                opened_request_events: StdMutex::new(HashMap::new()),
+                settling_in_flight: StdMutex::new(HashMap::new()),
                 pending_questions: Mutex::new(HashMap::new()),
                 v1_question_sync: Mutex::new(V1QuestionSync::default()),
                 pending_permissions: Mutex::new(HashMap::new()),
+                v1_permission_sync: Mutex::new(V1PermissionSync::default()),
                 event_pump: Mutex::new(None),
                 reconciliation_hint_tx,
                 reconciliation_requests: StdMutex::new(ReconciliationRequestState {
@@ -1140,6 +1316,8 @@ impl OpenCodeSessionRuntime {
                     capabilities: ActivityCapabilities::none(),
                 }),
                 protocol_v2: AtomicBool::new(false),
+                v1_recovery_state: StdMutex::new(V1RecoveryState::default()),
+                v1_reread_in_flight: AtomicBool::new(false),
                 code_review: AtomicBool::new(false),
                 auto_decline_turn_cancellation: StdMutex::new(CancellationToken::new()),
                 auto_decline_interrupt_gate: Mutex::new(()),
@@ -1240,23 +1418,30 @@ impl OpenCodeSessionRuntime {
                 v2.forms.clear();
                 v2.answering.clear();
                 v2.settled_while_answering.clear();
+                v2.permission_settled_while_answering.clear();
                 v2.cancelled_forms.clear();
                 v2.settled.clear();
             }
         }
         let resumed = payload.get("resumed").is_some();
+        let read_start_event = *self.inner.event_counter.lock().await;
         let (recovered_asks, listed) = match (resumed, self.is_v2()) {
             (true, true) => self.v2_restore_pending_asks(session_id).await,
             (true, false) => self.v1_restore_pending_asks(session_id).await,
             (false, _) => (Vec::new(), None),
         };
+        self.inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incomplete = resumed && listed.is_none();
         self.reset_activity_root(session_id).await;
         self.emit("session.started", None, None, payload).await;
         self.emit("thread.started", None, None, json!({})).await;
         // A completed read of the pending lists proves that an ask BiBCode still shows but
         // OpenCode no longer lists cannot be answered; a read that failed proves nothing (#187).
         if let Some(listed) = listed {
-            self.emit_listed(listed).await;
+            self.emit_listed_since(listed, read_start_event).await;
         }
         // OpenCode does not replay asks made while BiBCode was away; they are shown once the
         // event stream connects (see `v1_show_recovered_asks` and `v2_show_recovered_asks`).
@@ -2137,6 +2322,50 @@ impl OpenCodeSessionRuntime {
             && self.inner.runtime_mode.lock().await.as_str() == "full-access"
     }
 
+    fn guard_settling_request(&self, request_id: &str) -> SettlingRequestGuard {
+        let mut settling = self
+            .inner
+            .settling_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *settling.entry(request_id.to_owned()).or_insert(0) += 1;
+        SettlingRequestGuard {
+            inner: Arc::clone(&self.inner),
+            request_id: request_id.to_owned(),
+        }
+    }
+
+    fn is_settling(&self, request_id: &str) -> bool {
+        self.inner
+            .settling_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(request_id)
+    }
+
+    async fn is_auto_decline_in_flight(&self, request_id: &str) -> bool {
+        self.inner
+            .v2
+            .lock()
+            .await
+            .auto_decline_in_flight
+            .contains_key(request_id)
+    }
+
+    async fn is_auto_decline_settled(&self, request_id: &str) -> bool {
+        let v2 = self.inner.v2.lock().await;
+        v2.v1_settled.contains(request_id) || v2.auto_decline_settled.contains(request_id)
+    }
+
+    async fn is_auto_decline_unsettled_listed(&self, request_id: &str) -> bool {
+        self.inner
+            .v2
+            .lock()
+            .await
+            .auto_decline_unsettled_listed
+            .contains(request_id)
+    }
+
     pub async fn respond_to_permission(
         &self,
         request_id: &str,
@@ -2147,92 +2376,262 @@ impl OpenCodeSessionRuntime {
             // retried.
             let session_id = {
                 let mut v2 = self.inner.v2.lock().await;
+                if v2.answering.contains(request_id)
+                    || v2.auto_decline_in_flight.contains_key(request_id)
+                    || self.is_settling(request_id)
+                {
+                    return Err(OpenCodeRuntimeError::ResponseInFlight(
+                        request_id.to_owned(),
+                    ));
+                }
                 let (_, session_id) = v2.permissions.get(request_id).cloned().ok_or_else(|| {
-                    OpenCodeRuntimeError::UnknownPermission(request_id.to_owned())
+                    if v2.settled.contains(request_id)
+                        || v2.auto_decline_settled.contains(request_id)
+                    {
+                        OpenCodeRuntimeError::SettledExternally(request_id.to_owned())
+                    } else if self.is_ask_recovery_incomplete()
+                        || v2.auto_decline_unsettled_listed.contains(request_id)
+                    {
+                        OpenCodeRuntimeError::RecoveryPending(request_id.to_owned())
+                    } else {
+                        OpenCodeRuntimeError::UnknownPermission(request_id.to_owned())
+                    }
                 })?;
                 v2.answering.insert(request_id.to_owned());
                 session_id
             };
             let sent = async {
-                let response = self
-                    .inner
-                    .client
-                    .post(self.v2_url(
-                        &["session", &session_id, "permission", request_id, "reply"],
-                        false,
-                    )?)
-                    .json(&json!({ "decision": v2::permission_decision(decision) }))
-                    .send()
-                    .await
-                    .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
+                let response = tokio::time::timeout(
+                    SIDE_REQUEST_TIMEOUT,
+                    self.inner
+                        .client
+                        .post(self.v2_url(
+                            &["session", &session_id, "permission", request_id, "reply"],
+                            false,
+                        )?)
+                        .json(&json!({ "decision": v2::permission_decision(decision) }))
+                        .send(),
+                )
+                .await
+                .map_err(|_| OpenCodeRuntimeError::Http("permission reply timed out".to_owned()))?
+                .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(false);
+                }
                 if !response.status().is_success() {
                     return Err(OpenCodeRuntimeError::Http(format!(
                         "permission reply returned HTTP {}",
                         response.status()
                     )));
                 }
-                Ok(())
+                Ok(true)
             }
             .await;
-            let pending = {
+            // On HTTP 404 without an SSE event, verify against OpenCode 2's session-scoped
+            // `/session/{session_id}/permission` `data` array before retiring the card so a missed
+            // SSE never strands the composer retrying 404, while a malformed response stays safe.
+            let confirmed_gone_on_404 = if matches!(sent, Ok(false)) {
+                match self
+                    .v1_get_json_checked(
+                        self.v2_url(&["session", &session_id, "permission"], false)?,
+                        SIDE_REQUEST_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(Some(list)) => list
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|items| v2_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let _settling_guard = self.guard_settling_request(request_id);
+            let (pending, sse_decision, sent_ok) = {
                 let mut v2 = self.inner.v2.lock().await;
                 v2.answering.remove(request_id);
-                if v2.settled_while_answering.remove(request_id).is_none() {
+                let sent_ok = matches!(sent, Ok(true));
+                let sse_entry = v2.permission_settled_while_answering.remove(request_id);
+                if sse_entry.is_none() {
                     sent?;
+                    if !sent_ok && !confirmed_gone_on_404 {
+                        return Err(OpenCodeRuntimeError::Http(
+                            "permission reply returned HTTP 404 Not Found".to_owned(),
+                        ));
+                    }
                 }
-                v2.permissions.remove(request_id)
+                v2.settled.insert(request_id.to_owned());
+                (
+                    v2.permissions.remove(request_id),
+                    sse_entry.flatten(),
+                    sent_ok,
+                )
             };
-            let Some((turn_id, _)) = pending else {
-                return Ok(());
-            };
-            self.emit(
-                "request.resolved",
-                turn_id,
-                Some(request_id.to_owned()),
-                json!({
+            let sse_conflicts = sse_decision.as_deref().is_some_and(|confirmed| {
+                permission_wire_reply(confirmed) != permission_wire_reply(decision)
+            });
+            if let Some((turn_id, _)) = pending {
+                let mut payload = json!({
                     "requestType": "exec_command_approval",
-                    "decision": decision,
-                }),
-            )
-            .await;
+                });
+                if let Some(confirmed) = sse_decision.as_deref() {
+                    payload["decision"] = json!(confirmed);
+                } else if sent_ok {
+                    payload["decision"] = json!(decision);
+                }
+                self.emit(
+                    "request.resolved",
+                    turn_id,
+                    Some(request_id.to_owned()),
+                    payload,
+                )
+                .await;
+            }
+            if !sent_ok || sse_conflicts {
+                return Err(OpenCodeRuntimeError::SettledExternally(
+                    request_id.to_owned(),
+                ));
+            }
             return Ok(());
         }
-        let turn_id = self
-            .inner
-            .pending_permissions
-            .lock()
-            .await
-            .remove(request_id)
-            .ok_or_else(|| OpenCodeRuntimeError::UnknownPermission(request_id.to_owned()))?;
+        // OpenCode v1: keep the permission pending until HTTP succeeds or SSE confirms settlement,
+        // so an unconfirmed transport failure can be retried while a confirmed `permission.replied`
+        // wins over a lost HTTP response and emits exactly one resolution.
+        {
+            let pending = self.inner.pending_permissions.lock().await;
+            let mut sync = self.inner.v1_permission_sync.lock().await;
+            if sync.answering.contains(request_id) || self.is_settling(request_id) {
+                return Err(OpenCodeRuntimeError::ResponseInFlight(
+                    request_id.to_owned(),
+                ));
+            }
+            if !pending.contains_key(request_id) {
+                let locally_settled = sync.is_settled(request_id);
+                // Read both `incomplete` and `unowned_listed_ids` from ONE coherent snapshot
+                // while still holding `pending` so a concurrent reread can never produce a torn
+                // `(is_unowned == false, recovery_incomplete == false)` read (#451, #456).
+                let (recovery_incomplete, is_unowned) = self.v1_recovery_snapshot(request_id);
+                drop(sync);
+                drop(pending);
+                if self.is_auto_decline_in_flight(request_id).await {
+                    return Err(OpenCodeRuntimeError::ResponseInFlight(
+                        request_id.to_owned(),
+                    ));
+                }
+                if locally_settled || self.is_auto_decline_settled(request_id).await {
+                    return Err(OpenCodeRuntimeError::SettledExternally(
+                        request_id.to_owned(),
+                    ));
+                }
+                if recovery_incomplete
+                    || is_unowned
+                    || self.is_auto_decline_unsettled_listed(request_id).await
+                {
+                    if recovery_incomplete || is_unowned {
+                        self.trigger_v1_unowned_reread();
+                    }
+                    return Err(OpenCodeRuntimeError::RecoveryPending(request_id.to_owned()));
+                }
+                return Err(OpenCodeRuntimeError::UnknownPermission(
+                    request_id.to_owned(),
+                ));
+            }
+            sync.answering.insert(request_id.to_owned());
+        }
         let reply = match decision {
             "acceptForSession" => "always",
             "accept" => "once",
             _ => "reject",
         };
-        let response = self
-            .inner
-            .client
-            .post(self.request_url(&format!("/permission/{request_id}/reply"))?)
-            .json(&json!({ "reply": reply }))
-            .send()
+        let sent = async {
+            let response = tokio::time::timeout(
+                SIDE_REQUEST_TIMEOUT,
+                self.inner
+                    .client
+                    .post(self.request_url(&format!("/permission/{request_id}/reply"))?)
+                    .json(&json!({ "reply": reply }))
+                    .send(),
+            )
             .await
+            .map_err(|_| OpenCodeRuntimeError::Http("permission reply timed out".to_owned()))?
             .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
-        if !response.status().is_success() {
-            return Err(OpenCodeRuntimeError::Http(format!(
-                "permission reply returned HTTP {}",
-                response.status()
-            )));
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+            if !response.status().is_success() {
+                return Err(OpenCodeRuntimeError::Http(format!(
+                    "permission reply returned HTTP {}",
+                    response.status()
+                )));
+            }
+            Ok(true)
         }
-        self.emit(
-            "request.resolved",
-            turn_id,
-            Some(request_id.to_owned()),
-            json!({
-                "requestType": "exec_command_approval",
-                "decision": decision,
-            }),
-        )
         .await;
+        // On HTTP 404 without SSE, reconcile against OpenCode's live `/permission` array so an
+        // externally settled permission whose SSE was missed settles durably instead of looping,
+        // while a malformed non-array JSON body is never treated as proof of absence.
+        let confirmed_gone_on_404 = if matches!(sent, Ok(false)) {
+            match self
+                .v1_get_json_checked(self.request_url("/permission")?, SIDE_REQUEST_TIMEOUT)
+                .await
+            {
+                Ok(Some(list)) => list
+                    .as_array()
+                    .and_then(|items| v1_extract_validated_ids(items))
+                    .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let _settling_guard = self.guard_settling_request(request_id);
+        let (turn_id, settled_via_404) = {
+            let mut pending = self.inner.pending_permissions.lock().await;
+            let mut sync = self.inner.v1_permission_sync.lock().await;
+            sync.answering.remove(request_id);
+            let sent_ok = matches!(sent, Ok(true));
+            if let Some(sse_decision) = sync.settled_while_answering.remove(request_id) {
+                let sse_conflicts = sse_decision.as_deref().is_some_and(|confirmed| {
+                    permission_wire_reply(confirmed) != permission_wire_reply(decision)
+                });
+                if sent_ok && !sse_conflicts {
+                    return Ok(());
+                }
+                return Err(OpenCodeRuntimeError::SettledExternally(
+                    request_id.to_owned(),
+                ));
+            }
+            sent?;
+            if !sent_ok && !confirmed_gone_on_404 {
+                return Err(OpenCodeRuntimeError::Http(
+                    "permission reply returned HTTP 404 Not Found".to_owned(),
+                ));
+            }
+            sync.mark_settled(request_id);
+            (pending.remove(request_id), !sent_ok)
+        };
+        if let Some(turn_id) = turn_id {
+            let mut payload = json!({
+                "requestType": "exec_command_approval",
+            });
+            if !settled_via_404 {
+                payload["decision"] = json!(decision);
+            }
+            self.emit(
+                "request.resolved",
+                turn_id,
+                Some(request_id.to_owned()),
+                payload,
+            )
+            .await;
+        }
+        if settled_via_404 {
+            return Err(OpenCodeRuntimeError::SettledExternally(
+                request_id.to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -2254,12 +2653,19 @@ impl OpenCodeSessionRuntime {
             }
             return Ok(());
         }
-        self.inner
+        let response = self
+            .inner
             .client
             .post(self.request_url(&format!("/session/{session_id}/abort"))?)
             .send()
             .await
             .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(OpenCodeRuntimeError::Http(format!(
+                "abort returned HTTP {}",
+                response.status()
+            )));
+        }
         Ok(())
     }
 
@@ -2303,13 +2709,27 @@ impl OpenCodeSessionRuntime {
             // settlement emits exactly one confirmed receipt and blocks duplicate submission.
             let (session_id, answer) = {
                 let mut v2 = self.inner.v2.lock().await;
-                let form = v2
-                    .forms
-                    .get(request_id)
-                    .ok_or_else(|| OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned()))?;
-                if v2.answering.contains(request_id) {
-                    return Err(OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned()));
+                if v2.answering.contains(request_id)
+                    || v2.auto_decline_in_flight.contains_key(request_id)
+                    || self.is_settling(request_id)
+                {
+                    return Err(OpenCodeRuntimeError::ResponseInFlight(
+                        request_id.to_owned(),
+                    ));
                 }
+                let form = v2.forms.get(request_id).ok_or_else(|| {
+                    if v2.settled.contains(request_id)
+                        || v2.auto_decline_settled.contains(request_id)
+                    {
+                        OpenCodeRuntimeError::SettledExternally(request_id.to_owned())
+                    } else if self.is_ask_recovery_incomplete()
+                        || v2.auto_decline_unsettled_listed.contains(request_id)
+                    {
+                        OpenCodeRuntimeError::RecoveryPending(request_id.to_owned())
+                    } else {
+                        OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned())
+                    }
+                })?;
                 let pending = (
                     form.session_id.clone(),
                     v2::form_answer(&form.fields, &answers),
@@ -2344,6 +2764,9 @@ impl OpenCodeSessionRuntime {
                         ))
                     })?
                     .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(false);
+                }
                 if !response.status().is_success() {
                     return Err(OpenCodeRuntimeError::Http(format!(
                         "form {} returned HTTP {}",
@@ -2355,57 +2778,125 @@ impl OpenCodeSessionRuntime {
                         response.status()
                     )));
                 }
-                Ok(())
+                Ok(true)
             }
             .await;
+            let confirmed_gone_on_404 = if matches!(sent, Ok(false)) {
+                match self
+                    .v1_get_json_checked(
+                        self.v2_url(&["session", &session_id, "form"], false)?,
+                        SIDE_REQUEST_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(Some(list)) => list
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|items| v2_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let _settling_guard = self.guard_settling_request(request_id);
             let (pending, sse_outcome, sent_ok) = {
                 let mut v2 = self.inner.v2.lock().await;
                 v2.answering.remove(request_id);
                 let settled = v2.settled_while_answering.remove(request_id);
-                let sent_ok = sent.is_ok();
+                let sent_ok = matches!(sent, Ok(true));
                 if settled.is_none() {
                     sent?;
+                    if !sent_ok && !confirmed_gone_on_404 {
+                        return Err(OpenCodeRuntimeError::Http(format!(
+                            "form {} returned HTTP 404 Not Found",
+                            if is_skip_or_cancel_only {
+                                "dismiss"
+                            } else {
+                                "reply"
+                            }
+                        )));
+                    }
                 }
+                v2.settled.insert(request_id.to_owned());
                 (v2.forms.remove(request_id), settled.flatten(), sent_ok)
             };
-            let Some(form) = pending else {
-                return Ok(());
-            };
-            let (recorded_answers, final_disposition) = resolve_settled_user_input_outcome(
+            let sse_conflicts = sse_user_input_outcome_conflicts(
                 sent_ok,
                 is_skip_or_cancel_only,
-                answers,
                 &answer,
-                disposition,
-                sse_outcome,
+                sse_outcome.as_ref(),
             );
-            let resolved_payload = match final_disposition {
-                Some(disp) => crate::provider::build_user_input_resolved_payload(
-                    recorded_answers,
-                    disp,
-                    &form.questions,
-                ),
-                None => json!({ "answers": recorded_answers }),
-            };
-            self.emit(
-                "user-input.resolved",
-                form.turn_id,
-                Some(request_id.to_owned()),
-                resolved_payload,
-            )
-            .await;
+            if let Some(form) = pending {
+                let (recorded_answers, final_disposition) = resolve_settled_user_input_outcome(
+                    sent_ok,
+                    is_skip_or_cancel_only,
+                    answers,
+                    &answer,
+                    disposition,
+                    sse_outcome,
+                );
+                let resolved_payload = match final_disposition {
+                    Some(disp) => crate::provider::build_user_input_resolved_payload(
+                        recorded_answers,
+                        disp,
+                        &form.questions,
+                    ),
+                    None => json!({ "answers": recorded_answers }),
+                };
+                self.emit(
+                    "user-input.resolved",
+                    form.turn_id,
+                    Some(request_id.to_owned()),
+                    resolved_payload,
+                )
+                .await;
+            }
+            if sse_conflicts || (!sent_ok && confirmed_gone_on_404) {
+                return Err(OpenCodeRuntimeError::SettledExternally(
+                    request_id.to_owned(),
+                ));
+            }
             return Ok(());
         }
         // OpenCode v1: keep the question pending until HTTP succeeds or SSE confirms settlement.
         let pending_questions_snapshot = {
             let pending_map = self.inner.pending_questions.lock().await;
-            let pending = pending_map
-                .get(request_id)
-                .ok_or_else(|| OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned()))?;
             let mut sync = self.inner.v1_question_sync.lock().await;
-            if sync.answering.contains(request_id) {
-                return Err(OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned()));
+            if sync.answering.contains(request_id) || self.is_settling(request_id) {
+                return Err(OpenCodeRuntimeError::ResponseInFlight(
+                    request_id.to_owned(),
+                ));
             }
+            let Some(pending) = pending_map.get(request_id) else {
+                let locally_settled = sync.is_recently_settled(request_id);
+                // Read both `incomplete` and `unowned_listed_ids` from ONE coherent snapshot
+                // while still holding `pending_map` so a concurrent reread can never produce a
+                // torn `(is_unowned == false, recovery_incomplete == false)` read (#451, #456).
+                let (recovery_incomplete, is_unowned) = self.v1_recovery_snapshot(request_id);
+                drop(sync);
+                drop(pending_map);
+                if self.is_auto_decline_in_flight(request_id).await {
+                    return Err(OpenCodeRuntimeError::ResponseInFlight(
+                        request_id.to_owned(),
+                    ));
+                }
+                if locally_settled || self.is_auto_decline_settled(request_id).await {
+                    return Err(OpenCodeRuntimeError::SettledExternally(
+                        request_id.to_owned(),
+                    ));
+                }
+                if recovery_incomplete
+                    || is_unowned
+                    || self.is_auto_decline_unsettled_listed(request_id).await
+                {
+                    if recovery_incomplete || is_unowned {
+                        self.trigger_v1_unowned_reread();
+                    }
+                    return Err(OpenCodeRuntimeError::RecoveryPending(request_id.to_owned()));
+                }
+                return Err(OpenCodeRuntimeError::UnknownQuestion(request_id.to_owned()));
+            };
             sync.answering.insert(request_id.to_owned());
             pending.questions.clone()
         };
@@ -2456,6 +2947,9 @@ impl OpenCodeSessionRuntime {
                     ))
                 })?
                 .map_err(|error| OpenCodeRuntimeError::Http(error.to_string()))?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
             if !response.status().is_success() {
                 return Err(OpenCodeRuntimeError::Http(format!(
                     "question {} returned HTTP {}",
@@ -2467,49 +2961,85 @@ impl OpenCodeSessionRuntime {
                     response.status()
                 )));
             }
-            Ok(())
+            Ok(true)
         }
         .await;
+        let confirmed_gone_on_404 = if matches!(sent, Ok(false)) {
+            match self
+                .v1_get_json_checked(self.request_url("/question")?, SIDE_REQUEST_TIMEOUT)
+                .await
+            {
+                Ok(Some(list)) => list
+                    .as_array()
+                    .and_then(|items| v1_extract_validated_ids(items))
+                    .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let _settling_guard = self.guard_settling_request(request_id);
         let (pending, sse_outcome, sent_ok) = {
             let mut pending_map = self.inner.pending_questions.lock().await;
             let mut sync = self.inner.v1_question_sync.lock().await;
             sync.answering.remove(request_id);
             let settled = sync.settled_while_answering.remove(request_id);
-            let sent_ok = sent.is_ok();
+            let sent_ok = matches!(sent, Ok(true));
             if settled.is_none() {
                 sent?;
+                if !sent_ok && !confirmed_gone_on_404 {
+                    return Err(OpenCodeRuntimeError::Http(format!(
+                        "question {} returned HTTP 404 Not Found",
+                        if is_skip_or_cancel_only {
+                            "reject"
+                        } else {
+                            "reply"
+                        }
+                    )));
+                }
             }
             sync.mark_settled(request_id);
             (pending_map.remove(request_id), settled, sent_ok)
         };
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        let expected_sse_answers =
-            parse_v1_sse_question_answers(&Value::Array(normalized), &pending.questions);
-        let (recorded_answers, final_disposition) = resolve_settled_user_input_outcome(
-            sent_ok,
-            is_skip_or_cancel_only,
-            answers,
-            &expected_sse_answers,
-            disposition,
-            sse_outcome,
-        );
-        let resolved_payload = match final_disposition {
-            Some(disp) => crate::provider::build_user_input_resolved_payload(
-                recorded_answers,
-                disp,
-                &pending.questions,
-            ),
-            None => json!({ "answers": recorded_answers }),
-        };
-        self.emit(
-            "user-input.resolved",
-            pending.turn_id,
-            Some(request_id.to_owned()),
-            resolved_payload,
-        )
-        .await;
+        let mut sse_conflicts = false;
+        if let Some(pending) = pending {
+            let expected_sse_answers =
+                parse_v1_sse_question_answers(&Value::Array(normalized), &pending.questions);
+            sse_conflicts = sse_user_input_outcome_conflicts(
+                sent_ok,
+                is_skip_or_cancel_only,
+                &expected_sse_answers,
+                sse_outcome.as_ref(),
+            );
+            let (recorded_answers, final_disposition) = resolve_settled_user_input_outcome(
+                sent_ok,
+                is_skip_or_cancel_only,
+                answers,
+                &expected_sse_answers,
+                disposition,
+                sse_outcome,
+            );
+            let resolved_payload = match final_disposition {
+                Some(disp) => crate::provider::build_user_input_resolved_payload(
+                    recorded_answers,
+                    disp,
+                    &pending.questions,
+                ),
+                None => json!({ "answers": recorded_answers }),
+            };
+            self.emit(
+                "user-input.resolved",
+                pending.turn_id,
+                Some(request_id.to_owned()),
+                resolved_payload,
+            )
+            .await;
+        }
+        if sse_conflicts || (!sent_ok && confirmed_gone_on_404) {
+            return Err(OpenCodeRuntimeError::SettledExternally(
+                request_id.to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -3075,8 +3605,19 @@ impl OpenCodeSessionRuntime {
                             .record_provider_settlement_for_auto_decline(kind, &request_id)
                             .await
                         {
-                            self.emit_auto_decline_resolved(kind, request_id, turn_id)
-                                .await;
+                            if kind == AutoDeclineKind::V1Permission {
+                                let mut payload = json!({ "requestType": "exec_command_approval" });
+                                if let Some(decision) =
+                                    v1_permission_decision_from_event(&properties)
+                                {
+                                    payload["decision"] = json!(decision);
+                                }
+                                self.emit("request.resolved", turn_id, Some(request_id), payload)
+                                    .await;
+                            } else {
+                                self.emit_auto_decline_resolved(kind, request_id, turn_id)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -3342,31 +3883,36 @@ impl OpenCodeSessionRuntime {
                 };
                 // Every settlement is remembered under the route's lock, which recovery holds
                 // while it routes, so a recovery read that still lists the ask never shows it.
+                // Hold a settlement guard across map removal and `self.emit` so neither recovery
+                // (`requests.listed`) nor a duplicate reply can race in the gap before the
+                // settlement event enters `events_tx` (#451, #456).
+                let _settling_guard = self.guard_settling_request(&request_id);
                 let resolved = if event_type == "permission.replied" {
+                    let sse_decision = v1_permission_decision_from_event(&properties);
                     let mut pending = self.inner.pending_permissions.lock().await;
+                    let mut sync = self.inner.v1_permission_sync.lock().await;
                     let auto_settled = self
                         .record_provider_settlement_for_auto_decline(
                             AutoDeclineKind::V1Permission,
                             &request_id,
                         )
                         .await;
+                    sync.mark_settled(&request_id);
+                    if sync.answering.contains(&request_id) {
+                        sync.settled_while_answering
+                            .insert(request_id.clone(), sse_decision.clone());
+                    }
+                    // Always settle and emit immediately from the authoritative SSE event so a
+                    // stalled permission POST cannot hold an already-decided card open (#451, #456).
+                    let mut payload = json!({ "requestType": "exec_command_approval" });
+                    if let Some(decision) = sse_decision {
+                        payload["decision"] = json!(decision);
+                    }
                     pending
                         .remove(&request_id)
-                        .map(|turn_id| {
-                            (
-                                "request.resolved",
-                                turn_id,
-                                json!({ "requestType": "exec_command_approval" }),
-                            )
-                        })
+                        .map(|turn_id| ("request.resolved", turn_id, payload.clone()))
                         .or_else(|| {
-                            auto_settled.then(|| {
-                                (
-                                    "request.resolved",
-                                    turn_id.clone(),
-                                    json!({ "requestType": "exec_command_approval" }),
-                                )
-                            })
+                            auto_settled.then(|| ("request.resolved", turn_id.clone(), payload))
                         })
                 } else {
                     let mut pending = self.inner.pending_questions.lock().await;
@@ -3608,41 +4154,57 @@ impl OpenCodeSessionRuntime {
                     )
                     .await;
                 }
-                V2Output::PermissionSettled { request_id } => {
+                V2Output::PermissionSettled {
+                    request_id,
+                    decision,
+                } => {
                     // Answered elsewhere, such as in the OpenCode terminal.
-                    let (pending, auto_settled) = {
+                    let _settling_guard = self.guard_settling_request(&request_id);
+                    let (pending, auto_settled, was_404_pending_sse) = {
                         let mut v2 = self.inner.v2.lock().await;
                         let was_in_flight = v2
                             .auto_decline_in_flight
                             .remove(&request_id)
                             .inspect(CancellationToken::cancel)
                             .is_some();
+                        let was_404 = v2.auto_decline_404_pending_sse.remove(&request_id);
                         let newly_settled = record_auto_decline_settlement(
                             &mut v2,
                             AutoDeclineKind::V2Permission,
                             &request_id,
                         );
                         let pending = if v2.answering.contains(&request_id) {
-                            v2.settled_while_answering.insert(request_id.clone(), None);
+                            v2.permission_settled_while_answering
+                                .insert(request_id.clone(), decision.clone());
                             None
                         } else {
                             v2.permissions.remove(&request_id)
                         };
-                        (pending, was_in_flight && newly_settled)
+                        (pending, was_in_flight && newly_settled, was_404)
                     };
                     if let Some((turn_id, _)) = pending {
+                        let mut payload = json!({ "requestType": "exec_command_approval" });
+                        if let Some(confirmed) = decision {
+                            payload["decision"] = json!(confirmed);
+                        }
+                        self.emit("request.resolved", turn_id, Some(request_id), payload)
+                            .await;
+                    } else if auto_settled {
+                        let mut payload = json!({ "requestType": "exec_command_approval" });
+                        if let Some(confirmed) = decision {
+                            payload["decision"] = json!(confirmed);
+                        }
+                        self.emit("request.resolved", turn_id, Some(request_id), payload)
+                            .await;
+                    } else if was_404_pending_sse && let Some(confirmed) = decision {
                         self.emit(
                             "request.resolved",
                             turn_id,
                             Some(request_id),
-                            json!({ "requestType": "exec_command_approval" }),
-                        )
-                        .await;
-                    } else if auto_settled {
-                        self.emit_auto_decline_resolved(
-                            AutoDeclineKind::V2Permission,
-                            request_id,
-                            turn_id,
+                            json!({
+                                "requestType": "exec_command_approval",
+                                "decision": confirmed,
+                            }),
                         )
                         .await;
                     }
@@ -3722,6 +4284,7 @@ impl OpenCodeSessionRuntime {
                         disposition,
                         answers: if cancelled { None } else { answers },
                     };
+                    let _settling_guard = self.guard_settling_request(&form_id);
                     let (pending, auto_settled) = {
                         let mut v2 = self.inner.v2.lock().await;
                         let was_in_flight = v2
@@ -3942,13 +4505,22 @@ impl OpenCodeSessionRuntime {
         root_session_id: &str,
     ) -> (Vec<(&'static str, String, Value)>, Option<Vec<String>>) {
         let (complete, pending) = self.v2_read_pending_asks(root_session_id).await;
-        let listed = complete.then(|| {
-            pending
-                .iter()
-                .filter_map(|(_, _, ask)| ask.get("id").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect()
-        });
+        let listed = if complete {
+            let mut ids = Vec::with_capacity(pending.len());
+            let mut all_valid = true;
+            for (_, _, ask) in &pending {
+                match v2_request_id(ask) {
+                    Some(id) => ids.push(id.to_owned()),
+                    None => {
+                        all_valid = false;
+                        break;
+                    }
+                }
+            }
+            all_valid.then_some(ids)
+        } else {
+            None
+        };
         let (recovered, unanswerable) = self.v2_route_pending_asks(pending).await;
         self.inner
             .v2
@@ -4041,6 +4613,14 @@ impl OpenCodeSessionRuntime {
                     complete = false;
                     continue;
                 };
+                if v2_extract_validated_ids(items).is_none() {
+                    tracing::warn!(
+                        provider = "opencode",
+                        kind,
+                        "a resumed OpenCode 2 session's pending ask list contained an entry without an id"
+                    );
+                    complete = false;
+                }
                 asks.extend(
                     items
                         .iter()
@@ -4064,7 +4644,7 @@ impl OpenCodeSessionRuntime {
         {
             let mut v2 = self.inner.v2.lock().await;
             for (session_id, kind, ask) in asks {
-                let Some(id) = ask.get("id").and_then(Value::as_str) else {
+                let Some(id) = v2_request_id(&ask) else {
                     continue;
                 };
                 if v2.settled.contains(id) {
@@ -4147,8 +4727,9 @@ impl OpenCodeSessionRuntime {
             .remove(request_id)
             .inspect(CancellationToken::cancel)
             .is_some();
+        let was_404 = v2.auto_decline_404_pending_sse.remove(request_id);
         let newly_settled = record_auto_decline_settlement(&mut v2, kind, request_id);
-        was_in_flight && newly_settled
+        (was_in_flight && newly_settled) || was_404
     }
 
     /// Best-effort OpenCode 1 JSON read that distinguishes 404 (`Ok(None)`) from transient
@@ -4345,7 +4926,7 @@ impl OpenCodeSessionRuntime {
             Ok(url) => self.v2_get_json(url).await,
             Err(_) => None,
         };
-        let allowed_sessions = if auto_decline {
+        let (allowed_sessions, ownership_complete) = if auto_decline {
             let candidates = permissions
                 .iter()
                 .chain(questions.iter())
@@ -4356,10 +4937,41 @@ impl OpenCodeSessionRuntime {
                 .collect::<HashSet<_>>();
             self.v1_resolve_review_ownership(session_id, &candidates)
                 .await
-                .0
         } else {
-            HashSet::from([session_id.to_owned()])
+            (HashSet::from([session_id.to_owned()]), true)
         };
+        let mut unowned_ids = HashSet::new();
+        for request in permissions
+            .iter()
+            .chain(questions.iter())
+            .filter_map(Value::as_array)
+            .flatten()
+        {
+            let Some(request_id) = v1_request_id(request) else {
+                continue;
+            };
+            let session_field = request
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .filter(|sid| !sid.is_empty());
+            if session_field.is_none()
+                || (!ownership_complete
+                    && session_field.is_some_and(|sid| !allowed_sessions.contains(sid)))
+            {
+                unowned_ids.insert(request_id.to_owned());
+            }
+        }
+        let listed_ids = |list: &Option<Value>| {
+            list.as_ref()
+                .and_then(Value::as_array)
+                .and_then(|requests| v1_extract_validated_ids(requests))
+        };
+        let listed = listed_ids(&permissions).zip(listed_ids(&questions)).map(
+            |(mut permissions, questions)| {
+                permissions.extend(questions);
+                permissions
+            },
+        );
         let of_session = |list: &Option<Value>| {
             list.iter()
                 .filter_map(Value::as_array)
@@ -4450,22 +5062,90 @@ impl OpenCodeSessionRuntime {
                 ));
             }
         }
-        let listed_ids = |list: &Option<Value>| {
-            list.as_ref().and_then(Value::as_array).map(|requests| {
-                requests
-                    .iter()
-                    .filter_map(v1_request_id)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-        };
-        let listed = listed_ids(&permissions).zip(listed_ids(&questions)).map(
-            |(mut permissions, questions)| {
-                permissions.extend(questions);
-                permissions
-            },
-        );
+        self.update_v1_unowned_listed_ids(unowned_ids, listed.is_some());
         (recovered, listed)
+    }
+
+    fn trigger_v1_unowned_reread(&self) {
+        if self
+            .inner
+            .v1_reread_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetFlag(Arc<RuntimeInner>);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                self.0.v1_reread_in_flight.store(false, Ordering::Release);
+            }
+        }
+        let runtime = Arc::downgrade(&self.inner);
+        let cancellation = self.inner.reconciliation_cancellation.clone();
+        let owner_cancellation = self.inner.owner_state.cancellation.clone();
+        tokio::spawn(async move {
+            let Some(inner) = runtime.upgrade() else {
+                return;
+            };
+            let _reset = ResetFlag(Arc::clone(&inner));
+            let runtime = OpenCodeSessionRuntime::internal(inner);
+            tokio::select! {
+                () = cancellation.cancelled() => {}
+                () = owner_cancellation.cancelled() => {}
+                () = async {
+                    let Ok(session_id) = runtime.session_id().await else {
+                        return;
+                    };
+                    let read_start_event = *runtime.inner.event_counter.lock().await;
+                    let fresh = runtime.v1_read_pending_lists().await;
+                    let _ = runtime.v1_route_listed(&session_id, &fresh).await;
+                    runtime.emit_v1_listed(&fresh, read_start_event).await;
+                } => {}
+            }
+        });
+    }
+
+    fn is_ask_recovery_incomplete(&self) -> bool {
+        self.inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incomplete
+    }
+
+    fn v1_recovery_snapshot(&self, request_id: &str) -> (bool, bool) {
+        let state = self
+            .inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            state.incomplete,
+            state.unowned_listed_ids.contains(request_id),
+        )
+    }
+
+    fn update_v1_unowned_listed_ids(&self, unresolved: HashSet<String>, complete_read: bool) {
+        let mut guard = self
+            .inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if complete_read {
+            guard.unowned_listed_ids = unresolved;
+        } else {
+            guard.unowned_listed_ids.extend(unresolved);
+        }
+    }
+
+    fn clear_v1_unowned_listed_id(&self, request_id: &str) {
+        self.inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unowned_listed_ids
+            .remove(request_id);
     }
 
     /// Shows the asks an OpenCode 1 session recovered on resume, off the event pump, as
@@ -4496,6 +5176,7 @@ impl OpenCodeSessionRuntime {
         };
         // Each list read afresh, now that the event stream is subscribed; `None` when it could
         // not be read (or was malformed), and its recovered asks are then shown.
+        let mut read_start_event = *self.inner.event_counter.lock().await;
         let mut fresh = self.v1_read_pending_lists().await;
         let listed = |path: &str, request_id: &str| match fresh.get(path) {
             Some(Some(requests)) => requests
@@ -4506,13 +5187,31 @@ impl OpenCodeSessionRuntime {
         for (event_type, request_id, ask) in asks {
             if event_type == "request.opened" {
                 let mut pending = self.inner.pending_permissions.lock().await;
+                if self
+                    .inner
+                    .v1_permission_sync
+                    .lock()
+                    .await
+                    .answering
+                    .contains(&request_id)
+                {
+                    // A reply in flight owns this entry and reports its settlement (#451, #456).
+                    continue;
+                }
                 if !pending.contains_key(&request_id) {
                     continue;
                 }
                 if listed("/permission", &request_id) {
                     self.emit(event_type, None, Some(request_id), ask).await;
                 } else {
+                    let _settling_guard = self.guard_settling_request(&request_id);
                     pending.remove(&request_id);
+                    self.inner
+                        .v1_permission_sync
+                        .lock()
+                        .await
+                        .mark_settled(&request_id);
+                    drop(pending);
                     self.emit(
                         "request.resolved",
                         None,
@@ -4523,13 +5222,31 @@ impl OpenCodeSessionRuntime {
                 }
             } else {
                 let mut pending = self.inner.pending_questions.lock().await;
+                if self
+                    .inner
+                    .v1_question_sync
+                    .lock()
+                    .await
+                    .answering
+                    .contains(&request_id)
+                {
+                    // A reply in flight owns this entry and reports its settlement (#451, #456).
+                    continue;
+                }
                 if !pending.contains_key(&request_id) {
                     continue;
                 }
                 if listed("/question", &request_id) {
                     self.emit(event_type, None, Some(request_id), ask).await;
                 } else {
+                    let _settling_guard = self.guard_settling_request(&request_id);
                     pending.remove(&request_id);
+                    self.inner
+                        .v1_question_sync
+                        .lock()
+                        .await
+                        .mark_settled(&request_id);
+                    drop(pending);
                     self.emit(
                         "user-input.resolved",
                         None,
@@ -4541,7 +5258,7 @@ impl OpenCodeSessionRuntime {
             }
         }
         let mut ownership_complete = self.v1_route_listed(&session_id, &fresh).await;
-        self.emit_v1_listed(&fresh).await;
+        self.emit_v1_listed(&fresh, read_start_event).await;
         // The first read since the subscription finished, completed or not: the asks it found
         // are shown, so queued messages may go (#187).
         self.emit_recovery_read().await;
@@ -4565,51 +5282,158 @@ impl OpenCodeSessionRuntime {
             tokio::time::sleep(delay).await;
             delay = delay.saturating_mul(2).min(RESUME_READ_RETRY_LONGEST);
             attempt += 1;
+            read_start_event = *self.inner.event_counter.lock().await;
             fresh = self.v1_read_pending_lists().await;
             ownership_complete = self.v1_route_listed(&session_id, &fresh).await;
-            self.emit_v1_listed(&fresh).await;
+            self.emit_v1_listed(&fresh, read_start_event).await;
         }
         self.inner.v2.lock().await.v1_settled.clear();
     }
 
     /// Reports, after a read of both OpenCode 1 lists, the id of every ask they list, any
-    /// session's, as OpenCode's ids are unique; a list that could not be read reports nothing.
-    async fn emit_v1_listed(&self, lists: &HashMap<&'static str, Option<Vec<Value>>>) {
+    /// session's, as OpenCode's ids are unique; a list that could not be read or contains an
+    /// entry without a valid id reports nothing.
+    async fn emit_v1_listed(
+        &self,
+        lists: &HashMap<&'static str, Option<Vec<Value>>>,
+        read_start_event: u64,
+    ) {
         let mut listed = Vec::new();
         for path in ["/permission", "/question"] {
             let Some(Some(requests)) = lists.get(path) else {
                 return;
             };
-            listed.extend(requests.iter().filter_map(v1_request_id).map(str::to_owned));
+            let Some(ids) = v1_extract_validated_ids(requests) else {
+                return;
+            };
+            listed.extend(ids);
         }
-        self.emit_listed(listed).await;
+        self.emit_listed_since(listed, read_start_event).await;
     }
 
     /// Reports the asks a completed read of the provider's pending lists holds, so the server
-    /// expires the ones it shows that are gone (#187). In code-review auto-decline mode, asks
-    /// already confirmed settled are excluded so a persisted card cannot linger behind a stale
-    /// recovery snapshot.
-    async fn emit_listed(&self, listed: Vec<String>) {
-        let listed = if self.should_auto_decline_code_review().await {
-            let v2 = self.inner.v2.lock().await;
-            listed
-                .into_iter()
-                .filter(|id| {
-                    !v2.auto_decline_settled.contains(id)
-                        && !v2.v1_settled.contains(id)
-                        && !v2.settled.contains(id)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            listed
+    /// expires the ones it shows that are gone (#187). Unions any live request opened on SSE
+    /// since `read_start_event` under `event_counter` so a concurrent open between list reads can
+    /// never be expired (#451, #456).
+    async fn emit_listed_since(&self, listed: Vec<String>, read_start_event: u64) {
+        self.inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incomplete = false;
+        let auto_decline = self.should_auto_decline_code_review().await;
+        let (settled_exclusions, v2_answering, auto_decline_in_flight): (
+            HashSet<String>,
+            Vec<String>,
+            Vec<String>,
+        ) = {
+            let mut v2 = self.inner.v2.lock().await;
+            let listed_set: HashSet<&str> = listed.iter().map(String::as_str).collect();
+            v2.auto_decline_unsettled_listed
+                .retain(|id| listed_set.contains(id.as_str()));
+            let settled = if auto_decline {
+                v2.auto_decline_settled
+                    .iter()
+                    .chain(v2.v1_settled.iter())
+                    .chain(v2.settled.iter())
+                    .cloned()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            (
+                settled,
+                v2.answering.iter().cloned().collect(),
+                v2.auto_decline_in_flight.keys().cloned().collect(),
+            )
         };
-        self.emit(
-            "requests.listed",
-            None,
-            None,
-            json!({ "requestIds": listed }),
-        )
-        .await;
+        let v1_perm_answering: Vec<String> = self
+            .inner
+            .v1_permission_sync
+            .lock()
+            .await
+            .answering
+            .iter()
+            .cloned()
+            .collect();
+        let v1_q_answering: Vec<String> = self
+            .inner
+            .v1_question_sync
+            .lock()
+            .await
+            .answering
+            .iter()
+            .cloned()
+            .collect();
+        let mut counter = self.inner.event_counter.lock().await;
+        if self.inner.events_sealed.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut merged: Vec<String> = listed
+            .into_iter()
+            .filter(|id| !settled_exclusions.contains(id))
+            .collect();
+        let mut seen: HashSet<String> = merged.iter().cloned().collect();
+        // Keep any request whose reply POST or auto-decline worker is currently in flight OR
+        // transitioning to queue its settlement event in `requests.listed` so recovery never
+        // expires a card ahead of the in-flight handler's resolution event (#451, #456).
+        for request_id in v2_answering
+            .into_iter()
+            .chain(v1_perm_answering)
+            .chain(v1_q_answering)
+        {
+            if !settled_exclusions.contains(&request_id) && seen.insert(request_id.clone()) {
+                merged.push(request_id);
+            }
+        }
+        for request_id in auto_decline_in_flight {
+            if seen.insert(request_id.clone()) {
+                merged.push(request_id);
+            }
+        }
+        {
+            let settling = self
+                .inner
+                .settling_in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for request_id in settling.keys() {
+                // Always keep guarded settling IDs protected (even in code-review mode) until
+                // their own settlement event has been pushed onto `events_tx` (#451, #456).
+                if seen.insert(request_id.clone()) {
+                    merged.push(request_id.clone());
+                }
+            }
+        }
+        {
+            let opened = self
+                .inner
+                .opened_request_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (request_id, opened_seq) in opened.iter() {
+                if *opened_seq > read_start_event
+                    && !settled_exclusions.contains(request_id)
+                    && seen.insert(request_id.clone())
+                {
+                    merged.push(request_id.clone());
+                }
+            }
+        }
+        *counter += 1;
+        let _ = self.inner.events_tx.send(OpenCodeRuntimeEvent {
+            event_id: format!("evt-{}", *counter),
+            provider: PROVIDER.to_owned(),
+            created_at: FIXED_EVENT_TIME.to_owned(),
+            event_type: "requests.listed".to_owned(),
+            thread_id: self.inner.thread_id.clone(),
+            turn_id: None,
+            item_id: None,
+            request_id: None,
+            payload: json!({ "requestIds": merged }),
+            native_event_id: None,
+            activity: Vec::new(),
+        });
     }
 
     /// A resumed session reads its pending asks once OpenCode confirms the subscription
@@ -4662,7 +5486,8 @@ impl OpenCodeSessionRuntime {
                 Ok(url) => self.v2_get_json(url).await,
                 Err(_) => None,
             }
-            .and_then(|list| list.as_array().cloned());
+            .and_then(|list| list.as_array().cloned())
+            .filter(|items| v1_extract_validated_ids(items).is_some());
             if requests.is_none() {
                 tracing::warn!(
                     provider = "opencode",
@@ -4699,6 +5524,30 @@ impl OpenCodeSessionRuntime {
         } else {
             (HashSet::from([session_id.to_owned()]), true)
         };
+        let mut unresolved_ids = HashSet::new();
+        for request in fresh.values().flatten().flatten() {
+            let Some(request_id) = v1_request_id(request) else {
+                continue;
+            };
+            let session_field = request
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .filter(|sid| !sid.is_empty());
+            if session_field.is_none()
+                || (!ownership_complete
+                    && session_field.is_some_and(|sid| !allowed_sessions.contains(sid)))
+            {
+                unresolved_ids.insert(request_id.to_owned());
+            }
+        }
+        let complete_validated_read = ["/permission", "/question"].iter().all(|path| {
+            fresh
+                .get(path)
+                .and_then(Option::as_ref)
+                .and_then(|items| v1_extract_validated_ids(items))
+                .is_some()
+        });
+        let has_unresolved = !unresolved_ids.is_empty();
         let of_session = |path: &str| {
             fresh
                 .get(path)
@@ -4741,10 +5590,17 @@ impl OpenCodeSessionRuntime {
                 continue;
             }
             let mut pending = self.inner.pending_permissions.lock().await;
-            if pending.contains_key(&request_id) || settled(&request_id).await {
+            let perm_sync = self.inner.v1_permission_sync.lock().await;
+            if pending.contains_key(&request_id)
+                || perm_sync.is_settled(&request_id)
+                || perm_sync.answering.contains(&request_id)
+                || settled(&request_id).await
+            {
                 continue;
             }
+            drop(perm_sync);
             pending.insert(request_id.clone(), None);
+            self.clear_v1_unowned_listed_id(&request_id);
             self.emit(
                 "request.opened",
                 None,
@@ -4796,6 +5652,7 @@ impl OpenCodeSessionRuntime {
                     questions: questions.clone(),
                 },
             );
+            self.clear_v1_unowned_listed_id(&request_id);
             self.emit(
                 "user-input.requested",
                 None,
@@ -4804,7 +5661,11 @@ impl OpenCodeSessionRuntime {
             )
             .await;
         }
-        ownership_complete
+        // Update `v1_unowned_listed_ids` ONLY AFTER all newly owned permission/question routes
+        // have been inserted into `pending_permissions` / `pending_questions` so a concurrent
+        // click never sees both the route and the recovery marker absent (#451, #456).
+        self.update_v1_unowned_listed_ids(unresolved_ids, complete_validated_read);
+        ownership_complete && !has_unresolved
     }
 
     async fn emit_auto_decline_resolved(
@@ -4891,6 +5752,72 @@ impl OpenCodeSessionRuntime {
         }
     }
 
+    async fn confirm_auto_decline_gone_on_404(
+        &self,
+        kind: AutoDeclineKind,
+        request_id: &str,
+        session_id: Option<&str>,
+    ) -> bool {
+        match kind {
+            AutoDeclineKind::V1Permission => {
+                let Ok(url) = self.request_url("/permission") else {
+                    return false;
+                };
+                match self.v1_get_json_checked(url, SIDE_REQUEST_TIMEOUT).await {
+                    Ok(Some(list)) => list
+                        .as_array()
+                        .and_then(|items| v1_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            }
+            AutoDeclineKind::V1Question => {
+                let Ok(url) = self.request_url("/question") else {
+                    return false;
+                };
+                match self.v1_get_json_checked(url, SIDE_REQUEST_TIMEOUT).await {
+                    Ok(Some(list)) => list
+                        .as_array()
+                        .and_then(|items| v1_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            }
+            AutoDeclineKind::V2Permission => {
+                let Some(session_id) = session_id else {
+                    return false;
+                };
+                let Ok(url) = self.v2_url(&["session", session_id, "permission"], false) else {
+                    return false;
+                };
+                match self.v1_get_json_checked(url, SIDE_REQUEST_TIMEOUT).await {
+                    Ok(Some(list)) => list
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|items| v2_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            }
+            AutoDeclineKind::V2Form => {
+                let Some(session_id) = session_id else {
+                    return false;
+                };
+                let Ok(url) = self.v2_url(&["session", session_id, "form"], false) else {
+                    return false;
+                };
+                match self.v1_get_json_checked(url, SIDE_REQUEST_TIMEOUT).await {
+                    Ok(Some(list)) => list
+                        .get("data")
+                        .and_then(Value::as_array)
+                        .and_then(|items| v2_extract_validated_ids(items))
+                        .is_some_and(|ids| !ids.iter().any(|id| id == request_id)),
+                    _ => false,
+                }
+            }
+        }
+    }
+
     fn spawn_claimed_auto_decline(
         &self,
         kind: AutoDeclineKind,
@@ -4927,6 +5854,7 @@ impl OpenCodeSessionRuntime {
                 false
             }
 
+            let mut last_404_still_listed = false;
             for attempt in 1..=AUTO_DECLINE_MAX_ATTEMPTS {
                 if cancellation.is_cancelled()
                     || owner_cancellation.is_cancelled()
@@ -4971,17 +5899,109 @@ impl OpenCodeSessionRuntime {
                         if response.status().is_success()
                             || response.status() == reqwest::StatusCode::NOT_FOUND =>
                     {
-                        let emit = {
-                            let mut v2 = runtime.inner.v2.lock().await;
-                            v2.auto_decline_in_flight.remove(&request_id);
-                            record_auto_decline_settlement(&mut v2, kind, &request_id)
-                        };
-                        if emit {
-                            runtime
-                                .emit_auto_decline_resolved(kind, request_id, turn_id)
-                                .await;
+                        let is_not_found = response.status() == reqwest::StatusCode::NOT_FOUND;
+                        if is_not_found {
+                            let confirmed_gone = tokio::select! {
+                                () = cancellation.cancelled() => {
+                                    runtime.inner.v2.lock().await.auto_decline_in_flight.remove(&request_id);
+                                    return;
+                                }
+                                () = owner_cancellation.cancelled() => {
+                                    runtime.inner.v2.lock().await.auto_decline_in_flight.remove(&request_id);
+                                    return;
+                                }
+                                () = turn_cancellation.cancelled() => {
+                                    runtime.inner.v2.lock().await.auto_decline_in_flight.remove(&request_id);
+                                    return;
+                                }
+                                () = settled_token.cancelled() => {
+                                    runtime.inner.v2.lock().await.auto_decline_in_flight.remove(&request_id);
+                                    return;
+                                }
+                                gone = runtime.confirm_auto_decline_gone_on_404(
+                                    kind,
+                                    &request_id,
+                                    session_id.as_deref(),
+                                ) => gone,
+                            };
+                            if !confirmed_gone {
+                                last_404_still_listed = true;
+                                tracing::warn!(
+                                    provider = "opencode",
+                                    attempt,
+                                    "OpenCode code-review auto-decline returned HTTP 404 while the ask was still listed or unverifiable"
+                                );
+                                // Fall through to retry/backoff (or final fallback) without
+                                // recording settlement so reconciliation never filters out a
+                                // still-live ask (#451, #456).
+                            } else {
+                                // Hold a settlement guard from before recording settlement through
+                                // event enqueue so a concurrent `requests.listed` never expires a
+                                // persisted card ahead of this worker's resolution event
+                                // (#451, #456).
+                                let _settling_guard = runtime.guard_settling_request(&request_id);
+                                let emit = {
+                                    let mut v2 = runtime.inner.v2.lock().await;
+                                    v2.auto_decline_in_flight.remove(&request_id);
+                                    let newly_settled =
+                                        record_auto_decline_settlement(&mut v2, kind, &request_id);
+                                    if newly_settled
+                                        && matches!(
+                                            kind,
+                                            AutoDeclineKind::V1Permission
+                                                | AutoDeclineKind::V2Permission
+                                        )
+                                    {
+                                        v2.auto_decline_404_pending_sse.insert(request_id.clone());
+                                    }
+                                    newly_settled
+                                };
+                                if emit {
+                                    if matches!(
+                                        kind,
+                                        AutoDeclineKind::V1Permission
+                                            | AutoDeclineKind::V2Permission
+                                    ) {
+                                        // Confirmed-gone HTTP 404 means the permission was already
+                                        // settled elsewhere with an unknown decision; emit
+                                        // resolution without fabricating `"decline"` so a later
+                                        // authoritative SSE can still supply the real decision
+                                        // (#451, #456).
+                                        runtime
+                                            .emit(
+                                                "request.resolved",
+                                                turn_id,
+                                                Some(request_id),
+                                                json!({
+                                                    "requestType": "exec_command_approval",
+                                                }),
+                                            )
+                                            .await;
+                                    } else {
+                                        runtime
+                                            .emit_auto_decline_resolved(kind, request_id, turn_id)
+                                            .await;
+                                    }
+                                }
+                                return;
+                            }
+                        } else {
+                            // Hold a settlement guard from before recording settlement through
+                            // event enqueue so a concurrent `requests.listed` never expires a
+                            // persisted card ahead of this worker's resolution event (#451, #456).
+                            let _settling_guard = runtime.guard_settling_request(&request_id);
+                            let emit = {
+                                let mut v2 = runtime.inner.v2.lock().await;
+                                v2.auto_decline_in_flight.remove(&request_id);
+                                record_auto_decline_settlement(&mut v2, kind, &request_id)
+                            };
+                            if emit {
+                                runtime
+                                    .emit_auto_decline_resolved(kind, request_id, turn_id)
+                                    .await;
+                            }
+                            return;
                         }
-                        return;
                     }
                     Ok(Ok(response))
                         if response.status().is_client_error()
@@ -5073,18 +6093,28 @@ impl OpenCodeSessionRuntime {
                     }),
                 )
                 .await;
-            runtime
-                .inner
-                .v2
-                .lock()
-                .await
-                .auto_decline_in_flight
-                .remove(&request_id);
-            if !settled_token.is_cancelled() && !turn_cancellation.is_cancelled() {
+            let interrupt_ok = if !settled_token.is_cancelled() && !turn_cancellation.is_cancelled()
+            {
                 tokio::select! {
-                    () = settled_token.cancelled() => {}
-                    () = turn_cancellation.cancelled() => {}
-                    _ = tokio::time::timeout(SIDE_REQUEST_TIMEOUT, runtime.interrupt_turn()) => {}
+                    () = settled_token.cancelled() => true,
+                    () = turn_cancellation.cancelled() => true,
+                    res = tokio::time::timeout(SIDE_REQUEST_TIMEOUT, runtime.interrupt_turn()) => {
+                        matches!(res, Ok(Ok(())))
+                    }
+                }
+            } else {
+                true
+            };
+            {
+                let mut v2 = runtime.inner.v2.lock().await;
+                v2.auto_decline_in_flight.remove(&request_id);
+                if !interrupt_ok
+                    && last_404_still_listed
+                    && !v2.auto_decline_settled.contains(&request_id)
+                    && !v2.v1_settled.contains(&request_id)
+                    && !v2.settled.contains(&request_id)
+                {
+                    v2.auto_decline_unsettled_listed.insert(request_id.clone());
                 }
             }
         });
@@ -5212,14 +6242,24 @@ impl OpenCodeSessionRuntime {
         };
         let mut delay = RESUME_READ_RETRY_FIRST;
         for attempt in 1..=RESUME_READ_ATTEMPTS {
+            let read_start_event = *self.inner.event_counter.lock().await;
             let (complete, pending) = self.v2_read_pending_asks(&root_session_id).await;
-            let listed = complete.then(|| {
-                pending
-                    .iter()
-                    .filter_map(|(_, _, ask)| ask.get("id").and_then(Value::as_str))
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
+            let listed = if complete {
+                let mut ids = Vec::with_capacity(pending.len());
+                let mut all_valid = true;
+                for (_, _, ask) in &pending {
+                    match v2_request_id(ask) {
+                        Some(id) => ids.push(id.to_owned()),
+                        None => {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                }
+                all_valid.then_some(ids)
+            } else {
+                None
+            };
             let (asks, unanswerable) = self.v2_route_pending_asks(pending).await;
             for (event_type, request_id, ask) in asks {
                 // Shown while still routed, under the lock its settlement takes.
@@ -5234,7 +6274,7 @@ impl OpenCodeSessionRuntime {
                     .await;
             }
             if let Some(listed) = listed {
-                self.emit_listed(listed).await;
+                self.emit_listed_since(listed, read_start_event).await;
             }
             // The first read since the subscription finished, completed or not: the asks it
             // found are shown, so queued messages may go (#187).
@@ -5292,14 +6332,12 @@ impl OpenCodeSessionRuntime {
                     .flatten(),
                 Err(_) => None,
             };
-            // Only a well-formed list is authoritative; anything else counts as unread.
+            // Only a well-formed list whose every entry carries a non-empty id is authoritative.
             let ids = read.and_then(|list| {
-                list.get("data").and_then(Value::as_array).map(|asks| {
-                    asks.iter()
-                        .filter_map(|ask| ask.get("id").and_then(Value::as_str))
-                        .map(str::to_owned)
-                        .collect::<HashSet<_>>()
-                })
+                list.get("data")
+                    .and_then(Value::as_array)
+                    .and_then(|asks| v2_extract_validated_ids(asks))
+                    .map(|ids| ids.into_iter().collect::<HashSet<_>>())
             });
             pending.insert((session_id, kind), ids);
         }
@@ -5320,7 +6358,11 @@ impl OpenCodeSessionRuntime {
                 self.emit(event_type, None, Some(request_id), ask).await;
             } else if v2.permissions.remove(&request_id).is_some() {
                 // Settled before the subscription, so its settlement never arrives: one BiBCode
-                // already showed is resolved here.
+                // already showed is resolved here. Mark settled and guard through emit so a
+                // duplicate reply cannot race with UnknownPermission (#451, #456).
+                let _settling_guard = self.guard_settling_request(&request_id);
+                v2.settled.insert(request_id.clone());
+                drop(v2);
                 self.emit(
                     "request.resolved",
                     None,
@@ -5329,6 +6371,9 @@ impl OpenCodeSessionRuntime {
                 )
                 .await;
             } else if v2.forms.remove(&request_id).is_some() {
+                let _settling_guard = self.guard_settling_request(&request_id);
+                v2.settled.insert(request_id.clone());
+                drop(v2);
                 self.emit(
                     "user-input.resolved",
                     None,
@@ -5743,6 +6788,16 @@ impl OpenCodeSessionRuntime {
         self.inner.active_turn_id.lock().await.is_some()
     }
 
+    pub async fn has_pending_requests(&self) -> bool {
+        if !self.inner.pending_permissions.lock().await.is_empty()
+            || !self.inner.pending_questions.lock().await.is_empty()
+        {
+            return true;
+        }
+        let v2 = self.inner.v2.lock().await;
+        !v2.permissions.is_empty() || !v2.forms.is_empty()
+    }
+
     /// Whether a checkpoint rewind has not reported success yet (turns already dropped, or a
     /// revert whose outcome is unknown). Only this runtime remembers it, so the session must not
     /// be suspended meanwhile.
@@ -5983,6 +7038,15 @@ impl OpenCodeSessionRuntime {
             self.inner.events_sealed.store(true, Ordering::SeqCst);
         }
         *counter += 1;
+        if matches!(event_type, "request.opened" | "user-input.requested")
+            && let Some(req_id) = request_id.as_deref().filter(|value| !value.is_empty())
+        {
+            self.inner
+                .opened_request_events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(req_id.to_owned(), *counter);
+        }
         let _ = self.inner.events_tx.send(OpenCodeRuntimeEvent {
             event_id: format!("evt-{}", *counter),
             provider: PROVIDER.to_owned(),
@@ -9842,6 +10906,14 @@ mod code_review_auto_decline_tests {
         let state = Arc::new(RetryServerState::default());
         let app = Router::new()
             .route(
+                "/permission",
+                get(|| async {
+                    Json(json!([
+                        { "id": "v1_404_still_listed", "sessionID": "ses-v1", "permission": "bash" }
+                    ]))
+                }),
+            )
+            .route(
                 "/permission/{id}/reply",
                 post({
                     let state = state.clone();
@@ -9854,7 +10926,7 @@ mod code_review_auto_decline_tests {
                             match id.as_str() {
                                 "v1_retry_ok" if *n < 3 => StatusCode::SERVICE_UNAVAILABLE,
                                 "v1_retry_ok" => StatusCode::OK,
-                                "v1_404" => StatusCode::NOT_FOUND,
+                                "v1_404" | "v1_404_still_listed" => StatusCode::NOT_FOUND,
                                 _ => StatusCode::INTERNAL_SERVER_ERROR,
                             }
                         }
@@ -9948,6 +11020,36 @@ mod code_review_auto_decline_tests {
             assert_eq!(attempts.get("v1_retry_ok"), Some(&3));
             assert_eq!(attempts.get("v1_404"), Some(&1));
         }
+
+        // 1b. A 404 for an ask STILL listed in `/permission` must NOT be recorded as settled.
+        v1.handle_sse_event(
+            "ses-v1",
+            json!({
+                "type": "permission.asked",
+                "properties": { "id": "v1_404_still_listed", "sessionID": "ses-v1", "permission": "bash" }
+            }),
+        )
+        .await;
+        let _err_still_listed = collect_until(&v1, |events| {
+            events
+                .iter()
+                .any(|e| e.event_type == "runtime.error" && e.payload["class"] == "provider_error")
+        })
+        .await;
+        assert!(
+            !v1.inner
+                .v2
+                .lock()
+                .await
+                .v1_settled
+                .contains("v1_404_still_listed"),
+            "bare 404 while still listed must never record settlement"
+        );
+        {
+            let attempts = state.attempts.lock().await;
+            assert_eq!(attempts.get("v1_404_still_listed"), Some(&3));
+        }
+        state.aborts.store(0, Ordering::SeqCst);
 
         // 2. V1 exhaustion emits runtime.error(provider_error) + calls /abort.
         v1.handle_sse_event(
@@ -10731,7 +11833,8 @@ mod code_review_auto_decline_tests {
             Some(2)
         );
 
-        // 2. HTTP 500 AFTER SSE settlement emits EXACTLY ONE confirmed receipt and blocks duplicate submission.
+        // 2a. HTTP 500 AFTER SSE settlement that confirms matching answers succeeds and emits
+        // EXACTLY ONE confirmed receipt.
         runtime
             .handle_sse_event(
                 "ses-1",
@@ -10748,18 +11851,24 @@ mod code_review_auto_decline_tests {
         let _asked2 = runtime.next_event().await.expect("asked2");
         lost_reply_after_sse.store(true, Ordering::SeqCst);
         let rt_clone = runtime.clone();
+        let sse_trigger_2a = sse_trigger.clone();
+        let sse_done_2a = sse_done.clone();
         let sse_task = tokio::spawn(async move {
-            sse_trigger.notified().await;
+            sse_trigger_2a.notified().await;
             rt_clone
                 .handle_sse_event(
                     "ses-1",
                     json!({
                         "type": "question.replied",
-                        "properties": { "id": "q-race", "sessionID": "ses-1" }
+                        "properties": {
+                            "id": "q-race",
+                            "sessionID": "ses-1",
+                            "answers": [["Workspace"]]
+                        }
                     }),
                 )
                 .await;
-            sse_done.notify_one();
+            sse_done_2a.notify_one();
         });
         runtime
             .respond_to_user_input_with_disposition(
@@ -10768,7 +11877,7 @@ mod code_review_auto_decline_tests {
                 crate::provider::UserInputResponseDisposition::Answered,
             )
             .await
-            .expect("SSE-confirmed settlement succeeds even if HTTP reply returns 500");
+            .expect("SSE-confirmed matching answers succeed even if HTTP reply returns 500");
         sse_task.await.expect("sse task");
         let resolved_race = runtime.next_event().await.expect("resolved race");
         assert_eq!(resolved_race.event_type, "user-input.resolved");
@@ -10791,7 +11900,61 @@ mod code_review_auto_decline_tests {
                 )
                 .await
                 .is_err(),
-            "duplicate submission must be blocked after settlement"
+            "duplicate submission after settlement must fail"
+        );
+
+        // 2b. HTTP 500 AFTER SSE settlement that OMITS answers must NOT record BiBCode's
+        // unconfirmed answers and must return SettledExternally (#451, #456).
+        runtime
+            .handle_sse_event(
+                "ses-1",
+                json!({
+                    "type": "question.asked",
+                    "properties": {
+                        "id": "q-race-unconfirmed",
+                        "sessionID": "ses-1",
+                        "questions": [{ "header": "Scope", "question": "Which scope?", "options": [] }]
+                    }
+                }),
+            )
+            .await;
+        let _asked2b = runtime.next_event().await.expect("asked2b");
+        lost_reply_after_sse.store(true, Ordering::SeqCst);
+        let rt_clone2 = runtime.clone();
+        let sse_task2 = tokio::spawn(async move {
+            sse_trigger.notified().await;
+            rt_clone2
+                .handle_sse_event(
+                    "ses-1",
+                    json!({
+                        "type": "question.replied",
+                        "properties": { "id": "q-race-unconfirmed", "sessionID": "ses-1" }
+                    }),
+                )
+                .await;
+            sse_done.notify_one();
+        });
+        let unconfirmed_err = runtime
+            .respond_to_user_input_with_disposition(
+                "q-race-unconfirmed",
+                json!({ "Scope": "Workspace" }),
+                crate::provider::UserInputResponseDisposition::Answered,
+            )
+            .await
+            .expect_err(
+                "unconfirmed SSE without answers + HTTP 500 must fail as SettledExternally",
+            );
+        assert!(
+            matches!(unconfirmed_err, OpenCodeRuntimeError::SettledExternally(ref id) if id == "q-race-unconfirmed"),
+            "unexpected error: {unconfirmed_err:?}"
+        );
+        sse_task2.await.expect("sse task 2");
+        let resolved_unconfirmed = runtime.next_event().await.expect("resolved unconfirmed");
+        assert_eq!(resolved_unconfirmed.event_type, "user-input.resolved");
+        assert_eq!(
+            resolved_unconfirmed.payload["answers"],
+            json!({}),
+            "must not persist unconfirmed caller answers when HTTP failed and SSE omitted answers"
         );
 
         // 3. Skip-all / Close routes to POST /question/{id}/reject.
@@ -10932,5 +12095,245 @@ mod code_review_auto_decline_tests {
             disp,
             Some(crate::provider::UserInputResponseDisposition::Cancelled)
         );
+    }
+
+    #[tokio::test]
+    async fn v1_permission_retry_succeeds_after_unconfirmed_http_failure_and_confirmed_sse_wins() {
+        let runtime = OpenCodeSessionRuntime::new("http://127.0.0.1:9", "oc-perm-test", ".", None);
+        *runtime.inner.session_id.lock().await = Some("sess-perm-1".to_owned());
+        runtime
+            .inner
+            .pending_permissions
+            .lock()
+            .await
+            .insert("perm-1".to_owned(), Some("turn-1".to_owned()));
+
+        // Duplicate while answering returns ResponseInFlight (never UnknownPermission).
+        runtime
+            .inner
+            .v1_permission_sync
+            .lock()
+            .await
+            .answering
+            .insert("perm-1".to_owned());
+        let dup = runtime.respond_to_permission("perm-1", "accept").await;
+        assert!(
+            matches!(dup, Err(OpenCodeRuntimeError::ResponseInFlight(ref id)) if id == "perm-1"),
+            "expected ResponseInFlight, got {dup:?}"
+        );
+        runtime
+            .inner
+            .v1_permission_sync
+            .lock()
+            .await
+            .answering
+            .remove("perm-1");
+
+        // Unconfirmed transport failure leaves perm-1 pending for retry (not UnknownPermission).
+        let failed = runtime.respond_to_permission("perm-1", "accept").await;
+        assert!(
+            matches!(failed, Err(OpenCodeRuntimeError::Http(_))),
+            "expected Http error, got {failed:?}"
+        );
+        assert!(
+            runtime
+                .inner
+                .pending_permissions
+                .lock()
+                .await
+                .contains_key("perm-1"),
+            "unconfirmed HTTP failure must keep perm-1 pending for retry"
+        );
+
+        // While ask recovery is incomplete on a resumed session, a local miss returns retryable
+        // RecoveryPending (NEVER UnknownPermission / StaleRequest).
+        runtime
+            .inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incomplete = true;
+        let recovering = runtime
+            .respond_to_permission("perm-unrecovered", "accept")
+            .await;
+        assert!(
+            matches!(recovering, Err(OpenCodeRuntimeError::RecoveryPending(ref id)) if id == "perm-unrecovered"),
+            "expected RecoveryPending while recovery is incomplete, got {recovering:?}"
+        );
+        runtime
+            .inner
+            .v1_recovery_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .incomplete = false;
+
+        // If permission.replied arrives mid-flight from another client declining while local HTTP
+        // was sending accept, SSE immediately removes perm-1 and emits the authoritative decline
+        // decision; the finishing HTTP call suppresses transport failure and emits no duplicate.
+        runtime
+            .inner
+            .v1_permission_sync
+            .lock()
+            .await
+            .answering
+            .insert("perm-1".to_owned());
+        runtime
+            .handle_sse_event(
+                "sess-perm-1",
+                json!({
+                    "type": "permission.replied",
+                    "properties": {
+                        "sessionID": "sess-perm-1",
+                        "requestID": "perm-1",
+                        "reply": "reject"
+                    }
+                }),
+            )
+            .await;
+        assert!(
+            !runtime
+                .inner
+                .pending_permissions
+                .lock()
+                .await
+                .contains_key("perm-1"),
+            "SSE permission.replied must remove perm-1 immediately even while POST is in flight"
+        );
+        // Simulate local POST finishing after SSE already settled perm-1.
+        runtime
+            .inner
+            .v1_permission_sync
+            .lock()
+            .await
+            .answering
+            .remove("perm-1");
+        runtime
+            .inner
+            .pending_permissions
+            .lock()
+            .await
+            .insert("perm-1".to_owned(), Some("turn-1".to_owned()));
+        let confirmed = runtime.respond_to_permission("perm-1", "accept").await;
+        assert!(
+            matches!(confirmed, Err(OpenCodeRuntimeError::SettledExternally(ref id)) if id == "perm-1"),
+            "failed local HTTP after competing SSE settlement must return SettledExternally (never Ok): {confirmed:?}"
+        );
+        let mut resolved_decisions = Vec::new();
+        let mut rx = runtime.inner.events_rx.lock().await;
+        while let Ok(event) = rx.try_recv() {
+            if event.event_type == "request.resolved"
+                && event.request_id.as_deref() == Some("perm-1")
+            {
+                resolved_decisions.push(
+                    event
+                        .payload
+                        .get("decision")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        assert_eq!(
+            resolved_decisions,
+            vec![Some("decline".to_owned())],
+            "must emit exactly one request.resolved with the authoritative SSE decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_and_v2_duplicate_in_flight_questions_return_response_in_flight() {
+        // v1 duplicate in-flight question returns ResponseInFlight (never UnknownQuestion).
+        let v1_runtime = OpenCodeSessionRuntime::new("http://127.0.0.1:9", "oc-q-v1", ".", None);
+        v1_runtime.inner.pending_questions.lock().await.insert(
+            "q-1".to_owned(),
+            PendingQuestion {
+                turn_id: Some("turn-1".to_owned()),
+                questions: vec![],
+            },
+        );
+        v1_runtime
+            .inner
+            .v1_question_sync
+            .lock()
+            .await
+            .answering
+            .insert("q-1".to_owned());
+        let v1_dup = v1_runtime
+            .respond_to_user_input("q-1", json!({ "a": "b" }))
+            .await;
+        assert!(
+            matches!(v1_dup, Err(OpenCodeRuntimeError::ResponseInFlight(ref id)) if id == "q-1"),
+            "expected v1 ResponseInFlight, got {v1_dup:?}"
+        );
+
+        // v2 duplicate in-flight question returns ResponseInFlight (never UnknownQuestion).
+        let v2_runtime = OpenCodeSessionRuntime::new("http://127.0.0.1:9", "oc-q-v2", ".", None);
+        v2_runtime.inner.protocol_v2.store(true, Ordering::SeqCst);
+        {
+            let mut v2 = v2_runtime.inner.v2.lock().await;
+            v2.forms.insert(
+                "q-2".to_owned(),
+                V2PendingForm {
+                    session_id: "sess-2".to_owned(),
+                    turn_id: Some("turn-2".to_owned()),
+                    fields: vec![],
+                    questions: vec![],
+                },
+            );
+            v2.answering.insert("q-2".to_owned());
+        }
+        let v2_dup = v2_runtime
+            .respond_to_user_input("q-2", json!({ "a": "b" }))
+            .await;
+        assert!(
+            matches!(v2_dup, Err(OpenCodeRuntimeError::ResponseInFlight(ref id)) if id == "q-2"),
+            "expected v2 ResponseInFlight, got {v2_dup:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_listed_asks_without_session_id_remain_retryable_recovery_pending() {
+        let app = Router::new()
+            .route(
+                "/permission",
+                get(|| async { Json(json!([{ "id": "perm-missing-sid", "permission": "bash" }])) }),
+            )
+            .route(
+                "/question",
+                get(|| async { Json(json!([{ "id": "q-missing-sid", "questions": [] }])) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let runtime =
+            OpenCodeSessionRuntime::new(&format!("http://{address}"), "oc-unowned", ".", None);
+        let (_recovered, listed) = runtime.v1_restore_pending_asks("sess-1").await;
+        assert_eq!(
+            listed,
+            Some(vec![
+                "perm-missing-sid".to_owned(),
+                "q-missing-sid".to_owned()
+            ])
+        );
+        let perm_err = runtime
+            .respond_to_permission("perm-missing-sid", "accept")
+            .await
+            .expect_err("unowned listed permission must stay retryable");
+        assert!(
+            matches!(perm_err, OpenCodeRuntimeError::RecoveryPending(ref id) if id == "perm-missing-sid"),
+            "expected RecoveryPending for permission without sessionID, got {perm_err:?}"
+        );
+        let q_err = runtime
+            .respond_to_user_input("q-missing-sid", json!({}))
+            .await
+            .expect_err("unowned listed question must stay retryable");
+        assert!(
+            matches!(q_err, OpenCodeRuntimeError::RecoveryPending(ref id) if id == "q-missing-sid"),
+            "expected RecoveryPending for question without sessionID, got {q_err:?}"
+        );
+        server.abort();
     }
 }

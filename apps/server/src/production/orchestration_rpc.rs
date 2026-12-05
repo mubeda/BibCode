@@ -789,6 +789,42 @@ async fn dispatch_prepared_command(
         .get_command_receipt(command.command_id().to_owned())
         .await
         .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
+    if let Some(receipt) = existing_receipt.as_ref()
+        && matches!(
+            receipt.status.as_str(),
+            "provider_pending" | "provider_failed"
+        )
+    {
+        if receipt.payload_digest.as_deref() != Some(payload_digest.as_str()) {
+            return Err(orchestration_error(
+                "OrchestrationDispatchCommandError",
+                OrchestrationError::CommandConflict {
+                    command_id: command.command_id().to_owned(),
+                },
+            ));
+        }
+        if receipt.status == "provider_pending" {
+            return Err(provider_command_error_with_disposition(
+                "Provider delivery for this request is still in flight.",
+                "responseInFlight",
+            ));
+        }
+        if let Some(raw_error) = receipt.error.as_deref()
+            && let Ok(value) = serde_json::from_str::<Value>(raw_error)
+        {
+            return Err(value);
+        }
+        return Err(orchestration_error(
+            "OrchestrationDispatchCommandError",
+            OrchestrationError::PreviouslyRejected {
+                command_id: command.command_id().to_owned(),
+                detail: receipt
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Provider delivery failed.".to_owned()),
+            },
+        ));
+    }
     let legacy_replay = existing_receipt
         .as_ref()
         .is_some_and(|receipt| receipt.payload_digest.is_none());
@@ -820,6 +856,213 @@ async fn dispatch_prepared_command(
         )
         .await
         .map_err(provider_command_error)?;
+    }
+    let is_provider_pending_request_reply = !legacy_replay
+        && provider.is_some()
+        && matches!(
+            command,
+            OrchestrationCommand::ThreadApprovalRespond { .. }
+                | OrchestrationCommand::ThreadUserInputRespond { .. }
+        );
+    if is_provider_pending_request_reply {
+        // Put admission, provider routing, and receipt finalization under ONE cancellation-
+        // independent detached task so an RPC disconnect after admission enqueue can never
+        // strand a `provider_pending` receipt without routing and finalization (#451, #456).
+        let provider = provider.expect("checked above");
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let accepted_new = Arc::new(AtomicBool::new(false));
+            let committed = accepted_new.clone();
+            let result = match dispatch
+                .dispatch_with_pending_provider_admission_and_command_claim(
+                    command.clone(),
+                    CommandAdmission {
+                        payload_digest,
+                        attachment_refs: Vec::new(),
+                        provider_turn: None,
+                        agent_message: None,
+                    },
+                    command_claim,
+                    move || {
+                        committed.store(true, Ordering::Release);
+                    },
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    let mapped = match error {
+                        OrchestrationError::ProjectPreparation { detail } => {
+                            invalid_request(&request_tag, detail)
+                        }
+                        OrchestrationError::ThreadInUse { ref thread_id } => json!({
+                            "_tag": "OrchestrationThreadInUseError",
+                            "message": error.to_string(),
+                            "threadId": thread_id,
+                        }),
+                        OrchestrationError::Invariant { ref detail, .. }
+                            if detail
+                                == crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING =>
+                        {
+                            json!({
+                                "_tag": "OrchestrationDispatchCommandError",
+                                "message": error.to_string(),
+                                "pendingRequestDisposition": "staleRequestSettled",
+                            })
+                        }
+                        error => orchestration_error("OrchestrationDispatchCommandError", error),
+                    };
+                    let _ = outcome_tx.send(Err(mapped));
+                    return;
+                }
+            };
+            if accepted_new.load(Ordering::Acquire) {
+                let observed_session_updated_at = result.observed_session_updated_at.clone();
+                let observed_request_opening = result.observed_request_opening.clone();
+                let opening_check: Result<bool, String> = match (
+                    &command,
+                    &observed_request_opening,
+                ) {
+                    (
+                        OrchestrationCommand::ThreadApprovalRespond {
+                            thread_id,
+                            request_id,
+                            ..
+                        }
+                        | OrchestrationCommand::ThreadUserInputRespond {
+                            thread_id,
+                            request_id,
+                            ..
+                        },
+                        Some(expected_opening),
+                    ) => {
+                        let is_user_input =
+                            matches!(command, OrchestrationCommand::ThreadUserInputRespond { .. });
+                        let tid = thread_id.clone();
+                        let rid = request_id.clone();
+                        let expected = expected_opening.clone();
+                        dispatch
+                                .repositories()
+                                .database()
+                                .call(move |connection| {
+                                    Ok(
+                                        crate::orchestration::engine::current_open_request_opening_fence_on(
+                                            connection,
+                                            &tid,
+                                            &rid,
+                                            is_user_input,
+                                        )?
+                                        .as_ref()
+                                            == Some(&expected),
+                                    )
+                                })
+                                .await
+                                .map_err(|err| err.to_string())
+                    }
+                    _ => Ok(true),
+                };
+                let route_result = match opening_check {
+                    Err(read_err) => Err(ProviderRuntimeError::Persistence(format!(
+                        "Failed to verify pending request state before provider delivery: {read_err}"
+                    ))),
+                    Ok(false) => {
+                        let req_id = match &command {
+                            OrchestrationCommand::ThreadApprovalRespond { request_id, .. }
+                            | OrchestrationCommand::ThreadUserInputRespond { request_id, .. } => {
+                                request_id.clone()
+                            }
+                            _ => String::new(),
+                        };
+                        let err_value = provider_command_error_with_disposition(
+                            format!(
+                                "Pending request {req_id} was superseded or already resolved before delivery."
+                            ),
+                            "staleRequestSettled",
+                        );
+                        if let Err(finalize_err) = finalize_provider_command_receipt(
+                            &dispatch,
+                            command.command_id(),
+                            "provider_failed",
+                            Some(err_value.to_string()),
+                        )
+                        .await
+                        {
+                            let _ = outcome_tx.send(Err(provider_command_error(format!(
+                                "Pending request {req_id} was superseded before delivery (also failed to finalize command receipt: {finalize_err})"
+                            ))));
+                            return;
+                        }
+                        let _ = outcome_tx.send(Err(err_value));
+                        return;
+                    }
+                    Ok(true) => {
+                        route_orchestration_command(
+                            &provider.provider,
+                            &dispatch,
+                            &provider.settings_root,
+                            command.clone(),
+                        )
+                        .await
+                    }
+                };
+                match route_result {
+                    Ok(()) => {
+                        if let Err(finalize_err) = finalize_provider_command_receipt(
+                            &dispatch,
+                            command.command_id(),
+                            "accepted",
+                            None,
+                        )
+                        .await
+                        {
+                            let _ = outcome_tx.send(Err(provider_command_error(format!(
+                                "Provider delivery succeeded but failed to finalize command receipt: {finalize_err}"
+                            ))));
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let err_value = handle_routed_command_error(
+                            &dispatch,
+                            Some(&provider.provider),
+                            Some(&provider.settings_root),
+                            &command,
+                            observed_session_updated_at,
+                            observed_request_opening,
+                            error,
+                        )
+                        .await;
+                        if let Err(finalize_err) = finalize_provider_command_receipt(
+                            &dispatch,
+                            command.command_id(),
+                            "provider_failed",
+                            Some(err_value.to_string()),
+                        )
+                        .await
+                        {
+                            let _ = outcome_tx.send(Err(provider_command_error(format!(
+                                "{} (also failed to finalize command receipt: {finalize_err})",
+                                err_value["message"]
+                                    .as_str()
+                                    .unwrap_or("Provider delivery failed")
+                            ))));
+                            return;
+                        }
+                        let _ = outcome_tx.send(Err(err_value));
+                        return;
+                    }
+                }
+            }
+            let encoded = serde_json::to_value(result)
+                .map_err(|error| invalid_request(&request_tag, error.to_string()));
+            let _ = outcome_tx.send(encoded);
+        });
+        return match outcome_rx.await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(provider_command_error(
+                "Provider delivery task ended before reporting an outcome.",
+            )),
+        };
     }
     let accepted_new = Arc::new(AtomicBool::new(false));
     let result = if legacy_replay {
@@ -892,15 +1135,26 @@ async fn dispatch_prepared_command(
                 thread_id = command.aggregate_ref().1,
                 "a Stop for a turn that is no longer active was not sent to the provider"
             );
-        } else if !is_delivery_resolution && !route_before_admission {
-            route_orchestration_command(
+        } else if !is_delivery_resolution
+            && !route_before_admission
+            && let Err(error) = route_orchestration_command(
                 &provider.provider,
                 &dispatch,
                 &provider.settings_root,
-                command,
+                command.clone(),
             )
             .await
-            .map_err(provider_command_error)?;
+        {
+            return Err(handle_routed_command_error(
+                &dispatch,
+                Some(&provider.provider),
+                Some(&provider.settings_root),
+                &command,
+                result.observed_session_updated_at.clone(),
+                result.observed_request_opening.clone(),
+                error,
+            )
+            .await);
         }
     }
     serde_json::to_value(result).map_err(|error| invalid_request(&request_tag, error.to_string()))
@@ -2883,26 +3137,71 @@ fn thread_detail(thread: &ProjectionThread, rows: &ThreadDetailRows<'_>) -> Valu
                 .collect(),
         ),
     );
-    object.insert(
-        "activities".to_owned(),
-        Value::Array(
-            rows.activities
-                .iter()
-                .map(|row| {
-                    json!({
-                        "id": row.activity_id,
-                        "turnId": row.turn_id,
-                        "tone": thread_activity_tone(&row.tone),
-                        "kind": row.kind,
-                        "summary": row.summary,
-                        "payload": row.payload,
-                        "sequence": row.sequence,
-                        "createdAt": row.created_at,
-                    })
-                })
-                .collect(),
-        ),
-    );
+    let mut activities_json: Vec<Value> = rows
+        .activities
+        .iter()
+        .map(|row| {
+            let mut activity = json!({
+                "id": row.activity_id,
+                "turnId": row.turn_id,
+                "tone": thread_activity_tone(&row.tone),
+                "kind": row.kind,
+                "summary": row.summary,
+                "payload": row.payload,
+                "createdAt": row.created_at,
+            });
+            if let Some(sequence) = row.sequence {
+                activity["sequence"] = json!(sequence);
+            }
+            activity
+        })
+        .collect();
+    // Surface legacy pending approval rows that have no `approval.requested` activity so Chat
+    // still renders an actionable approval card with the `legacy:<created_at>` fence (#451, #456).
+    for approval in &rows.approvals {
+        if approval.status != "pending" {
+            continue;
+        }
+        let has_opening_activity = rows.activities.iter().any(|row| {
+            row.kind == "approval.requested"
+                && row.payload.get("requestId").and_then(Value::as_str)
+                    == Some(approval.request_id.as_str())
+        });
+        if has_opening_activity {
+            continue;
+        }
+        let max_closing_seq = rows
+            .activities
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.kind.as_str(),
+                    "approval.resolved" | "approval.expired" | "provider.approval.respond.failed"
+                ) && row.payload.get("requestId").and_then(Value::as_str)
+                    == Some(approval.request_id.as_str())
+            })
+            .filter_map(|row| row.sequence)
+            .max();
+        let mut synthetic = json!({
+            "id": crate::orchestration::engine::legacy_pending_opening_id(
+                &approval.request_id,
+                &approval.created_at,
+            ),
+            "turnId": approval.turn_id,
+            "tone": "approval",
+            "kind": "approval.requested",
+            "summary": "Approval required",
+            "payload": {
+                "requestId": approval.request_id,
+            },
+            "createdAt": approval.created_at,
+        });
+        if let Some(seq) = max_closing_seq {
+            synthetic["sequence"] = json!(seq + 1);
+        }
+        activities_json.push(synthetic);
+    }
+    object.insert("activities".to_owned(), Value::Array(activities_json));
     object.insert(
         "proposedPlans".to_owned(),
         Value::Array(
@@ -2953,6 +3252,7 @@ fn thread_detail(thread: &ProjectionThread, rows: &ThreadDetailRows<'_>) -> Valu
 struct ThreadDetailRows<'a> {
     messages: Vec<&'a crate::persistence::ProjectionThreadMessage>,
     activities: Vec<&'a crate::persistence::ProjectionThreadActivity>,
+    approvals: Vec<&'a crate::persistence::ProjectionPendingApproval>,
     proposed_plans: Vec<&'a crate::persistence::ProjectionThreadProposedPlan>,
     checkpoints: Vec<&'a crate::orchestration::engine::ProjectionCheckpointRow>,
     session: Option<&'a crate::persistence::ProjectionThreadSession>,
@@ -2971,6 +3271,11 @@ fn thread_detail_rows<'a>(
             .collect(),
         activities: snapshot
             .activities
+            .iter()
+            .filter(|row| row.thread_id == thread.thread_id)
+            .collect(),
+        approvals: snapshot
+            .approvals
             .iter()
             .filter(|row| row.thread_id == thread.thread_id)
             .collect(),
@@ -3006,6 +3311,9 @@ fn all_thread_detail_rows(
     }
     for row in &snapshot.activities {
         rows.entry(&row.thread_id).or_default().activities.push(row);
+    }
+    for row in &snapshot.approvals {
+        rows.entry(&row.thread_id).or_default().approvals.push(row);
     }
     for row in &snapshot.proposed_plans {
         rows.entry(&row.thread_id)
@@ -3512,6 +3820,503 @@ fn workspace_admission_error(error: WorkspaceAdmissionError) -> Value {
 
 fn provider_command_error(error: impl std::fmt::Display) -> Value {
     orchestration_error("OrchestrationDispatchCommandError", error)
+}
+
+fn provider_command_error_with_disposition(
+    error: impl std::fmt::Display,
+    disposition: &'static str,
+) -> Value {
+    json!({
+        "_tag": "OrchestrationDispatchCommandError",
+        "message": error.to_string(),
+        "pendingRequestDisposition": disposition,
+    })
+}
+
+async fn finalize_provider_command_receipt(
+    dispatch: &OrchestrationEngine,
+    command_id: &str,
+    status: &str,
+    error: Option<String>,
+) -> Result<(), String> {
+    let mut receipt = dispatch
+        .repositories()
+        .get_command_receipt(command_id.to_owned())
+        .await
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| format!("missing command receipt for {command_id}"))?;
+    receipt.status = status.to_owned();
+    receipt.error = error;
+    dispatch
+        .repositories()
+        .upsert_command_receipt(receipt)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                %command_id,
+                status,
+                error = %err,
+                "failed to finalize provider command receipt"
+            );
+            err.to_string()
+        })
+}
+
+async fn wait_for_durable_opening_settlement(
+    dispatch: &OrchestrationEngine,
+    thread_id: &str,
+    request_id: &str,
+    is_user_input: bool,
+    expected_opening: Option<&crate::orchestration::engine::PendingRequestOpeningFence>,
+) -> bool {
+    let Some(expected) = expected_opening else {
+        return false;
+    };
+    let mut events = dispatch.subscribe_events();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let tid = thread_id.to_owned();
+        let rid = request_id.to_owned();
+        let expected_clone = expected.clone();
+        let is_settled = dispatch
+            .repositories()
+            .database()
+            .call(move |connection| {
+                let current = crate::orchestration::engine::current_open_request_opening_fence_on(
+                    connection,
+                    &tid,
+                    &rid,
+                    is_user_input,
+                )?;
+                // Only confirm durable settlement when NO open ask remains for this request ID:
+                // a replacement opening reusing the same request ID must NOT trigger
+                // `staleRequestSettled` (which would clear the replacement's draft on the client).
+                let _ = expected_clone;
+                Ok(current.is_none())
+            })
+            .await
+            .unwrap_or(false);
+        if is_settled {
+            return true;
+        }
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return false;
+        };
+        if tokio::time::timeout(remaining, events.recv())
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+}
+
+async fn thread_work_may_outlive_bibcode(
+    dispatch: &OrchestrationEngine,
+    settings_root: Option<&std::path::Path>,
+    thread_id: &str,
+) -> bool {
+    // Fail closed (return true -> preserve request) whenever database or settings reads fail
+    // or ownership cannot be established, so detached external OpenCode servers never lose live
+    // asks (#451, #456).
+    let Ok(runtime) = dispatch
+        .repositories()
+        .get_provider_session_runtime(thread_id.to_owned())
+        .await
+    else {
+        return true;
+    };
+    let Ok(session) = dispatch
+        .repositories()
+        .get_thread_session(thread_id.to_owned())
+        .await
+    else {
+        return true;
+    };
+    let Ok(thread) = dispatch
+        .repositories()
+        .get_thread(thread_id.to_owned())
+        .await
+    else {
+        return true;
+    };
+    let runtime_instance_id = runtime
+        .as_ref()
+        .and_then(|row| row.provider_instance_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let session_provider_name = session
+        .as_ref()
+        .and_then(|row| row.provider_name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let session_instance_id = session
+        .as_ref()
+        .and_then(|row| row.provider_instance_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let runtime_provider_name = runtime
+        .as_ref()
+        .map(|row| row.provider_name.trim())
+        .filter(|name| !name.is_empty());
+    let instance_id = runtime_instance_id.or(session_instance_id).or_else(|| {
+        if session_provider_name.is_none() && runtime_provider_name.is_none() {
+            thread
+                .as_ref()
+                .and_then(|row| row.model_selection.get("instanceId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        }
+    });
+    let mut loaded_settings: Option<crate::server_settings::ProviderSettingsState> = None;
+    let provider: Option<&'static str> = session_provider_name
+        .or_else(|| {
+            if session_instance_id.is_none() && runtime_instance_id.is_none() {
+                runtime_provider_name.or_else(|| {
+                    thread
+                        .as_ref()
+                        .and_then(|row| row.model_selection.get("provider"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                })
+            } else {
+                None
+            }
+        })
+        .and_then(|raw| canonical_provider_kind(raw).ok());
+    let provider = match provider {
+        Some(provider) => provider,
+        None => {
+            let Some(instance_id) = instance_id else {
+                return true;
+            };
+            if let Some(root) = settings_root {
+                let Ok(settings) = ProviderSettingsStore::new(root).get().await else {
+                    return true;
+                };
+                let driver = settings
+                    .provider_instances
+                    .get(instance_id)
+                    .map_or(instance_id, |instance| instance.driver.as_str());
+                let resolved = canonical_provider_kind(driver).ok();
+                loaded_settings = Some(settings);
+                match resolved {
+                    Some(provider) => provider,
+                    None => return true,
+                }
+            } else {
+                match canonical_provider_kind(instance_id).ok() {
+                    Some(provider) => provider,
+                    None => return true,
+                }
+            }
+        }
+    };
+    if !crate::orchestration::EXTERNALLY_RESUMABLE_PROVIDERS.contains(&provider) {
+        return false;
+    }
+    let external_server_instances = if let Some(root) = settings_root {
+        let settings = match loaded_settings {
+            Some(settings) => settings,
+            None => match ProviderSettingsStore::new(root).get().await {
+                Ok(settings) => settings,
+                Err(_) => return true,
+            },
+        };
+        let Ok(settings_value) = serde_json::to_value(&settings) else {
+            return true;
+        };
+        crate::production::provider_inventory::opencode_instances_with_server_url(&settings_value)
+    } else {
+        // Without settings_root, only an explicit recorded `processOwner: "bibcode"` proves local
+        // ownership; otherwise fail closed so external servers are preserved.
+        let explicitly_owned = runtime
+            .as_ref()
+            .and_then(|row| row.runtime_payload.as_ref())
+            .and_then(|payload| payload.get("processOwner"))
+            .and_then(Value::as_str)
+            == Some("bibcode");
+        return !explicitly_owned;
+    };
+    let ownership = crate::orchestration::StartupProcessOwnership::new(
+        runtime.iter().map(|row| {
+            (
+                row.thread_id.as_str(),
+                row.provider_instance_id.as_deref(),
+                row.runtime_payload.as_ref(),
+            )
+        }),
+        external_server_instances,
+    );
+    ownership.work_may_outlive_bibcode(thread_id, provider, instance_id)
+}
+
+async fn handle_routed_command_error(
+    dispatch: &OrchestrationEngine,
+    supervisor: Option<&ProviderRuntimeSupervisor>,
+    settings_root: Option<&std::path::Path>,
+    command: &OrchestrationCommand,
+    observed_session_updated_at: Option<String>,
+    observed_request_opening: Option<crate::orchestration::engine::PendingRequestOpeningFence>,
+    error: ProviderRuntimeError,
+) -> Value {
+    match (command, &error) {
+        (
+            OrchestrationCommand::ThreadApprovalRespond { .. }
+            | OrchestrationCommand::ThreadUserInputRespond { .. },
+            ProviderRuntimeError::ResponseInFlight { .. },
+        ) => provider_command_error_with_disposition(error, "responseInFlight"),
+        (
+            OrchestrationCommand::ThreadApprovalRespond {
+                thread_id,
+                request_id,
+                ..
+            }
+            | OrchestrationCommand::ThreadUserInputRespond {
+                thread_id,
+                request_id,
+                ..
+            },
+            ProviderRuntimeError::RequestSettledExternally { .. },
+        ) => {
+            // Only emit `staleRequestSettled` once the authoritative SSE resolution for this
+            // exact opening has durably committed to SQLite; otherwise preserve the card (#451).
+            let is_user_input =
+                matches!(command, OrchestrationCommand::ThreadUserInputRespond { .. });
+            if wait_for_durable_opening_settlement(
+                dispatch,
+                thread_id,
+                request_id,
+                is_user_input,
+                observed_request_opening.as_ref(),
+            )
+            .await
+            {
+                provider_command_error_with_disposition(error, "staleRequestSettled")
+            } else {
+                provider_command_error(error)
+            }
+        }
+        (
+            OrchestrationCommand::ThreadApprovalRespond {
+                command_id,
+                thread_id,
+                request_id,
+                ..
+            },
+            ProviderRuntimeError::StaleRequest { .. } | ProviderRuntimeError::StaleSession { .. },
+        ) => {
+            if matches!(error, ProviderRuntimeError::StaleSession { .. })
+                && thread_work_may_outlive_bibcode(dispatch, settings_root, thread_id).await
+            {
+                // A detached externally owned OpenCode server may still hold this approval live.
+                // Never settle or release the queue hold without `requests.listed` or an explicit Stop.
+                return provider_command_error(error);
+            }
+            let stale_detail = match &error {
+                ProviderRuntimeError::StaleRequest { detail, .. } => detail.clone(),
+                _ => format!(
+                    "Stale pending approval request {request_id}: the provider session is no longer running."
+                ),
+            };
+            let created_at = now_iso();
+            let has_live_replacement = if let Some(supervisor) = supervisor {
+                supervisor
+                    .capture_session_identity(thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            } else {
+                false
+            };
+            let lost_session_fence = (matches!(error, ProviderRuntimeError::StaleSession { .. })
+                && !has_live_replacement)
+                .then_some(crate::orchestration::engine::LostSessionFence {
+                    expected_turn_id: None,
+                    expected_updated_at: observed_session_updated_at,
+                    expire_remaining_requests: true,
+                });
+            let activity = crate::orchestration::engine::ActivityInput {
+                id: format!("provider-approval-respond-failed:{request_id}:{command_id}"),
+                tone: "error".to_owned(),
+                kind: "provider.approval.respond.failed".to_owned(),
+                summary: "Approval request expired".to_owned(),
+                payload: json!({
+                    "requestId": request_id,
+                    "detail": stale_detail,
+                }),
+                turn_id: None,
+                sequence: None,
+                created_at,
+            };
+            match dispatch
+                .settle_pending_request_and_lost_session(
+                    thread_id.clone(),
+                    format!("provider:stale-approval-settle:{command_id}:{request_id}"),
+                    Some(crate::orchestration::engine::StaleRequestSettlement {
+                        activity,
+                        is_user_input: false,
+                        expected_opening: observed_request_opening,
+                    }),
+                    lost_session_fence,
+                )
+                .await
+            {
+                Ok(true) => provider_command_error_with_disposition(error, "staleRequestSettled"),
+                Ok(false) => provider_command_error(error),
+                Err(write_err) => {
+                    tracing::warn!(
+                        %thread_id,
+                        %request_id,
+                        error = %write_err,
+                        "failed to commit atomic stale approval settlement; preserving card"
+                    );
+                    provider_command_error(format!(
+                        "{error} (failed to record stale approval settlement: {write_err})"
+                    ))
+                }
+            }
+        }
+        (
+            OrchestrationCommand::ThreadUserInputRespond {
+                command_id,
+                thread_id,
+                request_id,
+                ..
+            },
+            ProviderRuntimeError::StaleRequest { .. } | ProviderRuntimeError::StaleSession { .. },
+        ) => {
+            if matches!(error, ProviderRuntimeError::StaleSession { .. })
+                && thread_work_may_outlive_bibcode(dispatch, settings_root, thread_id).await
+            {
+                // Preserve detached user-owned OpenCode questions until `requests.listed` omits
+                // them, the process is confirmed dead, or the user explicitly stops the turn.
+                return provider_command_error(error);
+            }
+            let stale_detail = match &error {
+                ProviderRuntimeError::StaleRequest { detail, .. } => detail.clone(),
+                _ => format!(
+                    "Stale pending user-input request {request_id}: the provider session is no longer running."
+                ),
+            };
+            let created_at = now_iso();
+            let has_live_replacement = if let Some(supervisor) = supervisor {
+                supervisor
+                    .capture_session_identity(thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            } else {
+                false
+            };
+            let lost_session_fence = (matches!(error, ProviderRuntimeError::StaleSession { .. })
+                && !has_live_replacement)
+                .then_some(crate::orchestration::engine::LostSessionFence {
+                    expected_turn_id: None,
+                    expected_updated_at: observed_session_updated_at,
+                    expire_remaining_requests: true,
+                });
+            let activity = crate::orchestration::engine::ActivityInput {
+                id: format!("provider-user-input-respond-failed:{request_id}:{command_id}"),
+                tone: "error".to_owned(),
+                kind: "provider.user-input.respond.failed".to_owned(),
+                summary: "Question expired".to_owned(),
+                payload: json!({
+                    "requestId": request_id,
+                    "detail": stale_detail,
+                }),
+                turn_id: None,
+                sequence: None,
+                created_at,
+            };
+            match dispatch
+                .settle_pending_request_and_lost_session(
+                    thread_id.clone(),
+                    format!("provider:stale-user-input-settle:{command_id}:{request_id}"),
+                    Some(crate::orchestration::engine::StaleRequestSettlement {
+                        activity,
+                        is_user_input: true,
+                        expected_opening: observed_request_opening,
+                    }),
+                    lost_session_fence,
+                )
+                .await
+            {
+                Ok(true) => provider_command_error_with_disposition(error, "staleRequestSettled"),
+                Ok(false) => provider_command_error(error),
+                Err(write_err) => {
+                    tracing::warn!(
+                        %thread_id,
+                        %request_id,
+                        error = %write_err,
+                        "failed to commit atomic stale user-input settlement; preserving card"
+                    );
+                    provider_command_error(format!(
+                        "{error} (failed to record stale user-input settlement: {write_err})"
+                    ))
+                }
+            }
+        }
+        (
+            OrchestrationCommand::ThreadTurnInterrupt {
+                command_id,
+                thread_id,
+                turn_id,
+                ..
+            },
+            ProviderRuntimeError::StaleSession { .. },
+        ) => {
+            // Request expiry already ran atomically under the stale-turn guard inside the
+            // original `ThreadTurnInterrupt` commit in `engine.rs`. Only settle the lost
+            // session row inside the serialized engine worker if the observed session
+            // generation (`updated_at`) and named `turn_id` still match.
+            let has_live_replacement = if let Some(supervisor) = supervisor {
+                supervisor
+                    .capture_session_identity(thread_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            } else {
+                false
+            };
+            let lost_session_fence =
+                (!has_live_replacement).then(|| crate::orchestration::engine::LostSessionFence {
+                    expected_turn_id: turn_id.clone(),
+                    expected_updated_at: observed_session_updated_at,
+                    expire_remaining_requests: false,
+                });
+            match dispatch
+                .settle_pending_request_and_lost_session(
+                    thread_id.clone(),
+                    format!("provider:stale-interrupt-session:{command_id}"),
+                    None,
+                    lost_session_fence,
+                )
+                .await
+            {
+                Ok(true) => provider_command_error_with_disposition(error, "staleRequestSettled"),
+                Ok(false) => provider_command_error(error),
+                Err(write_err) => {
+                    tracing::warn!(
+                        %thread_id,
+                        error = %write_err,
+                        "failed to settle lost session on turn interrupt"
+                    );
+                    provider_command_error(format!(
+                        "{error} (failed to record lost-session interrupt settlement: {write_err})"
+                    ))
+                }
+            }
+        }
+        _ => provider_command_error(error),
+    }
 }
 
 fn now_iso() -> String {
@@ -12729,5 +13534,573 @@ mod turn_diff_tests {
             "lastErrorReason must be omitted from wire JSON when None: {}",
             detail_cleared["thread"]["session"]
         );
+    }
+
+    #[tokio::test]
+    async fn pending_request_disposition_commits_stale_settlement_and_preserves_in_flight_or_failed_write()
+     {
+        let engine = engine().await;
+        let (_directory, thread_id) = project_thread(&engine).await;
+        let thread_id = thread_id.as_str();
+        let created_at = "2026-12-04T00:00:00Z";
+
+        // Seed an open approval, an open user-input question, and a running session.
+        engine
+            .dispatch(OrchestrationCommand::ThreadSessionSet {
+                command_id: "s-run".to_owned(),
+                thread_id: thread_id.to_owned(),
+                session: crate::orchestration::engine::SessionInput {
+                    thread_id: thread_id.to_owned(),
+                    status: "running".to_owned(),
+                    provider_name: Some("claudeAgent".to_owned()),
+                    provider_instance_id: Some("claudeAgent".to_owned()),
+                    runtime_mode: "approval-required".to_owned(),
+                    active_turn_id: Some("turn-1".to_owned()),
+                    last_error: None,
+                    last_error_class: None,
+                    last_error_reason: None,
+                    updated_at: created_at.to_owned(),
+                },
+                compaction_id: None,
+                context_limit: None,
+                created_at: created_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        engine
+            .dispatch(OrchestrationCommand::ThreadActivityAppend {
+                command_id: "a-open".to_owned(),
+                thread_id: thread_id.to_owned(),
+                activity: crate::orchestration::engine::ActivityInput {
+                    id: "a-open".to_owned(),
+                    tone: "approval".to_owned(),
+                    kind: "approval.requested".to_owned(),
+                    summary: "Approve?".to_owned(),
+                    payload: json!({ "requestId": "apr-1", "requestKind": "command" }),
+                    turn_id: Some("turn-1".to_owned()),
+                    sequence: None,
+                    created_at: created_at.to_owned(),
+                },
+                created_at: created_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        engine
+            .dispatch(OrchestrationCommand::ThreadActivityAppend {
+                command_id: "q-open".to_owned(),
+                thread_id: thread_id.to_owned(),
+                activity: crate::orchestration::engine::ActivityInput {
+                    id: "q-open".to_owned(),
+                    tone: "info".to_owned(),
+                    kind: "user-input.requested".to_owned(),
+                    summary: "Question".to_owned(),
+                    payload: json!({
+                        "requestId": "q-1",
+                        "questions": [{ "id": "k", "header": "H", "question": "Q?", "options": [] }]
+                    }),
+                    turn_id: Some("turn-1".to_owned()),
+                    sequence: None,
+                    created_at: created_at.to_owned(),
+                },
+                created_at: created_at.to_owned(),
+            })
+            .await
+            .unwrap();
+
+        use crate::orchestration::engine::PendingRequestOpeningFence;
+
+        // 1. ResponseInFlight returns pendingRequestDisposition = "responseInFlight" without settling.
+        let in_flight_cmd = OrchestrationCommand::ThreadUserInputRespond {
+            command_id: "cmd-inflight".to_owned(),
+            thread_id: thread_id.to_owned(),
+            request_id: "q-1".to_owned(),
+            opening_activity_id: None,
+            answers: json!({ "k": "v" }),
+            disposition: None,
+            created_at: created_at.to_owned(),
+        };
+        let in_flight_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &in_flight_cmd,
+            None,
+            Some(PendingRequestOpeningFence::ActivityId("q-open".to_owned())),
+            ProviderRuntimeError::ResponseInFlight {
+                provider: "opencode".to_owned(),
+                request_id: "q-1".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(
+            in_flight_err["pendingRequestDisposition"],
+            "responseInFlight"
+        );
+        let activities = engine
+            .repositories()
+            .list_activities_by_thread(thread_id.to_owned())
+            .await
+            .unwrap();
+        assert!(
+            !activities
+                .iter()
+                .any(|a| a.kind == "provider.user-input.respond.failed"),
+            "responseInFlight must not record a stale failure activity"
+        );
+
+        // 1b. Delayed stale reply fenced by a mismatched opening activity ID (simulating a
+        // replacement ask reusing `q-1`) MUST NOT append a failure or emit staleRequestSettled.
+        let wrong_fence_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &OrchestrationCommand::ThreadUserInputRespond {
+                command_id: "cmd-wrong-fence".to_owned(),
+                thread_id: thread_id.to_owned(),
+                request_id: "q-1".to_owned(),
+                opening_activity_id: None,
+                answers: json!({ "k": "v" }),
+                disposition: None,
+                created_at: created_at.to_owned(),
+            },
+            Some(created_at.to_owned()),
+            Some(PendingRequestOpeningFence::ActivityId(
+                "q-open-older".to_owned(),
+            )),
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.user-input.respond".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            wrong_fence_err.get("pendingRequestDisposition").is_none(),
+            "stale reply for superseded opening activity must NOT emit staleRequestSettled: {wrong_fence_err}"
+        );
+        assert!(
+            engine
+                .repositories()
+                .user_input_request_is_open(thread_id.to_owned(), "q-1".to_owned())
+                .await
+                .unwrap(),
+            "replacement request reusing q-1 must remain open"
+        );
+
+        // 2. Failed settlement write returns ordinary error WITHOUT pendingRequestDisposition and preserves card.
+        engine
+            .test_hooks()
+            .fail_next_projector("projection.thread-activities", None);
+        let failed_write_cmd = OrchestrationCommand::ThreadUserInputRespond {
+            command_id: "cmd-fail-write".to_owned(),
+            thread_id: thread_id.to_owned(),
+            request_id: "q-1".to_owned(),
+            opening_activity_id: None,
+            answers: json!({ "k": "v" }),
+            disposition: None,
+            created_at: created_at.to_owned(),
+        };
+        let failed_write_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &failed_write_cmd,
+            None,
+            Some(PendingRequestOpeningFence::ActivityId("q-open".to_owned())),
+            ProviderRuntimeError::StaleRequest {
+                provider: "claudeAgent".to_owned(),
+                request_id: "q-1".to_owned(),
+                detail: "Unknown pending user-input request q-1".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            failed_write_err.get("pendingRequestDisposition").is_none(),
+            "failed settlement write must NOT emit staleRequestSettled: {failed_write_err}"
+        );
+
+        // 3. StaleRequest commits durable provider.user-input.respond.failed BEFORE returning staleRequestSettled.
+        let stale_q_cmd = OrchestrationCommand::ThreadUserInputRespond {
+            command_id: "cmd-stale-q".to_owned(),
+            thread_id: thread_id.to_owned(),
+            request_id: "q-1".to_owned(),
+            opening_activity_id: None,
+            answers: json!({ "k": "v" }),
+            disposition: None,
+            created_at: created_at.to_owned(),
+        };
+        let stale_q_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &stale_q_cmd,
+            None,
+            Some(PendingRequestOpeningFence::ActivityId("q-open".to_owned())),
+            ProviderRuntimeError::StaleRequest {
+                provider: "claudeAgent".to_owned(),
+                request_id: "q-1".to_owned(),
+                detail: "Unknown pending user-input request q-1".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(
+            stale_q_err["pendingRequestDisposition"],
+            "staleRequestSettled"
+        );
+        let activities_after_q = engine
+            .repositories()
+            .list_activities_by_thread(thread_id.to_owned())
+            .await
+            .unwrap();
+        assert!(
+            activities_after_q.iter().any(|a| {
+                a.kind == "provider.user-input.respond.failed"
+                    && a.payload.get("requestId").and_then(Value::as_str) == Some("q-1")
+            }),
+            "stale user-input settlement activity must be committed before return"
+        );
+
+        // 4a. Atomic rollback: if session settlement fails on StaleSession, the approval failure
+        // activity rolls back too so the approval remains pending (no half-repaired state).
+        engine
+            .test_hooks()
+            .fail_next_projector("projection.thread-sessions", Some("thread.session-set"));
+        let rollback_apr_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &OrchestrationCommand::ThreadApprovalRespond {
+                command_id: "cmd-rollback-apr".to_owned(),
+                thread_id: thread_id.to_owned(),
+                request_id: "apr-1".to_owned(),
+                opening_activity_id: None,
+                decision: "accept".to_owned(),
+                created_at: created_at.to_owned(),
+            },
+            Some(created_at.to_owned()),
+            Some(PendingRequestOpeningFence::ActivityId("a-open".to_owned())),
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.approval.respond".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            rollback_apr_err.get("pendingRequestDisposition").is_none(),
+            "failed atomic session settlement must roll back and omit staleRequestSettled"
+        );
+        let still_pending = engine
+            .repositories()
+            .get_pending_approval(thread_id.to_owned(), "apr-1".to_owned())
+            .await
+            .unwrap()
+            .expect("approval row still pending after rollback");
+        assert_eq!(still_pending.status, "pending");
+
+        // 4b. StaleSession on ThreadApprovalRespond for non-resumable provider atomically commits
+        // provider.approval.respond.failed, resolves row, AND settles the lost running session
+        // to interrupted so a subsequent turn start can promote cleanly.
+        let stale_apr_cmd = OrchestrationCommand::ThreadApprovalRespond {
+            command_id: "cmd-stale-apr".to_owned(),
+            thread_id: thread_id.to_owned(),
+            request_id: "apr-1".to_owned(),
+            opening_activity_id: None,
+            decision: "accept".to_owned(),
+            created_at: created_at.to_owned(),
+        };
+        let stale_apr_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &stale_apr_cmd,
+            Some(created_at.to_owned()),
+            Some(PendingRequestOpeningFence::ActivityId("a-open".to_owned())),
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.approval.respond".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(
+            stale_apr_err["pendingRequestDisposition"],
+            "staleRequestSettled"
+        );
+        let row = engine
+            .repositories()
+            .get_pending_approval(thread_id.to_owned(), "apr-1".to_owned())
+            .await
+            .unwrap()
+            .expect("approval row");
+        assert_eq!(row.status, "resolved");
+        assert_eq!(row.decision.as_deref(), Some("stale"));
+        let settled_session = engine
+            .repositories()
+            .get_thread_session(thread_id.to_owned())
+            .await
+            .unwrap()
+            .expect("settled session");
+        assert_eq!(settled_session.status, "interrupted");
+        assert_eq!(settled_session.active_turn_id, None);
+
+        // 5. Delayed ThreadTurnInterrupt naming turn-1 (or carrying an older observed updated_at
+        // generation after turn-2 replaced the session) MUST NOT interrupt turn-2 or expire apr-2.
+        // Use a legacy `provider_instance_id: None` session to also prove lost-session repair
+        // omits `providerInstanceId` rather than emitting `"providerInstanceId": null` (#451).
+        let turn2_updated_at = "2026-12-04T00:00:10Z";
+        engine
+            .dispatch(OrchestrationCommand::ThreadSessionSet {
+                command_id: "s-run-2".to_owned(),
+                thread_id: thread_id.to_owned(),
+                session: crate::orchestration::engine::SessionInput {
+                    thread_id: thread_id.to_owned(),
+                    status: "running".to_owned(),
+                    provider_name: Some("claudeAgent".to_owned()),
+                    provider_instance_id: None,
+                    runtime_mode: "approval-required".to_owned(),
+                    active_turn_id: Some("turn-2".to_owned()),
+                    last_error: None,
+                    last_error_class: None,
+                    last_error_reason: None,
+                    updated_at: turn2_updated_at.to_owned(),
+                },
+                compaction_id: None,
+                context_limit: None,
+                created_at: turn2_updated_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        engine
+            .dispatch(OrchestrationCommand::ThreadActivityAppend {
+                command_id: "a-open-2".to_owned(),
+                thread_id: thread_id.to_owned(),
+                activity: crate::orchestration::engine::ActivityInput {
+                    id: "a-open-2".to_owned(),
+                    tone: "approval".to_owned(),
+                    kind: "approval.requested".to_owned(),
+                    summary: "Approve 2?".to_owned(),
+                    payload: json!({ "requestId": "apr-2", "requestKind": "command" }),
+                    turn_id: Some("turn-2".to_owned()),
+                    sequence: None,
+                    created_at: turn2_updated_at.to_owned(),
+                },
+                created_at: turn2_updated_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        // Even an unnamed Stop carrying the pre-turn-2 session generation fence MUST NOT touch turn-2.
+        let delayed_interrupt_cmd = OrchestrationCommand::ThreadTurnInterrupt {
+            command_id: "cmd-delayed-int".to_owned(),
+            thread_id: thread_id.to_owned(),
+            turn_id: None,
+            created_at: created_at.to_owned(),
+        };
+        let delayed_int_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &delayed_interrupt_cmd,
+            Some(created_at.to_owned()),
+            None,
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.turn.interrupt".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            delayed_int_err.get("pendingRequestDisposition").is_none(),
+            "fenced-out delayed interrupt must NOT emit staleRequestSettled"
+        );
+        let turn2_session = engine
+            .repositories()
+            .get_thread_session(thread_id.to_owned())
+            .await
+            .unwrap()
+            .expect("turn-2 session");
+        assert_eq!(turn2_session.status, "running");
+        assert_eq!(turn2_session.active_turn_id.as_deref(), Some("turn-2"));
+        let row2 = engine
+            .repositories()
+            .get_pending_approval(thread_id.to_owned(), "apr-2".to_owned())
+            .await
+            .unwrap()
+            .expect("approval 2 row");
+        assert_eq!(row2.status, "pending");
+
+        // Matching ThreadTurnInterrupt with turn-2's observed updated_at DOES settle turn-2,
+        // and its emitted `thread.session-set` event MUST omit `providerInstanceId` (never null).
+        let matching_interrupt_cmd = OrchestrationCommand::ThreadTurnInterrupt {
+            command_id: "cmd-match-int".to_owned(),
+            thread_id: thread_id.to_owned(),
+            turn_id: Some("turn-2".to_owned()),
+            created_at: turn2_updated_at.to_owned(),
+        };
+        let interrupt_err = handle_routed_command_error(
+            &engine,
+            None,
+            None,
+            &matching_interrupt_cmd,
+            Some(turn2_updated_at.to_owned()),
+            None,
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.turn.interrupt".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(
+            interrupt_err["pendingRequestDisposition"],
+            "staleRequestSettled"
+        );
+        let session = engine
+            .repositories()
+            .get_thread_session(thread_id.to_owned())
+            .await
+            .unwrap()
+            .expect("session");
+        assert_eq!(session.status, "interrupted");
+        assert_eq!(session.active_turn_id, None);
+        let events = engine
+            .repositories()
+            .read_events_from_sequence(0, 200)
+            .await
+            .unwrap();
+        let last_session_set = events
+            .iter()
+            .rev()
+            .find(|event| event.event.event_type == "thread.session-set")
+            .expect("session-set event emitted");
+        assert!(
+            last_session_set
+                .event
+                .payload
+                .pointer("/session/providerInstanceId")
+                .is_none(),
+            "absent providerInstanceId must be omitted on wire, not null: {}",
+            last_session_set.event.payload
+        );
+
+        // 6. Detached custom-named externally owned OpenCode instance (even with
+        // `session.provider_name: None` AND a conflicting `thread.model_selection.provider = "codex"`)
+        // MUST resolve from `session.provider_instance_id` and NOT clear a live card or return
+        // `staleRequestSettled`.
+        engine
+            .dispatch(
+                serde_json::from_value::<OrchestrationCommand>(json!({
+                    "type": "thread.meta.update",
+                    "commandId": "cmd-set-codex-model",
+                    "threadId": thread_id,
+                    "modelSelection": {
+                        "provider": "codex",
+                        "instanceId": "codex",
+                        "model": "gpt-5"
+                    }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let thread_before_oc = engine
+            .repositories()
+            .get_thread(thread_id.to_owned())
+            .await
+            .unwrap()
+            .expect("thread row");
+        assert_eq!(
+            thread_before_oc
+                .model_selection
+                .get("provider")
+                .and_then(Value::as_str),
+            Some("codex"),
+            "thread model_selection must carry a conflicting non-resumable provider"
+        );
+        let settings_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings_dir.path().join("settings.json"),
+            serde_json::to_string(&json!({
+                "providerInstances": {
+                    "team-opencode": {
+                        "driver": "opencode",
+                        "label": "Team OpenCode",
+                        "enabled": true,
+                        "config": { "serverUrl": "http://192.0.2.10:4096" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        engine
+            .dispatch(OrchestrationCommand::ThreadSessionSet {
+                command_id: "s-opencode".to_owned(),
+                thread_id: thread_id.to_owned(),
+                session: crate::orchestration::engine::SessionInput {
+                    thread_id: thread_id.to_owned(),
+                    status: "running".to_owned(),
+                    provider_name: None,
+                    provider_instance_id: Some("team-opencode".to_owned()),
+                    runtime_mode: "approval-required".to_owned(),
+                    active_turn_id: Some("turn-oc".to_owned()),
+                    last_error: None,
+                    last_error_class: None,
+                    last_error_reason: None,
+                    updated_at: created_at.to_owned(),
+                },
+                compaction_id: None,
+                context_limit: None,
+                created_at: created_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        engine
+            .dispatch(OrchestrationCommand::ThreadActivityAppend {
+                command_id: "a-open-oc".to_owned(),
+                thread_id: thread_id.to_owned(),
+                activity: crate::orchestration::engine::ActivityInput {
+                    id: "a-open-oc".to_owned(),
+                    tone: "approval".to_owned(),
+                    kind: "approval.requested".to_owned(),
+                    summary: "Approve OC?".to_owned(),
+                    payload: json!({ "requestId": "apr-oc", "requestKind": "command" }),
+                    turn_id: Some("turn-oc".to_owned()),
+                    sequence: None,
+                    created_at: created_at.to_owned(),
+                },
+                created_at: created_at.to_owned(),
+            })
+            .await
+            .unwrap();
+        let oc_apr_err = handle_routed_command_error(
+            &engine,
+            None,
+            Some(settings_dir.path()),
+            &OrchestrationCommand::ThreadApprovalRespond {
+                command_id: "cmd-oc-apr".to_owned(),
+                thread_id: thread_id.to_owned(),
+                request_id: "apr-oc".to_owned(),
+                opening_activity_id: None,
+                decision: "accept".to_owned(),
+                created_at: created_at.to_owned(),
+            },
+            Some(created_at.to_owned()),
+            Some(PendingRequestOpeningFence::ActivityId(
+                "a-open-oc".to_owned(),
+            )),
+            ProviderRuntimeError::StaleSession {
+                thread_id: thread_id.to_owned(),
+                action: "thread.approval.respond".to_owned(),
+            },
+        )
+        .await;
+        assert!(
+            oc_apr_err.get("pendingRequestDisposition").is_none(),
+            "detached custom OpenCode StaleSession must NOT emit staleRequestSettled: {oc_apr_err}"
+        );
+        let oc_row = engine
+            .repositories()
+            .get_pending_approval(thread_id.to_owned(), "apr-oc".to_owned())
+            .await
+            .unwrap()
+            .expect("opencode approval still open");
+        assert_eq!(oc_row.status, "pending");
     }
 }

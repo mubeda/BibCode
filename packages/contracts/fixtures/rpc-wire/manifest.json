@@ -1501,7 +1501,7 @@
     "typed-failures/mcpClients__register-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
     "typed-failures/mcpClients__unregister-00.json": "64935c908fd715aa461725a9737c209daba7372b6225b375f3e337e78d4496e8",
     "typed-failures/mcpClients__unregister-01.json": "7f6bbb7ff086ccc73c564912cb634891ff80995e071b203c997fba0c153f3578",
-    "typed-failures/orchestration__dispatchCommand-00.json": "e793ffa450f71306e3e9d249a627d7d46ca09d140749f2f5fbe2c9b2bd95a7e5",
+    "typed-failures/orchestration__dispatchCommand-00.json": "0c437154dcbdaf633c1ea3130e4dad07dd1b4466d7529e9d3a08682052467e1f",
     "typed-failures/orchestration__dispatchCommand-01.json": "907dbc8f2b582206a6078a5159fba190d03e201fb1e71ca2aa6d61a081596fd6",
     "typed-failures/orchestration__dispatchCommand-02.json": "2ce5c89ac988f67153377ac2cfbabd6af7c67391e8d2c36af2304e1d7cd7caa2",
     "typed-failures/orchestration__dispatchCommand-03.json": "ac9e7618ae2ed5aeb4271e4133d1ebaff18ee3d9e6341eda7735f34081ca9287",

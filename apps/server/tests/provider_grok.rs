@@ -168,11 +168,15 @@ async fn grok_runtime_matches_user_input_and_cancel_traces() {
         .expect("user input id");
     assert!(input_request_id.starts_with("user-input:"));
     assert!(input_request_id.ends_with(":2001"));
-    let scope = input_request_id
+    let scope_and_seq = input_request_id
         .strip_prefix("user-input:")
         .and_then(|id| id.strip_suffix(":2001"))
         .expect("scoped user input id");
+    let (scope, seq) = scope_and_seq
+        .split_once(':')
+        .expect("scoped user input id includes per-scope sequence");
     uuid::Uuid::parse_str(scope).expect("connection scope UUID");
+    seq.parse::<u64>().expect("monotonic per-scope sequence");
     let (assistant_chunk_index, assistant_chunk) = requested
         .iter()
         .enumerate()
@@ -221,7 +225,7 @@ async fn grok_runtime_matches_user_input_and_cancel_traces() {
     assert_eq!(returned_cancel_turn_id, cancel_turn_id);
     tokio::time::sleep(Duration::from_millis(10)).await;
     runtime
-        .interrupt_turn(&cancel_turn_id)
+        .interrupt_turn(Some(&cancel_turn_id))
         .await
         .expect("interrupt");
     let mut cancelled = vec![cancel_started.stable_view()];
@@ -277,7 +281,7 @@ async fn grok_runtime_covers_resume_modes_permissions_and_protocol_edges() {
     );
     assert!(
         runtime
-            .interrupt_turn("before-start")
+            .interrupt_turn(Some("before-start"))
             .await
             .expect_err("interrupts require a provider session")
             .to_string()
@@ -534,17 +538,27 @@ async fn grok_runtime_covers_resume_modes_permissions_and_protocol_edges() {
             .respond_to_request(request_id, decision)
             .await
             .expect("permission response");
-        let resolved = next_event_matching(&runtime, |event| {
-            event.event_type == "request.resolved"
+        let mut resolved = None;
+        let mut turn_completed = false;
+        while resolved.is_none() || !turn_completed {
+            let event = timeout(Duration::from_secs(5), runtime.next_event())
+                .await
+                .expect("event timeout")
+                .expect("runtime event");
+            if event.event_type == "request.resolved"
                 && event.request_id.as_deref() == Some(request_id)
-        })
-        .await;
-        assert_eq!(resolved.payload["decision"], json!(decision));
-        next_event_matching(&runtime, |event| {
-            event.event_type == "turn.completed"
+            {
+                resolved = Some(event);
+            } else if event.event_type == "turn.completed"
                 && event.turn_id.as_deref() == Some(turn_id.as_str())
-        })
-        .await;
+            {
+                turn_completed = true;
+            }
+        }
+        assert_eq!(
+            resolved.expect("request.resolved").payload["decision"],
+            json!(decision)
+        );
     }
 
     let input_turn = runtime
@@ -569,16 +583,23 @@ async fn grok_runtime_covers_resume_modes_permissions_and_protocol_edges() {
         )
         .await
         .expect("user input response");
-    next_event_matching(&runtime, |event| {
-        event.event_type == "user-input.resolved"
+    let mut saw_resolved = false;
+    let mut saw_completed = false;
+    while !saw_resolved || !saw_completed {
+        let event = timeout(Duration::from_secs(5), runtime.next_event())
+            .await
+            .expect("event timeout")
+            .expect("runtime event");
+        if event.event_type == "user-input.resolved"
             && event.request_id.as_deref() == Some(input_request_id)
-    })
-    .await;
-    next_event_matching(&runtime, |event| {
-        event.event_type == "turn.completed"
+        {
+            saw_resolved = true;
+        } else if event.event_type == "turn.completed"
             && event.turn_id.as_deref() == Some(input_turn.as_str())
-    })
-    .await;
+        {
+            saw_completed = true;
+        }
+    }
 
     let unknown_turn = runtime
         .send_turn(Some("unknown request"), Vec::new())

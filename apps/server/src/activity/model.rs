@@ -66,6 +66,17 @@ impl ProviderActivityNativeTarget {
         Self(ProviderActivityNativeTargetKind::ClaudeTask { task_id })
     }
 
+    pub(crate) fn approx_bytes(&self) -> usize {
+        match &self.0 {
+            ProviderActivityNativeTargetKind::CodexTurn { thread_id, turn_id } => 64usize
+                .saturating_add(thread_id.len())
+                .saturating_add(turn_id.len()),
+            ProviderActivityNativeTargetKind::ClaudeTask { task_id } => {
+                48usize.saturating_add(task_id.len())
+            }
+        }
+    }
+
     pub(crate) fn codex_turn_ids(&self) -> Option<(&str, &str)> {
         match &self.0 {
             ProviderActivityNativeTargetKind::CodexTurn { thread_id, turn_id } => {
@@ -1258,6 +1269,45 @@ pub enum ProviderActivityMutation {
 }
 
 impl ProviderActivityMutation {
+    pub(crate) fn approx_bytes(&self) -> usize {
+        let opt_str = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+        match self {
+            Self::SetScope { .. } => 64,
+            Self::SetSectionHealth { health, .. } => {
+                64usize.saturating_add(opt_str(&health.message))
+            }
+            Self::UpsertActor(actor) => 160usize
+                .saturating_add(actor.id.len())
+                .saturating_add(opt_str(&actor.parent_actor_id))
+                .saturating_add(actor.name.len())
+                .saturating_add(opt_str(&actor.role))
+                .saturating_add(opt_str(&actor.provider_type))
+                .saturating_add(opt_str(&actor.summary))
+                .saturating_add(actor.started_at.len())
+                .saturating_add(actor.updated_at.len())
+                .saturating_add(opt_str(&actor.terminal_at)),
+            Self::RemoveActor { actor_id } => 48usize.saturating_add(actor_id.len()),
+            Self::UpsertWorkItem(item) => 192usize
+                .saturating_add(item.id.len())
+                .saturating_add(opt_str(&item.owner_actor_id))
+                .saturating_add(item.name.len())
+                .saturating_add(item.work_kind.len())
+                .saturating_add(opt_str(&item.command))
+                .saturating_add(opt_str(&item.cwd))
+                .saturating_add(opt_str(&item.summary))
+                .saturating_add(item.started_at.len())
+                .saturating_add(item.updated_at.len())
+                .saturating_add(opt_str(&item.terminal_at)),
+            Self::RemoveWorkItem { work_item_id } => 48usize.saturating_add(work_item_id.len()),
+            Self::AppendEntry(entry) => 128usize
+                .saturating_add(entry.id.len())
+                .saturating_add(entry.owner_id.len())
+                .saturating_add(entry.title.len())
+                .saturating_add(opt_str(&entry.detail))
+                .saturating_add(entry.created_at.len()),
+        }
+    }
+
     pub fn upsert_actor(
         actor_id: impl Into<String>,
         parent_actor_id: Option<&str>,

@@ -116,6 +116,8 @@ pub enum AntigravityRuntimeError {
     MissingProviderSessionId,
     #[error("Unknown pending request id {request_id}")]
     PendingRequestNotFound { request_id: String },
+    #[error("Response for pending request {request_id} is already in flight")]
+    ResponseInFlight { request_id: String },
     #[error("Antigravity option update is unsupported: {0}")]
     UnsupportedOption(RefusedOption),
     #[error("Antigravity config update acknowledgement omitted configOptions")]
@@ -150,6 +152,7 @@ impl AntigravityRuntimeError {
             Self::UnsupportedOption(_) => "unsupported_option",
             Self::MissingProviderSessionId
             | Self::PendingRequestNotFound { .. }
+            | Self::ResponseInFlight { .. }
             | Self::MalformedConfigAcknowledgement => "runtime_error",
             Self::SteerUnavailable { .. } => "steer_unavailable",
             Self::UsageLimitReached { .. } => "provider_error",
@@ -171,6 +174,7 @@ impl AntigravityRuntimeError {
             Self::UnsupportedOption(_) => "unsupported_option",
             Self::MissingProviderSessionId => "missing_provider_session_id",
             Self::PendingRequestNotFound { .. } => "pending_request_not_found",
+            Self::ResponseInFlight { .. } => "response_in_flight",
             Self::MalformedConfigAcknowledgement => "malformed_config_acknowledgement",
             Self::SteerUnavailable { .. } => "steer_unavailable",
             Self::UsageLimitReached { .. } => "usage_limit",
@@ -284,6 +288,7 @@ struct RuntimeInner {
     /// lock, and cancel and mode changes take it too, so none can slip between them. It is never
     /// held across a request to the CLI or a barrier.
     gate: Mutex<Gate>,
+    answering_requests: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Held by each mode confirmation from reading its target to settling its answer, so mode
     /// writes reach the CLI one at a time and each writes the latest target.
     mode_writes: Mutex<()>,
@@ -300,6 +305,20 @@ struct RuntimeInner {
     events_rx: Mutex<mpsc::UnboundedReceiver<AntigravityRuntimeEvent>>,
     abandon: Notify,
     clock: std::sync::Mutex<Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>>,
+}
+
+struct InFlightRequestGuard {
+    answering: Arc<std::sync::Mutex<HashSet<String>>>,
+    request_id: String,
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        self.answering
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.request_id);
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -412,6 +431,12 @@ struct Gate {
     /// sent it, so an older answer never confirms a newer setting.
     mode_generation: u64,
     pending: HashMap<String, PendingRequest>,
+    /// Cancellation token and owning turn per wire ID so a superseded, turn-ended, or cancelled
+    /// reply already queued behind stdin pressure cancels before byte 0 instead of flushing onto
+    /// a replacement request (#451, #456).
+    wire_id_generations:
+        HashMap<String, (u64, tokio_util::sync::CancellationToken, Option<String>)>,
+    next_wire_id_generation: u64,
     /// Open tool items and skipped oversized tool updates keyed by `(session_id, turn_id)`.
     tool_settlements: HashMap<(String, String), TurnToolSettlement>,
 }
@@ -454,8 +479,15 @@ impl Gate {
             } else {
                 (None, None, None)
             };
+        let pending = self.take_pending(turn_id);
+        let keep_wire_keys = pending
+            .iter()
+            .filter(|(_, entry)| matches!(entry.kind, PendingRequestKind::Elicitation { .. }))
+            .map(|(_, entry)| entry.wire_id.to_string())
+            .collect::<std::collections::HashSet<_>>();
+        self.cancel_wire_tokens_for_turn(turn_id, &keep_wire_keys);
         ClearedActiveTurn {
-            pending: self.take_pending(turn_id),
+            pending,
             quota_notice,
             quota_published,
             prev_unpublished_notice,
@@ -491,6 +523,29 @@ impl Gate {
     fn unconfirm(&mut self) {
         self.mode_unconfirmed = true;
         self.mode_generation += 1;
+    }
+
+    /// Cancels and removes any wire-ID tokens belonging to `turn_id` except those explicitly kept
+    /// so pending cancellation replies about to be queued can still flush while already-claimed
+    /// unwritten replies cancel before byte 0 (#451, #456).
+    fn cancel_wire_tokens_for_turn(
+        &mut self,
+        turn_id: &str,
+        keep_wire_keys: &std::collections::HashSet<String>,
+    ) {
+        let to_cancel = self
+            .wire_id_generations
+            .iter()
+            .filter(|(wire_key, (_, _, entry_turn_id))| {
+                entry_turn_id.as_deref() == Some(turn_id) && !keep_wire_keys.contains(*wire_key)
+            })
+            .map(|(wire_key, _)| wire_key.clone())
+            .collect::<Vec<_>>();
+        for wire_key in to_cancel {
+            if let Some((_, token, _)) = self.wire_id_generations.remove(&wire_key) {
+                token.cancel();
+            }
+        }
     }
 
     /// The approvals of a turn that ended or was cancelled; they can never answer a later one.
@@ -562,6 +617,8 @@ enum PendingRequestKind {
 struct PendingRequest {
     /// The id exactly as the CLI sent it: numeric 1 and string "1" are different requests.
     wire_id: Value,
+    generation: u64,
+    cancel_token: tokio_util::sync::CancellationToken,
     turn_id: String,
     kind: PendingRequestKind,
 }
@@ -593,6 +650,8 @@ impl AntigravitySessionRuntime {
             mode_unconfirmed: true,
             mode_generation: 0,
             pending: HashMap::new(),
+            wire_id_generations: HashMap::new(),
+            next_wire_id_generation: 0,
             tool_settlements: HashMap::new(),
         };
         let runtime = Self {
@@ -600,6 +659,7 @@ impl AntigravitySessionRuntime {
                 options,
                 connection,
                 gate: Mutex::new(gate),
+                answering_requests: Arc::new(std::sync::Mutex::new(HashSet::new())),
                 mode_writes: Mutex::new(()),
                 config_options: Mutex::new(Vec::new()),
                 legacy_models: AtomicBool::new(false),
@@ -1451,11 +1511,30 @@ impl AntigravitySessionRuntime {
         error
     }
 
+    pub async fn has_pending_requests(&self) -> bool {
+        if !self
+            .inner
+            .answering_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return true;
+        }
+        !self.inner.gate.lock().await.pending.is_empty()
+    }
+
     async fn cancel_pending_requests(&self, pending: Vec<(String, PendingRequest)>) {
         let live_connection = !self.inner.connection.is_closed();
         for (request_id, pending) in pending {
             match pending.kind {
                 PendingRequestKind::Permission { request_type, .. } => {
+                    pending.cancel_token.cancel();
+                    self.clear_wire_id_generation_if_current(
+                        &pending.wire_id.to_string(),
+                        pending.generation,
+                    )
+                    .await;
                     self.emit(
                         "request.resolved",
                         Some(pending.turn_id),
@@ -1464,11 +1543,17 @@ impl AntigravitySessionRuntime {
                     );
                 }
                 PendingRequestKind::Elicitation { .. } => {
+                    let wire_key = pending.wire_id.to_string();
                     if live_connection {
-                        let _ = self
-                            .inner
-                            .connection
-                            .respond(pending.wire_id, json!({ "action": "cancel" }))
+                        if let Ok(rx) = self.inner.connection.enqueue_response_cancellable(
+                            pending.wire_id,
+                            json!({ "action": "cancel" }),
+                            Some(pending.cancel_token),
+                        ) {
+                            self.spawn_wire_id_generation_cleanup(wire_key, pending.generation, rx);
+                        }
+                    } else {
+                        self.clear_wire_id_generation_if_current(&wire_key, pending.generation)
                             .await;
                     }
                     self.emit(
@@ -1861,19 +1946,37 @@ impl AntigravitySessionRuntime {
             if requested.is_some_and(|requested| requested != turn_id) {
                 return Ok(());
             }
+            if gate.cancelled_turn.as_deref() == Some(turn_id.as_str()) {
+                // Already stopping this turn: stay idempotent so a repeated Stop never cancels
+                // the first Stop's still-queued cancellation replies (#451, #456).
+                return Ok(());
+            }
             // From here no request of this turn is answered with anything but `cancelled`.
             gate.cancelled_turn = Some(turn_id.clone());
-            for (request_id, pending) in gate.take_pending(&turn_id) {
+            let pending_to_cancel = gate.take_pending(&turn_id);
+            let keep_wire_keys = pending_to_cancel
+                .iter()
+                .map(|(_, entry)| entry.wire_id.to_string())
+                .collect::<std::collections::HashSet<_>>();
+            gate.cancel_wire_tokens_for_turn(&turn_id, &keep_wire_keys);
+            for (request_id, pending) in pending_to_cancel {
+                let wire_key = pending.wire_id.to_string();
                 match pending.kind {
                     PendingRequestKind::Permission { request_type, .. } => {
-                        let _ = self
-                            .inner
-                            .connection
-                            .respond(
-                                pending.wire_id,
-                                json!({ "outcome": { "outcome": "cancelled" } }),
-                            )
-                            .await;
+                        if let Ok(rx) = self.inner.connection.enqueue_response_cancellable(
+                            pending.wire_id,
+                            json!({ "outcome": { "outcome": "cancelled" } }),
+                            Some(pending.cancel_token),
+                        ) {
+                            self.spawn_wire_id_generation_cleanup(wire_key, pending.generation, rx);
+                        } else if gate
+                            .wire_id_generations
+                            .get(&wire_key)
+                            .is_some_and(|(gen_id, _, _)| *gen_id == pending.generation)
+                            && let Some((_, token, _)) = gate.wire_id_generations.remove(&wire_key)
+                        {
+                            token.cancel();
+                        }
                         self.emit(
                             "request.resolved",
                             Some(pending.turn_id),
@@ -1882,11 +1985,20 @@ impl AntigravitySessionRuntime {
                         );
                     }
                     PendingRequestKind::Elicitation { .. } => {
-                        let _ = self
-                            .inner
-                            .connection
-                            .respond(pending.wire_id, json!({ "action": "cancel" }))
-                            .await;
+                        if let Ok(rx) = self.inner.connection.enqueue_response_cancellable(
+                            pending.wire_id,
+                            json!({ "action": "cancel" }),
+                            Some(pending.cancel_token),
+                        ) {
+                            self.spawn_wire_id_generation_cleanup(wire_key, pending.generation, rx);
+                        } else if gate
+                            .wire_id_generations
+                            .get(&wire_key)
+                            .is_some_and(|(gen_id, _, _)| *gen_id == pending.generation)
+                            && let Some((_, token, _)) = gate.wire_id_generations.remove(&wire_key)
+                        {
+                            token.cancel();
+                        }
                         self.emit(
                             "user-input.expired",
                             Some(pending.turn_id),
@@ -1975,6 +2087,22 @@ impl AntigravitySessionRuntime {
         request_id: &str,
         decision: &str,
     ) -> Result<(), AntigravityRuntimeError> {
+        let _in_flight = {
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !answering.insert(request_id.to_owned()) {
+                return Err(AntigravityRuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            InFlightRequestGuard {
+                answering: self.inner.answering_requests.clone(),
+                request_id: request_id.to_owned(),
+            }
+        };
         let mut gate = self.inner.gate.lock().await;
         if !matches!(
             gate.pending.get(request_id).map(|entry| &entry.kind),
@@ -2004,12 +2132,34 @@ impl AntigravitySessionRuntime {
             || json!({ "outcome": "cancelled" }),
             |option_id| json!({ "outcome": "selected", "optionId": option_id }),
         );
-        self.inner
+        let wire_key = pending.wire_id.to_string();
+        let generation = pending.generation;
+        // Enqueue while still holding `gate` so a concurrent duplicate-ID refusal cannot enqueue
+        // after the real answer (#451, #456).
+        let rx = self
+            .inner
             .connection
-            .respond(pending.wire_id, json!({ "outcome": outcome }))
-            .await
+            .enqueue_response_cancellable(
+                pending.wire_id,
+                json!({ "outcome": outcome }),
+                Some(pending.cancel_token),
+            )
             .map_err(classify)?;
         drop(gate);
+        let flush_res = self.inner.connection.await_response_flushed(rx).await;
+        self.clear_wire_id_generation_if_current(&wire_key, generation)
+            .await;
+        match flush_res {
+            Ok(()) => {}
+            Err(AcpProtocolError::InvalidMessage { message })
+                if message == "superseded_request" =>
+            {
+                return Err(AntigravityRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            Err(error) => return Err(classify(error)),
+        }
         self.emit(
             "request.resolved",
             Some(pending.turn_id),
@@ -2025,6 +2175,22 @@ impl AntigravitySessionRuntime {
         answers: Value,
         disposition: crate::provider::UserInputResponseDisposition,
     ) -> Result<(), AntigravityRuntimeError> {
+        let _in_flight = {
+            let mut answering = self
+                .inner
+                .answering_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !answering.insert(request_id.to_owned()) {
+                return Err(AntigravityRuntimeError::ResponseInFlight {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            InFlightRequestGuard {
+                answering: self.inner.answering_requests.clone(),
+                request_id: request_id.to_owned(),
+            }
+        };
         let mut gate = self.inner.gate.lock().await;
         let (wire_response, resolved_answers, resolved_disposition) = {
             let Some(PendingRequest {
@@ -2063,12 +2229,34 @@ impl AntigravitySessionRuntime {
         else {
             unreachable!("checked above");
         };
-        self.inner
+        let wire_key = pending.wire_id.to_string();
+        let generation = pending.generation;
+        // Enqueue while still holding `gate` so a concurrent duplicate-ID refusal cannot enqueue
+        // after the real answer (#451, #456).
+        let rx = self
+            .inner
             .connection
-            .respond(pending.wire_id, wire_response)
-            .await
+            .enqueue_response_cancellable(
+                pending.wire_id,
+                wire_response,
+                Some(pending.cancel_token),
+            )
             .map_err(classify)?;
         drop(gate);
+        let flush_res = self.inner.connection.await_response_flushed(rx).await;
+        self.clear_wire_id_generation_if_current(&wire_key, generation)
+            .await;
+        match flush_res {
+            Ok(()) => {}
+            Err(AcpProtocolError::InvalidMessage { message })
+                if message == "superseded_request" =>
+            {
+                return Err(AntigravityRuntimeError::PendingRequestNotFound {
+                    request_id: request_id.to_owned(),
+                });
+            }
+            Err(error) => return Err(classify(error)),
+        }
         self.emit(
             "user-input.resolved",
             Some(pending.turn_id),
@@ -2446,6 +2634,53 @@ impl AntigravitySessionRuntime {
         }
     }
 
+    async fn clear_wire_id_generation_if_current(&self, wire_key: &str, expected_gen: u64) {
+        let mut gate = self.inner.gate.lock().await;
+        if gate
+            .wire_id_generations
+            .get(wire_key)
+            .is_some_and(|(gen_id, _, _)| *gen_id == expected_gen)
+            && let Some((_, token, _)) = gate.wire_id_generations.remove(wire_key)
+        {
+            // Cancel on cleanup too so any duplicate-ID or unknown-method error frame that
+            // shared this opening's token cannot flush after the opening finishes (#451, #456).
+            token.cancel();
+        }
+    }
+
+    fn spawn_wire_id_generation_cleanup(
+        &self,
+        wire_key: String,
+        generation: u64,
+        rx: tokio::sync::oneshot::Receiver<
+            Result<(), crate::provider::cursor::acp::AcpRequestWriteFailure>,
+        >,
+    ) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _ = rx.await;
+            runtime
+                .clear_wire_id_generation_if_current(&wire_key, generation)
+                .await;
+        });
+    }
+
+    fn advance_wire_id_generation_locked(
+        gate: &mut Gate,
+        wire_key: &str,
+        turn_id: Option<String>,
+    ) -> (u64, tokio_util::sync::CancellationToken) {
+        if let Some((_, prev_token, _)) = gate.wire_id_generations.get(wire_key) {
+            prev_token.cancel();
+        }
+        gate.next_wire_id_generation = gate.next_wire_id_generation.saturating_add(1);
+        let next_gen = gate.next_wire_id_generation;
+        let token = tokio_util::sync::CancellationToken::new();
+        gate.wire_id_generations
+            .insert(wire_key.to_owned(), (next_gen, token.clone(), turn_id));
+        (next_gen, token)
+    }
+
     async fn handle_request(
         &self,
         wire_id: Value,
@@ -2453,48 +2688,75 @@ impl AntigravitySessionRuntime {
         params: Value,
     ) -> Result<(), AntigravityRuntimeError> {
         let connection = &self.inner.connection;
+        let wire_key = wire_id.to_string();
         if method != "session/request_permission" && method != "elicitation/create" {
-            tracing::debug!(provider = PROVIDER, "answered an unknown ACP request");
-            connection
-                .respond_error(
-                    wire_id,
-                    JsonRpcErrorShape {
-                        code: -32601,
-                        message: format!("Method not found: {method}"),
-                        data: None,
-                    },
+            let mut gate = self.inner.gate.lock().await;
+            let (existing_token, gen_and_token) = if let Some(existing) =
+                gate.pending.values().find(|entry| entry.wire_id == wire_id)
+            {
+                (Some(existing.cancel_token.clone()), None)
+            } else {
+                let active_turn = gate.active_turn.clone();
+                (
+                    None,
+                    Some(Self::advance_wire_id_generation_locked(
+                        &mut gate,
+                        &wire_key,
+                        active_turn,
+                    )),
                 )
-                .await?;
+            };
+            let cancel_token =
+                existing_token.or_else(|| gen_and_token.as_ref().map(|(_, token)| token.clone()));
+            tracing::debug!(provider = PROVIDER, "answered an unknown ACP request");
+            let rx = connection.enqueue_response_error_cancellable(
+                wire_id,
+                JsonRpcErrorShape {
+                    code: -32601,
+                    message: format!("Method not found: {method}"),
+                    data: None,
+                },
+                cancel_token,
+            )?;
+            drop(gate);
+            if let Some((generation, _)) = gen_and_token {
+                self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
+            }
             return Ok(());
         }
         // BiBCode never approves by itself, in any mode: full access is the CLI's own `auto`
         // mode, which asks nothing (measured), and any request that still arrives goes to the
         // user. Only a cancel, the user's own, answers `cancelled` for them.
         let mut gate = self.inner.gate.lock().await;
-        if gate
+        if let Some(existing_token) = gate
             .pending
             .values()
-            .any(|pending| pending.wire_id == wire_id)
+            .find(|pending| pending.wire_id == wire_id)
+            .map(|pending| pending.cancel_token.clone())
         {
-            // Checked first: a reply in this id's name would read as the answer to the
-            // outstanding request, which stays bound to its own operation.
+            // Checked and enqueued under `gate`: a reply in this id's name would read as the
+            // answer to the outstanding request, which stays bound to its own operation. Keeping
+            // `gate` locked across enqueue ensures a concurrent real answer can never enqueue
+            // before this refusal frame (#451, #456).
             tracing::warn!(
                 provider = PROVIDER,
                 method = request_label(method),
                 "refused an ACP request reusing an outstanding id"
             );
-            connection
-                .respond_error(
-                    wire_id,
-                    JsonRpcErrorShape {
-                        code: -32600,
-                        message: "Invalid Request: id already in use".to_owned(),
-                        data: None,
-                    },
-                )
-                .await?;
+            drop(connection.enqueue_response_error_cancellable(
+                wire_id,
+                JsonRpcErrorShape {
+                    code: -32600,
+                    message: "Invalid Request: id already in use".to_owned(),
+                    data: None,
+                },
+                Some(existing_token),
+            )?);
             return Ok(());
         }
+        let active_turn_for_wire = gate.active_turn.clone();
+        let (generation, cancel_token) =
+            Self::advance_wire_id_generation_locked(&mut gate, &wire_key, active_turn_for_wire);
         let open_session = gate.session_id.is_some()
             && params.get("sessionId").and_then(Value::as_str) == gate.session_id.as_deref();
         let turn_id = gate
@@ -2510,40 +2772,51 @@ impl AntigravitySessionRuntime {
                 json!({ "outcome": { "outcome": "cancelled" } })
             };
             drop(gate);
-            connection.respond(wire_id, cancel_reply).await?;
+            let rx = connection.enqueue_response_cancellable(
+                wire_id,
+                cancel_reply,
+                Some(cancel_token),
+            )?;
+            self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
             return Ok(());
         };
         if method == "elicitation/create" {
             let mode = params.get("mode").and_then(Value::as_str);
             if mode != Some("form") {
                 drop(gate);
-                connection
-                    .respond_error(
-                        wire_id,
-                        JsonRpcErrorShape {
-                            code: -32602,
-                            message: "Unsupported elicitation mode: only form mode is supported"
-                                .to_owned(),
-                            data: None,
-                        },
-                    )
-                    .await?;
+                let rx = connection.enqueue_response_error_cancellable(
+                    wire_id,
+                    JsonRpcErrorShape {
+                        code: -32602,
+                        message: "Unsupported elicitation mode: only form mode is supported"
+                            .to_owned(),
+                        data: None,
+                    },
+                    Some(cancel_token),
+                )?;
+                self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
                 return Ok(());
             }
             if gate.code_review && mode_for(&gate.runtime_mode, &gate.interaction_mode) == "auto" {
                 drop(gate);
-                connection
-                    .respond(wire_id, json!({ "action": "decline" }))
-                    .await?;
+                let rx = connection.enqueue_response_cancellable(
+                    wire_id,
+                    json!({ "action": "decline" }),
+                    Some(cancel_token),
+                )?;
+                self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
                 return Ok(());
             }
             let parsed = match parse_elicitation_form(&params) {
                 Ok(parsed) => parsed,
                 Err(ElicitationParseError::SecretRequested) => {
                     drop(gate);
-                    connection
-                        .respond(wire_id, json!({ "action": "decline" }))
-                        .await?;
+                    let rx = connection.enqueue_response_cancellable(
+                        wire_id,
+                        json!({ "action": "decline" }),
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
                     self.emit(
                         "runtime.warning",
                         Some(turn_id),
@@ -2556,26 +2829,29 @@ impl AntigravitySessionRuntime {
                 }
                 Err(ElicitationParseError::InvalidSchema(message)) => {
                     drop(gate);
-                    connection
-                        .respond_error(
-                            wire_id,
-                            JsonRpcErrorShape {
-                                code: -32602,
-                                message,
-                                data: None,
-                            },
-                        )
-                        .await?;
+                    let rx = connection.enqueue_response_error_cancellable(
+                        wire_id,
+                        JsonRpcErrorShape {
+                            code: -32602,
+                            message,
+                            data: None,
+                        },
+                        Some(cancel_token),
+                    )?;
+                    self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
                     return Ok(());
                 }
             };
             let request_id = format!("elicitation:{}", Uuid::new_v4());
             let question_summaries =
                 crate::provider::compact_user_input_question_summaries(&parsed.questions);
+            gate.pending.retain(|_, entry| entry.wire_id != wire_id);
             gate.pending.insert(
                 request_id.clone(),
                 PendingRequest {
                     wire_id,
+                    generation,
+                    cancel_token,
                     turn_id: turn_id.clone(),
                     kind: PendingRequestKind::Elicitation {
                         fields: parsed.fields,
@@ -2603,9 +2879,12 @@ impl AntigravitySessionRuntime {
         }
         if gate.code_review && mode_for(&gate.runtime_mode, &gate.interaction_mode) == "auto" {
             drop(gate);
-            connection
-                .respond(wire_id, json!({ "outcome": { "outcome": "cancelled" } }))
-                .await?;
+            let rx = connection.enqueue_response_cancellable(
+                wire_id,
+                json!({ "outcome": { "outcome": "cancelled" } }),
+                Some(cancel_token),
+            )?;
+            self.spawn_wire_id_generation_cleanup(wire_key, generation, rx);
             return Ok(());
         }
         let options = params
@@ -2629,10 +2908,13 @@ impl AntigravitySessionRuntime {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        gate.pending.retain(|_, entry| entry.wire_id != wire_id);
         gate.pending.insert(
             request_id.clone(),
             PendingRequest {
                 wire_id,
+                generation,
+                cancel_token,
                 turn_id: turn_id.clone(),
                 kind: PendingRequestKind::Permission {
                     request_type,

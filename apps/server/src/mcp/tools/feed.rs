@@ -347,10 +347,14 @@ fn transition(row: &TransitionRow) -> Option<Value> {
         "thread.activity-appended" => match row.activity_kind.as_deref()? {
             "approval.requested" => ("approval.requested", None),
             "approval.resolved" => ("approval.resolved", Some("resolved")),
-            "approval.expired" => ("approval.resolved", Some("expired")),
+            "approval.expired" | "provider.approval.respond.failed" => {
+                ("approval.resolved", Some("expired"))
+            }
             "user-input.requested" => ("input.requested", None),
             "user-input.resolved" => ("input.resolved", Some("resolved")),
-            "user-input.expired" => ("input.resolved", Some("expired")),
+            "user-input.expired" | "provider.user-input.respond.failed" => {
+                ("input.resolved", Some("expired"))
+            }
             _ => return None,
         },
         _ => return None,
