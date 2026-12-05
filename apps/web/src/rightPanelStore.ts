@@ -957,9 +957,12 @@ let pendingRightPanelMigrationWrite: {
 } | null = null;
 const fallbackRightPanelMemoryStorage = createMemoryStorage();
 
-function resolveRightPanelStorage(): StateStorage {
+function resolveRightPanelStorage(fallbackStorage: StateStorage): StateStorage {
+  if (typeof window === "undefined" || !("localStorage" in window)) {
+    return fallbackStorage;
+  }
   try {
-    const candidate = typeof window !== "undefined" ? window.localStorage : undefined;
+    const candidate = window.localStorage;
     return isStateStorage(candidate) ? candidate : fallbackRightPanelMemoryStorage;
   } catch {
     return fallbackRightPanelMemoryStorage;
@@ -967,9 +970,10 @@ function resolveRightPanelStorage(): StateStorage {
 }
 
 export function createRightPanelPersistStorage(): PersistStorage<PersistedRightPanelSlice> {
+  const initialStorage = resolveRightPanelStorage(fallbackRightPanelMemoryStorage);
   return {
     getItem: (name) => {
-      const raw = resolveRightPanelStorage().getItem(name);
+      const raw = resolveRightPanelStorage(initialStorage).getItem(name);
       if (typeof raw !== "string") {
         lastReadRightPanelRaw = null;
         return null;
@@ -984,7 +988,7 @@ export function createRightPanelPersistStorage(): PersistStorage<PersistedRightP
     setItem: (name, value) => {
       const nextByThreadKey = value.state.byThreadKey;
       const nextOverflow = value.state.migratedOverflowTerminalIdsByThreadKey;
-      const storage = resolveRightPanelStorage();
+      const storage = resolveRightPanelStorage(initialStorage);
       if (pendingRightPanelMigrationWrite !== null) {
         const isMigrationOnlyWrite =
           pendingRightPanelMigrationWrite.byThreadKey === nextByThreadKey &&
@@ -1018,7 +1022,7 @@ export function createRightPanelPersistStorage(): PersistStorage<PersistedRightP
       };
     },
     removeItem: (name) => {
-      resolveRightPanelStorage().removeItem(name);
+      resolveRightPanelStorage(initialStorage).removeItem(name);
       lastReadRightPanelRaw = null;
       rightPanelMigrationTriggered = false;
       pendingRightPanelMigrationWrite = null;
