@@ -2082,10 +2082,7 @@ async fn opencode_runtime_failure_boundaries_reject_invalid_sessions_and_http_st
             .await
             .is_err()
     );
-    runtime
-        .interrupt_turn()
-        .await
-        .expect("abort request writes");
+    assert!(runtime.interrupt_turn().await.is_err());
     runtime.stop().await.expect("runtime stops");
     server.abort();
 }

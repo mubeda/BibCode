@@ -515,6 +515,7 @@ fn public_repository_api_inventory_is_explicit() {
         "create_fenced_mcp_auth_session",
         "revoke_mcp_credential",
         "live_shell_thread_ids_among",
+        "list_initial_messages_by_thread",
         "list_older_thread_rows",
         "load_capped_shell_snapshot_rows",
         "load_thread_shell_rows",
