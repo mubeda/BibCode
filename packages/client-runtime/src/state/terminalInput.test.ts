@@ -3,7 +3,9 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   createTerminalInputScheduler,
   createTerminalInputSchedulerRegistry,
+  decodeBinaryTerminalInputBase64,
   DEFAULT_MAX_INPUT_FRAME_LENGTH,
+  encodeBinaryTerminalInputBase64,
   terminalInputKey,
 } from "./terminalInput.ts";
 
@@ -744,5 +746,41 @@ describe("createTerminalInputSchedulerRegistry", () => {
     await flush();
     await flush();
     expect(sent).toEqual(["pre", p1, p2, "\r"]);
+  });
+
+  it("never coalesces binary base64 input with utf8 input from the same origin and preserves strict order (#461)", async () => {
+    const sent: Array<[string, string | null | undefined, string | undefined]> = [];
+    const scheduler = createTerminalInputScheduler({
+      maxInFlight: 16,
+      send: async (data, origin, encoding) => {
+        sent.push([data, origin, encoding]);
+        return { ok: true };
+      },
+    });
+    const rawByte0x84 = encodeBinaryTerminalInputBase64("\u0084");
+    const rawByte0x85 = encodeBinaryTerminalInputBase64("\u0085");
+    scheduler.enqueue("a", "claim", "utf8");
+    scheduler.enqueue(rawByte0x84, "claim", "base64");
+    scheduler.enqueue(rawByte0x85, "claim", "base64");
+    scheduler.enqueue("b", "claim", "utf8");
+    await flush();
+    expect(sent).toEqual([
+      ["a", "claim", "utf8"],
+      [rawByte0x84, "claim", "base64"],
+      [rawByte0x85, "claim", "base64"],
+      ["b", "claim", "utf8"],
+    ]);
+  });
+
+  it("rejects malformed standard base64 in decodeBinaryTerminalInputBase64 instead of echoing literal text (#461)", () => {
+    expect(decodeBinaryTerminalInputBase64("G1tNYCEj")).toBe("\u001b[M`!#");
+    expect(decodeBinaryTerminalInputBase64("hA==")).toBe("\u0084");
+    expect(decodeBinaryTerminalInputBase64("bad!")).toBeNull();
+    expect(decodeBinaryTerminalInputBase64("A")).toBeNull();
+    expect(decodeBinaryTerminalInputBase64("YQ")).toBeNull();
+    expect(decodeBinaryTerminalInputBase64("YWI")).toBeNull();
+    expect(decodeBinaryTerminalInputBase64("A=AA")).toBeNull();
+    // Non-zero pad bits (0x84 is "hA==", "hB==" has non-zero trailing pad bits).
+    expect(decodeBinaryTerminalInputBase64("hB==")).toBeNull();
   });
 });

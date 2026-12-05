@@ -1684,11 +1684,20 @@ dimensions instead of fitting their container. A mirror whose box is smaller
 than the owner's grid scales the xterm element with a CSS transform by
 `min(fit cols / cols, fit rows / rows)`, its fit measured at full size, so the
 whole grid stays visible and the claimable fit is unaffected; it never scales
-up. The floor is 0.5: below it the mount scrolls and is pinned to the bottom
-rows, with a negative bottom margin giving the element its scaled scroll
+up. The floor is 0.5: below it the mount becomes scrollable and starts at the
+bottom rows on entry (preserving the user's scroll offset across subsequent
+relayouts), with a negative bottom margin giving the element its scaled scroll
 height. xterm maps the mouse to cells at full size, so a scaled element has
-`pointer-events: none`: clicks, hover, wheel and mouse reports reach the mount,
-whose pointerdown claims and focuses xterm, and never xterm's cells. The mount
+`pointer-events: none`: clicks, hover, wheel, and mouse reports reach the mount,
+whose pointerdown claims and focuses xterm, and never xterm's cells. On a
+scaled mirror, wheel events follow xterm's priority: in wheel-capable
+mouse-tracking modes (`vt200`/`drag`/`any`) they translate pointer coordinates
+by `1 / mirrorScale`, emit the mouse wheel report through xterm (delivering
+binary `onBinary` reports byte-preservingly via `encoding: "base64"`), and claim
+size; in alternate-buffer mode under `none` or `x10` they emit cursor-key
+sequences; in normal-buffer mode under `none` or `x10` they scroll xterm's
+scrollback locally without claiming size and hand off natively to the
+overflowing mount once xterm reaches its scrollback boundary. The mount
 cancels a mousedown outside xterm's element, whose default would move focus off
 xterm, and **Fit to this window** focuses the terminal when it sends a claim,
 since that hides its button. Only a
@@ -3679,9 +3688,12 @@ See [RPC and orchestration](./rpc-and-orchestration.md) and
   (`id: "pullRequest"`) per thread with an optional selected request (`number`,
   `provider`, `tab`, and originating checkout `cwd`), with no new server
   contract. With no selection, the surface renders the embedded
-  `PullRequestsPanel` list; selecting a request swaps to `PullRequestsDetailView`
-  scoped to that checkout, and **Back** returns to the embedded list (or to
-  `pipelines` when opened from a pipeline MR link). The detail view and its file
+  `PullRequestsPanel` list (or the inline Create PR/MR review surface when
+  opened from Source Control, with its lifted draft in `rightPanelStore` so
+  edits survive tab switches); selecting a request swaps to
+  `PullRequestsDetailView` scoped to that checkout, and **Back** returns to the
+  embedded list (or to `pipelines` when opened from a pipeline MR link, or to
+  `sourceControl` when opened from Source Control). The detail view and its file
   links read a `PullRequestsNavigation` (methods only) from React context
   instead of the router: the full page provides `PullRequestsRouteNavigation`
   (URLs unchanged), the panel a store adapter (tab, revert-opens-in-place,
@@ -3695,11 +3707,13 @@ See [RPC and orchestration](./rpc-and-orchestration.md) and
   `bibcode:changed-files-nav-width`. Its paint is clamped to the detail's live
   width, leaving room for the diffs, without rewriting the stored preference;
   only a drag that moves, a divider key, or the double-click reset commits.
-  A request opens in the panel from the Source Control create dialog's **Done**
-  and the panel's **Open MR in panel** items, from embedded Pipelines and Git
-  Manager PR links, and from the full page's **Open beside a thread…**; the
-  first two are gated by `canOpenPullRequestInPanel` (Pull Requests setting on,
-  not Bitbucket or Azure DevOps). Persisted `pullRequest` entries are validated
+  A request opens in the panel from Source Control's inline Create / modal
+  fallback **Done** and **View MR/PR** items, from chat Git actions **Done**,
+  from embedded Pipelines and Git Manager PR links, and from the full page's
+  **Open beside a thread…**; Source Control inline Create, **View MR/PR**, and
+  chat Git actions **Done** are gated by `canShowPullRequestInPanel` (Pull
+  Requests setting on, server `pullRequestsReads` capability, and a supported
+  host — not Bitbucket or Azure DevOps). Persisted `pullRequest` entries are validated
   on load, so a corrupted one drops without losing the thread's other surfaces.
 - The Diff panel's Compare file list reuses `useResizableWidth`, persisting its
   width in `bibcode:diff-compare-file-list-width`. It clamps the painted width

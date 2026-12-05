@@ -279,6 +279,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
           input.data,
           yield* Effect.context(),
           input.userInputClaim,
+          input.encoding,
         );
       }),
     }),

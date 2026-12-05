@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use futures_util::SinkExt as _;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -52,8 +53,20 @@ type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct RecordingPty {
     identity: ProcessIdentity,
     writes: Mutex<Vec<String>>,
+    raw_writes: Mutex<Vec<Vec<u8>>>,
+    write_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
     output: broadcast::Sender<String>,
     exit: watch::Sender<Option<PtyExit>>,
+}
+
+impl RecordingPty {
+    fn wait_if_gated(&self) {
+        let (lock, cvar) = &*self.write_gate;
+        let mut paused = lock.lock().expect("write gate");
+        while *paused {
+            paused = cvar.wait(paused).expect("write gate wait");
+        }
+    }
 }
 
 impl PtyProcess for RecordingPty {
@@ -66,7 +79,24 @@ impl PtyProcess for RecordingPty {
     }
 
     fn write(&self, data: &str) -> Result<(), String> {
+        self.wait_if_gated();
         self.writes.lock().expect("writes").push(data.to_owned());
+        self.raw_writes
+            .lock()
+            .expect("raw_writes")
+            .push(data.as_bytes().to_vec());
+        Ok(())
+    }
+
+    fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+        self.wait_if_gated();
+        self.raw_writes
+            .lock()
+            .expect("raw_writes")
+            .push(data.to_vec());
+        if let Ok(text) = std::str::from_utf8(data) {
+            self.writes.lock().expect("writes").push(text.to_owned());
+        }
         Ok(())
     }
 
@@ -109,6 +139,25 @@ impl RecordingBackend {
             .map(|process| process.writes.lock().expect("writes").clone())
             .unwrap_or_default()
     }
+
+    fn raw_writes(&self) -> Vec<Vec<u8>> {
+        self.process
+            .lock()
+            .expect("process")
+            .as_ref()
+            .map(|process| process.raw_writes.lock().expect("raw_writes").clone())
+            .unwrap_or_default()
+    }
+
+    fn set_writes_paused(&self, paused: bool) {
+        if let Some(process) = self.process.lock().expect("process").as_ref() {
+            let (lock, cvar) = &*process.write_gate;
+            *lock.lock().expect("write gate") = paused;
+            if !paused {
+                cvar.notify_all();
+            }
+        }
+    }
 }
 
 impl PtyBackend for RecordingBackend {
@@ -122,6 +171,8 @@ impl PtyBackend for RecordingBackend {
                 started_at: NEXT.fetch_add(1, Ordering::Relaxed),
             },
             writes: Mutex::new(Vec::new()),
+            raw_writes: Mutex::new(Vec::new()),
+            write_gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             output,
             exit,
         });
@@ -542,6 +593,165 @@ async fn input_says_who_produced_it_and_a_malformed_origin_is_refused() {
             .await,
     );
     assert_eq!(fixture.backend.writes(), ["a", "a", "b"]);
+    fixture.shutdown().await;
+}
+
+/// Ordered `terminal.writeInput` and legacy `terminal.write` deliver raw bytes from `encoding: "base64"`
+/// directly to the PTY in strict sequence order without UTF-8 corruption (#461).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binary_base64_input_delivers_exact_raw_bytes_in_order_without_utf8_corruption() {
+    let mut fixture = Fixture::start().await;
+    let input = fixture.begin_input(0).await;
+
+    let mut frame0 = Fixture::frame(&input, 0, "a");
+    frame0["encoding"] = json!("utf8");
+    let mut frame1 = Fixture::frame(&input, 1, "hA==");
+    frame1["encoding"] = json!("base64");
+    let frame2 = Fixture::frame(&input, 2, "b");
+
+    success(fixture.request("terminal.writeInput", frame0).await);
+    success(fixture.request("terminal.writeInput", frame1).await);
+    success(fixture.request("terminal.writeInput", frame2).await);
+
+    // Legacy `terminal.write` also delivers exact VT200 col-100 bytes `[0x1b, '[', 'M', '`', 0x84, '#']`.
+    success(
+        fixture
+            .request(
+                "terminal.write",
+                json!({
+                    "threadId": THREAD,
+                    "terminalId": TERMINAL,
+                    "data": "G1tNYIQj",
+                    "encoding": "base64",
+                }),
+            )
+            .await,
+    );
+
+    assert_eq!(
+        fixture.backend.raw_writes(),
+        vec![
+            vec![0x61],
+            vec![0x84],
+            vec![0x62],
+            vec![0x1b, b'[', b'M', b'`', 0x84, b'#'],
+        ]
+    );
+
+    // Invalid base64 and oversized legacy base64 return declared RPC errors without writing to the PTY.
+    let legacy_invalid = failure(
+        fixture
+            .request(
+                "terminal.write",
+                json!({
+                    "threadId": THREAD,
+                    "terminalId": TERMINAL,
+                    "data": "not!valid!base64",
+                    "encoding": "base64",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        legacy_invalid["_tag"], "TerminalWriteError",
+        "{legacy_invalid}"
+    );
+
+    let legacy_oversized = failure(
+        fixture
+            .request(
+                "terminal.write",
+                json!({
+                    "threadId": THREAD,
+                    "terminalId": TERMINAL,
+                    "data": "A".repeat(87_388),
+                    "encoding": "base64",
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        legacy_oversized["_tag"], "TerminalWriteError",
+        "{legacy_oversized}"
+    );
+
+    let mut ordered_invalid = Fixture::frame(&input, 3, "not!valid!base64");
+    ordered_invalid["encoding"] = json!("base64");
+    let ordered_invalid_err = failure(
+        fixture
+            .request("terminal.writeInput", ordered_invalid)
+            .await,
+    );
+    assert_eq!(
+        ordered_invalid_err["_tag"], "TerminalInputError",
+        "{ordered_invalid_err}"
+    );
+    assert_eq!(
+        ordered_invalid_err["code"], "write",
+        "{ordered_invalid_err}"
+    );
+
+    // Start a fresh lease for oversized base64 capacity rejection, then pasteStage rejection.
+    let input2 = fixture.begin_input(1).await;
+    let mut ordered_oversized = Fixture::frame(&input2, 0, &"A".repeat(16 * 1024 + 4));
+    ordered_oversized["encoding"] = json!("base64");
+    let ordered_oversized_err = failure(
+        fixture
+            .request("terminal.writeInput", ordered_oversized)
+            .await,
+    );
+    assert_eq!(
+        ordered_oversized_err["_tag"], "TerminalInputError",
+        "{ordered_oversized_err}"
+    );
+    assert_eq!(
+        ordered_oversized_err["code"], "capacity",
+        "{ordered_oversized_err}"
+    );
+
+    let input3 = fixture.begin_input(2).await;
+    let mut bad_paste = Fixture::frame(&input3, 0, "hA==");
+    bad_paste["encoding"] = json!("base64");
+    bad_paste["pasteStage"] = json!("chunk");
+    failure(fixture.request("terminal.writeInput", bad_paste).await);
+
+    assert_eq!(fixture.backend.raw_writes().len(), 4);
+
+    // A valid legacy binary write (48 KiB raw = 65,536 base64 chars, within `TerminalWriteInput`
+    // wire limit) rejected by a full 1 MiB writer queue maps to declared `TerminalWriteError`.
+    fixture.backend.set_writes_paused(true);
+    let chunk_48k_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x84_u8; 48 * 1024]);
+    assert_eq!(chunk_48k_b64.len(), 65_536);
+    let mut overflow_error = None;
+    for _ in 0..32 {
+        fixture
+            .send(
+                "terminal.write",
+                json!({
+                    "threadId": THREAD,
+                    "terminalId": TERMINAL,
+                    "data": chunk_48k_b64,
+                    "encoding": "base64",
+                }),
+            )
+            .await;
+        if let Ok(reply) = tokio::time::timeout(Duration::from_millis(20), fixture.reply()).await {
+            overflow_error = Some(failure(reply));
+            break;
+        }
+    }
+    fixture.backend.set_writes_paused(false);
+    let overflow_error =
+        overflow_error.expect("filling the 1 MiB PTY writer queue rejects a write");
+    assert_eq!(
+        overflow_error["_tag"], "TerminalWriteError",
+        "{overflow_error}"
+    );
+    assert_eq!(
+        overflow_error["cause"],
+        "The terminal's program is not reading its input, and its input queue is full.",
+        "{overflow_error}"
+    );
     fixture.shutdown().await;
 }
 

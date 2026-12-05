@@ -83,6 +83,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   terminalOrderedInput: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** `terminal.writeInput` accepts optional `pasteStage` (`"chunk"` | `"commit"`) to assemble multi-frame bracketed pastes atomically before writing to the PTY (#431). */
   terminalPasteAssembly: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** `terminal.write` and `terminal.writeInput` accept optional `encoding: "base64"` for raw byte-preserving binary PTY input (#461). */
+  terminalBinaryInput: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   terminalSizeOwnership: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Terminal writes and input frames accept `userInputClaim` (#348). */
   terminalUserInputClaim: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),

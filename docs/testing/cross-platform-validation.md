@@ -294,8 +294,16 @@ A lone window and an equal-size mirror must show no size notice. A
 different-size mirror explains that it is **Sized for another window** and
 offers **Fit to this window**. A mirror smaller than the owner shows the whole
 grid scaled down, with the scale in the notice, its last row inside its box;
-under half size it scrolls, pinned to the bottom rows. Its first click takes the
-size and must not reach the program. A larger mirror shows the grid at normal
+under the 0.5 readability floor the mount enters scrolled to the bottom rows
+(preserving user scroll position across relayouts) so both row 1 and the last
+row remain reachable. Wheel events on a scaled mirror scroll xterm's normal
+scrollback locally without claiming size and hand off to native mount scrolling
+at xterm's scrollback boundary; in wheel-capable mouse-tracking modes
+(`vt200`/`drag`/`any`), wheel events report inverse-scaled cell coordinates
+(with binary `onBinary` reports delivered byte-preservingly) and trigger size
+takeover, while under `none` or `x10` in the alternate buffer they send cursor
+keys (and in the normal buffer they scroll scrollback locally). Its first click takes the size
+and must not reach the program. A larger mirror shows the grid at normal
 size. Refocus an idle mirror window without clicking or typing in it (switch
 to it from the keyboard, or wake the display): it must not take the size. Dismiss the notice with its labeled button using
 pointer and keyboard. It must remain hidden through layout changes, unchanged
@@ -3178,17 +3186,22 @@ starts.
     may run only the read-only defaults and picker reads. Cancel it and
     confirm the branch, its upstream, and the forge are unchanged. From Source Control, **Push & create PR/MR** and its
     Create menu action must push an unpublished branch first, then open the
-    dialog with that branch selected as the source and listed among the origin
-    branches; a rejected push must show an error and leave the dialog closed, and
-    cancelling the dialog after the push must not create a request. After the
-    request is created or found, **Done** in the dialog opened from Source
-    Control must open or update the singleton **Pull requests** right-panel
+    Create PR/MR review surface inside the **Pull requests** right-panel tab
+    (with **Back to Source Control** returning to Source Control, and switching
+    tabs preserving form edits and in-flight progress) whenever **Pull requests**
+    is enabled and the host is supported, falling back to the modal dialog when
+    **Pull requests** is off in Settings or the host is Bitbucket or Azure DevOps.
+    That branch must be selected as the source and listed among the origin
+    branches; a rejected push must show an error and leave the review surface
+    closed, and cancelling after the push must not create a request. After the
+    request is created or found, **Done** in the Source Control flow or the chat
+    Git action must open or update the singleton **Pull requests** right-panel
     surface beside the thread with that request selected (opening a second
     request replaces the selection in the same surface; Done again does not
-    duplicate it), unless the host is Bitbucket or
-    Azure DevOps or **Pull requests** is off in Settings, where Done only closes
-    the dialog; **Done** from the chat Git action, the Pull Requests page or the
-    Git Manager only closes the dialog. A branch
+    duplicate it), unless the host is Bitbucket or Azure DevOps or
+    **Pull requests** is off in Settings, where Done only closes the dialog;
+    **Done** from the Pull Requests page or the Git Manager only closes the
+    dialog. A branch
     created with `git checkout -b feature origin/main` (upstream `origin/main`)
     must open the dialog without a push and publish `origin/feature` only when
     the request is created. Plain **Push** on such a branch must publish

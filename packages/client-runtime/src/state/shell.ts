@@ -45,15 +45,19 @@ export type EnvironmentAvailabilityStatus =
   | "unavailable"
   | "configuration-error";
 
+export type EnvironmentDegradedCause = "disconnected" | "reconnecting" | "sync-error";
+
 export interface EnvironmentShellState {
   readonly snapshot: Option.Option<OrchestrationShellSnapshot>;
   readonly status: EnvironmentAvailabilityStatus;
+  readonly degradedCause?: EnvironmentDegradedCause | null;
   readonly error: Option.Option<string>;
 }
 
 const EMPTY_SHELL_STATE: EnvironmentShellState = {
   snapshot: Option.none(),
   status: "starting",
+  degradedCause: null,
   error: Option.none(),
 };
 
@@ -89,6 +93,31 @@ export function resolveEnvironmentAvailabilityStatus(input: {
     case "offline":
     case "backoff":
       return cachedAvailabilityStatus(snapshot);
+  }
+}
+
+export function resolveEnvironmentDegradedCause(input: {
+  readonly connection: SupervisorConnectionState;
+  readonly snapshot: Option.Option<OrchestrationShellSnapshot>;
+  readonly status: EnvironmentAvailabilityStatus;
+}): EnvironmentDegradedCause | null {
+  if (input.status === "unavailable" && input.connection.phase === "connected") {
+    return "sync-error";
+  }
+  if (input.status !== "degraded" || Option.isNone(input.snapshot)) {
+    return null;
+  }
+  switch (input.connection.phase) {
+    case "connecting":
+      return "reconnecting";
+    case "connected":
+      return "sync-error";
+    case "available":
+    case "offline":
+    case "backoff":
+      return "disconnected";
+    case "blocked":
+      return null;
   }
 }
 
@@ -184,10 +213,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   const state = yield* SubscriptionRef.make<EnvironmentShellState>({
     snapshot: cachedSnapshot,
     status: Option.isSome(cachedSnapshot) ? "degraded" : "starting",
+    degradedCause: Option.isSome(cachedSnapshot) ? "disconnected" : null,
     error: Option.none(),
   });
   const stateLock = yield* Semaphore.make(1);
   const authority = yield* Ref.make<{
+    readonly session: RpcSession;
+    readonly generation: number;
+  } | null>(null);
+  const streamErrorSession = yield* Ref.make<{
     readonly session: RpcSession;
     readonly generation: number;
   } | null>(null);
@@ -230,21 +264,46 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     if (!authorityIsCurrent) {
       yield* Ref.set(authority, null);
     }
+    const currentStreamError = yield* Ref.get(streamErrorSession);
+    const streamErrorIsCurrent =
+      connection.phase === "connected" &&
+      activeSession !== null &&
+      currentStreamError?.session === activeSession &&
+      currentStreamError.generation === connection.generation;
+    if (!streamErrorIsCurrent) {
+      yield* Ref.set(streamErrorSession, null);
+    }
     yield* SubscriptionRef.update(state, (current) => {
+      if (streamErrorIsCurrent) {
+        const status = cachedAvailabilityStatus(current.snapshot);
+        const degradedCause = "sync-error" as const;
+        const error = Option.some(SHELL_SYNCHRONIZATION_ERROR_MESSAGE);
+        return current.status === status &&
+          (current.degradedCause ?? null) === degradedCause &&
+          Option.getOrNull(current.error) === Option.getOrNull(error)
+          ? current
+          : { ...current, status, degradedCause, error };
+      }
       const status = resolveEnvironmentAvailabilityStatus({
         connection,
         snapshot: current.snapshot,
         currentStatus:
           authorityIsCurrent || current.status !== "live" ? current.status : "synchronizing",
       });
+      const degradedCause = resolveEnvironmentDegradedCause({
+        connection,
+        snapshot: current.snapshot,
+        status,
+      });
       const error =
         connection.phase === "blocked" && connection.lastFailure !== null
           ? Option.some(connection.lastFailure.message)
           : Option.none<string>();
       return current.status === status &&
+        (current.degradedCause ?? null) === degradedCause &&
         Option.getOrNull(current.error) === Option.getOrNull(error)
         ? current
-        : { ...current, status, error };
+        : { ...current, status, degradedCause, error };
     });
   });
   const setStreamError = (generation: number, session: RpcSession, error: unknown) =>
@@ -266,11 +325,16 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
               return;
             }
             yield* Ref.set(authority, null);
-            yield* SubscriptionRef.update(state, (current) => ({
-              ...current,
-              status: cachedAvailabilityStatus(current.snapshot),
-              error: Option.some(SHELL_SYNCHRONIZATION_ERROR_MESSAGE),
-            }));
+            yield* Ref.set(streamErrorSession, { session, generation });
+            yield* SubscriptionRef.update(state, (current) => {
+              const status = cachedAvailabilityStatus(current.snapshot);
+              return {
+                ...current,
+                status,
+                degradedCause: "sync-error" as const,
+                error: Option.some(SHELL_SYNCHRONIZATION_ERROR_MESSAGE),
+              };
+            });
           }),
         ),
       ),
@@ -352,9 +416,11 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     offShellThreads.onShellItem(environmentId, item);
 
     yield* Ref.set(authority, { session, generation });
+    yield* Ref.set(streamErrorSession, null);
     yield* SubscriptionRef.set(state, {
       snapshot: Option.some(nextSnapshot),
       status: "live",
+      degradedCause: null,
       error: Option.none(),
     });
     yield* Queue.offer(persistence, nextSnapshot);
@@ -463,6 +529,7 @@ export interface EnvironmentShellSummary {
 export interface EnvironmentShellAvailability {
   readonly environmentId: EnvironmentId;
   readonly status: EnvironmentAvailabilityStatus;
+  readonly degradedCause?: EnvironmentDegradedCause | null;
   readonly hasSnapshot: boolean;
   readonly error: string | null;
 }
@@ -503,6 +570,7 @@ function shellSummariesEqual(
         candidate !== undefined &&
         status.environmentId === candidate.environmentId &&
         status.status === candidate.status &&
+        (status.degradedCause ?? null) === (candidate.degradedCause ?? null) &&
         status.hasSnapshot === candidate.hasSnapshot &&
         status.error === candidate.error
       );
@@ -556,6 +624,9 @@ export function createEnvironmentShellSummaryAtom(input: {
       statuses.push({
         environmentId,
         status: state.status,
+        ...(state.degradedCause !== undefined && state.degradedCause !== null
+          ? { degradedCause: state.degradedCause }
+          : {}),
         hasSnapshot: Option.isSome(state.snapshot),
         error: Option.getOrNull(state.error),
       });

@@ -174,6 +174,14 @@ pub trait PtyProcess: fmt::Debug + Send + Sync {
         false
     }
     fn write(&self, data: &str) -> Result<(), String>;
+    /// Writes arbitrary raw bytes (for example, default-encoded VT200 mouse reports with bytes
+    /// `>= 0x80` from xterm `onBinary`) directly to the PTY without UTF-8 re-encoding (#461).
+    fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+        match std::str::from_utf8(data) {
+            Ok(text) => self.write(text),
+            Err(_) => Err("binary PTY write is not supported by this backend".to_owned()),
+        }
+    }
     fn resize(&self, cols: u16, rows: u16) -> Result<(), String>;
     /// The PTY refused the last size it was asked for, so it is not at the size the manager
     /// records: an equal request must be sent again rather than treated as a no-op (#348).
@@ -1265,11 +1273,18 @@ impl PtyProcess for PortablePtyProcess {
             return Ok(());
         }
 
+        self.write_bytes(data.as_bytes())
+    }
+
+    fn write_bytes(&self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let mut writer = match self.writer.lock() {
             Ok(writer) => writer,
             Err(error) => return Err(error.to_string()),
         };
-        if let Err(error) = writer.write_all(data.as_bytes()) {
+        if let Err(error) = writer.write_all(data) {
             return Err(error.to_string());
         }
         match writer.flush() {

@@ -5,11 +5,17 @@ import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@bibcode/contract
 import { panelProviderLabel } from "../../../centerPanelAdoption";
 import { HOST_SURFACE_ID } from "../../../centerPanelStore";
 import type { InboxCategory } from "../../../uiStateStore";
-import type { AgentGroupId, AgentRow } from "../agentsSection.logic";
+import type { AgentGroupId, AgentRow, AgentUnknownReason } from "../agentsSection.logic";
 
 /** The fields of an `AgentRow` the Inbox's pure logic reads. */
 export type InboxAgentRowFields = Pick<AgentRow, "key" | "ref" | "group" | "terminalId"> & {
-  readonly shell: Pick<AgentRow["shell"], "kind" | "hostThreadId" | "title" | "updatedAt">;
+  readonly unknownReason?: AgentUnknownReason | null;
+  readonly lastKnownGroup?: AgentGroupId | null;
+  readonly shell: Pick<AgentRow["shell"], "kind" | "hostThreadId" | "title" | "updatedAt"> & {
+    readonly session?: { readonly status: string } | null;
+    readonly hasPendingApprovals?: boolean;
+    readonly hasPendingUserInput?: boolean;
+  };
 };
 
 export interface InboxCategoryDefinition {
@@ -70,6 +76,87 @@ export function selectInboxRows<Row extends InboxAgentRowFields>(
   return selected.sort(compareByRecentActivity);
 }
 
+/** The unknown-status rows, most recent activity first. */
+export function selectInboxUnknownRows<Row extends InboxAgentRowFields>(
+  rows: ReadonlyArray<Row>,
+): ReadonlyArray<Row> {
+  return rows.filter((row) => row.group === "unknown").sort(compareByRecentActivity);
+}
+
+export interface InboxUnknownSummary {
+  readonly total: number;
+  readonly offline: number;
+  readonly offlineLastWorking: number;
+  readonly stale: number;
+  readonly unavailable: number;
+  readonly message: string;
+}
+
+function isLastKnownWorking(row: InboxAgentRowFields): boolean {
+  if (row.lastKnownGroup !== undefined) {
+    return row.lastKnownGroup === "working";
+  }
+  if (row.terminalId !== null) return false;
+  if (row.shell.hasPendingApprovals || row.shell.hasPendingUserInput) return false;
+  const status = row.shell.session?.status;
+  return status === "running" || status === "starting";
+}
+
+/**
+ * Reconciles `All Agents` with `Needs Attention` + `Working` + `Done` by summarizing
+ * every `unknown` row and why its live status is unverified (#449).
+ */
+export function summarizeInboxUnknownRows(
+  rows: ReadonlyArray<InboxAgentRowFields>,
+): InboxUnknownSummary | null {
+  let total = 0;
+  let offline = 0;
+  let offlineLastWorking = 0;
+  let stale = 0;
+  let unavailable = 0;
+  for (const row of rows) {
+    if (row.group !== "unknown") continue;
+    total += 1;
+    if (row.unknownReason === "offline") {
+      offline += 1;
+      if (isLastKnownWorking(row)) offlineLastWorking += 1;
+    } else if (row.unknownReason === "stale") {
+      stale += 1;
+    } else if (row.unknownReason === "unavailable") {
+      unavailable += 1;
+    }
+  }
+  if (total === 0) return null;
+
+  const parts: string[] = [];
+  if (offline > 0) {
+    if (offlineLastWorking === offline) {
+      parts.push(`${offline} offline, last known: working`);
+    } else if (offlineLastWorking > 0) {
+      parts.push(`${offline} offline (${offlineLastWorking} last known: working)`);
+    } else {
+      parts.push(`${offline} offline`);
+    }
+  }
+  if (stale > 0) {
+    parts.push(`${stale} no update`);
+  }
+  if (unavailable > 0) {
+    parts.push(`${unavailable} status unavailable`);
+  }
+  const hasInlineComma = parts.some((part) => part.includes(","));
+  const breakdown = parts.length > 0 ? ` (${parts.join(hasInlineComma ? "; " : ", ")})` : "";
+  const subject = total === 1 ? "1 agent has" : `${total} agents have`;
+  return {
+    total,
+    offline,
+    offlineLastWorking,
+    stale,
+    unavailable,
+    message: `${subject} unknown status${breakdown}`,
+  };
+}
+
 /**
  * How far the agent lists can be trusted. `partial` covers an offline,
  * reconnecting or still-synchronizing environment (its rows may be missing or
@@ -98,17 +185,17 @@ export interface InboxEnvironmentInfo {
 }
 
 /**
- * Environment states whose data needs the user (storage moved, recovery, a
- * configuration error, or a degraded sync), as opposed to a lost connection.
+ * Environment states whose data needs the user (storage moved, recovery, or a
+ * configuration error), as opposed to a lost connection. Cached `"degraded"`
+ * states are classified by their explicit `degradedCause` when present.
  */
 const NEEDS_ATTENTION_STATUSES: ReadonlySet<string> = new Set([
-  "degraded",
   "storage-changed",
   "recovery-required",
   "configuration-error",
 ]);
 
-/** Why the lists are partial, most actionable first. */
+/** Why the lists are partial, most actionable first, naming every non-live environment (#449). */
 export type InboxPartialReason =
   | { readonly kind: "catalog" }
   | {
@@ -116,11 +203,14 @@ export type InboxPartialReason =
       readonly labels: ReadonlyArray<string>;
       /** The first such environment, which the action selects in Environments. */
       readonly environmentId: EnvironmentId;
+      readonly offlineLabels?: ReadonlyArray<string>;
+      readonly reconnectingLabels?: ReadonlyArray<string>;
     }
   | {
       readonly kind: "offline";
       readonly labels: ReadonlyArray<string>;
       readonly allRemote: boolean;
+      readonly reconnectingLabels?: ReadonlyArray<string>;
     }
   | { readonly kind: "reconnecting"; readonly labels: ReadonlyArray<string> };
 
@@ -136,31 +226,48 @@ export function resolveInboxPartialReason(
   for (const status of summary.statuses) {
     if (status.status === "live" && status.hasSnapshot) continue;
     const info = environmentById.get(status.environmentId) ?? { label: "", remote: false };
-    if (NEEDS_ATTENTION_STATUSES.has(status.status)) {
+    if (status.status === "degraded") {
+      if (status.degradedCause === "disconnected") {
+        offline.push(info);
+      } else if (status.degradedCause === "reconnecting") {
+        reconnecting.push(info);
+      } else {
+        needsAttention.push({ environmentId: status.environmentId, label: info.label });
+      }
+    } else if (NEEDS_ATTENTION_STATUSES.has(status.status)) {
       needsAttention.push({ environmentId: status.environmentId, label: info.label });
     } else if (status.status === "unavailable") {
-      offline.push(info);
+      if (status.degradedCause === "sync-error") {
+        needsAttention.push({ environmentId: status.environmentId, label: info.label });
+      } else {
+        offline.push(info);
+      }
     } else {
       reconnecting.push(info);
     }
   }
+  const offlineLabels = offline.map((info) => info.label);
+  const reconnectingLabels = reconnecting.map((info) => info.label);
   const [firstNeedingAttention] = needsAttention;
   if (firstNeedingAttention !== undefined) {
     return {
       kind: "needs-attention",
       labels: needsAttention.map((entry) => entry.label),
       environmentId: firstNeedingAttention.environmentId,
+      ...(offlineLabels.length > 0 ? { offlineLabels } : {}),
+      ...(reconnectingLabels.length > 0 ? { reconnectingLabels } : {}),
     };
   }
   if (offline.length > 0) {
     return {
       kind: "offline",
-      labels: offline.map((info) => info.label),
+      labels: offlineLabels,
       allRemote: offline.every((info) => info.remote),
+      ...(reconnectingLabels.length > 0 ? { reconnectingLabels } : {}),
     };
   }
   if (reconnecting.length > 0) {
-    return { kind: "reconnecting", labels: reconnecting.map((info) => info.label) };
+    return { kind: "reconnecting", labels: reconnectingLabels };
   }
   return null;
 }
@@ -176,10 +283,29 @@ export interface InboxPartialNotice {
   readonly action: InboxPartialAction | null;
 }
 
-function serversPhrase(labels: ReadonlyArray<string>, state: string): string {
-  return labels.length === 1
-    ? `${labels[0] || "A server"} ${state}, so its agents`
-    : `${labels.length} servers ${state.replace(/^is /u, "are ").replace(/^needs /u, "need ")}, so their agents`;
+function formatServerList(labels: ReadonlyArray<string>): string {
+  const named = labels.map((label) => label.trim()).filter((label) => label.length > 0);
+  if (named.length === 0) {
+    return labels.length === 1 ? "A server" : `${labels.length} servers`;
+  }
+  if (named.length === 1) return named[0]!;
+  if (named.length === 2) return `${named[0]} and ${named[1]}`;
+  return `${named.slice(0, -1).join(", ")}, and ${named[named.length - 1]}`;
+}
+
+function serverStateClause(labels: ReadonlyArray<string>, singularState: string): string {
+  const subject = formatServerList(labels);
+  const state =
+    labels.length === 1
+      ? singularState
+      : singularState.replace(/^is /u, "are ").replace(/^needs /u, "need ");
+  return `${subject} ${state}`;
+}
+
+function joinClauses(clauses: ReadonlyArray<string>): string {
+  if (clauses.length <= 1) return clauses[0] ?? "";
+  if (clauses.length === 2) return `${clauses[0]}, and ${clauses[1]}`;
+  return `${clauses.slice(0, -1).join("; ")}; and ${clauses[clauses.length - 1]}`;
 }
 
 export function describeInboxPartialReason(reason: InboxPartialReason): InboxPartialNotice {
@@ -189,27 +315,49 @@ export function describeInboxPartialReason(reason: InboxPartialReason): InboxPar
         message: "Saved servers couldn't be read, so their agents aren't listed.",
         action: { to: "diagnostics", label: "Diagnostics" },
       };
-    case "needs-attention":
+    case "needs-attention": {
+      const clauses = [serverStateClause(reason.labels, "needs attention")];
+      if (reason.offlineLabels && reason.offlineLabels.length > 0) {
+        clauses.push(serverStateClause(reason.offlineLabels, "is not connected"));
+      }
+      if (reason.reconnectingLabels && reason.reconnectingLabels.length > 0) {
+        clauses.push(serverStateClause(reason.reconnectingLabels, "is reconnecting"));
+      }
+      const totalServers =
+        reason.labels.length +
+        (reason.offlineLabels?.length ?? 0) +
+        (reason.reconnectingLabels?.length ?? 0);
+      const pronoun = totalServers === 1 ? "its" : "their";
       return {
-        message: `${serversPhrase(reason.labels, "needs attention")} may be missing or out of date.`,
+        message: `${joinClauses(clauses)}, so ${pronoun} agents may be missing or out of date.`,
         action: {
           to: "environment",
           environmentId: reason.environmentId,
           label: "Show in Environments",
         },
       };
-    case "offline":
+    }
+    case "offline": {
+      const clauses = [serverStateClause(reason.labels, "is not connected")];
+      if (reason.reconnectingLabels && reason.reconnectingLabels.length > 0) {
+        clauses.push(serverStateClause(reason.reconnectingLabels, "is reconnecting"));
+      }
+      const totalServers = reason.labels.length + (reason.reconnectingLabels?.length ?? 0);
+      const pronoun = totalServers === 1 ? "its" : "their";
       return {
-        message: `${serversPhrase(reason.labels, "is not connected")} may be missing or out of date.`,
+        message: `${joinClauses(clauses)}, so ${pronoun} agents may be missing or out of date.`,
         action: reason.allRemote
           ? { to: "remote-servers", label: "Open Remote Servers" }
           : { to: "diagnostics", label: "Diagnostics" },
       };
-    case "reconnecting":
+    }
+    case "reconnecting": {
+      const pronoun = reason.labels.length === 1 ? "its" : "their";
       return {
-        message: `${serversPhrase(reason.labels, "is reconnecting")} may be out of date.`,
+        message: `${serverStateClause(reason.labels, "is reconnecting")}, so ${pronoun} agents may be out of date.`,
         action: null,
       };
+    }
   }
 }
 

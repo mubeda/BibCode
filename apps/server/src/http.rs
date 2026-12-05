@@ -755,6 +755,7 @@ struct EnvironmentCapabilities {
     remote_update_control: bool,
     remote_update_progress: bool,
     terminal_ordered_input: bool,
+    terminal_binary_input: bool,
     terminal_size_ownership: bool,
     /// `preview.tunnelOpen`, `preview.tunnelWrite` and `preview.tunnelClose` (#69): what a
     /// desktop reads before routing an environment's previews through SOCKS.
@@ -780,6 +781,7 @@ impl Default for EnvironmentCapabilities {
             remote_update_control: true,
             remote_update_progress: true,
             terminal_ordered_input: true,
+            terminal_binary_input: true,
             terminal_size_ownership: true,
             preview_tunnels: true,
             conversation_only_rewind: true,

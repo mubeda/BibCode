@@ -35,6 +35,7 @@ interface FakeTerminalInstance {
   readonly modes: {
     mouseTrackingMode: "none" | "x10" | "vt200" | "drag" | "any";
     bracketedPasteMode: boolean;
+    applicationCursorKeysMode?: boolean;
   };
   readonly textarea: HTMLTextAreaElement;
   cols: number;
@@ -53,6 +54,7 @@ interface FakeTerminalInstance {
   readonly csiHandlers: Map<string, (params: (number | number[])[]) => boolean>;
   readonly oscHandlers: Map<number, (data: string) => boolean>;
   readonly inputDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
+  readonly binaryInputDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly selectionDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly linkDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly bufferLines: Array<FakeTerminalBufferLine | undefined>;
@@ -61,6 +63,7 @@ interface FakeTerminalInstance {
   displayedText: string;
   resetCount: number;
   dataHandler: ((data: string) => void) | null;
+  binaryHandler: ((data: string) => void) | null;
   linkProvider: FakeTerminalLinkProvider | null;
   selectionHandler: (() => void) | null;
   keyHandler: ((event: KeyboardEvent) => boolean) | null;
@@ -416,6 +419,7 @@ vi.mock("@xterm/xterm", () => ({
     );
     readonly clearSelection = vi.fn();
     readonly inputDisposable = { dispose: vi.fn() };
+    readonly binaryInputDisposable = { dispose: vi.fn() };
     readonly selectionDisposable = { dispose: vi.fn() };
     readonly linkDisposable = { dispose: vi.fn() };
     readonly bufferLines: Array<FakeTerminalBufferLine | undefined> = [];
@@ -433,6 +437,7 @@ vi.mock("@xterm/xterm", () => ({
     };
     readonly onRender = vi.fn(() => ({ dispose() {} }));
     dataHandler: ((data: string) => void) | null = null;
+    binaryHandler: ((data: string) => void) | null = null;
     linkProvider: FakeTerminalLinkProvider | null = null;
     selectionHandler: (() => void) | null = null;
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
@@ -466,6 +471,11 @@ vi.mock("@xterm/xterm", () => ({
     onData(handler: (data: string) => void) {
       this.dataHandler = handler;
       return this.inputDisposable;
+    }
+
+    onBinary(handler: (data: string) => void) {
+      this.binaryHandler = handler;
+      return this.binaryInputDisposable;
     }
 
     onSelectionChange(handler: () => void) {

@@ -3743,6 +3743,7 @@ fn environment_descriptor(
     capabilities["gitManagerRepoOverview"] = json!(true);
     capabilities["terminalUserInputClaim"] = json!(true);
     capabilities["terminalPasteAssembly"] = json!(true);
+    capabilities["terminalBinaryInput"] = json!(true);
     capabilities["agentMessaging"] = json!(true);
     capabilities["sendRequests"] = json!(true);
     capabilities["readOnlyCodexReviews"] = json!(true);
@@ -10571,6 +10572,7 @@ done
         assert_eq!(descriptor["capabilities"]["remoteUpdateControl"], true);
         assert_eq!(descriptor["capabilities"]["remoteUpdateProgress"], true);
         assert_eq!(descriptor["capabilities"]["terminalOrderedInput"], true);
+        assert_eq!(descriptor["capabilities"]["terminalBinaryInput"], true);
         assert_eq!(descriptor["capabilities"]["terminalSizeOwnership"], true);
         assert_eq!(descriptor["capabilities"]["terminalUserInputClaim"], true);
         assert_eq!(descriptor["capabilities"]["terminalSizeHandOver"], true);

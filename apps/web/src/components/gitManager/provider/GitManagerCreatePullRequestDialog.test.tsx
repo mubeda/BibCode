@@ -1453,4 +1453,89 @@ describe("GitManagerCreatePullRequestDialog", () => {
     await act(async () => button("Publish and create pull request").click());
     expect(h.runs.at(-1)?.pullRequestHeadBranch).toBe("feature/other");
   });
+
+  it("preserves edited title, body, and target branch across inline tab unmount and remount (#450)", async () => {
+    const { useRightPanelStore } = await import("~/rightPanelStore");
+    const { scopeThreadRef, scopedThreadKey } = await import("@bibcode/client-runtime/environment");
+    const inlineScope = { environmentId: "env-a" as never, cwd: "/repo" };
+    const threadRef = scopeThreadRef(inlineScope.environmentId, "thread-inline" as never);
+    const threadKey = scopedThreadKey(threadRef);
+    useRightPanelStore.setState({
+      byThreadKey: {},
+      pendingCreatePullRequestByThreadKey: {},
+      pullRequestReturnSurfaceByThreadKey: {},
+    });
+    useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+      scope: inlineScope,
+      returnTo: "sourceControl",
+    });
+
+    function InlineHost() {
+      const pending = useRightPanelStore(
+        (state) => state.pendingCreatePullRequestByThreadKey[threadKey] ?? null,
+      );
+      if (pending === null) return null;
+      return (
+        <GitManagerCreatePullRequestDialog
+          open
+          presentation="inline"
+          scope={pending.scope}
+          draftState={pending.draft}
+          onDraftStateChange={(updater) =>
+            useRightPanelStore.getState().updatePendingCreatePullRequest(threadRef, updater)
+          }
+          onOpenChange={vi.fn()}
+          onSettled={vi.fn()}
+        />
+      );
+    }
+
+    await act(async () => {
+      root.render(<InlineHost />);
+    });
+    await chooseTarget("main");
+    await setValue("git-manager-create-pr-title", "Draft survives tab switch");
+    await setValue("git-manager-create-pr-body", "Keep this description intact");
+
+    // Simulate switching away to the Diff tab (unmounts PullRequestPanelSurface) and back.
+    await act(async () => {
+      root.render(<div data-testid="other-tab">Diff</div>);
+    });
+    await act(async () => {
+      root.render(<InlineHost />);
+    });
+
+    expect(input("git-manager-create-pr-base").value).toBe("main");
+    expect(input("git-manager-create-pr-title").value).toBe("Draft survives tab switch");
+    expect(input("git-manager-create-pr-body").value).toBe("Keep this description intact");
+
+    // Switching checkout A -> B -> A permanently revokes the target branch in inline mode.
+    h.status = status({ refName: "feature/other" });
+    await act(async () => {
+      root.render(<InlineHost />);
+    });
+    expect(input("git-manager-create-pr-base").value).toBe("");
+
+    h.status = status({ refName: "feature/reviewed" });
+    await act(async () => {
+      root.render(<InlineHost />);
+    });
+    expect(input("git-manager-create-pr-base").value).toBe("");
+    expect(button("Publish and create pull request").disabled).toBe(true);
+  });
+
+  it("does not restore a revoked target branch after an A -> B -> A checkout round trip in modal mode", async () => {
+    await renderDialog();
+    await chooseTarget("main");
+    expect(input("git-manager-create-pr-base").value).toBe("main");
+
+    h.status = status({ refName: "feature/other" });
+    await renderDialog();
+    expect(input("git-manager-create-pr-base").value).toBe("");
+
+    h.status = status({ refName: "feature/reviewed" });
+    await renderDialog();
+    expect(input("git-manager-create-pr-base").value).toBe("");
+    expect(button("Publish and create pull request").disabled).toBe(true);
+  });
 });

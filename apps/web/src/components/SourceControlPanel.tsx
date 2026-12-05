@@ -537,6 +537,25 @@ export default function SourceControlPanel({
     wasSelectingRef.current = selectionMode;
   }, [selectionMode]);
 
+  const openCreatePullRequest = useCallback(
+    (pending: {
+      scope: GitManagerCreatePullRequestDialogProps["scope"];
+      commitInput?: GitManagerCreatePullRequestDialogProps["commitInput"];
+      submittedDraft?: string;
+      submittedCoAuthors?: ReadonlyArray<GitManagerCoAuthor>;
+    }) => {
+      if (panelSupported) {
+        useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+          ...pending,
+          returnTo: "sourceControl",
+        });
+        return;
+      }
+      setPendingPullRequest(pending);
+    },
+    [panelSupported, threadRef],
+  );
+
   const runGitAction = useCallback(
     async (action: GitStackedAction, options?: { skipConfirm?: boolean }) => {
       const actionCanCommit =
@@ -587,7 +606,7 @@ export default function SourceControlPanel({
         : {};
       if (action === "commit_push_pr") {
         if (gitCwd === null) return;
-        setPendingPullRequest({
+        openCreatePullRequest({
           scope: { environmentId, cwd: gitCwd },
           commitInput: { ...commitInput, ...(message ? { commitMessage: message } : {}) },
           ...(message ? { submittedDraft } : {}),
@@ -609,7 +628,7 @@ export default function SourceControlPanel({
           status.hasWorkingTreeChanges ||
           status.hasUpstream !== false
         ) {
-          setPendingPullRequest({ scope: { environmentId, cwd: gitCwd } });
+          openCreatePullRequest({ scope: { environmentId, cwd: gitCwd } });
           return;
         }
       }
@@ -641,7 +660,7 @@ export default function SourceControlPanel({
           // Create MR/PR still owes its review dialog once the resumed push publishes the branch.
           const onPushed =
             action === "create_pr"
-              ? () => setPendingPullRequest({ scope: { environmentId, cwd: gitCwd } })
+              ? () => openCreatePullRequest({ scope: { environmentId, cwd: gitCwd } })
               : undefined;
           offerSignIn({
             offer,
@@ -685,7 +704,7 @@ export default function SourceControlPanel({
         data: { ...threadToastData, dismissAfterVisibleMs: 10_000 },
       });
       if (action === "create_pr" && gitCwd !== null) {
-        setPendingPullRequest({ scope: { environmentId, cwd: gitCwd } });
+        openCreatePullRequest({ scope: { environmentId, cwd: gitCwd } });
       }
     },
     [
@@ -695,6 +714,7 @@ export default function SourceControlPanel({
       files,
       hasAreas,
       isDefaultRef,
+      openCreatePullRequest,
       runAction,
       status,
       threadToastData,
@@ -1078,11 +1098,16 @@ export default function SourceControlPanel({
   const openPrInPanel = useCallback(() => {
     const pr = status?.pr?.state === "open" ? status.pr : null;
     if (!pr) return;
-    useRightPanelStore.getState().openPullRequest(threadRef, {
-      number: pr.number,
-      provider: status?.sourceControlProvider?.kind ?? "unknown",
-      ...(gitCwd ? { cwd: gitCwd } : {}),
-    });
+    useRightPanelStore.getState().openPullRequest(
+      threadRef,
+      {
+        number: pr.number,
+        provider: status?.sourceControlProvider?.kind ?? "unknown",
+        ...(gitCwd ? { cwd: gitCwd } : {}),
+      },
+      undefined,
+      { returnTo: "sourceControl" },
+    );
   }, [gitCwd, status, threadRef]);
 
   const onPrimaryAction = useCallback(() => {
@@ -1865,10 +1890,15 @@ export default function SourceControlPanel({
                 providerKind: request.provider,
               })
             )
-              useRightPanelStore.getState().openPullRequest(threadRef, {
-                ...request,
-                ...(gitCwd ? { cwd: gitCwd } : {}),
-              });
+              useRightPanelStore.getState().openPullRequest(
+                threadRef,
+                {
+                  ...request,
+                  ...(gitCwd ? { cwd: gitCwd } : {}),
+                },
+                undefined,
+                { returnTo: "sourceControl" },
+              );
           }}
         />
       ) : null}

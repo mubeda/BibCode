@@ -63,19 +63,19 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { usePullRequestsQuery } from "../../pullRequests/shared/usePullRequestsQuery";
 import { CreatePullRequestOptions } from "./CreatePullRequestOptions";
 import {
+  createInitialCreatePullRequestDraftState,
   createOptionsPayload,
   createPullRequestAction,
-  EMPTY_CREATE_OPTIONS,
   failCreatePullRequestProgress,
   shownCreateOptions,
   supportsCreateOptions,
   type CreateOptionsState,
+  type CreatePullRequestDraftState,
   hintedProvider,
   presentCreatePullRequestProgress,
   reduceCreatePullRequestProgress,
   resolveCreatePullRequestReview,
   resolveStatusChangeRequestPresentation,
-  REVIEW_PROGRESS,
   type CreatePullRequestProgress,
   type CreatePullRequestProviderHint,
 } from "./GitManagerPullRequestPanel.logic";
@@ -119,6 +119,15 @@ export interface GitManagerCreatePullRequestDialogProps {
   readonly sharedRefsSnapshot?: GitManagerRefsSnapshot | null | undefined;
   /** Initial local source branch preselected when opened from a branch row menu. */
   readonly initialSourceBranch?: string | null | undefined;
+  /** Render inside a modal dialog (default) or inline inside a right-panel tab. */
+  readonly presentation?: "dialog" | "inline";
+  /** Stable attempt identity for lifted inline drafts so a replacement draft mounts cleanly. */
+  readonly attemptId?: string | undefined;
+  /** Optional external draft state so inline panel surfaces survive tab switches (#450). */
+  readonly draftState?: CreatePullRequestDraftState | undefined;
+  readonly onDraftStateChange?:
+    | ((updater: (current: CreatePullRequestDraftState) => CreatePullRequestDraftState) => void)
+    | undefined;
 }
 
 /**
@@ -134,6 +143,7 @@ export const GitManagerCreatePullRequestDialog = memo(function GitManagerCreateP
         props.scope.environmentId,
         props.scope.cwd,
         props.initialSourceBranch ?? null,
+        props.attemptId ?? null,
       ])}
       {...props}
     />
@@ -150,6 +160,9 @@ function CreatePullRequestReviewDialog({
   commitInput,
   sharedRefsSnapshot,
   initialSourceBranch = null,
+  presentation: presentationMode = "dialog",
+  draftState,
+  onDraftStateChange,
 }: GitManagerCreatePullRequestDialogProps) {
   const { environmentId, cwd } = scope;
   const serverConfig = useServerConfigs().get(environmentId) ?? null;
@@ -159,13 +172,112 @@ function CreatePullRequestReviewDialog({
       : serverConfig.environment.capabilities.gitPullRequestBranchSelection === true
         ? null
         : "Update this environment's BiBCode server to select source and target branches.";
-  const [baseBranch, setBaseBranch] = useState<string | null>(null);
-  const [headBranch, setHeadBranch] = useState<string | null | undefined>(
-    () => initialSourceBranch ?? undefined,
+  const [localDraft, setLocalDraft] = useState<CreatePullRequestDraftState>(() =>
+    createInitialCreatePullRequestDraftState(initialSourceBranch),
   );
-  const [headSearch, setHeadSearch] = useState<string | undefined>(undefined);
-  const selectedHead = useRef<string | null>(null);
-  const [branchSearch, setBranchSearch] = useState("");
+  const draft = draftState ?? localDraft;
+  const updateDraft = useCallback(
+    (updater: (current: CreatePullRequestDraftState) => CreatePullRequestDraftState) => {
+      if (onDraftStateChange !== undefined) {
+        onDraftStateChange(updater);
+        return;
+      }
+      setLocalDraft(updater);
+    },
+    [onDraftStateChange],
+  );
+  const {
+    baseBranch: storedBaseBranch,
+    headBranch,
+    headSearch,
+    branchSearch: storedBranchSearch,
+    editedTitle,
+    editedBody,
+    createOptions,
+    progress,
+    selectedHead,
+    attemptedHead,
+  } = draft;
+  const setBaseBranch = useCallback(
+    (next: string | null) => {
+      updateDraft((current) =>
+        current.baseBranch === next ? current : { ...current, baseBranch: next },
+      );
+    },
+    [updateDraft],
+  );
+  const setHeadBranch = useCallback(
+    (next: string | null) => {
+      updateDraft((current) =>
+        current.headBranch === next
+          ? current
+          : {
+              ...current,
+              headBranch: next,
+              ...(current.progress.kind === "review" || current.progress.kind === "failed"
+                ? { baseBranch: null, branchSearch: "", selectedHead: null }
+                : {}),
+            },
+      );
+    },
+    [updateDraft],
+  );
+  const setHeadSearch = useCallback(
+    (next: string) => {
+      updateDraft((current) =>
+        current.headSearch === next ? current : { ...current, headSearch: next },
+      );
+    },
+    [updateDraft],
+  );
+  const setBranchSearch = useCallback(
+    (next: string) => {
+      updateDraft((current) =>
+        current.branchSearch === next ? current : { ...current, branchSearch: next },
+      );
+    },
+    [updateDraft],
+  );
+  const setCreateOptions = useCallback(
+    (next: CreateOptionsState | ((current: CreateOptionsState) => CreateOptionsState)) => {
+      updateDraft((current) => {
+        const resolved = typeof next === "function" ? next(current.createOptions) : next;
+        return resolved === current.createOptions
+          ? current
+          : { ...current, createOptions: resolved };
+      });
+    },
+    [updateDraft],
+  );
+  const setTitle = useCallback(
+    (next: string) => {
+      updateDraft((current) =>
+        current.editedTitle === next ? current : { ...current, editedTitle: next },
+      );
+    },
+    [updateDraft],
+  );
+  const setBody = useCallback(
+    (next: string) => {
+      updateDraft((current) =>
+        current.editedBody === next ? current : { ...current, editedBody: next },
+      );
+    },
+    [updateDraft],
+  );
+  const setProgress = useCallback(
+    (
+      next:
+        | CreatePullRequestProgress
+        | ((current: CreatePullRequestProgress) => CreatePullRequestProgress),
+    ) => {
+      updateDraft((current) => {
+        const resolved = typeof next === "function" ? next(current.progress) : next;
+        return resolved === current.progress ? current : { ...current, progress: resolved };
+      });
+    },
+    [updateDraft],
+  );
   const statusAtom = useMemo(
     () => (open ? vcsEnvironment.status({ environmentId, input: { cwd } }) : null),
     [cwd, environmentId, open],
@@ -182,9 +294,6 @@ function CreatePullRequestReviewDialog({
   );
   const queriedSnapshot = useEnvironmentQuery(snapshotAtom).data;
   const snapshot = sharedRefsSnapshot !== undefined ? sharedRefsSnapshot : queriedSnapshot;
-  const targetIsDefault = baseBranch !== null && baseBranch === snapshot?.defaultBranch;
-  const criticalTarget =
-    targetIsDefault || baseBranch === "main" || baseBranch === "master" ? baseBranch : null;
   // The checkout's branch is the source by default; the server publishes it
   // first when origin does not have it yet.
   const defaultSource = status?.refName ?? null;
@@ -226,6 +335,53 @@ function CreatePullRequestReviewDialog({
           }),
     [commitInput, sourceBranch, latestCommit, providerHint, snapshot, status],
   );
+  // If the checkout switched branches underneath an in-progress review/retry, permanently clear
+  // the chosen target branch (so even an A -> B -> A checkout round trip requires re-selecting).
+  const reviewHead = review?.head;
+  const [localObservedHead, setLocalObservedHead] = useState(reviewHead);
+  if (
+    onDraftStateChange === undefined &&
+    reviewHead !== undefined &&
+    localObservedHead !== reviewHead
+  ) {
+    setLocalObservedHead(reviewHead);
+    if (
+      localObservedHead !== undefined &&
+      (localDraft.progress.kind === "review" || localDraft.progress.kind === "failed")
+    ) {
+      setLocalDraft((current) => ({
+        ...current,
+        baseBranch: null,
+        branchSearch: "",
+        selectedHead: null,
+        observedHead: reviewHead,
+      }));
+    }
+  }
+  useEffect(() => {
+    if (onDraftStateChange === undefined || reviewHead === undefined) return;
+    onDraftStateChange((current) => {
+      if (current.observedHead === reviewHead) return current;
+      const shouldResetTarget =
+        current.observedHead !== undefined &&
+        (current.progress.kind === "review" || current.progress.kind === "failed");
+      return {
+        ...current,
+        observedHead: reviewHead,
+        ...(shouldResetTarget ? { baseBranch: null, branchSearch: "", selectedHead: null } : {}),
+      };
+    });
+  }, [onDraftStateChange, reviewHead]);
+  const headChangedSinceTarget =
+    (progress.kind === "review" || progress.kind === "failed") &&
+    review !== null &&
+    selectedHead !== null &&
+    selectedHead !== review.head;
+  const baseBranch = headChangedSinceTarget ? null : storedBaseBranch;
+  const branchSearch = headChangedSinceTarget ? "" : storedBranchSearch;
+  const targetIsDefault = baseBranch !== null && baseBranch === snapshot?.defaultBranch;
+  const criticalTarget =
+    targetIsDefault || baseBranch === "main" || baseBranch === "master" ? baseBranch : null;
   const provider = review === null ? hintedProvider(providerHint) : review.provider;
   // Until status answers, only a caller's hint names the host; without one stay neutral.
   const noun = resolveStatusChangeRequestPresentation(provider, review !== null).longName;
@@ -234,7 +390,6 @@ function CreatePullRequestReviewDialog({
   const createOptionsSupported =
     serverConfig?.environment.capabilities.pullRequestCreateOptions === true &&
     supportsCreateOptions(providerKind);
-  const [createOptions, setCreateOptions] = useState<CreateOptionsState>(EMPTY_CREATE_OPTIONS);
   const createDefaultsAtom = useMemo(
     () =>
       open && createOptionsSupported
@@ -249,11 +404,8 @@ function CreatePullRequestReviewDialog({
   const createDefaultsState =
     createDefaults !== null ? "ready" : createDefaultsQuery.error ? "error" : "loading";
 
-  const [editedTitle, setTitle] = useState<string>();
-  const [editedBody, setBody] = useState<string>();
   const title = editedTitle ?? review?.defaultTitle ?? "";
   const body = editedBody ?? review?.defaultBody ?? "";
-  const [progress, setProgress] = useState<CreatePullRequestProgress>(REVIEW_PROGRESS);
   const running = progress.kind === "running";
   // The outcome, its link and any warning sit below the form; bring them into view on settle.
   const statusRef = useRef<HTMLParagraphElement>(null);
@@ -262,19 +414,9 @@ function CreatePullRequestReviewDialog({
       statusRef.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [progress.kind]);
-  const [previousHead, setPreviousHead] = useState(review?.head);
-  if (previousHead !== review?.head) {
-    setPreviousHead(review?.head);
-    if (progress.kind === "review" || progress.kind === "failed") {
-      setBaseBranch(null);
-      setBranchSearch("");
-    }
-  }
-
   const stackedAction = useGitStackedAction(scope);
   const runStackedAction = stackedAction.run;
   const refreshStatus = useAtomCommand(vcsEnvironment.refreshStatus, { reportFailure: false });
-  const attemptedHead = useRef<string | null>(null);
   const presentation =
     review === null
       ? null
@@ -304,9 +446,12 @@ function CreatePullRequestReviewDialog({
                   ? "Select a target branch different from the source branch."
                   : null));
 
-  const onProgress = useCallback((event: GitActionProgressEvent) => {
-    setProgress((current) => reduceCreatePullRequestProgress(current, event));
-  }, []);
+  const onProgress = useCallback(
+    (event: GitActionProgressEvent) => {
+      setProgress((current) => reduceCreatePullRequestProgress(current, event));
+    },
+    [setProgress],
+  );
 
   const submit = useCallback(async () => {
     if (primaryDisabledReason !== null || baseBranch === null) return;
@@ -326,7 +471,7 @@ function CreatePullRequestReviewDialog({
         );
         return;
       }
-      if (refreshed.value.refName !== selectedHead.current) {
+      if (refreshed.value.refName !== selectedHead) {
         setBaseBranch(null);
         setBranchSearch("");
         setProgress({
@@ -340,10 +485,14 @@ function CreatePullRequestReviewDialog({
         return;
       }
       if (!refreshed.value.hasWorkingTreeChanges) remainingCommit = undefined;
-      else if (refreshed.value.refName !== attemptedHead.current)
+      else if (refreshed.value.refName !== attemptedHead)
         remainingCommit = { ...commitInput, featureBranch: false };
     } else {
-      attemptedHead.current = sourceBranch;
+      updateDraft((current) =>
+        current.attemptedHead === sourceBranch
+          ? current
+          : { ...current, attemptedHead: sourceBranch },
+      );
     }
     const options = createOptionsSupported
       ? createOptionsPayload(shownCreateOptions(createOptions, createDefaults), providerKind)
@@ -401,7 +550,13 @@ function CreatePullRequestReviewDialog({
     onSettled,
     primaryDisabledReason,
     runStackedAction,
+    selectedHead,
+    attemptedHead,
+    setBaseBranch,
+    setBranchSearch,
+    setProgress,
     trimmedTitle,
+    updateDraft,
     noun,
   ]);
 
@@ -412,12 +567,18 @@ function CreatePullRequestReviewDialog({
     },
     [onOpenChange, running],
   );
-  const changeTitle = useCallback((event: ChangeEvent<HTMLInputElement>) => {
-    setTitle(event.target.value);
-  }, []);
-  const changeBody = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => {
-    setBody(event.target.value);
-  }, []);
+  const changeTitle = useCallback(
+    (event: ChangeEvent<HTMLInputElement>) => {
+      setTitle(event.target.value);
+    },
+    [setTitle],
+  );
+  const changeBody = useCallback(
+    (event: ChangeEvent<HTMLTextAreaElement>) => {
+      setBody(event.target.value);
+    },
+    [setBody],
+  );
 
   const outcomeUrl =
     progress.kind === "created" || progress.kind === "existing"
@@ -441,6 +602,277 @@ function CreatePullRequestReviewDialog({
   const statusText =
     presentation?.status ?? (review === null ? "Reading repository status…" : null);
 
+  const formBody = (
+    <>
+      <section
+        aria-label={`${capitalize(noun)} details`}
+        className="rounded-xl border border-border/70 bg-muted/24 px-4"
+        data-testid="create-pr-summary"
+      >
+        <dl className="divide-y divide-border/70 text-sm">
+          <div className="grid grid-cols-[6rem_minmax(0,1fr)] items-start gap-4 py-2.5">
+            <dt className="whitespace-nowrap text-muted-foreground">Repository</dt>
+            <dd className="min-w-0 break-all text-right" data-testid="create-pr-repository">
+              {provider !== null
+                ? `${resolveChangeRequestPresentation(provider).providerName} · ${provider.baseUrl}`
+                : review === null
+                  ? "…"
+                  : status?.hasPrimaryRemote === false
+                    ? "No origin remote"
+                    : "Not identified yet"}
+            </dd>
+          </div>
+        </dl>
+      </section>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="git-manager-create-pr-head">Source branch</Label>
+        <BranchPicker
+          scope={scope}
+          id="git-manager-create-pr-head"
+          helpId="create-pr-source-help"
+          placeholder="Select a source branch…"
+          value={review?.head ?? null}
+          onChange={setHeadBranch}
+          search={headSearch ?? review?.head ?? ""}
+          onSearchChange={setHeadSearch}
+          disabled={branchFieldsDisabled || commitInput !== undefined}
+        />
+        <p id="create-pr-source-help" className="text-xs text-muted-foreground">
+          {commitInput?.featureBranch
+            ? `A new source branch will be created from ${review?.head ?? "the current branch"} for this commit.`
+            : commitInput !== undefined
+              ? "Committing uses the current branch. To select another source, create a request without committing."
+              : "Defaults to the current branch, published first if origin does not have it. Other choices list branches on origin; your checkout stays unchanged."}
+        </p>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <Label htmlFor="git-manager-create-pr-base">Target branch (required)</Label>
+        <BranchPicker
+          scope={scope}
+          id="git-manager-create-pr-base"
+          helpId={criticalTarget === null ? "create-pr-target-help" : "create-pr-target-warning"}
+          placeholder="Select a target branch…"
+          value={baseBranch}
+          onChange={(value) => {
+            const nextSelectedHead = review?.head ?? null;
+            updateDraft((current) => ({
+              ...current,
+              baseBranch: value,
+              selectedHead: nextSelectedHead,
+              ...(review?.head !== undefined ? { observedHead: review.head } : {}),
+            }));
+          }}
+          search={branchSearch}
+          onSearchChange={setBranchSearch}
+          excludedBranch={commitInput?.featureBranch ? null : (review?.head ?? null)}
+          disabled={branchFieldsDisabled}
+        />
+        {criticalTarget === null ? (
+          <p id="create-pr-target-help" className="text-xs text-muted-foreground">
+            Choose the branch on origin that should receive these changes.
+          </p>
+        ) : (
+          <Alert
+            variant="error"
+            id="create-pr-target-warning"
+            className="mt-1"
+            data-testid="create-pr-critical-target"
+          >
+            <TriangleAlertIcon aria-hidden />
+            <AlertTitle>
+              Targets <span className="font-mono">{criticalTarget}</span>,{" "}
+              {targetIsDefault ? "the default branch" : "a mainline branch"}
+            </AlertTitle>
+            <AlertDescription className="text-xs">
+              Merging this {noun} changes the code everyone builds from. Check this is the intended
+              target.
+            </AlertDescription>
+          </Alert>
+        )}
+      </div>
+      <div
+        className="rounded-lg border border-border/70 px-3 py-2.5 text-xs"
+        data-testid="create-pr-publish"
+      >
+        <p className="font-medium text-foreground">Branch publication</p>
+        <p className="mt-1 text-muted-foreground">
+          {review === null
+            ? "Reading branch status…"
+            : review.head !== status?.refName
+              ? `Any local commits on ${review.head ?? "the selected branch"} will be published to origin first.`
+              : review.publishRequired
+                ? `${review.head ?? "The branch"} is not on the remote yet and will be published first.`
+                : "The branch is already published."}
+        </p>
+      </div>
+      {review?.existingPullRequest === null || review?.existingPullRequest === undefined ? null : (
+        <p
+          className="rounded-lg border border-border/70 px-3 py-2.5 text-xs"
+          data-testid="create-pr-existing"
+        >
+          {capitalize(noun)}{" "}
+          {formatChangeRequestNumber(provider?.kind ?? null, review.existingPullRequest.number)}{" "}
+          already exists for this branch:{" "}
+          {outcomeUrl === null ? (
+            review.existingPullRequest.title
+          ) : (
+            <a
+              className="underline-offset-2 hover:underline"
+              href={outcomeUrl}
+              rel="noreferrer"
+              target="_blank"
+            >
+              {review.existingPullRequest.title}
+            </a>
+          )}
+        </p>
+      )}
+      <section aria-label={`${capitalize(noun)} content`} className="space-y-4">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="git-manager-create-pr-title">Title</Label>
+          <Input
+            aria-invalid={trimmedTitle.length === 0 && review !== null ? "true" : undefined}
+            disabled={fieldsDisabled}
+            id="git-manager-create-pr-title"
+            value={title}
+            onChange={changeTitle}
+          />
+          {createOptionsSupported ? (
+            <div className="pt-1">
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  aria-describedby={draftHintId}
+                  checked={createOptions.draft}
+                  disabled={fieldsDisabled}
+                  onCheckedChange={(draft) =>
+                    setCreateOptions((current) => ({ ...current, draft }))
+                  }
+                />
+                Mark as draft
+              </label>
+              <p id={draftHintId} className="ps-6 text-xs text-muted-foreground">
+                Drafts can't be merged until marked ready.
+              </p>
+            </div>
+          ) : null}
+        </div>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="git-manager-create-pr-body">Description</Label>
+          <Textarea
+            disabled={fieldsDisabled}
+            id="git-manager-create-pr-body"
+            rows={4}
+            value={body}
+            onChange={changeBody}
+          />
+        </div>
+        {createOptionsSupported ? (
+          <CreatePullRequestOptions
+            scope={scope}
+            providerKind={providerKind}
+            defaults={createDefaults}
+            defaultsState={createDefaultsState}
+            onRetryDefaults={createDefaultsQuery.refresh}
+            value={createOptions}
+            onChange={setCreateOptions}
+            disabled={fieldsDisabled}
+          />
+        ) : null}
+      </section>
+      {statusText === null && review?.blockedReason == null ? null : (
+        <p
+          aria-live="polite"
+          className={
+            presentation?.tone === "error"
+              ? "text-xs text-destructive"
+              : "text-xs text-muted-foreground"
+          }
+          data-testid="create-pr-status"
+          ref={statusRef}
+          role="status"
+        >
+          {statusText ?? review?.blockedReason}
+          {outcomeUrl !== null && settled ? (
+            <>
+              {" "}
+              <a
+                className="underline-offset-2 hover:underline"
+                href={outcomeUrl}
+                rel="noreferrer"
+                target="_blank"
+              >
+                Open {noun}
+              </a>
+            </>
+          ) : null}
+          {(progress.kind === "created" || (progress.kind === "existing" && choseOptions)) &&
+          progress.warning !== undefined ? (
+            <span className="mt-1 block font-medium text-foreground">{progress.warning}</span>
+          ) : null}
+        </p>
+      )}
+    </>
+  );
+
+  const footerActions = settled ? (
+    // The request exists: the form is a read-only record. Done closes it and hands the
+    // request to onDone, which opens it beside the thread when the host can show it.
+    <Button
+      onClick={() => {
+        if (progress.number !== null && provider !== null)
+          onDone?.({ number: progress.number, provider: provider.kind });
+        onOpenChange(false);
+      }}
+    >
+      Done
+    </Button>
+  ) : (
+    <>
+      <GitManagerDisabledReasonButton
+        disabledReason={busy ? waitReason : null}
+        variant="outline"
+        onClick={() => handleOpenChange(false)}
+      >
+        Cancel
+      </GitManagerDisabledReasonButton>
+      <PermissionButton
+        permission={{
+          allowed: primaryDisabledReason === null,
+          reason: primaryDisabledReason,
+        }}
+        onClick={() => {
+          void submit();
+        }}
+      >
+        <GitPullRequestIcon aria-hidden="true" />
+        {commitInput !== undefined && progress.kind === "review"
+          ? `Commit, publish and create ${noun}`
+          : (presentation?.primaryLabel ?? `Create ${noun}`)}
+      </PermissionButton>
+    </>
+  );
+
+  if (presentationMode === "inline") {
+    return (
+      <div
+        className="flex min-h-0 min-w-0 flex-1 flex-col bg-background"
+        data-testid="git-manager-create-pr-panel"
+        data-text-surface="background"
+      >
+        <div className="shrink-0 border-b border-border/60 px-4 py-3">
+          <h2 className="text-sm font-semibold text-foreground">Create {noun}</h2>
+          <p className="mt-0.5 text-xs text-muted-foreground">
+            {capabilityBlockedReason ?? `Review the ${noun} before it is created.`}
+          </p>
+        </div>
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-4">{formBody}</div>
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border/60 px-4 py-3">
+          {footerActions}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogPopup className="max-w-xl" data-testid="git-manager-create-pr-dialog">
@@ -451,251 +883,9 @@ function CreatePullRequestReviewDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogPanel className="space-y-5" data-text-surface="popover">
-          <section
-            aria-label={`${capitalize(noun)} details`}
-            className="rounded-xl border border-border/70 bg-muted/24 px-4"
-            data-testid="create-pr-summary"
-          >
-            <dl className="divide-y divide-border/70 text-sm">
-              <div className="grid grid-cols-[6rem_minmax(0,1fr)] items-start gap-4 py-2.5">
-                <dt className="whitespace-nowrap text-muted-foreground">Repository</dt>
-                <dd className="min-w-0 break-all text-right" data-testid="create-pr-repository">
-                  {provider !== null
-                    ? `${resolveChangeRequestPresentation(provider).providerName} · ${provider.baseUrl}`
-                    : review === null
-                      ? "…"
-                      : status?.hasPrimaryRemote === false
-                        ? "No origin remote"
-                        : "Not identified yet"}
-                </dd>
-              </div>
-            </dl>
-          </section>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="git-manager-create-pr-head">Source branch</Label>
-            <BranchPicker
-              scope={scope}
-              id="git-manager-create-pr-head"
-              helpId="create-pr-source-help"
-              placeholder="Select a source branch…"
-              value={review?.head ?? null}
-              onChange={setHeadBranch}
-              search={headSearch ?? review?.head ?? ""}
-              onSearchChange={setHeadSearch}
-              disabled={branchFieldsDisabled || commitInput !== undefined}
-            />
-            <p id="create-pr-source-help" className="text-xs text-muted-foreground">
-              {commitInput?.featureBranch
-                ? `A new source branch will be created from ${review?.head ?? "the current branch"} for this commit.`
-                : commitInput !== undefined
-                  ? "Committing uses the current branch. To select another source, create a request without committing."
-                  : "Defaults to the current branch, published first if origin does not have it. Other choices list branches on origin; your checkout stays unchanged."}
-            </p>
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="git-manager-create-pr-base">Target branch (required)</Label>
-            <BranchPicker
-              scope={scope}
-              id="git-manager-create-pr-base"
-              helpId={
-                criticalTarget === null ? "create-pr-target-help" : "create-pr-target-warning"
-              }
-              placeholder="Select a target branch…"
-              value={baseBranch}
-              onChange={(value) => {
-                setBaseBranch(value);
-                selectedHead.current = review?.head ?? null;
-              }}
-              search={branchSearch}
-              onSearchChange={setBranchSearch}
-              excludedBranch={commitInput?.featureBranch ? null : (review?.head ?? null)}
-              disabled={branchFieldsDisabled}
-            />
-            {criticalTarget === null ? (
-              <p id="create-pr-target-help" className="text-xs text-muted-foreground">
-                Choose the branch on origin that should receive these changes.
-              </p>
-            ) : (
-              <Alert
-                variant="error"
-                id="create-pr-target-warning"
-                className="mt-1"
-                data-testid="create-pr-critical-target"
-              >
-                <TriangleAlertIcon aria-hidden />
-                <AlertTitle>
-                  Targets <span className="font-mono">{criticalTarget}</span>,{" "}
-                  {targetIsDefault ? "the default branch" : "a mainline branch"}
-                </AlertTitle>
-                <AlertDescription className="text-xs">
-                  Merging this {noun} changes the code everyone builds from. Check this is the
-                  intended target.
-                </AlertDescription>
-              </Alert>
-            )}
-          </div>
-          <div
-            className="rounded-lg border border-border/70 px-3 py-2.5 text-xs"
-            data-testid="create-pr-publish"
-          >
-            <p className="font-medium text-foreground">Branch publication</p>
-            <p className="mt-1 text-muted-foreground">
-              {review === null
-                ? "Reading branch status…"
-                : review.head !== status?.refName
-                  ? `Any local commits on ${review.head ?? "the selected branch"} will be published to origin first.`
-                  : review.publishRequired
-                    ? `${review.head ?? "The branch"} is not on the remote yet and will be published first.`
-                    : "The branch is already published."}
-            </p>
-          </div>
-          {review?.existingPullRequest === null ||
-          review?.existingPullRequest === undefined ? null : (
-            <p
-              className="rounded-lg border border-border/70 px-3 py-2.5 text-xs"
-              data-testid="create-pr-existing"
-            >
-              {capitalize(noun)}{" "}
-              {formatChangeRequestNumber(provider?.kind ?? null, review.existingPullRequest.number)}{" "}
-              already exists for this branch:{" "}
-              {outcomeUrl === null ? (
-                review.existingPullRequest.title
-              ) : (
-                <a
-                  className="underline-offset-2 hover:underline"
-                  href={outcomeUrl}
-                  rel="noreferrer"
-                  target="_blank"
-                >
-                  {review.existingPullRequest.title}
-                </a>
-              )}
-            </p>
-          )}
-          <section aria-label={`${capitalize(noun)} content`} className="space-y-4">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="git-manager-create-pr-title">Title</Label>
-              <Input
-                aria-invalid={trimmedTitle.length === 0 && review !== null ? "true" : undefined}
-                disabled={fieldsDisabled}
-                id="git-manager-create-pr-title"
-                value={title}
-                onChange={changeTitle}
-              />
-              {createOptionsSupported ? (
-                <div className="pt-1">
-                  <label className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      aria-describedby={draftHintId}
-                      checked={createOptions.draft}
-                      disabled={fieldsDisabled}
-                      onCheckedChange={(draft) =>
-                        setCreateOptions((current) => ({ ...current, draft }))
-                      }
-                    />
-                    Mark as draft
-                  </label>
-                  <p id={draftHintId} className="ps-6 text-xs text-muted-foreground">
-                    Drafts can't be merged until marked ready.
-                  </p>
-                </div>
-              ) : null}
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="git-manager-create-pr-body">Description</Label>
-              <Textarea
-                disabled={fieldsDisabled}
-                id="git-manager-create-pr-body"
-                rows={4}
-                value={body}
-                onChange={changeBody}
-              />
-            </div>
-            {createOptionsSupported ? (
-              <CreatePullRequestOptions
-                scope={scope}
-                providerKind={providerKind}
-                defaults={createDefaults}
-                defaultsState={createDefaultsState}
-                onRetryDefaults={createDefaultsQuery.refresh}
-                value={createOptions}
-                onChange={setCreateOptions}
-                disabled={fieldsDisabled}
-              />
-            ) : null}
-          </section>
-          {statusText === null && review?.blockedReason == null ? null : (
-            <p
-              aria-live="polite"
-              className={
-                presentation?.tone === "error"
-                  ? "text-xs text-destructive"
-                  : "text-xs text-muted-foreground"
-              }
-              data-testid="create-pr-status"
-              ref={statusRef}
-              role="status"
-            >
-              {statusText ?? review?.blockedReason}
-              {outcomeUrl !== null && settled ? (
-                <>
-                  {" "}
-                  <a
-                    className="underline-offset-2 hover:underline"
-                    href={outcomeUrl}
-                    rel="noreferrer"
-                    target="_blank"
-                  >
-                    Open {noun}
-                  </a>
-                </>
-              ) : null}
-              {(progress.kind === "created" || (progress.kind === "existing" && choseOptions)) &&
-              progress.warning !== undefined ? (
-                <span className="mt-1 block font-medium text-foreground">{progress.warning}</span>
-              ) : null}
-            </p>
-          )}
+          {formBody}
         </DialogPanel>
-        <DialogFooter>
-          {settled ? (
-            // The request exists: the form is a read-only record. Done closes it and hands the
-            // request to onDone, which opens it beside the thread when the host can show it.
-            <Button
-              onClick={() => {
-                if (progress.number !== null && provider !== null)
-                  onDone?.({ number: progress.number, provider: provider.kind });
-                onOpenChange(false);
-              }}
-            >
-              Done
-            </Button>
-          ) : (
-            <>
-              <GitManagerDisabledReasonButton
-                disabledReason={busy ? waitReason : null}
-                variant="outline"
-                onClick={() => handleOpenChange(false)}
-              >
-                Cancel
-              </GitManagerDisabledReasonButton>
-              <PermissionButton
-                permission={{
-                  allowed: primaryDisabledReason === null,
-                  reason: primaryDisabledReason,
-                }}
-                onClick={() => {
-                  void submit();
-                }}
-              >
-                <GitPullRequestIcon aria-hidden="true" />
-                {commitInput !== undefined && progress.kind === "review"
-                  ? `Commit, publish and create ${noun}`
-                  : (presentation?.primaryLabel ?? `Create ${noun}`)}
-              </PermissionButton>
-            </>
-          )}
-        </DialogFooter>
+        <DialogFooter>{footerActions}</DialogFooter>
       </DialogPopup>
     </Dialog>
   );

@@ -1145,4 +1145,71 @@ describe("shell cap and resume", () => {
       expect(Option.getOrThrow(after.snapshot)).toBe(Option.getOrThrow(before.snapshot));
     }),
   );
+
+  it.effect(
+    "retains unavailable/sync-error across same-session reprojections after a first-subscription error and clears on disconnect",
+    () =>
+      Effect.gen(function* () {
+        const supervisorState = yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE);
+        const liveSession = session({
+          [ORCHESTRATION_WS_METHODS.subscribeShell]: () =>
+            Stream.fail(new Error("initial subscribe boom")),
+        } as unknown as WsRpcProtocolClient);
+        const activeSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+          Option.some(liveSession),
+        );
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: supervisorState,
+          session: activeSession,
+          prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+        const cache = Persistence.EnvironmentCacheStore.of({
+          loadShell: () => Effect.succeed(Option.none()),
+          saveShell: () => Effect.void,
+          loadThread: () => Effect.succeed(Option.none()),
+          saveThread: () => Effect.void,
+          removeThread: () => Effect.void,
+          clear: () => Effect.void,
+        });
+        const shellState = yield* makeEnvironmentShellState().pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+        );
+        yield* SubscriptionRef.set(supervisorState, CONNECTED);
+        yield* yieldForShell;
+
+        const failed = yield* SubscriptionRef.get(shellState);
+        expect(failed.status).toBe("unavailable");
+        expect(failed.degradedCause).toBe("sync-error");
+        expect(Option.isSome(failed.error)).toBe(true);
+
+        // Reprojecting the same connected generation must NOT wipe the sync-error state.
+        yield* SubscriptionRef.set(supervisorState, {
+          ...CONNECTED,
+          attempt: 1,
+        });
+        yield* yieldForShell;
+        const afterReproject = yield* SubscriptionRef.get(shellState);
+        expect(afterReproject.status).toBe("unavailable");
+        expect(afterReproject.degradedCause).toBe("sync-error");
+        expect(Option.isSome(afterReproject.error)).toBe(true);
+
+        // Disconnecting clears the sync-error cause so the environment becomes offline.
+        yield* SubscriptionRef.set(supervisorState, {
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          phase: "offline" as const,
+          generation: 1,
+          network: "offline" as const,
+        });
+        yield* yieldForShell;
+        const afterDisconnect = yield* SubscriptionRef.get(shellState);
+        expect(afterDisconnect.status).toBe("unavailable");
+        expect(afterDisconnect.degradedCause).toBeNull();
+      }),
+  );
 });

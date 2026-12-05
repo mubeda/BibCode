@@ -136,6 +136,7 @@ const testState = vi.hoisted(() => ({
   openPullRequestLink: vi.fn(),
   rightPanelOpen: vi.fn(),
   openPullRequest: vi.fn(),
+  openCreatePullRequest: vi.fn(),
   pullRequestsEnabled: true,
   pullRequestsReads: true,
   pullRequestsContext: undefined as { status: string; repository?: string } | undefined,
@@ -443,6 +444,7 @@ vi.mock("~/rightPanelStore", () => ({
     getState: () => ({
       open: testState.rightPanelOpen,
       openPullRequest: testState.openPullRequest,
+      openCreatePullRequest: testState.openCreatePullRequest,
     }),
   },
 }));
@@ -793,6 +795,7 @@ beforeEach(() => {
   testState.openPullRequestLink = vi.fn().mockResolvedValue(undefined);
   testState.rightPanelOpen.mockReset();
   testState.openPullRequest.mockReset();
+  testState.openCreatePullRequest.mockReset();
   testState.pullRequestsEnabled = true;
   testState.pullRequestsReads = true;
   testState.pullRequestsContext = undefined;
@@ -815,7 +818,7 @@ function expectMultiLineDescription(description: unknown): void {
 }
 
 describe("SourceControlPanel", () => {
-  it("pushes before opening the merge request review, and cancel does no further work", async () => {
+  it("pushes before opening the merge request review in the Pull Request tab", async () => {
     testState.statusQuery.data = status({
       refName: "feature/test",
       hasUpstream: false,
@@ -831,13 +834,10 @@ describe("SourceControlPanel", () => {
     render(props);
     expect(testState.runAction).toHaveBeenCalledTimes(1);
     expect(testState.runAction).toHaveBeenCalledWith(expect.objectContaining({ action: "push" }));
-    expect(captured.createPullRequest).toMatchObject({
-      open: true,
+    expect(testState.openCreatePullRequest).toHaveBeenCalledWith(props.threadRef, {
       scope: { environmentId: props.threadRef.environmentId, cwd: props.gitCwd },
+      returnTo: "sourceControl",
     });
-    expect(captured.createPullRequest?.commitInput).toBeUndefined();
-    captured.createPullRequest?.onOpenChange(false);
-    render(props);
     expect(captured.createPullRequest).toBeNull();
     expect(testState.runAction).toHaveBeenCalledTimes(1);
   });
@@ -867,11 +867,16 @@ describe("SourceControlPanel", () => {
     const props = buildProps();
     render(props);
     menuItemByText("View MR")?.onClick?.();
-    expect(testState.openPullRequest).toHaveBeenCalledWith(props.threadRef, {
-      number: 89,
-      provider: "gitlab",
-      cwd: "C:/repo",
-    });
+    expect(testState.openPullRequest).toHaveBeenCalledWith(
+      props.threadRef,
+      {
+        number: 89,
+        provider: "gitlab",
+        cwd: "C:/repo",
+      },
+      undefined,
+      { returnTo: "sourceControl" },
+    );
     expect(testState.openPullRequestLink).not.toHaveBeenCalled();
   });
 
@@ -887,11 +892,16 @@ describe("SourceControlPanel", () => {
       const viewMr = buttonByExactText("View MR") ?? buttonsByText("View MR")[0];
       expect(viewMr).toBeDefined();
       viewMr?.onClick?.();
-      expect(testState.openPullRequest).toHaveBeenCalledWith(props.threadRef, {
-        number: 89,
-        provider: "gitlab",
-        cwd: "C:/repo",
-      });
+      expect(testState.openPullRequest).toHaveBeenCalledWith(
+        props.threadRef,
+        {
+          number: 89,
+          provider: "gitlab",
+          cwd: "C:/repo",
+        },
+        undefined,
+        { returnTo: "sourceControl" },
+      );
       expect(testState.openPullRequestLink).not.toHaveBeenCalled();
     }
   });
@@ -934,11 +944,16 @@ describe("SourceControlPanel", () => {
     const props = buildProps();
     render(props);
     menuItemByText("View MR")?.onClick?.();
-    expect(testState.openPullRequest).toHaveBeenCalledWith(props.threadRef, {
-      number: 89,
-      provider: "gitlab",
-      cwd: "C:/repo",
-    });
+    expect(testState.openPullRequest).toHaveBeenCalledWith(
+      props.threadRef,
+      {
+        number: 89,
+        provider: "gitlab",
+        cwd: "C:/repo",
+      },
+      undefined,
+      { returnTo: "sourceControl" },
+    );
   });
 
   it("opens a GitHub pull request from View PR in the panel, in both ladders", () => {
@@ -951,11 +966,16 @@ describe("SourceControlPanel", () => {
       const props = buildProps();
       render(props);
       (buttonsByText("View PR")[0] ?? menuItemByText("View PR"))?.onClick?.();
-      expect(testState.openPullRequest).toHaveBeenCalledWith(props.threadRef, {
-        number: 89,
-        provider: "github",
-        cwd: "C:/repo",
-      });
+      expect(testState.openPullRequest).toHaveBeenCalledWith(
+        props.threadRef,
+        {
+          number: 89,
+          provider: "github",
+          cwd: "C:/repo",
+        },
+        undefined,
+        { returnTo: "sourceControl" },
+      );
       expect(testState.openPullRequestLink).not.toHaveBeenCalled();
     }
   });
@@ -1025,24 +1045,38 @@ describe("SourceControlPanel", () => {
     expect(testState.openPullRequest).toHaveBeenCalledTimes(1);
   });
 
-  it("opens the created merge request beside the thread on Done", async () => {
+  it("routes Commit, Push & Create MR to the Pull Request tab with lifted draft metadata when panel is supported", async () => {
+    testState.draft = {
+      message: "Panel draft",
+      coAuthors: [{ name: "Test User", email: "user@example.test" }],
+    };
     testState.statusQuery.data = status({
       refName: "feature/test",
-      hasUpstream: false,
-      aheadCount: 1,
+      hasWorkingTreeChanges: true,
+      workingTree: {
+        files: [{ path: "src/app.ts", insertions: 2, deletions: 0, area: "staged" }],
+        insertions: 2,
+        deletions: 0,
+      },
       sourceControlProvider: { kind: "gitlab", name: "GitLab", baseUrl: "https://gitlab.test" },
     });
     const props = buildProps();
     render(props);
-    buttonsByText("Push & create MR")[0]?.onClick?.();
+    menuItemByText("Commit, Push &")?.onClick?.();
     await flushPromises();
     render(props);
-    captured.createPullRequest?.onDone?.({ number: 89, provider: "gitlab" });
-    expect(testState.openPullRequest).toHaveBeenCalledWith(props.threadRef, {
-      number: 89,
-      provider: "gitlab",
-      cwd: "C:/repo",
+    expect(testState.openCreatePullRequest).toHaveBeenCalledWith(props.threadRef, {
+      scope: { environmentId: props.threadRef.environmentId, cwd: props.gitCwd },
+      commitInput: {
+        commitStagedIndexAsIs: true,
+        commitMessage: "Panel draft\n\nCo-Authored-By: Test User <user@example.test>",
+      },
+      submittedDraft: "Panel draft",
+      submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+      returnTo: "sourceControl",
     });
+    expect(captured.createPullRequest).toBeNull();
+    expect(testState.clearDraft).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -1102,7 +1136,11 @@ describe("SourceControlPanel", () => {
       await flushPromises();
       render(props);
       expect(testState.runAction).not.toHaveBeenCalled();
-      expect(captured.createPullRequest).toMatchObject({ open: true });
+      expect(testState.openCreatePullRequest).toHaveBeenCalledWith(props.threadRef, {
+        scope: { environmentId: props.threadRef.environmentId, cwd: props.gitCwd },
+        returnTo: "sourceControl",
+      });
+      expect(captured.createPullRequest).toBeNull();
     },
   );
 
@@ -1170,10 +1208,11 @@ describe("SourceControlPanel", () => {
     expect(testState.runAction).toHaveBeenLastCalledWith(
       expect.objectContaining({ action: "push" }),
     );
-    expect(captured.createPullRequest).toMatchObject({
-      open: true,
+    expect(testState.openCreatePullRequest).toHaveBeenCalledWith(props.threadRef, {
       scope: { environmentId: props.threadRef.environmentId, cwd: props.gitCwd },
+      returnTo: "sourceControl",
     });
+    expect(captured.createPullRequest).toBeNull();
   });
 
   it("keeps the review closed when a sign-in resumes a plain push", async () => {
@@ -1643,8 +1682,9 @@ describe("SourceControlPanel", () => {
     expect(captured.dialogs[1]?.open).toBe(false);
   });
 
-  describe("Commit, push & PR", () => {
+  describe("Commit, push & PR (modal fallback when Pull Request panel is disabled)", () => {
     const settle = async (message: string) => {
+      testState.pullRequestsEnabled = false;
       testState.draft = { message };
       testState.statusQuery.data = stagingStatus();
       const props = buildProps();
@@ -2885,6 +2925,7 @@ describe("SourceControlPanel — co-authors restored by Git Manager Undo", () =>
   });
 
   it("preserves co-authors when committing through Commit, Push & Create PR and clears the original draft and co-authors after creation", async () => {
+    testState.pullRequestsEnabled = false;
     testState.draft = {
       message: "Ship co-authored change",
       coAuthors: [{ name: "Grace Hopper", email: "grace@example.test" }],

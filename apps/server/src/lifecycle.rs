@@ -56,6 +56,7 @@ fn connect_environment_descriptor(config: &ServerConfig) -> serde_json::Value {
         "remoteUpdateProgress": true,
         "terminalOrderedInput": true,
         "terminalPasteAssembly": true,
+        "terminalBinaryInput": true,
         "terminalSizeOwnership": true,
         "terminalUserInputClaim": true,
         "terminalSizeHandOver": true,
@@ -1462,6 +1463,7 @@ mod tests {
         assert_eq!(descriptor["capabilities"]["remoteUpdateControl"], true);
         assert_eq!(descriptor["capabilities"]["remoteUpdateProgress"], true);
         assert_eq!(descriptor["capabilities"]["terminalOrderedInput"], true);
+        assert_eq!(descriptor["capabilities"]["terminalBinaryInput"], true);
         assert_eq!(descriptor["capabilities"]["terminalSizeOwnership"], true);
         assert_eq!(descriptor["capabilities"]["terminalUserInputClaim"], true);
         assert_eq!(descriptor["capabilities"]["terminalSizeHandOver"], true);

@@ -9,6 +9,7 @@ import {
 import {
   createTerminalInputScheduler,
   createTerminalInputSchedulerRegistry,
+  encodeBinaryTerminalInputBase64,
   type TerminalInputScheduler,
   type TerminalInputSchedulerOrigin,
   type TerminalInputSendResult,
@@ -28,6 +29,7 @@ import {
   type ResolvedKeybindingsConfig,
   type ScopedThreadRef,
   TerminalImagePasteMimeType,
+  type TerminalInputEncoding,
   type TerminalLaunchCommand,
   type TerminalSize,
   type TerminalResizeInput,
@@ -185,6 +187,7 @@ interface TerminalInputBinding {
         data: string,
         fallbackError: string,
         origin: TerminalInputSchedulerOrigin,
+        encoding?: TerminalInputEncoding,
       ) => Promise<TerminalInputSendResult>)
     | null;
   ordered: boolean;
@@ -331,11 +334,12 @@ function createTerminalInputWriter<A, E>(input: {
       readonly terminalId: string;
       readonly data: string;
       readonly userInputClaim?: string | null;
+      readonly encoding?: TerminalInputEncoding;
     };
   }) => Promise<AtomCommandResult<A, E>>;
 }): NonNullable<TerminalInputBinding["write"]> {
   const { environmentId, threadId, terminalId, run } = input;
-  return async (data, fallbackError, origin) => {
+  return async (data, fallbackError, origin, encoding) => {
     const result = await run({
       environmentId,
       input: {
@@ -343,6 +347,7 @@ function createTerminalInputWriter<A, E>(input: {
         terminalId,
         data,
         ...(origin === undefined ? {} : { userInputClaim: origin }),
+        ...(encoding === "base64" ? { encoding } : {}),
       },
     });
     return atomCommandTerminalInputResult(result, fallbackError);
@@ -355,7 +360,11 @@ export function enqueueTerminalInput<A, E>(input: {
   readonly terminalId: string;
   readonly data: string;
   readonly fallbackError: string;
-  readonly write: (data: string) => Promise<AtomCommandResult<A, E>>;
+  readonly write: (
+    data: string,
+    origin?: string | null,
+    encoding?: TerminalInputEncoding,
+  ) => Promise<AtomCommandResult<A, E>>;
   readonly onWriteError?: ((error: unknown) => void) | undefined;
 }): void {
   if (input.data.length === 0) return;
@@ -370,9 +379,11 @@ export function enqueueTerminalInput<A, E>(input: {
     return;
   }
   // A mounted renderer's writer keeps marking who produced its input (#348).
+  // When detached, preserve queued frames' origin and binary encoding so an unmounted
+  // renderer's queued mouse report is never flushed as literal base64 text (#461).
   if (binding.renderer === null) {
-    binding.write = async (data, fallbackError) =>
-      atomCommandTerminalInputResult(await input.write(data), fallbackError);
+    binding.write = async (data, fallbackError, origin, encoding) =>
+      atomCommandTerminalInputResult(await input.write(data, origin, encoding), fallbackError);
   }
   binding.pendingFallbacks.push({
     remaining: input.data.length,
@@ -519,7 +530,7 @@ function acquireTerminalInputBinding(inputKey: string): {
       maxPendingBytes: 1024 * 1024,
       stopOnError: () => keyedBinding.ordered,
       onReset: () => keyedBinding.resetInput?.(),
-      send: async (data, origin) => {
+      send: async (data, origin, encoding) => {
         const generation = keyedBinding.generation;
         let remaining = data.length;
         let fallbackError = "Terminal write failed";
@@ -565,7 +576,7 @@ function acquireTerminalInputBinding(inputKey: string): {
         }
         let result: TerminalInputSendResult;
         try {
-          result = await write(data, fallbackError, origin);
+          result = await write(data, fallbackError, origin, encoding);
         } catch (error) {
           notifyFallbackFailures(error);
           throw error;
@@ -602,7 +613,7 @@ function acquireTerminalInputBinding(inputKey: string): {
     });
 
     return {
-      enqueue: (data, origin) => rawScheduler.enqueue(data, origin),
+      enqueue: (data, origin, encoding) => rawScheduler.enqueue(data, origin, encoding),
       reserve: (origin) => rawScheduler.reserve(origin),
       reset: () => {
         keyedBinding.generation += 1;
@@ -1692,6 +1703,7 @@ export function TerminalViewport({
       setMirroringSize(next);
     };
     let mirrorScale = 1;
+    let mirrorOverflows = false;
     // A mirror never clips the owner's grid: it scales the whole xterm element down, which
     // keeps the grid's cells and both renderers intact. A negative bottom margin gives the
     // element its scaled height for scrolling, so below the floor the box scrolls from the
@@ -1709,13 +1721,16 @@ export function TerminalViewport({
         appliedSize !== null &&
         fitted !== null &&
         (appliedSize.rows * scale > fitted.rows || appliedSize.cols * scale > fitted.cols);
+      const wasOverflowing = mirrorOverflows;
       mirrorScale = scale;
+      mirrorOverflows = overflows;
       element.style.transformOrigin = scale < 1 ? "0 0" : "";
       element.style.transform = scale < 1 ? `scale(${scale})` : "";
       element.style.marginBottom = scale < 1 ? `${(scale - 1) * element.offsetHeight}px` : "";
       element.style.pointerEvents = scale < 1 ? "none" : "";
       mount.style.overflow = overflows ? "auto" : "";
-      if (overflows) mount.scrollTop = mount.scrollHeight;
+      // Only pin the bottom rows when first entering overflow, never clobbering user scroll.
+      if (overflows && !wasOverflowing) mount.scrollTop = mount.scrollHeight;
     };
     let appliedSize: TerminalSize | null = null;
     // A server that hands the size over published it un-owned: it waits for use (#348).
@@ -2356,11 +2371,15 @@ export function TerminalViewport({
         ? sizeClaim
         : null;
     };
-    const sendTerminalInput = (data: string, fallbackError: string) => {
+    const sendTerminalInput = (
+      data: string,
+      fallbackError: string,
+      encoding?: TerminalInputEncoding,
+    ) => {
       if (!replyGuard.acceptInput()) return;
       if (inputBlocked() || data.length === 0) return;
       inputBinding.pendingFallbacks.push({ remaining: data.length, message: fallbackError });
-      inputScheduler.enqueue(data, inputOrigin(data));
+      inputScheduler.enqueue(data, inputOrigin(encoding === "base64" ? undefined : data), encoding);
     };
 
     terminal.attachCustomKeyEventHandler((event) => {
@@ -2515,6 +2534,10 @@ export function TerminalViewport({
       sendTerminalInput(data, "Terminal write failed");
     });
 
+    const binaryInputDisposable = terminal.onBinary((data) => {
+      sendTerminalInput(encodeBinaryTerminalInputBase64(data), "Terminal write failed", "base64");
+    });
+
     const selectionDisposable = terminal.onSelectionChange(() => {
       if (terminalRef.current?.hasSelection()) {
         return;
@@ -2533,6 +2556,226 @@ export function TerminalViewport({
       handleSizeTrigger("pointer");
       clearSelectionAction();
       terminal.focus();
+    };
+    let mirrorWheelLineAccumulator = 0;
+    const handleWheel = (event: WheelEvent) => {
+      // Unscaled terminals let xterm handle wheel events natively without double-scrolling.
+      if (mirrorScale >= 1 || event.deltaY === 0) return;
+
+      const xtermCore = (
+        terminal as unknown as {
+          _core?: {
+            coreMouseService?: {
+              consumeWheelEvent?: (
+                wheelEvent: WheelEvent,
+                cellHeight: number | undefined,
+                dpr: number | undefined,
+              ) => number;
+              triggerMouseEvent?: (mouseEvent: {
+                col: number;
+                row: number;
+                x: number;
+                y: number;
+                button: number;
+                action: number;
+                ctrl: boolean;
+                alt: boolean;
+                shift: boolean;
+              }) => boolean;
+            };
+            coreService?: {
+              triggerDataEvent?: (data: string, wasUserInput?: boolean) => void;
+            };
+            _renderService?: {
+              dimensions?: {
+                css?: {
+                  cell?: { width?: number; height?: number };
+                  canvas?: { width?: number; height?: number };
+                };
+                device?: {
+                  cell?: { height?: number };
+                };
+              };
+            };
+            _coreBrowserService?: { dpr?: number };
+          };
+        }
+      )._core;
+
+      const cssDims = xtermCore?._renderService?.dimensions?.css;
+      const dpr = xtermCore?._coreBrowserService?.dpr ?? window.devicePixelRatio ?? 1;
+      const cssCellHeight = cssDims?.cell?.height;
+      const deviceCellHeight =
+        xtermCore?._renderService?.dimensions?.device?.cell?.height ??
+        (cssCellHeight && cssCellHeight > 0 ? cssCellHeight * dpr : 17 * dpr);
+
+      const mouseMode = terminal.modes.mouseTrackingMode;
+      // Matches xterm CoreMouseService: VT200, drag, and any handle wheel events; none and X10 do not.
+      const mouseHandlesWheel =
+        mouseMode === "vt200" || mouseMode === "drag" || mouseMode === "any";
+      if (mouseHandlesWheel) {
+        event.preventDefault();
+        event.stopPropagation();
+        noteUserInput();
+
+        const coreMouseService = xtermCore?.coreMouseService;
+        if (!coreMouseService?.consumeWheelEvent || !coreMouseService.triggerMouseEvent) {
+          handleSizeTrigger("pointer");
+          return;
+        }
+        const consumed = coreMouseService.consumeWheelEvent(event, deviceCellHeight, dpr);
+        if (consumed === 0) return;
+
+        const screenEl =
+          terminal.element?.querySelector<HTMLElement>(".xterm-screen") ?? terminal.element;
+        const rect = screenEl?.getBoundingClientRect();
+        const rawX = rect ? (event.clientX - rect.left) / mirrorScale : 0;
+        const rawY = rect ? (event.clientY - rect.top) / mirrorScale : 0;
+        const safeRawX = Number.isFinite(rawX) ? rawX : 0;
+        const safeRawY = Number.isFinite(rawY) ? rawY : 0;
+        const cssCellWidth = cssDims?.cell?.width ?? 0;
+        const cssCellH = cssDims?.cell?.height ?? 0;
+        let x = 0;
+        let y = 0;
+        let col = 0;
+        let row = 0;
+        if (
+          Number.isFinite(cssCellWidth) &&
+          cssCellWidth > 0 &&
+          Number.isFinite(cssCellH) &&
+          cssCellH > 0
+        ) {
+          const rawCanvasW = cssDims?.canvas?.width;
+          const rawCanvasH = cssDims?.canvas?.height;
+          const canvasW =
+            rawCanvasW !== undefined && Number.isFinite(rawCanvasW) && rawCanvasW > 0
+              ? rawCanvasW
+              : cssCellWidth * terminal.cols;
+          const canvasH =
+            rawCanvasH !== undefined && Number.isFinite(rawCanvasH) && rawCanvasH > 0
+              ? rawCanvasH
+              : cssCellH * terminal.rows;
+          const clampedX = Math.min(Math.max(safeRawX, 0), Math.max(0, canvasW - 1));
+          const clampedY = Math.min(Math.max(safeRawY, 0), Math.max(0, canvasH - 1));
+          col = Math.min(
+            Math.max(Math.floor(clampedX / cssCellWidth), 0),
+            Math.max(0, terminal.cols - 1),
+          );
+          row = Math.min(
+            Math.max(Math.floor(clampedY / cssCellH), 0),
+            Math.max(0, terminal.rows - 1),
+          );
+          x = Math.floor(clampedX);
+          y = Math.floor(clampedY);
+        } else if (
+          rect &&
+          Number.isFinite(rect.width) &&
+          rect.width > 0 &&
+          Number.isFinite(rect.height) &&
+          rect.height > 0
+        ) {
+          const unscaledW = rect.width / mirrorScale;
+          const unscaledH = rect.height / mirrorScale;
+          const clampedX = Math.min(Math.max(safeRawX, 0), Math.max(0, unscaledW - 1));
+          const clampedY = Math.min(Math.max(safeRawY, 0), Math.max(0, unscaledH - 1));
+          col = Math.min(
+            Math.max(Math.floor((clampedX / unscaledW) * terminal.cols), 0),
+            Math.max(0, terminal.cols - 1),
+          );
+          row = Math.min(
+            Math.max(Math.floor((clampedY / unscaledH) * terminal.rows), 0),
+            Math.max(0, terminal.rows - 1),
+          );
+          x = Math.floor(clampedX);
+          y = Math.floor(clampedY);
+        }
+        coreMouseService.triggerMouseEvent({
+          col,
+          row,
+          x,
+          y,
+          button: 4,
+          action: event.deltaY < 0 ? 0 : 1,
+          ctrl: event.ctrlKey,
+          alt: event.altKey,
+          shift: event.shiftKey,
+        });
+        handleSizeTrigger("pointer");
+        return;
+      }
+
+      // Priority 2: Alternate buffer where mouse tracking does not handle wheel (none / X10):
+      // match xterm CoreBrowserTerminal's wheel-to-cursor-key fallback.
+      if (terminal.buffer.active.type === "alternate") {
+        event.preventDefault();
+        event.stopPropagation();
+        noteUserInput();
+        const consumed = xtermCore?.coreMouseService?.consumeWheelEvent
+          ? xtermCore.coreMouseService.consumeWheelEvent(event, deviceCellHeight, dpr)
+          : event.deltaMode === WheelEvent.DOM_DELTA_PIXEL
+            ? Math.abs(event.deltaY) >= (cssCellHeight && cssCellHeight > 0 ? cssCellHeight : 17)
+              ? Math.sign(event.deltaY)
+              : 0
+            : Math.sign(event.deltaY);
+        if (consumed === 0) return;
+        const cursorSeq = `\u001b${terminal.modes.applicationCursorKeysMode ? "O" : "["}${event.deltaY < 0 ? "A" : "B"}`;
+        if (xtermCore?.coreService?.triggerDataEvent) {
+          xtermCore.coreService.triggerDataEvent(cursorSeq, true);
+        } else {
+          sendTerminalInput(cursorSeq, "Terminal write failed");
+        }
+        return;
+      }
+
+      // Priority 3: Normal buffer — scroll xterm's scrollback without claiming size, and when
+      // already at xterm's scrollback boundary on an overflowing mirror (0.5 readability floor),
+      // let the browser scroll `mount` natively so both row 1 and the last row remain reachable.
+      const activeBuffer = terminal.buffer.active;
+      const bufferCanAdvance =
+        (event.deltaY < 0 && activeBuffer.viewportY > 0) ||
+        (event.deltaY > 0 && activeBuffer.viewportY < activeBuffer.baseY);
+      if (!bufferCanAdvance) {
+        // Already at xterm's scrollback boundary in this direction: reset fractional delta and
+        // leave defaultPrevented === false so an overflowing mount scrolls natively.
+        mirrorWheelLineAccumulator = 0;
+        return;
+      }
+      // Buffer still has scrollback in this direction: claim the wheel gesture even for sub-line
+      // trackpad deltas so the outer mount does not scroll prematurely.
+      event.preventDefault();
+      event.stopPropagation();
+
+      const sensitivity =
+        typeof terminal.options.scrollSensitivity === "number" &&
+        Number.isFinite(terminal.options.scrollSensitivity)
+          ? terminal.options.scrollSensitivity
+          : 1;
+      let linesDelta: number;
+      if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
+        mirrorWheelLineAccumulator = 0;
+        linesDelta = Math.trunc(event.deltaY * sensitivity);
+        if (linesDelta === 0) linesDelta = Math.sign(event.deltaY);
+      } else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+        mirrorWheelLineAccumulator = 0;
+        linesDelta = Math.trunc(event.deltaY * terminal.rows * sensitivity);
+        if (linesDelta === 0) linesDelta = Math.sign(event.deltaY) * terminal.rows;
+      } else {
+        const lineHeight = cssCellHeight && cssCellHeight > 0 ? cssCellHeight : 17;
+        const scaled = (event.deltaY * sensitivity) / lineHeight;
+        if (
+          mirrorWheelLineAccumulator !== 0 &&
+          Math.sign(mirrorWheelLineAccumulator) !== Math.sign(scaled)
+        ) {
+          mirrorWheelLineAccumulator = 0;
+        }
+        mirrorWheelLineAccumulator += scaled;
+        linesDelta = Math.trunc(mirrorWheelLineAccumulator);
+        mirrorWheelLineAccumulator -= linesDelta;
+      }
+
+      if (linesDelta !== 0) {
+        terminal.scrollLines(linesDelta);
+      }
     };
     // Mouse-capturing CLIs (Codex, opencode) would receive a plain drag and
     // leave nothing for Ctrl+C to copy. Invert xterm's force-selection
@@ -2778,6 +3021,7 @@ export function TerminalViewport({
     ownerDocument.addEventListener("mouseup", handleGestureMouse, true);
     mount.addEventListener("contextmenu", handleContextMenu);
     mount.addEventListener("pointerdown", handlePointerDown);
+    mount.addEventListener("wheel", handleWheel, { passive: false });
     const handleFocus = () => handleSizeTrigger("focus");
     const handleWindowFocus = () => {
       if (mount.contains(document.activeElement)) handleFocus();
@@ -2829,6 +3073,7 @@ export function TerminalViewport({
       setRendererAttachmentInput(null);
       unregisterSizeReader();
       inputDisposable.dispose();
+      binaryInputDisposable.dispose();
       selectionDisposable.dispose();
       terminalLinksDisposable.dispose();
       clearSelectionAction();
@@ -2843,6 +3088,7 @@ export function TerminalViewport({
       ownerDocument.removeEventListener("mouseup", handleGestureMouse, true);
       mount.removeEventListener("contextmenu", handleContextMenu);
       mount.removeEventListener("pointerdown", handlePointerDown);
+      mount.removeEventListener("wheel", handleWheel);
       mount.removeEventListener("focusin", handleFocus);
       window.removeEventListener("focus", handleWindowFocus);
       themeObserver.disconnect();

@@ -177,6 +177,10 @@ describe("execution environment contracts", () => {
     expect(decodeTerminalCapabilities({ terminalPasteAssembly: true }).terminalPasteAssembly).toBe(
       true,
     );
+    expect(decodeTerminalCapabilities({}).terminalBinaryInput).toBe(false);
+    expect(decodeTerminalCapabilities({ terminalBinaryInput: true }).terminalBinaryInput).toBe(
+      true,
+    );
   });
   it("defaults clone re-attach off for older servers and preserves advertised support", () => {
     expect(decodeTerminalCapabilities({}).vcsCloneReattach).toBe(false);

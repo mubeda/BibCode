@@ -1673,10 +1673,16 @@ function ChatViewContent(props: ChatViewProps) {
             terminalId,
             data,
             fallbackError: "Terminal exit fallback failed",
-            write: (nextData) =>
+            write: (nextData, origin, encoding) =>
               writeTerminal({
                 environmentId,
-                input: { threadId, terminalId, data: nextData },
+                input: {
+                  threadId,
+                  terminalId,
+                  data: nextData,
+                  ...(origin === undefined ? {} : { userInputClaim: origin }),
+                  ...(encoding === "base64" ? { encoding } : {}),
+                },
               }),
           });
         },
@@ -6317,10 +6323,16 @@ function ChatViewContent(props: ChatViewProps) {
         terminalId: targetTerminalId,
         data: `${script.command}\r`,
         fallbackError: `Failed to run script "${script.name}".`,
-        write: (data) =>
+        write: (data, origin, encoding) =>
           writeTerminal({
             environmentId,
-            input: { threadId: activeThreadId, terminalId: targetTerminalId, data },
+            input: {
+              threadId: activeThreadId,
+              terminalId: targetTerminalId,
+              data,
+              ...(origin === undefined ? {} : { userInputClaim: origin }),
+              ...(encoding === "base64" ? { encoding } : {}),
+            },
           }),
         onWriteError: (error) => {
           writeThreadError(

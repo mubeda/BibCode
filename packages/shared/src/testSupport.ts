@@ -8,6 +8,7 @@ export function makeTestExecutionEnvironmentCapabilities(
     repositoryIdentity: false,
     terminalOrderedInput: false,
     terminalPasteAssembly: false,
+    terminalBinaryInput: false,
     terminalSizeOwnership: false,
     terminalUserInputClaim: false,
     terminalSizeHandOver: false,
