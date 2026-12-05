@@ -451,6 +451,12 @@ pub(crate) fn server_command_dispatcher(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GenerateThreadTitleInput {
+    thread_id: String,
+}
+
 async fn handle_generate_thread_title(
     engine: OrchestrationEngine,
     provider: Option<ProviderRegistration>,
@@ -459,11 +465,6 @@ async fn handle_generate_thread_title(
     context: crate::rpc::RpcSessionContext,
     cancellation: CancellationToken,
 ) -> Result<Value, Value> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    struct GenerateThreadTitleInput {
-        thread_id: String,
-    }
     let input = decode::<GenerateThreadTitleInput>(request)?;
     let thread_id = input.thread_id.trim();
     if thread_id.is_empty() {
