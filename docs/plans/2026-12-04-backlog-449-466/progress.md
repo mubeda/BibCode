@@ -85,3 +85,22 @@ Unedited reviewer outputs: saved outside the repository in a temporary scratch f
 ### Tally
 
 - `claude` (`claude-opus-5-5`, effort `high`, `record: cross-vendor`): **9 fixed, 3 rejected, 2 deferred** (14 total findings across 5 slices).
+
+## Dual Cross-Vendor Review — Post-Live-Testing Fixes (Git Manager, Status Bar Toggle, Antigravity & Claude Usage)
+
+Processed strictly via `mstack-receive-review` (`Writers: antigravity`):
+
+1. `claude` + `codex` (merged duplicate, `record: cross-vendor`) | high | Refresh button stays busy permanently once live `statusQuery` emits | **fixed** | Removed `(statusQuery.isPending && statusLoaded)` from `isToolbarRefreshing` in `GitManagerPanel.tsx` and added live-subscription test in `gitManagerActionParity.test.tsx`.
+2. `codex` (`record: cross-vendor`) | medium | Worktrees Refresh replays cached catalog when another client is subscribed | **deferred** | Existing base-branch `handleRefreshCatalog` (`catalog.refresh()`) pattern shared across 5 Worktrees call sites (Rule 13); gated toolbar call to `activeTab === "worktrees"`.
+3. `codex` (`record: cross-vendor`) | medium | Refreshing a branch comparison also resets hidden Graph selection | **fixed** | Branched `handleRefreshRepository` in `GitManagerPanel.tsx` so `compareTargetBranch !== null` advances only `compareRefreshEpoch`.
+4. `codex` (`record: cross-vendor`) | medium | Toolbar Refresh skips Repo Overview rows and remote tags | **rejected** | Repo Overview and remote tags intentionally own explicit controls so local repository refresh does not trigger cross-project scans or remote `git ls-remote` network calls (Rule 8/11).
+5. `codex` (`record: cross-vendor`) | medium | Unmounting separator mid-drag leaves `document.body.style` cursor/user-select set | **fixed** | Extracted `GitManagerInlineBranchesPane` in `GitManagerPanel.tsx` to own `useResizableWidth` so hiding the sidebar or crossing narrow mode runs unmount cleanup automatically; added test.
+6. `codex` (`record: cross-vendor`) | medium | Selected `Toggle` (`variant="outline"`) white-on-orange contrast 3.73:1 < 4.5:1 | **fixed** | Switched pressed `outline` toggle in `toggle.tsx` to inverted `bg-foreground text-background border-foreground` (>15:1 contrast in light and dark themes).
+7. `codex` (`record: cross-vendor`) | medium | Stderr diagnostic warning containing `--settings` could match token check | **rejected** | Contrived scenario: `--help` probe invokes argv `["--help"]` (never `--settings`), and standalone-token boundary matcher already matches existing `stdout` contract (Rule 11).
+8. `codex` (`record: cross-vendor`) | low | HTTP 200 without quota windows could receive Keychain hint | **fixed** | Narrowed `annotate_claude_keychain_disabled` in `provider_usage/mod.rs` to exact `CLAUDE_CREDENTIALS_NOT_FOUND_MESSAGE` and added negative test.
+9. `codex` (`record: cross-vendor`) | low | Truncated stderr/stdout invalidates complete `--help` on the other stream | **fixed** | Checked each complete stream first in `provider_usage/antigravity.rs` and only refused caching when neither complete stream matched and a stream truncated; added test.
+
+### Tally
+
+- `claude` (`claude-opus-5-5`, effort `high`, `record: cross-vendor`): **1 fixed, 0 rejected, 0 deferred** (1 finding).
+- `codex` (`gpt-6.2-astra`, effort `xhigh`, `record: cross-vendor`): **6 fixed, 2 rejected, 1 deferred** (9 findings, 1 merged with `claude`).

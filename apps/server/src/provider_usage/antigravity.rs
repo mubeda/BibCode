@@ -230,12 +230,22 @@ pub(super) async fn fetch_for_document(
                 Err(SupervisedRunError::Spawn(_)) => return unavailable(MESSAGE_NOT_STARTED),
                 Err(_) => return unavailable(MESSAGE_SETTINGS_UNSUPPORTED),
             };
-            if !help_output.status.success() || is_truncated(&help_output.stdout) {
-                // Do not cache transient nonzero/truncated `--help` probe failures so a supported
-                // CLI can recover on the next refresh without a server restart.
+            if !help_output.status.success() {
+                // Do not cache transient nonzero `--help` probe failures so a supported CLI can
+                // recover on the next refresh without a server restart.
                 return unavailable(MESSAGE_SETTINGS_UNSUPPORTED);
             }
-            let supported = help_supports_settings(&help_output.stdout.bytes);
+            let stdout_supported = !is_truncated(&help_output.stdout)
+                && help_supports_settings(&help_output.stdout.bytes);
+            let stderr_supported = !is_truncated(&help_output.stderr)
+                && help_supports_settings(&help_output.stderr.bytes);
+            let supported = stdout_supported || stderr_supported;
+            if !supported
+                && (is_truncated(&help_output.stdout) || is_truncated(&help_output.stderr))
+            {
+                // Do not cache when truncation hid output that could have declared `--settings`.
+                return unavailable(MESSAGE_SETTINGS_UNSUPPORTED);
+            }
             *verified.lock().unwrap_or_else(|error| error.into_inner()) =
                 Some(VerifiedExecutable {
                     path: identity.path.clone(),
@@ -346,8 +356,8 @@ fn version_is_supported(stdout: &[u8]) -> bool {
 
 /// Confirms `--settings` appears as a standalone CLI option token in `--help` output (rejecting
 /// lookalike flags such as `--settings-file`).
-fn help_supports_settings(stdout: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(stdout) else {
+fn help_supports_settings(output: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(output) else {
         return false;
     };
     let needle = "--settings";
@@ -1668,6 +1678,80 @@ exit 0"#,
 
             let second = fetch(&doc, &verified).await.expect("second fetch");
             assert_eq!(second.status, ProviderUsageStatus::Ok);
+            assert!(
+                verified
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .settings_supported
+            );
+        }
+
+        #[tokio::test]
+        async fn help_probe_accepts_settings_flag_on_stderr() {
+            let fixture = Fixture::new();
+            let body = format!(
+                "if [ \"$1\" = \"--version\" ]; then {VERSION_OK}; fi\nif [ \"$1\" = \"--help\" ]; then printf '%s' '{HELP_WITH_SETTINGS}' >&2; exit 0; fi\n{}",
+                usage_ok(),
+            );
+            let agy_path = fixture.sandbox.executable_script("agy", &body, "");
+
+            let verified = StdMutex::default();
+            let snapshot = fetch(&document_for(&agy_path), &verified)
+                .await
+                .expect("fetch");
+            assert_eq!(snapshot.status, ProviderUsageStatus::Ok);
+            assert!(
+                verified
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .settings_supported
+            );
+        }
+
+        #[tokio::test]
+        async fn truncated_stderr_help_probe_is_not_cached_as_unsupported() {
+            let fixture = Fixture::new();
+            let marker = fixture.sandbox.path("help-stderr-truncated.flag");
+            let body = format!(
+                "if [ \"$1\" = \"--version\" ]; then {VERSION_OK}; fi\nif [ \"$1\" = \"--help\" ]; then\n  if [ ! -f '{}' ]; then touch '{}'; head -c 70000 /dev/zero | tr '\\0' ' ' >&2; exit 0; fi\n  printf '%s' '{HELP_WITH_SETTINGS}' >&2; exit 0\nfi\n{}",
+                marker.display(),
+                marker.display(),
+                usage_ok(),
+            );
+            let agy_path = fixture.sandbox.executable_script("agy", &body, "");
+
+            let verified = StdMutex::default();
+            let doc = document_for(&agy_path);
+            let first = fetch(&doc, &verified).await.expect("first fetch");
+            assert_eq!(first.status, ProviderUsageStatus::Unavailable);
+            assert_eq!(first.error.as_deref(), Some(MESSAGE_SETTINGS_UNSUPPORTED));
+            assert!(
+                verified.lock().unwrap().is_none(),
+                "truncated stderr --help probe must not poison capability cache"
+            );
+
+            let second = fetch(&doc, &verified).await.expect("second fetch");
+            assert_eq!(second.status, ProviderUsageStatus::Ok);
+        }
+
+        #[tokio::test]
+        async fn complete_stdout_help_succeeds_even_when_stderr_is_truncated() {
+            let fixture = Fixture::new();
+            let body = format!(
+                "if [ \"$1\" = \"--version\" ]; then {VERSION_OK}; fi\nif [ \"$1\" = \"--help\" ]; then printf '%s' '{HELP_WITH_SETTINGS}'; head -c 70000 /dev/zero | tr '\\0' ' ' >&2; exit 0; fi\n{}",
+                usage_ok(),
+            );
+            let agy_path = fixture.sandbox.executable_script("agy", &body, "");
+
+            let verified = StdMutex::default();
+            let snapshot = fetch(&document_for(&agy_path), &verified)
+                .await
+                .expect("fetch");
+            assert_eq!(snapshot.status, ProviderUsageStatus::Ok);
             assert!(
                 verified
                     .lock()

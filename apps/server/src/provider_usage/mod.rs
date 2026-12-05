@@ -1151,7 +1151,37 @@ async fn fetch_claude_usage() -> Result<ProviderUsageSnapshot, ProviderUsageFetc
         stores.push(ClaudeCredentialStore::File(credentials_path));
     }
 
-    fetch_claude_usage_from_stores(stores, CLAUDE_USAGE_URL, now, USAGE_TIMEOUT).await
+    let result = fetch_claude_usage_from_stores(stores, CLAUDE_USAGE_URL, now, USAGE_TIMEOUT).await;
+    let keychain_disabled_on_macos = cfg!(target_os = "macos") && !store_selection.keychain;
+    annotate_claude_keychain_disabled(result, keychain_disabled_on_macos)
+}
+
+const CLAUDE_CREDENTIALS_NOT_FOUND_MESSAGE: &str = "Claude OAuth credentials were not found.";
+const CLAUDE_KEYCHAIN_DISABLED_HINT: &str = "macOS Keychain access is disabled in this environment (set BIBCODE_CLAUDE_KEYCHAIN_ACCESS=enabled to read Claude's Keychain credentials).";
+
+fn annotate_claude_keychain_disabled(
+    result: Result<ProviderUsageSnapshot, ProviderUsageFetchError>,
+    keychain_disabled_on_macos: bool,
+) -> Result<ProviderUsageSnapshot, ProviderUsageFetchError> {
+    if !keychain_disabled_on_macos {
+        return result;
+    }
+    match result {
+        Err(mut error) if error.message.contains("HTTP 401") => {
+            error.message = format!("{} {CLAUDE_KEYCHAIN_DISABLED_HINT}", error.message);
+            Err(error)
+        }
+        Ok(mut snapshot)
+            if snapshot.status == ProviderUsageStatus::Unavailable
+                && snapshot.error.as_deref() == Some(CLAUDE_CREDENTIALS_NOT_FOUND_MESSAGE) =>
+        {
+            snapshot.error = Some(format!(
+                "{CLAUDE_CREDENTIALS_NOT_FOUND_MESSAGE} {CLAUDE_KEYCHAIN_DISABLED_HINT}"
+            ));
+            Ok(snapshot)
+        }
+        other => other,
+    }
 }
 
 async fn fetch_claude_usage_from_stores(
@@ -1188,7 +1218,7 @@ async fn fetch_claude_usage_from_stores(
     Ok(unavailable_snapshot(
         ProviderUsageProvider::Claude,
         now,
-        "Claude OAuth credentials were not found.",
+        CLAUDE_CREDENTIALS_NOT_FOUND_MESSAGE,
     ))
 }
 
@@ -3026,6 +3056,66 @@ done"#,
         server.await.unwrap();
 
         assert_eq!(error.message, "Claude usage request failed with HTTP 401.");
+    }
+
+    #[test]
+    fn claude_keychain_disabled_annotates_unauthorized_and_missing_credentials() {
+        let unauthorized = annotate_claude_keychain_disabled(
+            Err(ProviderUsageFetchError::new(
+                "Claude usage request failed with HTTP 401.",
+            )),
+            true,
+        )
+        .unwrap_err();
+        assert!(unauthorized.message.contains("HTTP 401"));
+        assert!(
+            unauthorized
+                .message
+                .contains("BIBCODE_CLAUDE_KEYCHAIN_ACCESS=enabled")
+        );
+
+        let missing = annotate_claude_keychain_disabled(
+            Ok(unavailable_snapshot(
+                ProviderUsageProvider::Claude,
+                OffsetDateTime::UNIX_EPOCH,
+                "Claude OAuth credentials were not found.",
+            )),
+            true,
+        )
+        .unwrap();
+        assert!(
+            missing
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("BIBCODE_CLAUDE_KEYCHAIN_ACCESS=enabled")
+        );
+
+        let no_windows = annotate_claude_keychain_disabled(
+            Ok(unavailable_snapshot(
+                ProviderUsageProvider::Claude,
+                OffsetDateTime::UNIX_EPOCH,
+                "Claude did not report usage windows.",
+            )),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            no_windows.error.as_deref(),
+            Some("Claude did not report usage windows.")
+        );
+
+        let unchanged = annotate_claude_keychain_disabled(
+            Err(ProviderUsageFetchError::new(
+                "Claude usage request failed with HTTP 401.",
+            )),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            unchanged.message,
+            "Claude usage request failed with HTTP 401."
+        );
     }
 
     #[test]

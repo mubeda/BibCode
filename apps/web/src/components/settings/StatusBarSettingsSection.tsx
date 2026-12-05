@@ -249,8 +249,12 @@ export function StatusBarSettingsSection() {
                 }
               }}
             >
-              <Toggle value="used">Used</Toggle>
-              <Toggle value="remaining">Remaining</Toggle>
+              <Toggle className="px-2.5 text-xs" value="used">
+                Used
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="remaining">
+                Remaining
+              </Toggle>
             </ToggleGroup>
           }
         />
@@ -270,8 +274,12 @@ export function StatusBarSettingsSection() {
                 }
               }}
             >
-              <Toggle value="detailed">Detailed</Toggle>
-              <Toggle value="compact">Compact</Toggle>
+              <Toggle className="px-2.5 text-xs" value="detailed">
+                Detailed
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="compact">
+                Compact
+              </Toggle>
             </ToggleGroup>
           }
         />
@@ -372,9 +380,15 @@ export function StatusBarSettingsSection() {
                 }
               }}
             >
-              <Toggle value="ask">Ask</Toggle>
-              <Toggle value="allow">Allow</Toggle>
-              <Toggle value="deny">Deny</Toggle>
+              <Toggle className="px-2.5 text-xs" value="ask">
+                Ask
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="allow">
+                Allow
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="deny">
+                Deny
+              </Toggle>
             </ToggleGroup>
           }
         />
@@ -396,9 +410,15 @@ export function StatusBarSettingsSection() {
                 }
               }}
             >
-              <Toggle value="ask">Ask</Toggle>
-              <Toggle value="allow">Allow</Toggle>
-              <Toggle value="deny">Deny</Toggle>
+              <Toggle className="px-2.5 text-xs" value="ask">
+                Ask
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="allow">
+                Allow
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="deny">
+                Deny
+              </Toggle>
             </ToggleGroup>
           }
         />
@@ -420,9 +440,15 @@ export function StatusBarSettingsSection() {
                 }
               }}
             >
-              <Toggle value="ask">Ask</Toggle>
-              <Toggle value="allow">Allow</Toggle>
-              <Toggle value="deny">Deny</Toggle>
+              <Toggle className="px-2.5 text-xs" value="ask">
+                Ask
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="allow">
+                Allow
+              </Toggle>
+              <Toggle className="px-2.5 text-xs" value="deny">
+                Deny
+              </Toggle>
             </ToggleGroup>
           }
         />

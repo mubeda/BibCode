@@ -30,6 +30,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -46,6 +47,7 @@ import { formatCommitDraftMessage, sourceControlDraftKey } from "../../sourceCon
 import { useSourceControlPanelStore } from "../../sourceControlPanelStore";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { useOpenInPreferredEditor } from "~/editorPreferences";
+import { useResizableWidth } from "~/hooks/useResizableWidth";
 import { joinWorkspacePath } from "../files/FileTreeContextMenu.logic";
 import { useEnvironment, useEnvironmentConnectionState } from "../../state/environments";
 import { gitManagerEnvironment } from "../../state/gitManager";
@@ -156,6 +158,129 @@ const EMPTY_TAG_NAMES: ReadonlyArray<string> = Object.freeze([]);
 const EMPTY_TAGS: ReadonlyArray<GitManagerRefEntry> = Object.freeze([]);
 const EMPTY_REMOTES: ReadonlyArray<string> = Object.freeze([]);
 const EMPTY_EDITORS: ReadonlyArray<EditorId> = Object.freeze([]);
+const BRANCHES_SIDEBAR_WIDTH_KEY = "bibcode:git-manager-branches-width";
+const BRANCHES_SIDEBAR_DEFAULT_WIDTH = 240;
+const BRANCHES_SIDEBAR_MIN_WIDTH = 180;
+const BRANCHES_SIDEBAR_MAX_WIDTH = 480;
+const BRANCHES_SIDEBAR_MAIN_RESERVED_WIDTH = 320;
+const BRANCHES_SIDEBAR_KEYBOARD_STEP = 16;
+const MANUAL_REFRESH_PULSE_MS = 450;
+
+interface GitManagerInlineBranchesPaneProps {
+  readonly branchesSidebarMaxWidth: number;
+  readonly branchDisabledReason: string | null;
+  readonly branchMenuContext: GitManagerBranchMenuContext;
+  readonly localBranches: ReadonlyArray<GitManagerRefEntry>;
+  readonly refsPending: boolean;
+  readonly remoteBranches: ReadonlyArray<GitManagerRefEntry>;
+  readonly selectedWorktreeCwd: string;
+  readonly onBranchMenuAction: (
+    action: BranchMenuActionId,
+    branch: GitManagerRefEntry,
+    isRemote: boolean,
+  ) => void;
+  readonly onCreateBranch: () => void;
+  readonly onDeleteBranch: (ref: GitManagerRefEntry) => void;
+  readonly onDeleteRemoteBranch: (ref: GitManagerRefEntry) => void;
+  readonly onSelectBranch: (ref: GitManagerRefEntry, isRemote: boolean) => void;
+  readonly onSwitchWorktree: (cwd: string) => void;
+  readonly onToggleOpen: () => void;
+}
+
+/**
+ * Owns `useResizableWidth` for the inline branches sidebar so hiding the sidebar or entering
+ * narrow overlay mode unmounts the hook and runs its pointer/body-style cleanup automatically.
+ */
+const GitManagerInlineBranchesPane = memo(function GitManagerInlineBranchesPane({
+  branchesSidebarMaxWidth,
+  branchDisabledReason,
+  branchMenuContext,
+  localBranches,
+  refsPending,
+  remoteBranches,
+  selectedWorktreeCwd,
+  onBranchMenuAction,
+  onCreateBranch,
+  onDeleteBranch,
+  onDeleteRemoteBranch,
+  onSelectBranch,
+  onSwitchWorktree,
+  onToggleOpen,
+}: GitManagerInlineBranchesPaneProps) {
+  const branchesSidebarId = useId();
+  const { width, handlers, commitWidth } = useResizableWidth({
+    storageKey: BRANCHES_SIDEBAR_WIDTH_KEY,
+    defaultWidth: BRANCHES_SIDEBAR_DEFAULT_WIDTH,
+    minWidth: BRANCHES_SIDEBAR_MIN_WIDTH,
+    maxWidth: branchesSidebarMaxWidth,
+    edge: "right",
+  });
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const next =
+        event.key === "ArrowLeft"
+          ? width - BRANCHES_SIDEBAR_KEYBOARD_STEP
+          : event.key === "ArrowRight"
+            ? width + BRANCHES_SIDEBAR_KEYBOARD_STEP
+            : event.key === "Home"
+              ? BRANCHES_SIDEBAR_MIN_WIDTH
+              : event.key === "End"
+                ? branchesSidebarMaxWidth
+                : null;
+      if (next === null) return;
+      event.preventDefault();
+      commitWidth(next);
+    },
+    [branchesSidebarMaxWidth, commitWidth, width],
+  );
+  const handleReset = useCallback(() => {
+    commitWidth(BRANCHES_SIDEBAR_DEFAULT_WIDTH);
+  }, [commitWidth]);
+
+  return (
+    <>
+      <GitManagerBranchesSidebar
+        branchDisabledReason={branchDisabledReason}
+        branchMenuContext={branchMenuContext}
+        id={branchesSidebarId}
+        localBranches={localBranches}
+        open
+        overlay={false}
+        refsPending={refsPending}
+        remoteBranches={remoteBranches}
+        selectedWorktreeCwd={selectedWorktreeCwd}
+        width={width}
+        onBranchMenuAction={onBranchMenuAction}
+        onCreateBranch={onCreateBranch}
+        onDeleteBranch={onDeleteBranch}
+        onDeleteRemoteBranch={onDeleteRemoteBranch}
+        onSelectBranch={onSelectBranch}
+        onSwitchWorktree={onSwitchWorktree}
+        onToggleOpen={onToggleOpen}
+      />
+      <div
+        role="separator"
+        tabIndex={0}
+        aria-controls={branchesSidebarId}
+        aria-label="Resize branches sidebar"
+        aria-orientation="vertical"
+        aria-valuemin={BRANCHES_SIDEBAR_MIN_WIDTH}
+        aria-valuemax={branchesSidebarMaxWidth}
+        aria-valuenow={width}
+        title="Drag to resize. Double-click to reset."
+        className="group/separator relative z-10 -mx-1 w-2 shrink-0 cursor-col-resize touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+        {...handlers}
+        onKeyDown={handleKeyDown}
+        onDoubleClick={handleReset}
+      >
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-y-0 left-1/2 w-px -translate-x-1/2 transition-colors group-hover/separator:bg-ring group-focus-visible/separator:bg-ring group-active/separator:bg-ring"
+        />
+      </div>
+    </>
+  );
+});
 const STASH_MUTATION_OPERATIONS = new Set(["stash-apply", "stash-pop", "stash-drop"]);
 const isGitManagerOperationError = Schema.is(GitManagerOperationError);
 
@@ -485,6 +610,26 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const isNarrow = panelWidth !== null && panelWidth > 0 && panelWidth < 640;
   const [branchesSidebarOverride, setBranchesSidebarOverride] = useState<boolean | null>(null);
   const branchesSidebarOpen = branchesSidebarOverride ?? !isNarrow;
+  const branchesSidebarMaxWidth =
+    panelWidth !== null && panelWidth > 0
+      ? Math.max(
+          BRANCHES_SIDEBAR_MIN_WIDTH,
+          Math.min(
+            BRANCHES_SIDEBAR_MAX_WIDTH,
+            Math.floor(panelWidth) - BRANCHES_SIDEBAR_MAIN_RESERVED_WIDTH,
+          ),
+        )
+      : BRANCHES_SIDEBAR_MAX_WIDTH;
+  const [historyRefreshEpoch, setHistoryRefreshEpoch] = useState(0);
+  const [manualRefreshPulse, setManualRefreshPulse] = useState(false);
+  const manualRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (manualRefreshTimerRef.current !== null) {
+        clearTimeout(manualRefreshTimerRef.current);
+      }
+    };
+  }, []);
   const [switchTarget, setSwitchTarget] = useState<{
     readonly branch: GitManagerRefEntry;
     readonly isRemote: boolean;
@@ -1454,11 +1599,26 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
   const handleRefreshRepository = useCallback(() => {
     refreshRefs();
     refreshStatus();
+    if (activeTab === "worktrees") onRefreshCatalog();
+    if (compareTargetBranch !== null) {
+      setCompareRefreshEpoch((current) => current + 1);
+    } else if (activeTab === "history") {
+      setHistoryRefreshEpoch((current) => current + 1);
+    }
     if (stashTabActive) stashesQuery.refresh();
     if (reflogTabActive) reflogQuery.refresh();
-    if (compareTargetBranch !== null) setCompareRefreshEpoch((current) => current + 1);
+    setManualRefreshPulse(true);
+    if (manualRefreshTimerRef.current !== null) {
+      clearTimeout(manualRefreshTimerRef.current);
+    }
+    manualRefreshTimerRef.current = setTimeout(() => {
+      manualRefreshTimerRef.current = null;
+      setManualRefreshPulse(false);
+    }, MANUAL_REFRESH_PULSE_MS);
   }, [
+    activeTab,
     compareTargetBranch,
+    onRefreshCatalog,
     reflogQuery,
     reflogTabActive,
     refreshRefs,
@@ -1466,6 +1626,14 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     stashTabActive,
     stashesQuery,
   ]);
+  // Note: `statusQuery` is a live subscription whose `isPending` remains true between emissions;
+  // only include the manual pulse and one-shot / initial-load queries here.
+  const isToolbarRefreshing =
+    manualRefreshPulse ||
+    (refsQuery.isPending && snapshot !== null) ||
+    (stashTabActive && stashesQuery.isPending) ||
+    (reflogTabActive && reflogQuery.isPending) ||
+    (activeTab === "worktrees" && catalogPending);
   const liveBranch = snapshot?.headRef ?? currentBranchName;
   const liveUndoContextRef = useRef({ cwd, branch: liveBranch, headSha: liveHeadSha });
   useLayoutEffect(() => {
@@ -2820,10 +2988,8 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         newBranchDisabledReason={newBranchDisabledReason}
         operationRunner={operationRunner}
         projectRef={projectRef}
-        providerToggleAriaLabel={`${providerPaneOpen ? "Hide" : "Show"} ${changeRequest.pluralLongName} and checks`}
-        providerToggleLabel={`${providerPaneOpen ? "Hide" : "Show"} ${changeRequest.pluralLongName}`}
-        pullRequestsDisabledReason={pullRequestsDisabledReason}
         rebaseDisabledReason={rebaseDisabledReason}
+        refreshing={isToolbarRefreshing}
         repoOverviewDisabledReason={repoOverviewDisabledReason}
         repoOverviewOpen={activeTab === "overview"}
         repositoryUnavailable={repositoryUnavailable}
@@ -2844,7 +3010,6 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         onRefresh={handleRefreshRepository}
         onSelectedWorktreeChange={handleSelectedWorktreeChangeFromSurface}
         onToggleBranchesSidebar={toggleBranchesSidebar}
-        onToggleProviderPane={toggleProviderPane}
         onToggleRepoOverview={handleToggleRepoOverview}
         onUndoCommit={handleToolbarUndoCommit}
       />
@@ -2903,23 +3068,42 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         />
       ) : (
         <div className="relative flex min-h-0 flex-1">
-          <GitManagerBranchesSidebar
-            branchDisabledReason={branchSyncDisabledReason}
-            branchMenuContext={branchMenuContext}
-            localBranches={localBranches}
-            open={branchesSidebarOpen}
-            overlay={isNarrow}
-            refsPending={refsPending && snapshot === null}
-            remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
-            selectedWorktreeCwd={cwd}
-            onBranchMenuAction={handleBranchMenuAction}
-            onCreateBranch={openNewBranchDialog}
-            onDeleteBranch={openDeleteLocalBranchDialog}
-            onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
-            onSelectBranch={handleSelectSidebarBranch}
-            onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
-            onToggleOpen={toggleBranchesSidebar}
-          />
+          {branchesSidebarOpen && !isNarrow ? (
+            <GitManagerInlineBranchesPane
+              branchDisabledReason={branchSyncDisabledReason}
+              branchMenuContext={branchMenuContext}
+              branchesSidebarMaxWidth={branchesSidebarMaxWidth}
+              localBranches={localBranches}
+              refsPending={refsPending && snapshot === null}
+              remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
+              selectedWorktreeCwd={cwd}
+              onBranchMenuAction={handleBranchMenuAction}
+              onCreateBranch={openNewBranchDialog}
+              onDeleteBranch={openDeleteLocalBranchDialog}
+              onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
+              onSelectBranch={handleSelectSidebarBranch}
+              onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
+              onToggleOpen={toggleBranchesSidebar}
+            />
+          ) : (
+            <GitManagerBranchesSidebar
+              branchDisabledReason={branchSyncDisabledReason}
+              branchMenuContext={branchMenuContext}
+              localBranches={localBranches}
+              open={branchesSidebarOpen}
+              overlay={isNarrow}
+              refsPending={refsPending && snapshot === null}
+              remoteBranches={snapshot?.remoteBranches ?? EMPTY_REFS}
+              selectedWorktreeCwd={cwd}
+              onBranchMenuAction={handleBranchMenuAction}
+              onCreateBranch={openNewBranchDialog}
+              onDeleteBranch={openDeleteLocalBranchDialog}
+              onDeleteRemoteBranch={openDeleteRemoteBranchDialog}
+              onSelectBranch={handleSelectSidebarBranch}
+              onSwitchWorktree={handleSelectedWorktreeChangeFromSurface}
+              onToggleOpen={toggleBranchesSidebar}
+            />
+          )}
           <Tabs
             className="flex min-h-0 min-w-0 flex-1 flex-col gap-0"
             value={activeTab}
@@ -3004,6 +3188,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
                   commitSearchDisabledReason={commitSearchDisabledReason}
                   compareRefreshEpoch={compareRefreshEpoch}
                   compareTargetBranch={compareTargetBranch}
+                  externalRefreshEpoch={historyRefreshEpoch}
                   historyScope={historyScope}
                   openCheckoutFileDisabledReason={openCheckoutFileDisabledReason}
                   refsSnapshot={snapshot}

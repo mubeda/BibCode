@@ -24,7 +24,7 @@ const toggleVariants = cva(
         ghost:
           "border-transparent text-foreground shadow-none [:disabled,:active,[data-pressed]]:shadow-none before:shadow-none data-pressed:bg-accent data-pressed:text-accent-foreground disabled:opacity-100 disabled:text-muted-foreground disabled:[&_svg]:opacity-100",
         outline:
-          "border-input bg-background not-dark:bg-clip-padding shadow-xs/5 not-disabled:not-active:not-data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] dark:bg-input/32 dark:data-pressed:bg-input dark:hover:bg-input/64 dark:not-disabled:not-active:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/6%)] dark:not-disabled:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/2%)] [:disabled,:active,[data-pressed]]:shadow-none",
+          "border-input bg-background text-muted-foreground not-dark:bg-clip-padding shadow-xs/5 hover:text-foreground not-disabled:not-active:not-data-pressed:before:shadow-[0_1px_--theme(--color-black/4%)] data-pressed:z-10 data-pressed:border-foreground data-pressed:bg-foreground data-pressed:font-semibold data-pressed:text-background data-pressed:hover:bg-foreground/90 dark:bg-input/32 dark:hover:bg-input/64 dark:data-pressed:border-foreground dark:data-pressed:bg-foreground dark:data-pressed:text-background dark:data-pressed:hover:bg-foreground/90 dark:not-disabled:not-active:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/6%)] dark:not-disabled:not-data-pressed:before:shadow-[0_-1px_--theme(--color-white/2%)] [:disabled,:active,[data-pressed]]:shadow-none",
       },
     },
   },
