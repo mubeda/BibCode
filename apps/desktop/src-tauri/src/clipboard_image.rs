@@ -109,7 +109,15 @@ pub(crate) fn decode_and_normalize_clipboard_image(
         return Err("Clipboard image exceeds the maximum supported resolution.".to_owned());
     }
 
-    let decoded = build_reader()?.decode().map_err(map_image_error)?;
+    let map_decode_error = |error: image::ImageError| {
+        if matches!(error, image::ImageError::Limits(_)) {
+            "Clipboard image exceeds the maximum supported decode size.".to_owned()
+        } else {
+            "Clipboard image data could not be decoded as a supported raster image.".to_owned()
+        }
+    };
+
+    let decoded = build_reader()?.decode().map_err(map_decode_error)?;
     let rgba_image = decoded.to_rgba8();
     let (width, height) = rgba_image.dimensions();
     if width == 0 || height == 0 {

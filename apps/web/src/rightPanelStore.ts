@@ -1252,8 +1252,9 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             };
             return replaceSurface(current, nextSurface);
           });
+          const pendingEntry = state.pendingCreatePullRequestByThreadKey[key];
           const pendingPatch =
-            key in state.pendingCreatePullRequestByThreadKey
+            pendingEntry !== undefined && pendingEntry.draft?.progress.kind !== "running"
               ? (() => {
                   const { [key]: _removedPending, ...restPending } =
                     state.pendingCreatePullRequestByThreadKey;
@@ -1300,8 +1301,9 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             }
             return replaceSurface(current, { id: "pullRequest", kind: "pullRequest" });
           });
+          const pendingEntry = state.pendingCreatePullRequestByThreadKey[key];
           const pendingPatch =
-            key in state.pendingCreatePullRequestByThreadKey
+            pendingEntry !== undefined && pendingEntry.draft?.progress.kind !== "running"
               ? (() => {
                   const { [key]: _removedPending, ...restPending } =
                     state.pendingCreatePullRequestByThreadKey;

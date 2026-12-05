@@ -295,10 +295,10 @@ fn classify_macos_webkit_tag(tag: isize) -> Option<NativeMenuItemKind> {
 /// Classifies a macOS `WKWebView` `NSMenuItem` BEFORE build policy is applied.
 ///
 /// WebKit's `WebContextMenuProxyMac` wires standard menu items through `forwardContextMenuAction:`
-/// and can leave `identifier` `nil` (auto-generated `_NS:*`) on ordinary edit items (`Cut`,
-/// `Copy`, `Paste`, `Select All`). Exact `WKMenuItemIdentifier*` spellings are checked first,
-/// followed by WebKit's locale-independent `tag` on `forwardContextMenuAction:` items, then AppKit
-/// selectors and normalized title fallbacks.
+/// and can leave `identifier` `nil` (auto-generated `_NS:*`) on tag-mapped edit items (`Cut`,
+/// `Copy`, `Paste`). Exact `WKMenuItemIdentifier*` spellings are checked first, followed by
+/// WebKit's locale-independent `tag` on `forwardContextMenuAction:` items, then AppKit selectors
+/// (`selectAll:`, `pasteAndMatchStyle:`, etc.) and normalized title fallbacks.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn classify_macos_menu_item(
     is_separator: bool,

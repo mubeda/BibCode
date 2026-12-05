@@ -860,7 +860,7 @@ describe("dependency upgrade ledger validation", () => {
     expect(ledger.inventorySummary).toEqual({
       javascriptDirect: 100,
       javascriptLedger: 102,
-      rustRegistry: 141,
+      rustRegistry: 142,
       rustPath: 3,
       rustGit: 1,
       actions: 9,

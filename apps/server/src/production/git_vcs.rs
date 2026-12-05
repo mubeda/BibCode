@@ -1289,17 +1289,7 @@ impl GitVcsRpcServices {
                             "Select at least one changed file to generate a commit message.",
                         ));
                     }
-                    let diff = self
-                        .repository
-                        .commit_context_for_paths(
-                            &input.cwd,
-                            file_paths,
-                            crate::text_generation::antigravity::MAX_CONTEXT_BYTES,
-                            &cancellation,
-                        )
-                        .await
-                        .map_err(serialize_error)?;
-                    let message = summarize_commit_context(&diff, Some(file_paths));
+                    let message = summarize_commit_context("", Some(file_paths));
                     return Ok(json!({ "message": message }));
                 }
                 let context = self

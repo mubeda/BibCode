@@ -64,6 +64,7 @@ import {
 
 export const STATUS_BAR_USAGE_REFRESH_INTERVAL_MS = 30_000;
 export const STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
+const STATUS_BAR_ANTIGRAVITY_CLIENT_JITTER_BUFFER_MS = 2_000;
 export const STATUS_BAR_RESOURCE_REFRESH_INTERVAL_MS = 2_000;
 export const STATUS_BAR_USAGE_ICON_ONLY_BREAKPOINT_PX = 820;
 
@@ -1468,10 +1469,13 @@ export function AppStatusBar() {
       antigravityLastRefreshAtByEnvRef.current.set(environmentId, Date.now());
       void refreshAntigravity(true).catch(() => {});
     }
+    const antigravityClientCadenceMs =
+      STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS +
+      STATUS_BAR_ANTIGRAVITY_CLIENT_JITTER_BUFFER_MS;
     antigravityAutoRefreshCleanupRef.current = startStatusBarUsageAutoRefresh({
       refresh: () => antigravityRefreshRef.current(),
-      intervalMs: STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS,
-      minRefreshIntervalMs: STATUS_BAR_ANTIGRAVITY_USAGE_REFRESH_INTERVAL_MS,
+      intervalMs: antigravityClientCadenceMs,
+      minRefreshIntervalMs: antigravityClientCadenceMs,
       requireActiveOnStart: true,
       initialLastRefreshAtMs: requestedForced
         ? (antigravityLastRefreshAtByEnvRef.current.get(environmentId) ?? null)

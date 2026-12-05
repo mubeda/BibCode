@@ -2071,6 +2071,34 @@ describe("rightPanelStore v12 fixed icon bar surface model (#426)", () => {
     expect(store.consumePullRequestReturnSurface(refA)).toBe("sourceControl");
     expect(store.consumePullRequestReturnSurface(refA)).toBeNull();
 
+    // A running pending create survives openPullRequest / clearPullRequestSelection until it settles.
+    store.openCreatePullRequest(refA, {
+      scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },
+      returnTo: "sourceControl",
+    });
+    store.updatePendingCreatePullRequest(refA, (draft) => ({
+      ...draft,
+      progress: { kind: "running", phase: "pr", pushed: true },
+    }));
+    store.openPullRequest(refA, { number: 77, provider: "gitlab", cwd: "/repo/worktree" });
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]?.draft
+        ?.progress.kind,
+    ).toBe("running");
+    store.clearPullRequestSelection(refA);
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"]?.draft
+        ?.progress.kind,
+    ).toBe("running");
+    store.updatePendingCreatePullRequest(refA, (draft) => ({
+      ...draft,
+      progress: { kind: "created", url: "https://gitlab.example.test/mr/77", number: 77 },
+    }));
+    store.openPullRequest(refA, { number: 77, provider: "gitlab", cwd: "/repo/worktree" });
+    expect(
+      useRightPanelStore.getState().pendingCreatePullRequestByThreadKey["env-1:thread-A"],
+    ).toBeUndefined();
+
     // Clearing pending create or removing the thread drops the transient entry cleanly.
     store.openCreatePullRequest(refA, {
       scope: { environmentId: refA.environmentId, cwd: "/repo/worktree" },

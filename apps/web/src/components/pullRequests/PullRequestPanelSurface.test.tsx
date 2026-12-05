@@ -505,13 +505,28 @@ describe("PullRequestPanelSurface", () => {
       "Draft commit message",
     );
 
-    // Settle WITH a created commit -> draft clears conditionally.
+    // Settle WITH a created commit -> draft clears conditionally, even if pendingCreate was
+    // cleared while the request was in flight.
+    const capturedOnSettled = h.createProps?.onSettled;
     await act(async () => {
-      h.createProps?.onSettled({
+      useRightPanelStore.getState().clearPendingCreatePullRequest(threadRef);
+      capturedOnSettled?.({
         commit: { status: "created" },
       } as never);
     });
     expect(useSourceControlPanelStore.getState().byCwdKey[draftKey]?.message ?? "").toBe("");
+
+    // Reopen pending create so the running-state and Done checks continue cleanly.
+    await act(async () => {
+      useRightPanelStore.getState().openCreatePullRequest(threadRef, {
+        scope,
+        commitInput: { commitStagedIndexAsIs: true, commitMessage: "Draft commit message" },
+        submittedDraft: "Draft commit message",
+        submittedCoAuthors: [{ name: "Test User", email: "user@example.test" }],
+        returnTo: "sourceControl",
+      });
+    });
+    await render({ surface: listSurface });
 
     // While creation is running, Back to Source Control is disabled and does not leave the surface.
     await act(async () => {

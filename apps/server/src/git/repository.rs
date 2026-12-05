@@ -7877,6 +7877,9 @@ impl GitRepository {
         staged_args.extend(strings(&[
             "diff",
             "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--submodule=short",
             "--patch",
             "--stat",
@@ -8058,6 +8061,9 @@ impl GitRepository {
             "--literal-pathspecs",
             "diff",
             "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--submodule=short",
             "--patch",
             "--stat",
@@ -8081,6 +8087,9 @@ impl GitRepository {
                 "-c",
                 "diff.autoRefreshIndex=false",
                 "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--submodule=short",
                 "--patch",
                 "--stat",
@@ -8191,6 +8200,9 @@ impl GitRepository {
         staged_args.extend(strings(&[
             "diff",
             "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
             "--submodule=short",
             "--patch",
             "--stat",
@@ -8429,6 +8441,9 @@ impl GitRepository {
                 cwd,
                 &[
                     "log".to_owned(),
+                    "--no-show-signature".to_owned(),
+                    "--no-color".to_owned(),
+                    "--no-decorate".to_owned(),
                     "--oneline".to_owned(),
                     "--max-count=30".to_owned(),
                     two_dot,
@@ -8446,7 +8461,15 @@ impl GitRepository {
         if combined.len() < max_bytes {
             let three_dot = format!("{base_oid}...{head_oid}");
             let mut diff_args = strings(&super::CANONICAL_DIFF_CONFIG);
-            diff_args.extend(strings(&["diff", "--submodule=short", "--patch", "--stat"]));
+            diff_args.extend(strings(&[
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                "--patch",
+                "--stat",
+            ]));
             diff_args.push(three_dot);
             let diff = self
                 .run_read(

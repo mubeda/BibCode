@@ -300,7 +300,7 @@ async fn verify_linux_userns_probe_async(
     let ok = run_supervised_probe_command(
         operation,
         "unshare",
-        &["-Ur", "/bin/true"],
+        &["-Ur", "--", "true"],
         attribution,
         cancellation,
     )
@@ -743,7 +743,7 @@ async fn run_isolated_generation(
         });
     }
     let effective_env = env.resolve_for_child_environment(operation, &target.environment)?;
-    let preflight_deadline = std::time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now() + timeout;
     let preflight_op = operation.to_owned();
     let preflight_checkout = checkout_cwd.map(Path::to_path_buf);
     let preflight_env = effective_env.clone();
@@ -754,7 +754,7 @@ async fn run_isolated_generation(
             preflight_checkout.as_deref(),
             &preflight_env,
             &preflight_cancel,
-            preflight_deadline,
+            deadline,
         )
     })
     .await
@@ -762,6 +762,14 @@ async fn run_isolated_generation(
     #[cfg(target_os = "linux")]
     if effective_env.linux_userns_probe_required {
         verify_linux_userns_probe_async(operation, attribution, cancellation).await?;
+    }
+
+    let remaining_timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining_timeout.is_zero() {
+        return Err(TextGenerationError {
+            operation: operation.to_owned(),
+            detail: "Antigravity text generation timed out.".to_owned(),
+        });
     }
 
     let executable = resolve_provider_executable_with_environment(
@@ -783,7 +791,9 @@ async fn run_isolated_generation(
             }
         })?);
 
-    let timeout_secs = timeout.as_secs().max(1);
+    let timeout_secs = (remaining_timeout.as_secs()
+        + u64::from(remaining_timeout.subsec_nanos() > 0))
+    .clamp(1, timeout.as_secs().max(1));
     let timeout_arg = format!("{timeout_secs}s");
     let mut arg_strings: Vec<String> = vec![
         "--input-format".to_owned(),
@@ -837,7 +847,7 @@ async fn run_isolated_generation(
         SupervisedRunRequest {
             command,
             stdin: Some(stdin_bytes),
-            timeout,
+            timeout: remaining_timeout,
             cleanup_timeout: CLEANUP_TIMEOUT,
             max_output_bytes: OUTPUT_LIMIT,
             stop_policy: StopPolicy::Force,

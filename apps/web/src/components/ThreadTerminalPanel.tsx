@@ -2581,6 +2581,10 @@ export function TerminalViewport({
     const lastHoveredViewportCellRef: { current: { col: number; viewportRow: number } | null } = {
       current: null,
     };
+    const clearHoveredViewportCell = () => {
+      lastHoveredViewportCellRef.current = null;
+    };
+    const hoverScrollDisposable = terminal.onScroll(clearHoveredViewportCell);
 
     const pointerToViewportCell = (
       event: MouseEvent,
@@ -2732,11 +2736,14 @@ export function TerminalViewport({
       const cursorRow = terminal.buffer.active.baseY + terminal.buffer.active.cursorY + 1;
       const cursorCol = terminal.buffer.active.cursorX + 1;
       const hovered = lastHoveredViewportCellRef.current;
-      // Add current `viewportY` at shortcut time so scrolling updates the targeted buffer row.
+      // Only fall back to the text cursor in the normal buffer without active mouse tracking so
+      // full-screen TUIs (vim, tmux, etc.) keep receiving Shift+F10 unobstructed.
+      const allowCursorFallback =
+        terminal.buffer.active.type !== "alternate" && terminal.modes.mouseTrackingMode === "none";
       const hitLink =
         (hovered
           ? findPathLinkAtCell(hovered.col, viewportCellToBufferRow(hovered.viewportRow))
-          : null) ?? findPathLinkAtCell(cursorCol, cursorRow);
+          : null) ?? (allowCursorFallback ? findPathLinkAtCell(cursorCol, cursorRow) : null);
       if (!hitLink) return;
       event.preventDefault();
       event.stopPropagation();
@@ -3223,6 +3230,8 @@ export function TerminalViewport({
     mount.addEventListener("mousedown", handleMouseDown, true);
     const screenElement = mount.querySelector<HTMLElement>(".xterm-screen");
     screenElement?.addEventListener("mousemove", handleHover);
+    screenElement?.addEventListener("mouseleave", clearHoveredViewportCell);
+    mount.addEventListener("mouseleave", clearHoveredViewportCell);
     ownerDocument.addEventListener("mousemove", handleGestureMouse, true);
     ownerDocument.addEventListener("mouseup", handleGestureMouse, true);
     mount.addEventListener("contextmenu", handleContextMenu, true);
@@ -3282,6 +3291,7 @@ export function TerminalViewport({
       inputDisposable.dispose();
       binaryInputDisposable.dispose();
       selectionDisposable.dispose();
+      hoverScrollDisposable.dispose();
       terminalLinksDisposable.dispose();
       clearSelectionAction();
       cancelImagePastesRef.current();
@@ -3291,6 +3301,8 @@ export function TerminalViewport({
       mount.removeEventListener("paste", handlePaste, true);
       mount.removeEventListener("mousedown", handleMouseDown, true);
       screenElement?.removeEventListener("mousemove", handleHover);
+      screenElement?.removeEventListener("mouseleave", clearHoveredViewportCell);
+      mount.removeEventListener("mouseleave", clearHoveredViewportCell);
       ownerDocument.removeEventListener("mousemove", handleGestureMouse, true);
       ownerDocument.removeEventListener("mouseup", handleGestureMouse, true);
       mount.removeEventListener("contextmenu", handleContextMenu, true);

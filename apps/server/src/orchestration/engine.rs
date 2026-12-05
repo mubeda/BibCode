@@ -10191,10 +10191,17 @@ fn apply_pending_approvals_projector_tx(
             let settles = match kind.as_str() {
                 "approval.requested" | "approval.resolved" => false,
                 "approval.expired" => true,
-                "provider.approval.respond.failed" => activity
-                    .pointer("/payload/detail")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_stale_approval_failure),
+                // Non-stale response failures fall through to `_ => return Ok(())` so they keep
+                // existing pending/resolved state intact without reopening a resolved approval or
+                // rewriting its created_at fence.
+                "provider.approval.respond.failed"
+                    if activity
+                        .pointer("/payload/detail")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_stale_approval_failure) =>
+                {
+                    true
+                }
                 _ => return Ok(()),
             };
             if settles {
@@ -16254,6 +16261,32 @@ mod tests {
                         json!({"requestId":"resolved-request"}),
                     ),
                 )?;
+                // A non-stale response failure must never reopen a resolved approval or overwrite
+                // its created_at fence (Claude Opus 5.5 review finding).
+                apply_pending_approvals_projector_tx(
+                    &transaction,
+                    &projector_event(
+                        "thread.activity-appended",
+                        json!({
+                            "threadId":"projector-thread",
+                            "activity":{
+                                "id":"approval-non-stale-failure",
+                                "kind":"provider.approval.respond.failed",
+                                "createdAt":"2026-07-10T10:05:00.000Z",
+                                "payload":{"requestId":"resolved-request","detail":"HTTP 500"}
+                            }
+                        }),
+                        json!({}),
+                    ),
+                )?;
+                let (status_after_failure, created_after_failure): (String, String) = transaction
+                    .query_row(
+                        "SELECT status, created_at FROM projection_pending_approvals WHERE thread_id = ? AND request_id = ?",
+                        params!["projector-thread", "resolved-request"],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                assert_eq!(status_after_failure, "resolved");
+                assert_eq!(created_after_failure, CREATED_AT);
                 apply_pending_approvals_projector_tx(
                     &transaction,
                     &projector_event(

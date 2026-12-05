@@ -228,14 +228,9 @@ function PullRequestPanelSurfaceContent({
   const handleCreateSettled = useCallback(
     (result: GitRunStackedActionResult) => {
       if (pendingCreate === null) return;
-      const currentPending =
-        useRightPanelStore.getState().pendingCreatePullRequestByThreadKey[threadKey];
-      if (
-        pendingCreateAttemptId !== undefined &&
-        currentPending?.attemptId !== pendingCreateAttemptId
-      ) {
-        return;
-      }
+      // Always clear the matching submitted Source Control draft once the commit is created, even
+      // if the inline pending-create entry was replaced while the request was in flight;
+      // `clearCwdDraft` checks exact draft/co-author equality so a newer edit is never lost.
       const submitted = pendingCreate.submittedDraft ?? pendingCreate.commitInput?.commitMessage;
       if (result.commit.status === "created" && submitted !== undefined) {
         useSourceControlPanelStore
@@ -247,7 +242,7 @@ function PullRequestPanelSurfaceContent({
           );
       }
     },
-    [pendingCreate, pendingCreateAttemptId, threadKey],
+    [pendingCreate],
   );
   const handleCreateDone = useCallback(
     (request: { number: number; provider: SourceControlProviderKind }) => {
