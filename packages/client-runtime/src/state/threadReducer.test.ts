@@ -973,7 +973,72 @@ describe("applyThreadDetailEvent", () => {
       if (result.kind === "updated") {
         expect(result.thread.activities).toHaveLength(1);
         expect(result.thread.activities[0]?.kind).toBe("file-edit");
+        expect(result.thread.activities[0]?.sequence).toBe(12);
       }
+    });
+
+    it("stamps the event sequence on a live resolution of a loaded pending request", () => {
+      const requested = {
+        id: EventId.make("approval-open"),
+        tone: "approval" as const,
+        kind: "approval.requested",
+        summary: "Approval required",
+        payload: { requestId: "req-1" },
+        turnId: null,
+        sequence: 40,
+        createdAt: "2026-04-01T11:00:00.000Z",
+      };
+      const result = applyThreadDetailEvent(
+        { ...baseThread, activities: [requested] },
+        event("thread.activity-appended", {
+          activity: {
+            id: EventId.make("approval-close"),
+            tone: "info",
+            kind: "approval.resolved",
+            summary: "Approval resolved",
+            payload: { requestId: "req-1" },
+            turnId: null,
+            createdAt: "2026-04-01T11:00:05.000Z",
+          },
+        }),
+      );
+
+      expect(result).toMatchObject({
+        kind: "updated",
+        thread: {
+          activities: [
+            { id: "approval-open", sequence: 40 },
+            { id: "approval-close", sequence: 100 },
+          ],
+        },
+      });
+    });
+
+    it("keeps a sequence the activity already carried", () => {
+      const result = applyThreadDetailEvent(
+        baseThread,
+        event(
+          "thread.activity-appended",
+          {
+            activity: {
+              id: EventId.make("provider-seq"),
+              tone: "tool",
+              kind: "command",
+              summary: "Ran",
+              payload: {},
+              turnId: null,
+              sequence: 7,
+              createdAt: "2026-04-01T11:00:00.000Z",
+            },
+          },
+          100,
+        ),
+      );
+
+      expect(result).toMatchObject({
+        kind: "updated",
+        thread: { activities: [{ id: "provider-seq", sequence: 7 }] },
+      });
     });
 
     it("preserves the complete activity history when live events arrive", () => {

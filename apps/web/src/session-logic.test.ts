@@ -97,6 +97,31 @@ describe("derivePendingApprovals", () => {
     ]);
   });
 
+  it("closes a loaded approval by sequence when the resolution timestamp is earlier", () => {
+    const activities: OrchestrationThreadActivity[] = [
+      makeActivity({
+        id: "approval-open-seq",
+        sequence: 40,
+        createdAt: "2026-02-23T00:00:05.000Z",
+        kind: "approval.requested",
+        summary: "Command approval requested",
+        tone: "approval",
+        payload: { requestId: "req-seq", requestKind: "command" },
+      }),
+      makeActivity({
+        id: "approval-close-seq",
+        sequence: 41,
+        createdAt: "2026-02-23T00:00:01.000Z",
+        kind: "approval.resolved",
+        summary: "Approval resolved",
+        tone: "info",
+        payload: { requestId: "req-seq" },
+      }),
+    ];
+
+    expect(derivePendingApprovals(activities)).toEqual([]);
+  });
+
   it("maps canonical requestType payloads into pending approvals", () => {
     const activities: OrchestrationThreadActivity[] = [
       makeActivity({

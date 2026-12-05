@@ -632,7 +632,13 @@ export function applyThreadDetailEvent(
 
     // ── Activities ──────────────────────────────────────────────────
     case "thread.activity-appended": {
-      const activity = event.payload.activity;
+      // The projector stores `event.sequence` when the activity omits one.
+      // Pending cards are derived with a missing sequence before every numbered
+      // activity, so a live resolution would reopen a request loaded from the snapshot.
+      const activity =
+        event.payload.activity.sequence === undefined
+          ? { ...event.payload.activity, sequence: event.sequence }
+          : event.payload.activity;
       const supersedesContextWindow = isResolvableContextWindowActivity(activity);
       if (
         activity.kind === "context-window.updated" &&
