@@ -1528,8 +1528,11 @@ export function prepareDesktopUiTestContext(
   const projectPath = NodePath.join(runRoot, "projects with spaces", FIXTURE_PROJECT_NAME);
   const shimDirectory = NodePath.join(runRoot, "provider-shims");
   const fixtureUserHomePath = NodePath.join(runRoot, "fixture-user-home");
-  const fixtureAppDataPath = NodePath.join(runRoot, "fixture-appdata", "Roaming");
-  const fixtureLocalAppDataPath = NodePath.join(runRoot, "fixture-appdata", "Local");
+  // Place Roaming and Local under `fixtureUserHomePath\AppData` so both `%APPDATA%`/`%LOCALAPPDATA%`
+  // and Windows Known Folder lookups under `%USERPROFILE%\AppData\Roaming` resolve to the same
+  // created directories (#484).
+  const fixtureAppDataPath = NodePath.join(fixtureUserHomePath, "AppData", "Roaming");
+  const fixtureLocalAppDataPath = NodePath.join(fixtureUserHomePath, "AppData", "Local");
   const powerShellModuleAnalysisCachePath = NodePath.join(
     fixtureLocalAppDataPath,
     "Microsoft",
@@ -1546,6 +1549,7 @@ export function prepareDesktopUiTestContext(
   NodeFS.mkdirSync(fixtureUserHomePath, { recursive: true });
   if (isWindows) {
     NodeFS.mkdirSync(fixtureAppDataPath, { recursive: true });
+    NodeFS.mkdirSync(fixtureLocalAppDataPath, { recursive: true });
     NodeFS.mkdirSync(NodePath.dirname(powerShellModuleAnalysisCachePath), { recursive: true });
   }
   NodeFS.mkdirSync(artifactDirectory, { recursive: true });

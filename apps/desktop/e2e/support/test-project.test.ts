@@ -286,8 +286,10 @@ describe.each([
       ],
     });
     if (platform === "win") {
-      const expectedAppData = NodePath.join(context.runRoot, "fixture-appdata", "Roaming");
-      const expectedLocalAppData = NodePath.join(context.runRoot, "fixture-appdata", "Local");
+      // #484: Windows Known Folder lookups resolve under `%USERPROFILE%\AppData\Roaming`, so
+      // `APPDATA` and `LOCALAPPDATA` must live inside the fixture user home and exist before launch.
+      const expectedAppData = NodePath.join(expectedFixtureUserHome, "AppData", "Roaming");
+      const expectedLocalAppData = NodePath.join(expectedFixtureUserHome, "AppData", "Local");
       const expectedPowerShellModuleCache = NodePath.join(
         expectedLocalAppData,
         "Microsoft",
