@@ -1,4 +1,9 @@
-import type { GitManagerRefEntry, ScopedProjectRef } from "@bibcode/contracts";
+import type {
+  GitManagerRefEntry,
+  ScopedProjectRef,
+  SourceControlProviderInfo,
+} from "@bibcode/contracts";
+import { getChangeRequestTerminology } from "~/sourceControlPresentation";
 import { Fragment, memo, type ReactElement, useMemo } from "react";
 
 import { CreateWorktreeDialog } from "~/components/CreateWorktreeDialog";
@@ -61,6 +66,7 @@ export interface GitManagerBranchMenuContext {
   readonly mergeBlockedReason?: string | null;
   readonly rebaseBlockedReason?: string | null;
   readonly branchCreateBlockedReason?: string | null;
+  readonly sourceControlProvider?: SourceControlProviderInfo | null;
 }
 
 export interface BranchMenuItemDescriptor {
@@ -212,8 +218,10 @@ export function buildBranchMenuItems({
         context.branchSyncDisabledReason)
       : (context.branchMutationDisabledReason ?? context.checkoutDisabledReason ?? null));
 
+  const changeRequestName = getChangeRequestTerminology(context.sourceControlProvider).singular;
+
   const mergeRequestReason = isRemote
-    ? "Push or check out a local branch to open a merge request."
+    ? `Push or check out a local branch to open a ${changeRequestName}.`
     : context.pullRequestsDisabledReason;
 
   const reviewReason = reviewWithAiDisabledReason(branch, isRemote, selectedWorktreeCwd, context);
@@ -263,7 +271,7 @@ export function buildBranchMenuItems({
     { id: "delete", label: "Delete...", disabledReason: deleteReason, group: "manage" },
     {
       id: "merge-request",
-      label: "Create merge request...",
+      label: `Create ${changeRequestName}...`,
       disabledReason: mergeRequestReason,
       group: "review",
     },
