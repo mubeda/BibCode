@@ -30,6 +30,32 @@ const EDIT_MENU_ITEMS: [(&str, &str, &str); 2] = [
     (MENU_ID_EDIT_UNDO, "Undo", "CmdOrCtrl+Z"),
     (MENU_ID_EDIT_REDO, "Redo", "CmdOrCtrl+Shift+Z"),
 ];
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_CUT: &str = "edit-cut";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_COPY: &str = "edit-copy";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_PASTE: &str = "edit-paste";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_SELECT_ALL: &str = "edit-select-all";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_CUT: &str = "bibcode:edit-cut";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_COPY: &str = "bibcode:edit-copy";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_PASTE: &str = "bibcode:edit-paste";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_SELECT_ALL: &str = "bibcode:edit-select-all";
+/// On Linux, muda's predefined Cut/Copy/Paste/Select All replay keys through X11-only libxdo and
+/// do nothing on Wayland (#486). Custom items with no accelerators emit directly to the main
+/// webview without grabbing Ctrl+C/X/V/A away from the terminal or webview.
+#[cfg(target_os = "linux")]
+const LINUX_EDIT_CLIPBOARD_ITEMS: [(&str, &str); 4] = [
+    (MENU_ID_EDIT_CUT, "Cut"),
+    (MENU_ID_EDIT_COPY, "Copy"),
+    (MENU_ID_EDIT_PASTE, "Paste"),
+    (MENU_ID_EDIT_SELECT_ALL, "Select All"),
+];
 
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 
@@ -68,6 +94,8 @@ struct MainWindowState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplicationMenuAction {
     Emit(&'static str),
+    #[cfg(target_os = "linux")]
+    EmitToMain(&'static str),
     /// Edit > Undo or Redo: the page's action when the main webview has focus, else native.
     #[cfg(target_os = "macos")]
     Edit(&'static str),
@@ -81,6 +109,16 @@ fn menu_action_for_id(id: &str) -> Option<ApplicationMenuAction> {
         MENU_ID_EDIT_UNDO => Some(ApplicationMenuAction::Edit(MENU_ACTION_EDIT_UNDO)),
         #[cfg(target_os = "macos")]
         MENU_ID_EDIT_REDO => Some(ApplicationMenuAction::Edit(MENU_ACTION_EDIT_REDO)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_CUT => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_CUT)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_COPY => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_COPY)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_PASTE => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_PASTE)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_SELECT_ALL => {
+            Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_SELECT_ALL))
+        }
         MENU_ID_OPEN_SETTINGS => Some(ApplicationMenuAction::Emit(MENU_ACTION_OPEN_SETTINGS)),
         MENU_ID_CHECK_FOR_UPDATES => {
             Some(ApplicationMenuAction::Emit(MENU_ACTION_CHECK_FOR_UPDATES))
@@ -110,6 +148,14 @@ pub fn configure_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Resu
                     let _ = window.set_focus();
                 }
                 let _ = app.emit(MENU_ACTION_EVENT, action);
+            }
+            #[cfg(target_os = "linux")]
+            Some(ApplicationMenuAction::EmitToMain(action)) => {
+                if let Err(error) = app.emit_to(MAIN_WINDOW_LABEL, MENU_ACTION_EVENT, action) {
+                    tracing::warn!(
+                        "failed to send the Edit menu action to the main webview: {error}"
+                    );
+                }
             }
             #[cfg(target_os = "macos")]
             Some(ApplicationMenuAction::Edit(action)) => run_edit_menu_action(app, action),
@@ -158,6 +204,18 @@ fn build_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     };
     #[cfg(not(target_os = "macos"))]
     let edit = SubmenuBuilder::new(app, "Edit").undo().redo();
+    #[cfg(target_os = "linux")]
+    let edit = {
+        let [cut, copy, paste, select_all] =
+            LINUX_EDIT_CLIPBOARD_ITEMS.map(|(id, label)| MenuItemBuilder::with_id(id, label).build(app));
+        edit.separator()
+            .item(&cut?)
+            .item(&copy?)
+            .item(&paste?)
+            .item(&select_all?)
+            .build()?
+    };
+    #[cfg(not(target_os = "linux"))]
     let edit = edit.separator().cut().copy().paste().select_all().build()?;
     let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
     let window = SubmenuBuilder::new(app, "Window")

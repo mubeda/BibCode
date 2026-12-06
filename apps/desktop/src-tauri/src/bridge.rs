@@ -2488,6 +2488,14 @@ pub async fn desktop_bridge_write_clipboard_text(
 }
 
 #[tauri::command]
+pub async fn desktop_bridge_read_clipboard_text(
+    app: AppHandle<DesktopRuntime>,
+) -> Result<String, String> {
+    crate::box_desktop_command(async move { crate::clipboard_text::read_clipboard_text(app).await })
+        .await
+}
+
+#[tauri::command]
 pub async fn desktop_bridge_check_for_update(
     app: AppHandle<DesktopRuntime>,
     updates: State<'_, DesktopUpdateManager>,
@@ -4850,9 +4858,11 @@ mod tests {
                 desktop_bridge_open_in_file_manager,
                 desktop_bridge_write_clipboard_image,
                 desktop_bridge_write_clipboard_text,
+                desktop_bridge_read_clipboard_text,
             ])
             .build(context)
             .expect("mock Tauri app");
+        app.manage(crate::clipboard_text::ClipboardReadGate::default());
         #[cfg(target_os = "linux")]
         app.manage(crate::linux_theme::LinuxThemeState::default());
         // Tauri on Windows and Linux otherwise puts webview data in the identifier's local app-data
@@ -4986,6 +4996,36 @@ mod tests {
             )
             .unwrap(),
             Value::Null
+        );
+        assert!(
+            invoke(
+                "desktop_bridge_write_clipboard_text",
+                json!({"text":"bad\0nul"}),
+            )
+            .expect_err("embedded NUL clipboard text must fail")
+            .as_str()
+            .unwrap_or_default()
+            .contains("NUL")
+        );
+        assert!(
+            invoke("desktop_bridge_read_clipboard_text", json!({}))
+                .expect_err("unarmed clipboard read must fail")
+                .as_str()
+                .unwrap_or_default()
+                .contains("Edit > Paste")
+        );
+        app.state::<crate::clipboard_text::ClipboardReadGate>()
+            .arm();
+        assert_eq!(
+            invoke("desktop_bridge_read_clipboard_text", json!({})).unwrap(),
+            ""
+        );
+        assert!(
+            invoke("desktop_bridge_read_clipboard_text", json!({}))
+                .expect_err("clipboard read gate must be one-shot")
+                .as_str()
+                .unwrap_or_default()
+                .contains("Edit > Paste")
         );
         assert_eq!(
             invoke("desktop_bridge_set_theme", json!({"theme":"unsupported"}))
