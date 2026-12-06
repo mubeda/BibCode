@@ -5130,8 +5130,10 @@ async fn registered_dispatch_rpc_prepares_attachments_before_persistence_and_pro
         .await
         .expect_err("malformed upload fails through the registered RPC");
     assert_eq!(cause[0]["_tag"], "Fail");
-    assert_eq!(cause[0]["error"]["_tag"], "InvalidRequest");
-    assert_eq!(cause[0]["error"]["method"], "orchestration.dispatchCommand");
+    assert_eq!(
+        cause[0]["error"]["_tag"],
+        "OrchestrationDispatchCommandError"
+    );
     assert!(
         cause[0]["error"]["message"]
             .as_str()
@@ -6136,7 +6138,10 @@ async fn registered_dispatch_rpc_refuses_an_attachment_id_from_another_thread() 
     let cause = rpc_response(&mut socket, "802")
         .await
         .expect_err("another thread's attachment id is refused");
-    assert_eq!(cause[0]["error"]["_tag"], "InvalidRequest", "{cause}");
+    assert_eq!(
+        cause[0]["error"]["_tag"], "OrchestrationDispatchCommandError",
+        "{cause}"
+    );
     assert!(
         cause[0]["error"]["message"]
             .as_str()

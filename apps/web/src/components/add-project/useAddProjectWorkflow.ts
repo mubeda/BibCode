@@ -131,7 +131,9 @@ export interface AddProjectWorkflowStateInput {
   readonly operations: Pick<
     ReturnType<typeof createAddProjectOperations>,
     "addFolder" | "clone" | "create" | "cancelClone"
-  >;
+  > & {
+    readonly consumeLastFailure?: () => unknown | null;
+  };
   readonly pickFolder: (
     host: AddProjectHostOption,
     initialPath: string,
@@ -445,6 +447,10 @@ export function useAddProjectWorkflowState(
           closeAfterSuccess(generation);
         } else {
           finishAsync(generation);
+          const failure = input.operations.consumeLastFailure?.();
+          if (failure !== null && failure !== undefined) {
+            setError(unexpectedErrorMessage(failure));
+          }
         }
       } catch (cause) {
         if (isCurrent(generation)) {
@@ -453,7 +459,7 @@ export function useAddProjectWorkflowState(
         }
       }
     },
-    [closeAfterSuccess, finishAsync, isCurrent],
+    [closeAfterSuccess, finishAsync, input.operations, isCurrent],
   );
 
   const selectHost = useCallback(
