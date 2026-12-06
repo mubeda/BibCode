@@ -23,6 +23,7 @@ import {
   type VcsWorktreeDescriptor,
 } from "@bibcode/contracts";
 import * as Cause from "effect/Cause";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import * as Schema from "effect/Schema";
 import { GitBranchIcon } from "lucide-react";
 import {
@@ -2468,10 +2469,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           setHistoryBranchDialog({ kind: "rename", branch });
           return;
         case "copy-name": {
-          const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-          if (clipboard) {
-            void clipboard.writeText(branch.name);
-          }
+          void writeTextToClipboard(branch.name, "branch name").catch(() => undefined);
           return;
         }
         case "delete":

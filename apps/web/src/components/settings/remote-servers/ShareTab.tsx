@@ -18,7 +18,11 @@ import {
   squashAtomCommandFailure,
 } from "@bibcode/client-runtime/state/runtime";
 
-import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
+import {
+  isClipboardTextWriteSupported,
+  useCopyToClipboard,
+  writeTextToClipboard,
+} from "../../../hooks/useCopyToClipboard";
 import { formatElapsedDurationLabel, formatExpiresInLabel } from "../../../timestampFormat";
 import { resolveRelayClerkTokenOptions } from "../../../cloud/publicConfig";
 import { SettingsRow, SettingsSection, useRelativeTimeTick } from "../settingsLayout";
@@ -170,8 +174,8 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
     shareablePairingUrl !== null && isHostedAppPairingUrl(shareablePairingUrl);
   const canCopyToClipboard =
     typeof window !== "undefined" &&
-    window.isSecureContext &&
-    navigator.clipboard?.writeText != null;
+    (typeof window.desktopBridge?.writeClipboardText === "function" ||
+      (window.isSecureContext && isClipboardTextWriteSupported()));
 
   const { copyToClipboard } = useCopyToClipboard<"code" | "hosted-link" | "link">({
     onCopy: (kind) => {
@@ -840,7 +844,7 @@ function ConfiguredCloudLinkRow({ canManageRelay }: { readonly canManageRelay: b
         ? {
             secondaryActionProps: {
               children: "Copy trace ID",
-              onClick: () => void navigator.clipboard?.writeText(traceId),
+              onClick: () => void writeTextToClipboard(traceId, "trace ID").catch(() => undefined),
             },
           }
         : undefined,

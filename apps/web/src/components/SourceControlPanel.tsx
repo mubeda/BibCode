@@ -78,6 +78,7 @@ import {
   useVcsUnstageAction,
 } from "~/lib/sourceControlActions";
 import { cn, randomUUID } from "~/lib/utils";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { readLocalApi } from "~/localApi";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { useSourceControlPanelStore } from "~/sourceControlPanelStore";
@@ -1213,7 +1214,9 @@ export default function SourceControlPanel({
       // Without a known root an absolute path can't be built, so fall back to
       // the relative path.
       const text = relative || gitCwd === null ? path : joinWorkspacePath(gitCwd, path);
-      void navigator.clipboard.writeText(text);
+      void writeTextToClipboard(text, "path").catch((error) => {
+        console.error(error);
+      });
     },
     [gitCwd],
   );

@@ -4006,6 +4006,7 @@ describe("ChatView right panel handlers", () => {
 
     onCopyFilePath("src/index.ts");
     await Promise.resolve();
+    await Promise.resolve();
     expect(written).toEqual(["src/index.ts"]);
     expect(h.toasts.some((toast) => (toast as { title?: string }).title === "Path copied")).toBe(
       true,

@@ -42,6 +42,7 @@ import {
   diffChangeCommandForEvent,
   resolveShortcutCommand,
 } from "~/keybindings";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { readLocalApi } from "~/localApi";
 
 import {
@@ -763,10 +764,10 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
               setPendingDiscard({ paths: [path], disposition: "trash" });
               return;
             case "copy-path":
-              await navigator.clipboard?.writeText(joinWorkspacePath(cwd, path));
+              await writeTextToClipboard(joinWorkspacePath(cwd, path), "path").catch(() => undefined);
               return;
             case "copy-relative-path":
-              await navigator.clipboard?.writeText(path);
+              await writeTextToClipboard(path, "relative path").catch(() => undefined);
               return;
             case "open-editor":
               handleOpenExternal(path);

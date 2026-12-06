@@ -2477,6 +2477,17 @@ pub async fn desktop_bridge_write_clipboard_image(
 }
 
 #[tauri::command]
+pub async fn desktop_bridge_write_clipboard_text(
+    app: AppHandle<DesktopRuntime>,
+    text: String,
+) -> Result<(), String> {
+    crate::box_desktop_command(async move {
+        crate::clipboard_text::write_clipboard_text(app, text).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn desktop_bridge_check_for_update(
     app: AppHandle<DesktopRuntime>,
     updates: State<'_, DesktopUpdateManager>,
@@ -4838,6 +4849,7 @@ mod tests {
                 desktop_bridge_open_external,
                 desktop_bridge_open_in_file_manager,
                 desktop_bridge_write_clipboard_image,
+                desktop_bridge_write_clipboard_text,
             ])
             .build(context)
             .expect("mock Tauri app");
@@ -4966,6 +4978,14 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("empty")
+        );
+        assert_eq!(
+            invoke(
+                "desktop_bridge_write_clipboard_text",
+                json!({"text":"copied text"}),
+            )
+            .unwrap(),
+            Value::Null
         );
         assert_eq!(
             invoke("desktop_bridge_set_theme", json!({"theme":"unsupported"}))

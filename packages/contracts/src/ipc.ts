@@ -1416,6 +1416,7 @@ export interface DesktopBridge {
     readonly dataBase64: string;
     readonly mimeType?: string;
   }) => Promise<void>;
+  writeClipboardText?: (text: string) => Promise<void>;
   onMenuAction: (listener: (action: string) => void) => () => void;
   getUpdateState: () => Promise<DesktopUpdateState>;
   checkForUpdate: () => Promise<DesktopUpdateCheckResult>;

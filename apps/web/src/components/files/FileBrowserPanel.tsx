@@ -21,6 +21,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
 import { sanitizeFrontendLogText } from "~/diagnostics/frontendLogCapture";
 import { usePreferredEditor } from "~/editorPreferences";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 import { usePrimaryDefaultAgent } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
 import { inferProjectTitleFromPath } from "~/lib/projectPaths";
@@ -319,13 +323,13 @@ export default function FileBrowserPanel({
   const [backgroundMenu, setBackgroundMenu] = useState<{ x: number; y: number } | null>(null);
 
   const copyText = useCallback((text: string) => {
-    void navigator.clipboard.writeText(text).catch((error: unknown) => {
+    void writeTextToClipboard(text, "path").catch((error: unknown) => {
       console.error(error);
       toastManager.add(
         stackedThreadToast({
           type: "error",
           title: "Unable to copy to clipboard",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
         }),
       );
     });

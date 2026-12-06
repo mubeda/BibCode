@@ -845,7 +845,7 @@ describe("ChatMarkdown", () => {
       expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
         operation: "copy-table",
         format: "markdown",
-        code: "Error",
+        code: "ClipboardWriteError",
       });
     });
 
@@ -1013,7 +1013,7 @@ describe("ChatMarkdown", () => {
       expect(consoleError).toHaveBeenCalledWith("[chat-markdown] action failed", {
         operation: "copy-code-block",
         language: "ts",
-        code: "Error",
+        code: "ClipboardWriteError",
       });
     });
   });

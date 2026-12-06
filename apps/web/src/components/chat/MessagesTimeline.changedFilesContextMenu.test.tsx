@@ -380,13 +380,19 @@ describe("MessagesTimeline -> ChangedFilesTree remote context menu (#464)", () =
 
     await act(async () => {
       htmlButton!.dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 15, clientY: 25 }),
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 15,
+          clientY: 25,
+        }),
       );
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    const htmlEntries = mocks.contextMenuShow.mock.calls[0]![0] as readonly ContextMenuEntry<string>[];
+    const htmlEntries = mocks.contextMenuShow.mock
+      .calls[0]![0] as readonly ContextMenuEntry<string>[];
     const htmlIds = htmlEntries.flatMap((e) => ("separator" in e ? [] : [e.id]));
     expect(htmlIds).toContain("open-preview");
     expect(htmlIds).toContain("download");
@@ -398,13 +404,19 @@ describe("MessagesTimeline -> ChangedFilesTree remote context menu (#464)", () =
 
     await act(async () => {
       pngButton!.dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 15, clientY: 25 }),
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 15,
+          clientY: 25,
+        }),
       );
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    const pngEntries = mocks.contextMenuShow.mock.calls[1]![0] as readonly ContextMenuEntry<string>[];
+    const pngEntries = mocks.contextMenuShow.mock
+      .calls[1]![0] as readonly ContextMenuEntry<string>[];
     const pngIds = pngEntries.flatMap((e) => ("separator" in e ? [] : [e.id]));
     expect(pngIds).toContain("copy-image");
 

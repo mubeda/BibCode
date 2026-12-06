@@ -87,6 +87,7 @@ import {
   terminalNewlineShortcutData,
 } from "../keybindings";
 import { MAX_TERMINALS_PER_GROUP, type ThreadTerminalGroup } from "../types";
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { readLocalApi } from "~/localApi";
 import { useAttachedTerminalSession } from "../state/terminalSessions";
 import { serverEnvironment } from "../state/server";
@@ -478,9 +479,10 @@ async function copyLinkText(
   isCurrent: () => boolean,
 ): Promise<void> {
   try {
-    await navigator.clipboard.writeText(uri);
+    await writeTextToClipboard(uri, "link");
     return;
-  } catch {
+  } catch (error) {
+    console.error(error);
     // A closed or retargeted viewport must not steal focus for a stale copy.
     if (!isCurrent() || copyThroughDetachedTextarea(uri)) return;
   }
@@ -2329,9 +2331,10 @@ export function TerminalViewport({
     // lapsed, so a rejected clipboard write falls back to execCommand.
     const copySelectionText = async (text: string, isCurrent: () => boolean) => {
       try {
-        await navigator.clipboard.writeText(text);
+        await writeTextToClipboard(text, "selection");
         return;
-      } catch {
+      } catch (error) {
+        console.error(error);
         if (!isCurrent() || copyThroughTextarea(terminal, text)) return;
       }
       writeSystemMessage(
