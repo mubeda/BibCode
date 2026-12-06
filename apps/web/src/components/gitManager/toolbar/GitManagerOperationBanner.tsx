@@ -32,7 +32,9 @@ const CLOSED_OPERATION_STATE: OperationBannerState = Object.freeze({
 
 type BannerAction =
   | { readonly kind: "event"; readonly event: GitManagerOperationEvent }
-  | { readonly kind: "toggle-output" };
+  | { readonly kind: "toggle-output" }
+  | { readonly kind: "dismiss" }
+  | { readonly kind: "reset" };
 
 function reduceBannerState(
   state: OperationBannerState,
@@ -40,6 +42,9 @@ function reduceBannerState(
 ): OperationBannerState {
   if (action.kind === "toggle-output") {
     return { ...state, expanded: !state.expanded };
+  }
+  if (action.kind === "dismiss" || action.kind === "reset") {
+    return CLOSED_OPERATION_STATE;
   }
 
   const event = action.event;
@@ -60,6 +65,8 @@ function reduceBannerState(
         visible: true,
         status: "running",
         operation: event.operation,
+        failureCode: null,
+        failureMessage: null,
         chunks: [
           ...state.chunks,
           { id: state.chunks.length, stream: event.stream, text: event.text },
@@ -82,16 +89,21 @@ function reduceBannerState(
 export interface GitManagerOperationBannerProps {
   readonly operation: GitManagerOperationEvent | null;
   readonly onCancel: () => void;
+  readonly onDismiss?: () => void;
 }
 
 export const GitManagerOperationBanner = memo(function GitManagerOperationBanner({
   operation,
   onCancel,
+  onDismiss,
 }: GitManagerOperationBannerProps) {
   const [state, dispatch] = useReducer(reduceBannerState, CLOSED_OPERATION_STATE);
   // Each new event object is applied once, even when it equals the previous one.
   useEffect(() => {
-    if (operation === null) return;
+    if (operation === null) {
+      dispatch({ kind: "reset" });
+      return;
+    }
     dispatch({ kind: "event", event: operation });
   }, [operation]);
 
@@ -134,7 +146,20 @@ export const GitManagerOperationBanner = memo(function GitManagerOperationBanner
           <Button size="xs" variant="outline" onClick={onCancel}>
             Cancel
           </Button>
-        ) : null}
+        ) : (
+          <Button
+            aria-label="Dismiss"
+            size="icon-xs"
+            title="Dismiss"
+            variant="ghost"
+            onClick={() => {
+              dispatch({ kind: "dismiss" });
+              onDismiss?.();
+            }}
+          >
+            <XIcon aria-hidden="true" className="size-3.5" />
+          </Button>
+        )}
       </div>
       {state.failureMessage === null ? null : (
         <p className="mt-1 select-text whitespace-pre-line text-destructive">

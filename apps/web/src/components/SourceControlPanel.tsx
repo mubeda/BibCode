@@ -1756,7 +1756,11 @@ export default function SourceControlPanel({
 
         {mergeRecoveryShown && recoveryScope !== null ? (
           <div className="overflow-hidden rounded-md border border-border/60">
-            <GitManagerOperationBanner operation={recoveryEvent} onCancel={cancelRecovery} />
+            <GitManagerOperationBanner
+              operation={recoveryEvent}
+              onCancel={cancelRecovery}
+              onDismiss={() => setRecoveryEvent(null)}
+            />
             <GitManagerInProgressStrip
               blocked={null}
               continueDisabledReason={
