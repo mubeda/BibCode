@@ -70,7 +70,7 @@ async function ensureFixtureProjectImported(): Promise<void> {
   const addProject = browser.$('[data-testid="sidebar-add-project-trigger"]');
   await expect(addProject).toBeDisplayed();
   await addProject.click();
-  await browser.$('[role="dialog"]').waitForExist();
+  await browser.$('[data-slot="dialog-popup"]').waitForDisplayed();
   const browseFolder = browser.$(
     "//button[@data-add-project-action='true'][.//span[normalize-space()='Browse folder']]",
   );
@@ -213,7 +213,7 @@ async function setProjectReviewPrompt(promptText: string | null): Promise<void> 
   );
   await item.waitForExist();
   await browser.execute((entry: HTMLElement) => entry.click(), await item);
-  const dialog = browser.$('[role="dialog"]');
+  const dialog = browser.$('[data-slot="dialog-popup"]');
   await dialog.waitForDisplayed();
   if (promptText === null) {
     await dialog.$('//button[normalize-space()="Reset"]').click();

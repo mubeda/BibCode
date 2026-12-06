@@ -1208,7 +1208,7 @@ async function assertRetiredRightPanelActivityHydratesClosed(): Promise<void> {
       activityPanels: document.querySelectorAll("[data-activity-panel]").length,
     };
   }, threadKey!);
-  expect(hydrated).toEqual({ version: 11, isOpen: false, kinds: ["diff"], activityPanels: 1 });
+  expect(hydrated).toEqual({ version: 12, isOpen: false, kinds: ["diff"], activityPanels: 1 });
 }
 
 /**
