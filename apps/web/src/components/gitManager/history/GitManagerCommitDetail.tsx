@@ -325,8 +325,8 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
       className="flex min-h-0 flex-1 flex-col"
     >
       <header className="shrink-0 space-y-3 border-b border-border p-4">
-        <div className="flex min-w-0 items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
+          <div className="min-w-0 flex-1">
             <h2 className="text-pretty break-words text-sm font-semibold text-foreground">
               {commit.subject || "(no subject)"}
             </h2>

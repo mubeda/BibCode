@@ -3265,4 +3265,76 @@ describe("GitManagerHistoryView lane graph, scopes, search, and drag guards", ()
     expect(h.firstPageInputs).toEqual([]);
     expect(container.textContent).toContain("Branch refs/heads/topic is no longer available.");
   });
+
+  it("keeps Graph subjects readable, removes ref pill scrollbars, enforces a detail floor, and hides the native search cancel button (#472)", async () => {
+    const decorated: GitManagerCommitEntry = {
+      ...commit(70),
+      subject: "Upstream commit with long readable subject line",
+      decorations: ["HEAD -> main", "tag: v1.0.0", "origin/main", "wt-branch"],
+    };
+    h.commitPage = {
+      generation: 1,
+      pinnedTips: [decorated.sha],
+      commits: [decorated],
+      nextOffset: null,
+      exhausted: true,
+      degradedToAllPaging: false,
+    };
+
+    await act(async () =>
+      root?.render(
+        <GitManagerHistoryView
+          branchSyncDisabledReason={null}
+          blockedReasons={[]}
+          commitSearchDisabledReason={null}
+          refsSnapshot={makeRefs()}
+          repositoryGeneration={null}
+          signalGeneration={null}
+          signalPending={false}
+          projectRef={scopeProjectRef}
+          rewriteDisabledReason={null}
+          scope={{ environmentId: "environment-1" as never, cwd: "/opaque/repository" }}
+          tagDisabledReason={null}
+          onAction={vi.fn()}
+        />,
+      ),
+    );
+
+    const row = container.querySelector<HTMLButtonElement>(
+      `button[data-commit-sha="${decorated.sha}"]`,
+    )!;
+    expect(row).not.toBeNull();
+
+    // Subject keeps a readable floor and lane track is capped for narrow lists.
+    const subjectWrapper = row.querySelector<HTMLElement>("[data-commit-subject]")!;
+    expect(subjectWrapper?.className).toContain("min-w-[120px]");
+    const laneTrack = row.querySelector<HTMLElement>("[data-commit-lane-track]")!;
+    expect(laneTrack?.className).toContain("max-w-[64px]");
+
+    // Ref pills never draw an overflow-x-auto scrollbar; extra refs collapse into +N with tooltip,
+    // and narrow containers collapse into a single compact +total chip via @container queries.
+    const commitListRoot = container.querySelector<HTMLElement>('[role="listbox"]')!;
+    expect(commitListRoot.className).toContain("@container");
+    const pillsContainer = row.querySelector<HTMLElement>("[data-commit-ref-pills]")!;
+    expect(pillsContainer?.className).toContain("overflow-hidden");
+    expect(pillsContainer?.className).not.toContain("overflow-x-auto");
+    const compactChip = pillsContainer.querySelector<HTMLElement>("[data-commit-ref-compact]");
+    expect(compactChip?.textContent).toContain("+4");
+    expect(compactChip?.getAttribute("title")).toBe(
+      "HEAD -> main, tag: v1.0.0, origin/main, wt-branch",
+    );
+    expect(compactChip?.className).toContain("@[22rem]:hidden");
+    const overflowChip = pillsContainer.querySelector<HTMLElement>("[data-commit-ref-overflow]");
+    expect(overflowChip?.textContent).toContain("+3");
+    expect(overflowChip?.getAttribute("title")).toBe("tag: v1.0.0, origin/main, wt-branch");
+
+    // History layout gives the detail column a real floor and stacks cleanly when narrow.
+    const historyGrid = container.querySelector<HTMLElement>("[data-history-split]")!;
+    expect(historyGrid?.className).toContain("minmax(240px,1fr)");
+    expect(historyGrid?.className).toContain("minmax(280px,42%)");
+
+    // Search input resets native WebKit/Chromium cancel buttons so only one clear button renders.
+    const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(searchInput?.className).toContain("[&::-webkit-search-cancel-button]:appearance-none");
+  });
 });
