@@ -263,12 +263,19 @@ export const GitManagerTagDialog = memo(function GitManagerTagDialog({
               {disabledReason}
             </p>
           )}
-          {failureMessage === null ? null : (
+          {failureMessage === null || operationEvent?._tag === "failed" ? null : (
             <p aria-live="polite" className="text-xs text-destructive">
               {failureMessage}
             </p>
           )}
-          <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
+          <GitManagerOperationBanner
+            operation={operationEvent}
+            onCancel={cancelOperation}
+            onDismiss={() => {
+              setOperationEvent(null);
+              setFailureMessage(null);
+            }}
+          />
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

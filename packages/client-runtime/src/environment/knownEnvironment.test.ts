@@ -123,4 +123,30 @@ describe("scoped refs", () => {
     expect(parseScopedProjectKey("bad-key")).toBeNull();
     expect(parseScopedThreadKey("bad-key")).toBeNull();
   });
+
+  it("round-trips colon-prefixed environment ids and colon-bearing local ids (#469)", () => {
+    const environmentIds = [
+      "primary",
+      "local",
+      "remote:3f2f6a52-1111-4222-8333-444455556666",
+      "wsl:Ubuntu",
+      "local:wsl:Ubuntu-24.04",
+      "desktop-local:main",
+      "ssh:build-host",
+      "ws:Remote environment",
+    ];
+    const threadIds = ["thread-1", "import:claudeAgent:session-1", "copy:codex:fork-2"];
+    for (const rawEnv of environmentIds) {
+      const envId = EnvironmentId.make(rawEnv);
+      const proj = scopeProjectRef(envId, ProjectId.make("project-1"));
+      expect(parseScopedProjectKey(scopedProjectKey(proj))).toEqual(proj);
+      for (const rawThread of threadIds) {
+        const ref = scopeThreadRef(envId, ThreadId.make(rawThread));
+        expect(parseScopedThreadKey(scopedThreadKey(ref))).toEqual(ref);
+      }
+    }
+    expect(parseScopedThreadKey("remote::thread-1")).toBeNull();
+    expect(parseScopedThreadKey("remote:3f2f6a52:")).toBeNull();
+    expect(parseScopedProjectKey("wsl::project-1")).toBeNull();
+  });
 });

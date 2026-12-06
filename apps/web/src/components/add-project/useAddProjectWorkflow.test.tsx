@@ -316,6 +316,37 @@ describe("useAddProjectWorkflowState", () => {
     );
   });
 
+  it("shows server project-preparation failures inline next to the path field while preserving typed text (#478)", async () => {
+    const reportFailure = vi.fn();
+    const operations = createAddProjectOperations({
+      getProjects: () => [],
+      createProject: async () => ({
+        _tag: "Failure",
+        error: new Error("workspace root does not exist: /home/test/missing-repo"),
+      }),
+      openProject: async () => ({ _tag: "Success", value: undefined }),
+      cloneRepository: async () => ({ _tag: "Failure", error: new Error("unused") }),
+      cancelClone: async () => ({ _tag: "Failure", error: new Error("unused") }),
+      reportFailure,
+    });
+    testState.operationOverride = operations;
+    const view = await mountWorkflow({ open: true });
+
+    act(() => {
+      view.current.selectHost(ENV_REMOTE);
+      view.current.openHostPath();
+      view.current.setHostPath("~//home/test/missing-repo");
+    });
+
+    await act(async () => view.current.submitHostPath());
+
+    expect(view.current.step).toBe("host-path");
+    expect(view.current.hostPath).toBe("~//home/test/missing-repo");
+    expect(view.current.error).toBe("workspace root does not exist: /home/test/missing-repo");
+    expect(reportFailure).toHaveBeenCalledTimes(1);
+    expect(testState.onOpenChange).not.toHaveBeenCalled();
+  });
+
   it("keeps a rejected picker call visible on the launcher", async () => {
     testState.pickFolder.mockRejectedValue(new Error("Native picker crashed."));
     const view = await mountWorkflow({ open: true });

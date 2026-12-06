@@ -1,10 +1,23 @@
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 
 import { type PreviewTargetResolution, UNREACHABLE_MESSAGES } from "./browserTargetResolver";
 
 const copyLinkAction = (url: string) => ({
   children: "Copy link",
-  onClick: () => void navigator.clipboard?.writeText(url).catch(() => undefined),
+  onClick: () =>
+    void writeTextToClipboard(url, "link").catch(() => {
+      toastManager.add(
+        stackedThreadToast({
+          type: "error",
+          title: "Couldn't copy link",
+          description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+        }),
+      );
+    }),
 });
 
 export function showPreviewUnreachableNotice(

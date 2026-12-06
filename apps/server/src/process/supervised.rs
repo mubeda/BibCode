@@ -608,7 +608,10 @@ fn signal_stop_request(child: &dyn ChildWrapper) -> bool {
         match child.signal(libc::SIGTERM) {
             Ok(()) => true,
             // The group is gone, so the root has exited: waiting reads its status at once.
-            Err(error) => kill_target_is_gone(&error),
+            Err(error) => {
+                kill_target_is_gone(&error)
+                    || (cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM))
+            }
         }
     }
     #[cfg(not(unix))]
@@ -967,7 +970,9 @@ async fn terminate_and_wait_with_timeout(
     wait_timeout: Duration,
 ) -> ProcessCleanupReport {
     let mut report = ProcessCleanupReport::default();
-    request_termination(child, &mut report);
+    if request_termination_with_mid_exit_grace(child, &mut report, wait_timeout).await {
+        return report;
+    }
     match tokio::time::timeout(wait_timeout, child.wait()).await {
         Ok(Ok(_)) => report.record_success(),
         Ok(Err(error)) => report.record_failure(format!("wait: {error}")),
@@ -999,13 +1004,17 @@ async fn terminate_and_wait_owned(
             .and_then(|check| child.id().map(|pid| check(pid)))
     };
     let mut report = ProcessCleanupReport::default();
-    request_termination(&mut *child, &mut report);
     let stopped = move |exited| TerminationReport {
         requested: true,
         forced: !stopped_when_asked,
         exited,
         before_force,
     };
+    if request_termination_with_mid_exit_grace(&mut *child, &mut report, wait_timeout).await {
+        send_report(reports.as_ref(), stopped(true));
+        log_cleanup_failures(operation, &report);
+        return;
+    }
     match tokio::time::timeout(wait_timeout, child.wait()).await {
         Ok(Ok(_)) => {
             report.record_success();
@@ -1048,6 +1057,58 @@ async fn terminate_and_wait_owned(
         }
     }
     log_cleanup_failures(operation, &report);
+}
+
+/// Bounded grace wait on macOS when `killpg` returns `EPERM` while the group's
+/// sole member is mid-exit before `waitid(WNOWAIT|WNOHANG)` sees it (#481).
+#[cfg(target_os = "macos")]
+const MACOS_MID_EXIT_REAP_GRACE: Duration = Duration::from_millis(50);
+
+/// Like [`request_termination`], plus on macOS checks whether an `EPERM` group
+/// kill came from a root that is already mid-exit: if the root reaps on its own
+/// within [`MACOS_MID_EXIT_REAP_GRACE`], counts both the group stop and wait as
+/// succeeded and returns `true` (already reaped). A root still running past the
+/// grace window keeps the cleanup failure and falls back to killing the root.
+async fn request_termination_with_mid_exit_grace(
+    child: &mut dyn ChildWrapper,
+    report: &mut ProcessCleanupReport,
+    wait_timeout: Duration,
+) -> bool {
+    match child.start_kill() {
+        Ok(()) => {
+            report.record_success();
+            return false;
+        }
+        Err(error) if kill_target_is_gone(&error) => {
+            report.record_success();
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return false;
+            }
+        }
+        Err(error) if only_exited_members_refused(child, &error) => {
+            report.record_success();
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            let grace = wait_timeout.min(MACOS_MID_EXIT_REAP_GRACE);
+            if matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+                report.record_success();
+                report.record_success();
+                return true;
+            }
+            report.record_failure(format!("kill ownership unit: {error}"));
+        }
+        Err(error) => {
+            let _ = wait_timeout;
+            report.record_failure(format!("kill ownership unit: {error}"));
+        }
+    }
+    match child.inner_mut().start_kill() {
+        Ok(()) => report.record_success(),
+        Err(error) => report.record_failure(format!("kill root child: {error}")),
+    }
+    false
 }
 
 /// Kills the ownership unit, falling back to the root alone if that fails.
@@ -1448,8 +1509,11 @@ mod tests {
         }
     }
 
-    fn tracking_child(fail_kill: bool) -> (Box<TrackingChild>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let child = completed_command()
+    fn tracking_child_for(
+        mut command: Command,
+        fail_kill: bool,
+    ) -> (Box<TrackingChild>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1471,6 +1535,10 @@ mod tests {
             kill_calls,
             wait_calls,
         )
+    }
+
+    fn tracking_child(fail_kill: bool) -> (Box<TrackingChild>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        tracking_child_for(completed_command(), fail_kill)
     }
 
     fn execution() -> SupervisedExecution {
@@ -1942,12 +2010,15 @@ mod tests {
     }
 
     /// Only a target that no longer exists is exempt (or, on macOS, a refused
-    /// group whose root has exited): any other kill error is still a cleanup
-    /// failure, and the root is still killed directly.
+    /// group whose root has exited or exits during the mid-exit grace window):
+    /// any other kill error on a running process is still a cleanup failure,
+    /// and the root is still killed directly.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_refused_ownership_unit_kill_is_still_a_cleanup_failure() {
-        let (mut child, kill_calls, _wait_calls) = tracking_child(false);
+        let mut running = Command::new("sh");
+        running.args(["-c", "sleep 30"]);
+        let (mut child, kill_calls, _wait_calls) = tracking_child_for(running, false);
         child.kill_error = Some(|| io::Error::from_raw_os_error(libc::EPERM));
 
         let report = terminate_and_wait(&mut *child).await;
@@ -1962,6 +2033,72 @@ mod tests {
         );
         // The ownership unit failed; the root kill and the wait succeeded.
         assert_eq!((report.attempted, report.succeeded), (3, 2));
+    }
+
+    /// #481: On macOS, Darwin returns `EPERM` from `killpg` while the group's
+    /// only member is mid-exit before `waitid(WNOWAIT|WNOHANG)` reports it.
+    /// If the root exits on its own within the bounded wait, no cleanup failure
+    /// is recorded.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_macos_refused_group_kill_on_mid_exit_root_reports_no_cleanup_failure() {
+        #[derive(Debug)]
+        struct MidExitEpermChild {
+            kill_calls: Arc<AtomicUsize>,
+            wait_calls: Arc<AtomicUsize>,
+        }
+
+        impl ChildWrapper for MidExitEpermChild {
+            fn inner(&self) -> &dyn ChildWrapper {
+                self
+            }
+
+            fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+                self
+            }
+
+            fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+                self
+            }
+
+            fn id(&self) -> Option<u32> {
+                None
+            }
+
+            fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+                Ok(None)
+            }
+
+            fn start_kill(&mut self) -> io::Result<()> {
+                self.kill_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            }
+
+            fn wait(
+                &mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<ExitStatus>> + Send + '_>> {
+                self.wait_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(successful_exit_status()) })
+            }
+        }
+
+        let kill_calls = Arc::new(AtomicUsize::new(0));
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let mut child: Box<dyn ChildWrapper> = Box::new(MidExitEpermChild {
+            kill_calls: Arc::clone(&kill_calls),
+            wait_calls: Arc::clone(&wait_calls),
+        });
+
+        let report = terminate_and_wait(&mut *child).await;
+
+        assert_eq!(kill_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(wait_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            report.failures.is_empty(),
+            "mid-exit EPERM whose root reaps cleanly must not fail: {:?}",
+            report.failures
+        );
+        assert_eq!((report.attempted, report.succeeded), (2, 2));
     }
 
     #[tokio::test]

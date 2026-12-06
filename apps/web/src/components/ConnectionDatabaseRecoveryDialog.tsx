@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import {
   deleteIncompatibleConnectionDatabase,
   getConnectionDatabaseHealth,
@@ -43,7 +44,9 @@ interface ConnectionDatabaseRecoveryDialogProps {
 }
 
 const reloadCurrentPage = () => window.location.reload();
-const writeClipboardText = (text: string) => navigator.clipboard.writeText(text);
+const writeClipboardText = async (text: string) => {
+  await writeTextToClipboard(text, "recovery details");
+};
 
 export function ConnectionDatabaseRecoveryDialog({
   deleteDatabase = deleteIncompatibleConnectionDatabase,

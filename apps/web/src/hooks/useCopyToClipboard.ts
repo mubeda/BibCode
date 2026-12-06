@@ -24,12 +24,30 @@ export class ClipboardWriteError extends Schema.TaggedError<ClipboardWriteError>
   }
 }
 
-export async function writeTextToClipboard(value: string, target = "text") {
+export const CLIPBOARD_COPY_FAILED_DESCRIPTION =
+  "Couldn't copy to the clipboard. Select the text and press Ctrl+C.";
+
+export function isClipboardTextWriteSupported(): boolean {
   if (
-    typeof window === "undefined" ||
-    typeof navigator === "undefined" ||
-    !navigator.clipboard?.writeText
+    typeof window !== "undefined" &&
+    typeof window.desktopBridge?.writeClipboardText === "function"
   ) {
+    return true;
+  }
+  return typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function";
+}
+
+export async function writeTextToClipboard(value: string, target = "text") {
+  const nativeWrite =
+    typeof window !== "undefined" && typeof window.desktopBridge?.writeClipboardText === "function"
+      ? window.desktopBridge.writeClipboardText
+      : undefined;
+  const browserWrite =
+    typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function"
+      ? navigator.clipboard.writeText.bind(navigator.clipboard)
+      : undefined;
+
+  if (!nativeWrite && !browserWrite) {
     throw new ClipboardApiUnavailableError({
       target,
     });
@@ -38,7 +56,11 @@ export async function writeTextToClipboard(value: string, target = "text") {
   if (!value) return false;
 
   try {
-    await navigator.clipboard.writeText(value);
+    if (nativeWrite) {
+      await nativeWrite(value);
+    } else {
+      await browserWrite!(value);
+    }
     return true;
   } catch (cause) {
     throw new ClipboardWriteError({
@@ -46,6 +68,19 @@ export async function writeTextToClipboard(value: string, target = "text") {
       cause,
     });
   }
+}
+
+export async function readTextFromClipboard(): Promise<string> {
+  if (
+    typeof window !== "undefined" &&
+    typeof window.desktopBridge?.readClipboardText === "function"
+  ) {
+    return window.desktopBridge.readClipboardText();
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+    return navigator.clipboard.readText();
+  }
+  throw new ClipboardApiUnavailableError({ target: "clipboard" });
 }
 
 export function useCopyToClipboard<TContext = void>({

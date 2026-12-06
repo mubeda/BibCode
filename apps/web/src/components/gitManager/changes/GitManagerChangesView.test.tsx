@@ -798,6 +798,202 @@ describe("GitManagerChangesView", () => {
     );
   });
 
+  it("preserves partial staging on Commit without staging the unstaged hunks (#488)", async () => {
+    const partialStatus = {
+      isRepo: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/partial.ts",
+            insertions: 2,
+            deletions: 0,
+            status: "modified" as const,
+            area: "staged" as const,
+          },
+          {
+            path: "src/partial.ts",
+            insertions: 3,
+            deletions: 1,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+        ],
+      },
+    };
+    h.status = partialStatus;
+    h.freshStatus = partialStatus;
+    await renderView();
+
+    const rows = (h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows;
+    expect(rows[0]?.path).toBe("src/partial.ts");
+    expect(rows[0]?.inclusion).toBe("partial");
+
+    await act(async () => buttonWithText("Commit 1 files to main").click());
+
+    await vi.waitFor(() => expect(h.commit).toHaveBeenCalledOnce());
+    expect(h.stageFiles).not.toHaveBeenCalled();
+    expect(h.unstageFiles).not.toHaveBeenCalled();
+  });
+
+  it("stages the whole partially staged file when the user explicitly toggles it to included (#488)", async () => {
+    const partialStatus = {
+      isRepo: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/partial.ts",
+            insertions: 2,
+            deletions: 0,
+            status: "modified" as const,
+            area: "staged" as const,
+          },
+          {
+            path: "src/partial.ts",
+            insertions: 3,
+            deletions: 1,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+        ],
+      },
+    };
+    h.status = partialStatus;
+    h.freshStatus = partialStatus;
+    await renderView();
+
+    const listProps = h.listProps as {
+      rows: ReadonlyArray<ChangeRow>;
+      onToggle: (path: string) => void;
+    };
+    expect(listProps.rows[0]?.inclusion).toBe("partial");
+    // partial -> none -> all
+    await act(async () => listProps.onToggle("src/partial.ts"));
+    expect((h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows[0]?.inclusion).toBe("none");
+    await act(async () =>
+      (h.listProps as { onToggle: (path: string) => void }).onToggle("src/partial.ts"),
+    );
+    expect((h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows[0]?.inclusion).toBe("all");
+
+    await act(async () => buttonWithText("Commit 1 files to main").click());
+
+    await vi.waitFor(() => expect(h.commit).toHaveBeenCalledOnce());
+    expect(h.stageFiles).toHaveBeenCalledWith({
+      environmentId: "environment-1",
+      input: { cwd: "/repo/main", filePaths: ["src/partial.ts"] },
+    });
+    expect(h.unstageFiles).not.toHaveBeenCalled();
+  });
+
+  it("preserves partial staging on header Select All and aborts Commit if external reset removed staged hunks (#488)", async () => {
+    const partialAndUnstaged = {
+      isRepo: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/partial.ts",
+            insertions: 2,
+            deletions: 0,
+            status: "modified" as const,
+            area: "staged" as const,
+          },
+          {
+            path: "src/partial.ts",
+            insertions: 3,
+            deletions: 1,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+          {
+            path: "src/plain.ts",
+            insertions: 1,
+            deletions: 0,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+        ],
+      },
+    };
+    h.status = partialAndUnstaged;
+    h.freshStatus = partialAndUnstaged;
+    await renderView();
+
+    // Uncheck plain.ts, then click header Toggle All -> plain.ts re-includes, partial.ts stays partial.
+    await act(async () =>
+      (h.listProps as { onToggle: (path: string) => void }).onToggle("src/plain.ts"),
+    );
+    expect(
+      (h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows.map((r) => [r.path, r.inclusion]),
+    ).toEqual([
+      ["src/partial.ts", "partial"],
+      ["src/plain.ts", "none"],
+    ]);
+
+    const headerCheckbox = () =>
+      container.querySelector<HTMLElement>(
+        '[aria-label="Include all visible changes"], [aria-label="Exclude all visible changes"]',
+      )!;
+
+    await act(async () => headerCheckbox().click());
+    expect(
+      (h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows.map((r) => [r.path, r.inclusion]),
+    ).toEqual([
+      ["src/partial.ts", "partial"],
+      ["src/plain.ts", "all"],
+    ]);
+
+    // Clicking header Toggle All again when no row is excluded deselects all rows.
+    await act(async () => headerCheckbox().click());
+    expect(
+      (h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows.map((r) => [r.path, r.inclusion]),
+    ).toEqual([
+      ["src/partial.ts", "none"],
+      ["src/plain.ts", "none"],
+    ]);
+
+    // Clicking header Toggle All from all-excluded restores partial.ts as partial and plain.ts as all.
+    await act(async () => headerCheckbox().click());
+    expect(
+      (h.listProps as { rows: ReadonlyArray<ChangeRow> }).rows.map((r) => [r.path, r.inclusion]),
+    ).toEqual([
+      ["src/partial.ts", "partial"],
+      ["src/plain.ts", "all"],
+    ]);
+
+    // If an external `git reset` removed staged hunks of src/partial.ts before Commit refreshes,
+    // Commit must abort with a clear error instead of silently staging the whole file.
+    h.freshStatus = {
+      isRepo: true,
+      workingTree: {
+        files: [
+          {
+            path: "src/partial.ts",
+            insertions: 5,
+            deletions: 1,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+          {
+            path: "src/plain.ts",
+            insertions: 1,
+            deletions: 0,
+            status: "modified" as const,
+            area: "unstaged" as const,
+          },
+        ],
+      },
+    };
+    await changeInput(
+      container.querySelector<HTMLInputElement>("#git-manager-summary")!,
+      "Commit partial only",
+    );
+    await act(async () => buttonWithText("Commit 2 files to main").click());
+    await vi.waitFor(() =>
+      expect(container.textContent).toContain("Staged changes changed before commit."),
+    );
+    expect(h.stageFiles).not.toHaveBeenCalled();
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
   it("does not re-render the changes list while the shared draft is typed", async () => {
     h.status = statusWith("src/selected.ts");
     await renderView();

@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { revealInFileExplorerLabel } from "./fileExplorerLabel";
+import { fileManagerLabel, revealInFileExplorerLabel } from "./fileExplorerLabel";
+
+describe("fileManagerLabel", () => {
+  it.each([
+    ["MacIntel", "Finder"],
+    ["Win32", "File Explorer"],
+    ["Linux x86_64", "File Manager"],
+  ])("maps %s to %s", (platform, expected) => {
+    expect(fileManagerLabel(platform)).toBe(expected);
+  });
+});
 
 describe("revealInFileExplorerLabel", () => {
   it.each([

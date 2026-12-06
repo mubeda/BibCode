@@ -72,7 +72,7 @@ function ToolbarAction({
         render={
           <span
             aria-label={disabled ? label : undefined}
-            className="inline-flex"
+            className="inline-flex shrink-0"
             tabIndex={disabled ? 0 : undefined}
           >
             <Button
@@ -144,8 +144,8 @@ export function FileEditorToolbar({
             ? "Saved"
             : cleanStatus;
   const statusClassName = saveFailed
-    ? "ml-2 text-xs text-destructive"
-    : "ml-2 text-xs text-muted-foreground";
+    ? "ml-2 min-w-0 shrink truncate text-xs text-destructive empty:hidden"
+    : "ml-2 min-w-0 shrink truncate text-xs text-muted-foreground empty:hidden";
   const viewLabel = markdownView?.rendered
     ? (markdownView.showSourceLabel ?? "Show markdown source")
     : (markdownView?.showRenderedLabel ?? "Show rendered markdown");
@@ -163,108 +163,126 @@ export function FileEditorToolbar({
 
   return (
     <div
-      className="flex h-9 min-h-9 shrink-0 items-center gap-1 border-b border-panel-separator bg-background px-3"
+      className="flex h-9 min-h-9 min-w-0 shrink-0 items-center gap-1 overflow-hidden border-b border-panel-separator bg-background px-3"
       data-file-editor-toolbar
     >
-      <ToolbarAction
-        className={saveActionClassName}
-        disabled={!saveEnabled}
-        label="Save file"
-        tooltip={saveBlockedReason ?? "Save file (Ctrl/Cmd+S)"}
-        onClick={onSave}
-      >
-        {savePhase === "saving" ? (
-          <LoaderCircle className="animate-spin text-current" />
-        ) : (
-          <Save className="text-current" />
-        )}
-      </ToolbarAction>
-      <ToolbarAction
-        className={
-          canUndo
-            ? "text-foreground hover:text-foreground"
-            : "text-muted-foreground hover:text-muted-foreground"
-        }
-        disabled={!canUndo}
-        label="Undo"
-        tooltip="Undo (Ctrl/Cmd+Z)"
-        onClick={onUndo}
-      >
-        <Undo2 className="text-current" />
-      </ToolbarAction>
-      <ToolbarAction
-        className={
-          canRedo
-            ? "text-foreground hover:text-foreground"
-            : "text-muted-foreground hover:text-muted-foreground"
-        }
-        disabled={!canRedo}
-        label="Redo"
-        tooltip={redoShortcutLabel(isMac, markdownView?.rendered ?? false)}
-        onClick={onRedo}
-      >
-        <Redo2 className="text-current" />
-      </ToolbarAction>
+      <div className="flex shrink-0 items-center gap-1">
+        <ToolbarAction
+          className={saveActionClassName}
+          disabled={!saveEnabled}
+          label="Save file"
+          tooltip={saveBlockedReason ?? "Save file (Ctrl/Cmd+S)"}
+          onClick={onSave}
+        >
+          {savePhase === "saving" ? (
+            <LoaderCircle className="animate-spin text-current" />
+          ) : (
+            <Save className="text-current" />
+          )}
+        </ToolbarAction>
+        <ToolbarAction
+          className={
+            canUndo
+              ? "text-foreground hover:text-foreground"
+              : "text-muted-foreground hover:text-muted-foreground"
+          }
+          disabled={!canUndo}
+          label="Undo"
+          tooltip="Undo (Ctrl/Cmd+Z)"
+          onClick={onUndo}
+        >
+          <Undo2 className="text-current" />
+        </ToolbarAction>
+        <ToolbarAction
+          className={
+            canRedo
+              ? "text-foreground hover:text-foreground"
+              : "text-muted-foreground hover:text-muted-foreground"
+          }
+          disabled={!canRedo}
+          label="Redo"
+          tooltip={redoShortcutLabel(isMac, markdownView?.rendered ?? false)}
+          onClick={onRedo}
+        >
+          <Redo2 className="text-current" />
+        </ToolbarAction>
+      </div>
       {formatting ? (
         <>
           <span
             aria-orientation="vertical"
-            className="mx-1 h-4 w-px bg-border/60"
+            className="mx-1 h-4 w-px shrink-0 bg-border/60"
             role="separator"
           />
-          {formatting}
-        </>
-      ) : null}
-      {markdownView ? (
-        <>
-          <span
-            aria-orientation="vertical"
-            className="mx-1 h-4 w-px bg-border/60"
-            role="separator"
-          />
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Toggle
-                  aria-label={viewLabel}
-                  pressed={markdownView.rendered}
-                  size="xs"
-                  variant="ghost"
-                  onPressedChange={(rendered) => markdownView.onRenderedChange(rendered)}
-                >
-                  {markdownView.rendered ? (
-                    <Code2 className="size-3.5" />
-                  ) : (
-                    <Eye className="size-3.5" />
-                  )}
-                </Toggle>
-              }
-            />
-            <TooltipPopup>{viewLabel}</TooltipPopup>
-          </Tooltip>
-        </>
-      ) : null}
-      {onFind ? (
-        <>
-          <span
-            aria-orientation="vertical"
-            className="mx-1 h-4 w-px bg-border/60"
-            role="separator"
-          />
-          <ToolbarAction
-            className={
-              findOpen
-                ? "bg-accent text-foreground hover:text-foreground"
-                : "text-foreground hover:text-foreground"
-            }
-            disabled={false}
-            label="Find in file"
-            tooltip={findTooltip}
-            onClick={onFind}
+          <div
+            className="min-w-0 shrink overflow-x-auto [scrollbar-width:thin]"
+            data-file-editor-formatting-scroll=""
+            onWheel={(event) => {
+              const scroller = event.currentTarget;
+              if (scroller.scrollWidth <= scroller.clientWidth) return;
+              if (event.deltaY === 0 || event.deltaX !== 0) return;
+              scroller.scrollLeft += event.deltaY;
+              event.preventDefault();
+            }}
           >
-            <Search className="text-current" />
-          </ToolbarAction>
+            <div className="flex w-max items-center gap-1">{formatting}</div>
+          </div>
         </>
+      ) : null}
+      {markdownView || onFind ? (
+        <div className="flex shrink-0 items-center gap-1" data-file-editor-trailing="">
+          {markdownView ? (
+            <>
+              <span
+                aria-orientation="vertical"
+                className="mx-1 h-4 w-px shrink-0 bg-border/60"
+                role="separator"
+              />
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Toggle
+                      aria-label={viewLabel}
+                      pressed={markdownView.rendered}
+                      size="xs"
+                      variant="ghost"
+                      onPressedChange={(rendered) => markdownView.onRenderedChange(rendered)}
+                    >
+                      {markdownView.rendered ? (
+                        <Code2 className="size-3.5" />
+                      ) : (
+                        <Eye className="size-3.5" />
+                      )}
+                    </Toggle>
+                  }
+                />
+                <TooltipPopup>{viewLabel}</TooltipPopup>
+              </Tooltip>
+            </>
+          ) : null}
+          {onFind ? (
+            <>
+              <span
+                aria-orientation="vertical"
+                className="mx-1 h-4 w-px shrink-0 bg-border/60"
+                role="separator"
+              />
+              <ToolbarAction
+                className={
+                  findOpen
+                    ? "bg-accent text-foreground hover:text-foreground"
+                    : "text-foreground hover:text-foreground"
+                }
+                disabled={false}
+                label="Find in file"
+                tooltip={findTooltip}
+                onClick={onFind}
+              >
+                <Search className="text-current" />
+              </ToolbarAction>
+            </>
+          ) : null}
+        </div>
       ) : null}
       <span className={statusClassName} aria-live="polite">
         {status}

@@ -681,6 +681,9 @@ function createTauriDesktopBridge(
       tauriInvokeDesktop("desktop_bridge_open_in_file_manager", { path, isDirectory }),
     writeClipboardImage: (input) =>
       tauriInvokeDesktop("desktop_bridge_write_clipboard_image", { input }),
+    writeClipboardText: (text) =>
+      tauriInvokeDesktop("desktop_bridge_write_clipboard_text", { text }),
+    readClipboardText: () => tauriInvokeDesktop("desktop_bridge_read_clipboard_text", undefined),
     onMenuAction: (listener: (action: string) => void) => tauriListen(MENU_ACTION_EVENT, listener),
     onCloseRequest: (listener: (request: DesktopCloseRequest) => void) =>
       tauriListen(CLOSE_REQUEST_EVENT, listener),

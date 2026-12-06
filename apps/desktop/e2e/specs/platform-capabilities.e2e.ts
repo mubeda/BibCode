@@ -42,11 +42,11 @@ describe("packaged preferences, native integrations, and platform capabilities",
     );
     await expect(providers).toBeDisplayed();
     await providers.click();
-    await expect(browser.$("//*[normalize-space()='Codex']")).toBeDisplayed();
-    const revealAccountEmail = browser.$('button[aria-label="Toggle account email visibility"]');
-    await expect(revealAccountEmail).toBeDisplayed();
-    await revealAccountEmail.click();
-    await expect(browser.$("//*[contains(., 'fixture@example.test')]")).toBeDisplayed();
+    const codexCard = browser.$(
+      "//div[contains(@class, 'bg-card') and .//*[normalize-space()='Codex']]",
+    );
+    await expect(codexCard).toBeDisplayed();
+    await expect(codexCard.$(".//*[normalize-space()='Authenticated']")).toBeDisplayed();
 
     await browser.url(`${appOrigin}/#/settings/connections`);
     await browser.waitUntil(

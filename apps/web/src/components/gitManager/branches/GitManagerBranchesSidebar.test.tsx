@@ -170,4 +170,58 @@ describe("GitManagerBranchesSidebar", () => {
 
     expect(container.querySelector('aside[aria-label="Branches"]')).toBeNull();
   });
+
+  it("keeps hover actions out of row flow, gives branch names a floor, and tints ahead/behind badges (#490)", async () => {
+    await act(async () =>
+      root?.render(
+        <GitManagerBranchesSidebar
+          open
+          branchDisabledReason={null}
+          branchMenuContext={{
+            currentBranchName: "main",
+            defaultBranchName: "main",
+            remotes: ["origin"],
+            branchSyncDisabledReason: null,
+            stashMergeDisabledReason: null,
+            rewriteDisabledReason: null,
+            setUpstreamDisabledReason: null,
+            branchCompareDisabledReason: null,
+            pullRequestsDisabledReason: null,
+            codeReviewDisabledReason: null,
+            reviewLauncher: null,
+          }}
+          localBranches={localBranches}
+          mergeDisabledReason={null}
+          remoteBranches={remoteBranches}
+          selectedWorktreeCwd="/repo/main"
+          onBranchMenuAction={vi.fn()}
+          onCreateBranch={vi.fn()}
+          onDeleteBranch={vi.fn()}
+          onSelectBranch={vi.fn()}
+          onSwitchWorktree={vi.fn()}
+          onToggleOpen={vi.fn()}
+        />,
+      ),
+    );
+
+    const aside = container.querySelector('aside[aria-label="Branches"]')!;
+    const mainRow = aside.querySelector('ul[aria-label="Local branches"] > li')!;
+    const nameSpan = mainRow.querySelector<HTMLElement>('span[translate="no"]');
+    expect(nameSpan?.className).toContain("min-w-20");
+
+    const aheadBadge = mainRow.querySelector<HTMLElement>('[aria-label="2 ahead"]');
+    const behindBadge = mainRow.querySelector<HTMLElement>('[aria-label="1 behind"]');
+    expect(aheadBadge?.className).toContain("text-success-foreground");
+    expect(aheadBadge?.className).toContain("bg-success/");
+    expect(behindBadge?.className).toContain("text-warning-foreground");
+    expect(behindBadge?.className).toContain("bg-warning/");
+
+    const actionsTray = mainRow.querySelector<HTMLElement>("[data-branch-row-actions]");
+    expect(actionsTray).not.toBeNull();
+    expect(actionsTray?.className).toContain("absolute");
+    expect(
+      actionsTray?.querySelector('button[aria-label="Branch actions for main"]'),
+    ).not.toBeNull();
+    expect(actionsTray?.querySelector('button[aria-label="Delete branch main"]')).not.toBeNull();
+  });
 });

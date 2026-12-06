@@ -708,4 +708,74 @@ describe("GitManagerBranchContextMenu", () => {
     expect(rebaseItem).not.toBeNull();
     expect(rebaseItem?.getAttribute("aria-disabled")).not.toBe("true");
   });
+
+  it("uses provider-aware change-request wording for GitHub, GitLab, and unidentified hosts (#482)", async () => {
+    const remoteBranch = makeBranch("origin/feature/x", {
+      fullName: "refs/remotes/origin/feature/x",
+      upstreamRemote: null,
+      lastCommitAt: null,
+    });
+    const cases = [
+      {
+        label: "github",
+        provider: {
+          kind: "github" as const,
+          name: "GitHub",
+          baseUrl: "https://github.com",
+        },
+        expectedItem: "Create pull request...",
+        expectedDisabledReason: "Push or check out a local branch to open a pull request.",
+      },
+      {
+        label: "gitlab",
+        provider: {
+          kind: "gitlab" as const,
+          name: "GitLab",
+          baseUrl: "https://gitlab.example.test",
+        },
+        expectedItem: "Create merge request...",
+        expectedDisabledReason: "Push or check out a local branch to open a merge request.",
+      },
+      {
+        label: "unidentified",
+        provider: null,
+        expectedItem: "Create pull request...",
+        expectedDisabledReason: "Push or check out a local branch to open a pull request.",
+      },
+    ];
+    for (const testCase of cases) {
+      await act(async () =>
+        root?.render(
+          <GitManagerBranchContextMenu
+            branch={remoteBranch}
+            context={{
+              currentBranchName: "main",
+              defaultBranchName: "main",
+              remotes: ["origin"],
+              branchSyncDisabledReason: null,
+              stashMergeDisabledReason: null,
+              rewriteDisabledReason: null,
+              setUpstreamDisabledReason: null,
+              branchCompareDisabledReason: null,
+              pullRequestsDisabledReason: null,
+              codeReviewDisabledReason: null,
+              reviewLauncher: null,
+              sourceControlProvider: testCase.provider,
+            }}
+            isRemote
+            open
+            selectedWorktreeCwd="/repo"
+            onAction={vi.fn()}
+            onOpenChange={vi.fn()}
+          >
+            <button type="button">Trigger</button>
+          </GitManagerBranchContextMenu>,
+        ),
+      );
+      const item = document.querySelector<HTMLElement>('[data-branch-menu-action="merge-request"]');
+      expect(item?.textContent, testCase.label).toContain(testCase.expectedItem);
+      expect(item?.dataset.disabledReason, testCase.label).toBe(testCase.expectedDisabledReason);
+      expect(item?.textContent, testCase.label).toContain(testCase.expectedDisabledReason);
+    }
+  });
 });

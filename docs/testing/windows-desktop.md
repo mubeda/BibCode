@@ -587,6 +587,11 @@ Use a unique test profile supported by the E2E harness. Do not launch an
 installed BiBCode executable or overwrite `%APPDATA%`/`%LOCALAPPDATA%` user
 data. `BIBCODE_E2E_APP_PATH` deliberately selects the executable produced by
 the E2E build in the current worktree, not an installed production copy.
+When the harness overrides `USERPROFILE` on Windows, it creates
+`AppData\Roaming` and `AppData\Local` directly inside the fixture user home and
+points `APPDATA` and `LOCALAPPDATA` there so Windows Known Folder lookups (such
+as `app.path().app_data_dir()` for preview WebView2 profiles) succeed inside
+the isolated fixture root.
 
 The embedded test WebDriver server (`tauri-plugin-wdio-webdriver`) binds
 `127.0.0.1` only and never opens UDP, so it does not by itself raise a Windows

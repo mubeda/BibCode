@@ -386,7 +386,7 @@ describe("ChatMarkdown file-link behavior", () => {
     expect(mocks.toastAdd).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Failed to copy path",
-        description: "clipboard failed",
+        description: "Couldn't copy to the clipboard. Select the text and press Ctrl+C.",
       }),
     );
   });

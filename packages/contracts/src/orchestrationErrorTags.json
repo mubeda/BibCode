@@ -1,0 +1,16 @@
+{
+  "orchestration.dispatchCommand": [
+    "EnvironmentAuthorizationError",
+    "OrchestrationDispatchCommandError",
+    "OrchestrationThreadInUseError",
+    "UpdateMaintenanceActiveError",
+    "UploadError",
+    "WorkspaceIdentityError",
+    "WorkspaceUnavailableError"
+  ],
+  "orchestration.generateThreadTitle": [
+    "EnvironmentAuthorizationError",
+    "OrchestrationDispatchCommandError",
+    "UpdateMaintenanceActiveError"
+  ]
+}

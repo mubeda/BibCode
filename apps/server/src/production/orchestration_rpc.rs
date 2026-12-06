@@ -156,60 +156,74 @@ fn register_orchestration_rpc_inner(
             let provider = provider.clone();
             let availability = availability.clone();
             async move {
-                let payload_digest = canonical_command_digest(&request.payload)
-                    .map_err(|error| invalid_request(&request.tag, error))?;
-                let command = decode_public_orchestration_command(&dispatch, request.payload)
-                    .await
-                    .map_err(|error| invalid_request(&request.tag, error))?;
-                let command_claim = dispatch
-                    .acquire_command_admission(command.command_id())
-                    .await
-                    .map_err(|error| {
-                        orchestration_error("OrchestrationDispatchCommandError", error)
-                    })?;
-                // Who sent it comes from the authenticated principal only (#139, slice X1).
-                if let Some(actor) = crate::mcp::activity::principal_actor(&context).await {
-                    command_claim.attribute_to(actor);
-                }
-                if let OrchestrationCommand::ThreadTurnStart { thread_id, .. } = &command {
-                    let workspace_admission = if let Some(availability) = &availability {
-                        Some(
-                            availability
-                                .acquire_thread(thread_id, std::iter::empty())
-                                .await
-                                .map_err(workspace_admission_error)?,
+                let result: RpcResult = async {
+                    let payload_digest =
+                        canonical_command_digest(&request.payload).map_err(|error| {
+                            orchestration_error("OrchestrationDispatchCommandError", error)
+                        })?;
+                    let command = decode_public_orchestration_command(&dispatch, request.payload)
+                        .await
+                        .map_err(|error| {
+                            orchestration_error("OrchestrationDispatchCommandError", error)
+                        })?;
+                    let command_claim = dispatch
+                        .acquire_command_admission(command.command_id())
+                        .await
+                        .map_err(|error| {
+                            orchestration_error("OrchestrationDispatchCommandError", error)
+                        })?;
+                    // Who sent it comes from the authenticated principal only (#139, slice X1).
+                    if let Some(actor) = crate::mcp::activity::principal_actor(&context).await {
+                        command_claim.attribute_to(actor);
+                    }
+                    if let OrchestrationCommand::ThreadTurnStart { thread_id, .. } = &command {
+                        let workspace_admission = if let Some(availability) = &availability {
+                            Some(
+                                availability
+                                    .acquire_thread(thread_id, std::iter::empty())
+                                    .await
+                                    .map_err(workspace_admission_error)?,
+                            )
+                        } else {
+                            None
+                        };
+                        let provider = provider.ok_or_else(|| {
+                            orchestration_error(
+                                "OrchestrationDispatchCommandError",
+                                "thread.turn.start requires durable provider delivery",
+                            )
+                        })?;
+                        return dispatch_turn_command(
+                            dispatch,
+                            provider,
+                            command,
+                            payload_digest,
+                            request.tag,
+                            workspace_admission,
+                            command_claim,
+                            &owner,
+                            None,
                         )
-                    } else {
-                        None
-                    };
-                    let provider = provider.ok_or_else(|| {
-                        invalid_request(
-                            &request.tag,
-                            "thread.turn.start requires durable provider delivery",
-                        )
-                    })?;
-                    return dispatch_turn_command(
+                        .await;
+                    }
+                    dispatch_prepared_command(
                         dispatch,
                         provider,
                         command,
                         payload_digest,
                         request.tag,
-                        workspace_admission,
                         command_claim,
-                        &owner,
-                        None,
                     )
-                    .await;
+                    .await
                 }
-                dispatch_prepared_command(
-                    dispatch,
-                    provider,
-                    command,
-                    payload_digest,
-                    request.tag,
-                    command_claim,
-                )
-                .await
+                .await;
+                result.map_err(|error| {
+                    ensure_tag_in(
+                        DISPATCH_COMMAND_ERROR_TAGS,
+                        "OrchestrationDispatchCommandError",
+                        error,
+                    )
+                })
             }
         },
     );
@@ -222,6 +236,13 @@ fn register_orchestration_rpc_inner(
             async move {
                 handle_generate_thread_title(engine, provider, None, request, context, cancellation)
                     .await
+                    .map_err(|error| {
+                        ensure_tag_in(
+                            GENERATE_THREAD_TITLE_ERROR_TAGS,
+                            "OrchestrationDispatchCommandError",
+                            error,
+                        )
+                    })
             }
         },
     );
@@ -905,7 +926,7 @@ async fn dispatch_prepared_command(
     provider: Option<ProviderRegistration>,
     command: OrchestrationCommand,
     payload_digest: String,
-    request_tag: String,
+    _request_tag: String,
     command_claim: crate::orchestration::engine::CommandAdmissionClaim,
 ) -> RpcResult {
     let delivery_cancellation = match &command {
@@ -1046,27 +1067,7 @@ async fn dispatch_prepared_command(
             {
                 Ok(result) => result,
                 Err(error) => {
-                    let mapped = match error {
-                        OrchestrationError::ProjectPreparation { detail } => {
-                            invalid_request(&request_tag, detail)
-                        }
-                        OrchestrationError::ThreadInUse { ref thread_id } => json!({
-                            "_tag": "OrchestrationThreadInUseError",
-                            "message": error.to_string(),
-                            "threadId": thread_id,
-                        }),
-                        OrchestrationError::Invariant { ref detail, .. }
-                            if detail
-                                == crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING =>
-                        {
-                            json!({
-                                "_tag": "OrchestrationDispatchCommandError",
-                                "message": error.to_string(),
-                                "pendingRequestDisposition": "staleRequestSettled",
-                            })
-                        }
-                        error => orchestration_error("OrchestrationDispatchCommandError", error),
-                    };
+                    let mapped = map_orchestration_dispatch_error(error);
                     let _ = outcome_tx.send(Err(mapped));
                     return;
                 }
@@ -1209,7 +1210,7 @@ async fn dispatch_prepared_command(
                 }
             }
             let encoded = serde_json::to_value(result)
-                .map_err(|error| invalid_request(&request_tag, error.to_string()));
+                .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error));
             let _ = outcome_tx.send(encoded);
         });
         return match outcome_rx.await {
@@ -1252,15 +1253,7 @@ async fn dispatch_prepared_command(
             )
             .await
     }
-    .map_err(|error| match error {
-        OrchestrationError::ProjectPreparation { detail } => invalid_request(&request_tag, detail),
-        OrchestrationError::ThreadInUse { ref thread_id } => json!({
-            "_tag": "OrchestrationThreadInUseError",
-            "message": error.to_string(),
-            "threadId": thread_id,
-        }),
-        error => orchestration_error("OrchestrationDispatchCommandError", error),
-    })?;
+    .map_err(map_orchestration_dispatch_error)?;
     let should_route = match (&command, &result.project_id) {
         (OrchestrationCommand::ProjectCreate { project_id, .. }, Some(resolved_project_id)) => {
             project_id == resolved_project_id
@@ -1312,7 +1305,8 @@ async fn dispatch_prepared_command(
             .await);
         }
     }
-    serde_json::to_value(result).map_err(|error| invalid_request(&request_tag, error.to_string()))
+    serde_json::to_value(result)
+        .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))
 }
 
 #[expect(
@@ -1338,8 +1332,8 @@ async fn dispatch_turn_command(
     // An agent message's row commits only with a new queue entry, which these paths never add.
     let refuse_agent = |agent: &Option<AgentTurn>| {
         agent.as_ref().map_or(Ok(()), |_| {
-            Err(invalid_request(
-                &request_tag,
+            Err(orchestration_error(
+                "OrchestrationDispatchCommandError",
                 "an agent message needs a new queue entry",
             ))
         })
@@ -1354,7 +1348,7 @@ async fn dispatch_turn_command(
             .await
             .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
         return serde_json::to_value(result)
-            .map_err(|error| invalid_request(&request_tag, error.to_string()));
+            .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error));
     }
 
     let prepare_external = dispatch
@@ -1378,7 +1372,7 @@ async fn dispatch_turn_command(
             .await
             .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
         return serde_json::to_value(result)
-            .map_err(|error| invalid_request(&request_tag, error.to_string()));
+            .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error));
     }
 
     let reserved_command = command.clone();
@@ -1433,7 +1427,7 @@ async fn dispatch_reserved_turn_command(
         AttachmentMaterializationError::Upload(upload) => {
             serde_json::to_value(upload).expect("upload error serializes")
         }
-        other => invalid_request(&request_tag, other.to_string()),
+        other => orchestration_error("OrchestrationDispatchCommandError", other),
     })?;
     let attachment_refs = prepared_batch
         .as_ref()
@@ -1505,9 +1499,9 @@ async fn dispatch_reserved_turn_command(
     let (thread_id, message_id, instance_id, provider_kind, created_at) =
         turn_identity(&dispatch, &provider.settings_root, &command)
             .await
-            .map_err(|error| invalid_request(&request_tag, error))?;
+            .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
     let mut delivery_payload = serde_json::to_value(&command)
-        .map_err(|error| invalid_request(&request_tag, error.to_string()))?;
+        .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
     freeze_delivery_route(
         &dispatch,
         &provider.settings_root,
@@ -1581,7 +1575,8 @@ async fn dispatch_reserved_turn_command(
             .await
     }
     .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
-    serde_json::to_value(result).map_err(|error| invalid_request(&request_tag, error.to_string()))
+    serde_json::to_value(result)
+        .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))
 }
 
 async fn turn_identity(
@@ -1652,7 +1647,7 @@ async fn instance_provider_kind(
 async fn reusable_thread_attachments(
     engine: &OrchestrationEngine,
     command: &OrchestrationCommand,
-    request_tag: &str,
+    _request_tag: &str,
 ) -> Result<ReusableAttachments, Value> {
     let OrchestrationCommand::ThreadTurnStart {
         thread_id, message, ..
@@ -1661,7 +1656,7 @@ async fn reusable_thread_attachments(
         return Ok(ReusableAttachments::new());
     };
     let ids = id_only_attachment_ids(&message.attachments)
-        .map_err(|error| invalid_request(request_tag, error.to_string()))?;
+        .map_err(|error| orchestration_error("OrchestrationDispatchCommandError", error))?;
     if ids.is_empty() {
         return Ok(ReusableAttachments::new());
     }
@@ -3955,8 +3950,83 @@ fn invalid_request(method: &str, message: impl Into<String>) -> Value {
     json!({ "_tag": "InvalidRequest", "method": method, "message": message.into() })
 }
 
+/// Declared error `_tag` values for `orchestration.dispatchCommand` and
+/// `orchestration.generateThreadTitle`, kept in parity with
+/// `packages/contracts/src/orchestrationErrorTags.json` and `packages/contracts/src/rpc.ts` (#478).
+const DISPATCH_COMMAND_ERROR_TAGS: &[&str] = &[
+    "EnvironmentAuthorizationError",
+    "OrchestrationDispatchCommandError",
+    "OrchestrationThreadInUseError",
+    "UpdateMaintenanceActiveError",
+    "UploadError",
+    "WorkspaceIdentityError",
+    "WorkspaceUnavailableError",
+];
+
+const GENERATE_THREAD_TITLE_ERROR_TAGS: &[&str] = &[
+    "EnvironmentAuthorizationError",
+    "OrchestrationDispatchCommandError",
+    "UpdateMaintenanceActiveError",
+];
+
+fn ensure_tag_in(allowed: &[&str], fallback_tag: &str, error: Value) -> Value {
+    if error
+        .get("_tag")
+        .and_then(Value::as_str)
+        .is_some_and(|tag| allowed.contains(&tag))
+    {
+        return error;
+    }
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| error.to_string());
+    orchestration_error(fallback_tag, message)
+}
+
 fn orchestration_error(tag: &str, error: impl std::fmt::Display) -> Value {
     json!({ "_tag": tag, "message": error.to_string() })
+}
+
+fn map_orchestration_dispatch_error(error: OrchestrationError) -> Value {
+    match error {
+        OrchestrationError::ProjectPreparation { detail } => {
+            orchestration_error("OrchestrationDispatchCommandError", detail)
+        }
+        OrchestrationError::ThreadInUse { ref thread_id } => json!({
+            "_tag": "OrchestrationThreadInUseError",
+            "message": error.to_string(),
+            "threadId": thread_id,
+        }),
+        OrchestrationError::PendingRequestAlreadySettled { .. } => json!({
+            "_tag": "OrchestrationDispatchCommandError",
+            "message": error.to_string(),
+            "pendingRequestDisposition": "staleRequestSettled",
+        }),
+        OrchestrationError::Invariant { ref detail, .. }
+            if detail == crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING =>
+        {
+            json!({
+                "_tag": "OrchestrationDispatchCommandError",
+                "message": error.to_string(),
+                "pendingRequestDisposition": "staleRequestSettled",
+            })
+        }
+        OrchestrationError::PreviouslyRejected { ref detail, .. }
+            if detail.starts_with(
+                crate::orchestration::engine::PENDING_REQUEST_ALREADY_SETTLED_PREFIX,
+            ) || detail
+                .contains(crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING) =>
+        {
+            json!({
+                "_tag": "OrchestrationDispatchCommandError",
+                "message": error.to_string(),
+                "pendingRequestDisposition": "staleRequestSettled",
+            })
+        }
+        error => orchestration_error("OrchestrationDispatchCommandError", error),
+    }
 }
 
 fn workspace_admission_error(error: WorkspaceAdmissionError) -> Value {
@@ -14524,5 +14594,62 @@ mod turn_diff_tests {
             .unwrap()
             .expect("opencode approval still open");
         assert_eq!(oc_row.status, "pending");
+    }
+
+    #[test]
+    fn orchestration_error_tags_match_contracts_and_boundary_rewrites_undeclared_tags() {
+        let contract: serde_json::Map<String, Value> = serde_json::from_str(include_str!(
+            "../../../../packages/contracts/src/orchestrationErrorTags.json"
+        ))
+        .expect("parse orchestrationErrorTags.json");
+        let tags_for = |method: &str| -> Vec<String> {
+            contract
+                .get(method)
+                .and_then(Value::as_array)
+                .expect("method tag array")
+                .iter()
+                .map(|item| item.as_str().expect("tag string").to_owned())
+                .collect()
+        };
+        assert_eq!(
+            tags_for("orchestration.dispatchCommand"),
+            DISPATCH_COMMAND_ERROR_TAGS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tags_for("orchestration.generateThreadTitle"),
+            GENERATE_THREAD_TITLE_ERROR_TAGS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
+
+        let rewritten = ensure_tag_in(
+            DISPATCH_COMMAND_ERROR_TAGS,
+            "OrchestrationDispatchCommandError",
+            invalid_request(
+                "orchestration.dispatchCommand",
+                "workspace root does not exist: /missing",
+            ),
+        );
+        assert_eq!(rewritten["_tag"], "OrchestrationDispatchCommandError");
+        assert_eq!(
+            rewritten["message"],
+            "workspace root does not exist: /missing"
+        );
+
+        let preserved = ensure_tag_in(
+            DISPATCH_COMMAND_ERROR_TAGS,
+            "OrchestrationDispatchCommandError",
+            json!({
+                "_tag": "OrchestrationThreadInUseError",
+                "message": "thread in use",
+                "threadId": "t-1",
+            }),
+        );
+        assert_eq!(preserved["_tag"], "OrchestrationThreadInUseError");
+        assert_eq!(preserved["threadId"], "t-1");
     }
 }

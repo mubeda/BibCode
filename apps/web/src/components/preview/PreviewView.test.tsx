@@ -60,6 +60,10 @@ const h = vi.hoisted(() => {
     // module collaborators
     desktopNavigateCalls: [] as Array<[string, string]>,
     desktopNavigateRejects: false,
+    desktopAcquireCalls: [] as Array<[string, string | null]>,
+    desktopAcquireRejects: false,
+    desktopAcquireReleases: 0,
+    lastLoadingArg: undefined as boolean | undefined,
     navigationOrder: [] as string[],
     openPreviewSessionCalls: [] as unknown[],
     rememberPreviewUrlCalls: [] as unknown[],
@@ -197,6 +201,19 @@ vi.mock("~/browser/linkNotices", () => ({
 vi.mock("~/browser/previewPartition", () => ({ previewPartitionFor: () => null }));
 
 vi.mock("~/browser/desktopTabLifetime", () => ({
+  acquireDesktopTab: (tabId: string, partition: string | null) => {
+    h.desktopAcquireCalls.push([tabId, partition]);
+    const ready = h.desktopAcquireRejects
+      ? Promise.reject(new Error("create tab boom"))
+      : Promise.resolve(undefined);
+    return {
+      ready,
+      navigate: () => Promise.resolve(undefined),
+      release: () => {
+        h.desktopAcquireReleases += 1;
+      },
+    };
+  },
   navigateDesktopTab: (tabId: string, _partition: string | null, url: string) => {
     h.navigationOrder.push("desktop");
     h.desktopNavigateCalls.push([tabId, url]);
@@ -386,7 +403,10 @@ vi.mock("~/browser/browserSurfaceStore", () => ({
 }));
 
 vi.mock("./useLoadingProgress", () => ({
-  useLoadingProgress: () => h.loadProgress,
+  useLoadingProgress: (loading: boolean) => {
+    h.lastLoadingArg = loading;
+    return h.loadProgress;
+  },
 }));
 
 vi.mock("./usePreviewSession", () => ({
@@ -605,6 +625,10 @@ beforeEach(() => {
   h.copyArtifactRejects = false;
   h.desktopNavigateCalls.length = 0;
   h.desktopNavigateRejects = false;
+  h.desktopAcquireCalls.length = 0;
+  h.desktopAcquireRejects = false;
+  h.desktopAcquireReleases = 0;
+  h.lastLoadingArg = undefined;
   h.navigationOrder.length = 0;
   h.openPreviewSessionCalls.length = 0;
   h.rememberPreviewUrlCalls.length = 0;
@@ -818,6 +842,38 @@ describe("PreviewView rendering", () => {
       code: 0,
       description: "Build box isn't connected. Reconnect it, then open the link again.",
     });
+  });
+
+  it("stops the loading indicator when a local tab creation failure overlays a Loading session (#485)", () => {
+    seedSession({
+      navStatus: { _tag: "Loading", url: "http://localhost:5173/" },
+      overlay: {
+        loading: true,
+        canGoBack: false,
+        canGoForward: false,
+        controller: "none",
+        zoomFactor: 1,
+        url: "http://localhost:5173/",
+      },
+    });
+    h.previewState = {
+      ...h.previewState,
+      localFailures: {
+        "tab-1": {
+          url: "http://localhost:5173/",
+          code: 0,
+          description: "WebView2 failed to create the preview tab.",
+        },
+      },
+    };
+    h.previewBridge = makeBridge();
+    h.loadProgress = 65;
+
+    renderView();
+
+    expect(h.lastLoadingArg).toBe(false);
+    expect(captured("chromeRow").loading).toBe(false);
+    expect(captured("unreachable").description).toBe("WebView2 failed to create the preview tab.");
   });
 
   it("shows the human-control banner when a human drives the browser", () => {
@@ -1133,6 +1189,50 @@ describe("navigation handlers", () => {
     ]);
     expect(h.desktopNavigateCalls).toEqual([["tab-1", "http://localhost:5173/b"]]);
     expect(bridgeMethodCalls("refresh")).toHaveLength(0);
+  });
+
+  it("retries desktop tab creation on Reload when a blank tab failed before navigation (#485)", async () => {
+    seedSession({
+      navStatus: { _tag: "Idle" },
+      overlay: null,
+    });
+    h.previewState = {
+      ...h.previewState,
+      localFailures: {
+        "tab-1": {
+          url: "",
+          code: 0,
+          description: "Could not create preview webview.",
+        },
+      },
+    };
+    h.previewBridge = makeBridge();
+    renderView();
+
+    expect(captured("chromeRow").refreshDisabled).toBe(false);
+
+    // 1. Successful retry clears localFailure and releases the temporary lease.
+    (captured("unreachable").onReload as () => void)();
+    await flush();
+    expect(h.desktopAcquireCalls).toEqual([["tab-1", null]]);
+    expect(h.desktopAcquireReleases).toBe(1);
+    expect(h.localFailureCalls).toEqual([[threadRef, "tab-1", null]]);
+    expect(bridgeMethodCalls("refresh")).toHaveLength(0);
+
+    // 2. Rejected retry records the error and still releases the lease.
+    h.desktopAcquireRejects = true;
+    h.localFailureCalls.length = 0;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      (captured("unreachable").onReload as () => void)();
+      await flush();
+      expect(h.desktopAcquireReleases).toBe(2);
+      expect(h.localFailureCalls).toEqual([
+        [threadRef, "tab-1", { url: "", code: 0, description: "create tab boom" }],
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("fails the tab on this client when a gateway reload can't reach it from here", async () => {

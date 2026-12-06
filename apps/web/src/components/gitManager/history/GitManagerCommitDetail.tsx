@@ -13,6 +13,12 @@ import {
   type KeyboardEvent,
 } from "react";
 
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "../../../hooks/useCopyToClipboard";
+import { toastManager } from "../../ui/toast";
 import { useTheme } from "../../../hooks/useTheme";
 import {
   buildFileDiffRenderKey,
@@ -297,11 +303,16 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
   );
 
   const copySha = useCallback(() => {
-    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    if (!clipboard) return;
-    void clipboard.writeText(commit.sha).then(
+    if (!isClipboardTextWriteSupported()) return;
+    void writeTextToClipboard(commit.sha, "commit SHA").then(
       () => setCopiedSha(commit.sha),
-      () => undefined,
+      () => {
+        toastManager.add({
+          type: "error",
+          title: "Couldn't copy commit SHA",
+          description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+        });
+      },
     );
   }, [commit.sha]);
   const showLargeDiff = useCallback(() => {
@@ -314,8 +325,8 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
       className="flex min-h-0 flex-1 flex-col"
     >
       <header className="shrink-0 space-y-3 border-b border-border p-4">
-        <div className="flex min-w-0 items-start justify-between gap-3">
-          <div className="min-w-0">
+        <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
+          <div className="min-w-0 flex-1">
             <h2 className="text-pretty break-words text-sm font-semibold text-foreground">
               {commit.subject || "(no subject)"}
             </h2>

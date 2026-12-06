@@ -30,6 +30,32 @@ const EDIT_MENU_ITEMS: [(&str, &str, &str); 2] = [
     (MENU_ID_EDIT_UNDO, "Undo", "CmdOrCtrl+Z"),
     (MENU_ID_EDIT_REDO, "Redo", "CmdOrCtrl+Shift+Z"),
 ];
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_CUT: &str = "edit-cut";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_COPY: &str = "edit-copy";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_PASTE: &str = "edit-paste";
+#[cfg(target_os = "linux")]
+pub const MENU_ACTION_EDIT_SELECT_ALL: &str = "edit-select-all";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_CUT: &str = "bibcode:edit-cut";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_COPY: &str = "bibcode:edit-copy";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_PASTE: &str = "bibcode:edit-paste";
+#[cfg(target_os = "linux")]
+const MENU_ID_EDIT_SELECT_ALL: &str = "bibcode:edit-select-all";
+/// On Linux, muda's predefined Cut/Copy/Paste/Select All replay keys through X11-only libxdo and
+/// do nothing on Wayland (#486). Custom items with no accelerators emit directly to the main
+/// webview without grabbing Ctrl+C/X/V/A away from the terminal or webview.
+#[cfg(target_os = "linux")]
+const LINUX_EDIT_CLIPBOARD_ITEMS: [(&str, &str); 4] = [
+    (MENU_ID_EDIT_CUT, "Cut"),
+    (MENU_ID_EDIT_COPY, "Copy"),
+    (MENU_ID_EDIT_PASTE, "Paste"),
+    (MENU_ID_EDIT_SELECT_ALL, "Select All"),
+];
 
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 
@@ -48,6 +74,7 @@ const MENU_ID_CHECK_FOR_UPDATES: &str = "bibcode:check-for-updates";
 const MENU_ID_CLOSE_SHORTCUT: &str = "bibcode:close-shortcut";
 const MENU_ID_CLOSE_WINDOW: &str = "bibcode:close-window";
 const MENU_ID_QUIT: &str = "bibcode:quit";
+const MENU_ID_TOGGLE_FULLSCREEN: &str = "bibcode:toggle-fullscreen";
 const MIN_RESTORED_WINDOW_HEIGHT: u32 = 480;
 const MIN_RESTORED_WINDOW_WIDTH: u32 = 640;
 const MAX_RESTORED_WINDOW_HEIGHT: u32 = 10_000;
@@ -68,11 +95,14 @@ struct MainWindowState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApplicationMenuAction {
     Emit(&'static str),
+    #[cfg(target_os = "linux")]
+    EmitToMain(&'static str),
     /// Edit > Undo or Redo: the page's action when the main webview has focus, else native.
     #[cfg(target_os = "macos")]
     Edit(&'static str),
     CloseWindow,
     Quit,
+    ToggleFullscreen,
 }
 
 fn menu_action_for_id(id: &str) -> Option<ApplicationMenuAction> {
@@ -81,6 +111,16 @@ fn menu_action_for_id(id: &str) -> Option<ApplicationMenuAction> {
         MENU_ID_EDIT_UNDO => Some(ApplicationMenuAction::Edit(MENU_ACTION_EDIT_UNDO)),
         #[cfg(target_os = "macos")]
         MENU_ID_EDIT_REDO => Some(ApplicationMenuAction::Edit(MENU_ACTION_EDIT_REDO)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_CUT => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_CUT)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_COPY => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_COPY)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_PASTE => Some(ApplicationMenuAction::EmitToMain(MENU_ACTION_EDIT_PASTE)),
+        #[cfg(target_os = "linux")]
+        MENU_ID_EDIT_SELECT_ALL => Some(ApplicationMenuAction::EmitToMain(
+            MENU_ACTION_EDIT_SELECT_ALL,
+        )),
         MENU_ID_OPEN_SETTINGS => Some(ApplicationMenuAction::Emit(MENU_ACTION_OPEN_SETTINGS)),
         MENU_ID_CHECK_FOR_UPDATES => {
             Some(ApplicationMenuAction::Emit(MENU_ACTION_CHECK_FOR_UPDATES))
@@ -88,6 +128,7 @@ fn menu_action_for_id(id: &str) -> Option<ApplicationMenuAction> {
         MENU_ID_CLOSE_SHORTCUT => Some(ApplicationMenuAction::Emit(MENU_ACTION_CLOSE_SHORTCUT)),
         MENU_ID_CLOSE_WINDOW => Some(ApplicationMenuAction::CloseWindow),
         MENU_ID_QUIT => Some(ApplicationMenuAction::Quit),
+        MENU_ID_TOGGLE_FULLSCREEN => Some(ApplicationMenuAction::ToggleFullscreen),
         _ => None,
     }
 }
@@ -111,6 +152,19 @@ pub fn configure_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Resu
                 }
                 let _ = app.emit(MENU_ACTION_EVENT, action);
             }
+            #[cfg(target_os = "linux")]
+            Some(ApplicationMenuAction::EmitToMain(action)) => {
+                if action == MENU_ACTION_EDIT_PASTE
+                    && let Some(gate) = app.try_state::<crate::clipboard_text::ClipboardReadGate>()
+                {
+                    gate.arm();
+                }
+                if let Err(error) = app.emit_to(MAIN_WINDOW_LABEL, MENU_ACTION_EVENT, action) {
+                    tracing::warn!(
+                        "failed to send the Edit menu action to the main webview: {error}"
+                    );
+                }
+            }
             #[cfg(target_os = "macos")]
             Some(ApplicationMenuAction::Edit(action)) => run_edit_menu_action(app, action),
             Some(ApplicationMenuAction::CloseWindow) => {
@@ -122,6 +176,9 @@ pub fn configure_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Resu
                 Some(guard) => guard.request(LeaveReason::Quit, Instant::now()),
                 None => app.exit(0),
             },
+            Some(ApplicationMenuAction::ToggleFullscreen) => {
+                let _ = toggle_main_window_fullscreen(app);
+            }
             None => {}
         }
     });
@@ -158,8 +215,33 @@ fn build_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     };
     #[cfg(not(target_os = "macos"))]
     let edit = SubmenuBuilder::new(app, "Edit").undo().redo();
+    #[cfg(target_os = "linux")]
+    let edit = {
+        let [cut, copy, paste, select_all] = LINUX_EDIT_CLIPBOARD_ITEMS
+            .map(|(id, label)| MenuItemBuilder::with_id(id, label).build(app));
+        edit.separator()
+            .item(&cut?)
+            .item(&copy?)
+            .item(&paste?)
+            .item(&select_all?)
+            .build()?
+    };
+    #[cfg(not(target_os = "linux"))]
     let edit = edit.separator().cut().copy().paste().select_all().build()?;
+    #[cfg(target_os = "macos")]
     let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+    #[cfg(not(target_os = "macos"))]
+    let view = {
+        // muda's predefined fullscreen item is unsupported on Linux (empty View menu) and a no-op
+        // on Windows (#479); wire a custom Toggle Full Screen item backed by `set_fullscreen`.
+        let toggle_fullscreen =
+            MenuItemBuilder::with_id(MENU_ID_TOGGLE_FULLSCREEN, "Toggle Full Screen")
+                .accelerator("F11")
+                .build(app)?;
+        SubmenuBuilder::new(app, "View")
+            .item(&toggle_fullscreen)
+            .build()?
+    };
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
@@ -173,6 +255,26 @@ fn build_application_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<
     MenuBuilder::new(app)
         .items(&[&file, &edit, &view, &window, &help])
         .build()
+}
+
+/// Toggles full screen on the main window and persists the resulting window state (#479).
+fn toggle_main_window_fullscreen<R: Runtime>(app: &AppHandle<R>) -> Option<bool> {
+    let window = main_window(app)?;
+    let next_fullscreen = match window.is_fullscreen() {
+        Ok(current) => !current,
+        Err(error) => {
+            tracing::warn!("failed to read Tauri main window fullscreen state: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = window.set_fullscreen(next_fullscreen) {
+        tracing::warn!("failed to toggle Tauri main window fullscreen state: {error}");
+        return None;
+    }
+    if let Err(error) = persist_main_window_state(app) {
+        tracing::warn!("failed to save Tauri main window fullscreen state: {error}");
+    }
+    Some(next_fullscreen)
 }
 
 /// The predefined Quit item ends the app through `terminate:` or `PostQuitMessage`, which never
@@ -1083,7 +1185,20 @@ mod tests {
             menu_action_for_id(MENU_ID_CLOSE_WINDOW),
             Some(ApplicationMenuAction::CloseWindow)
         );
+        assert_eq!(
+            menu_action_for_id(MENU_ID_TOGGLE_FULLSCREEN),
+            Some(ApplicationMenuAction::ToggleFullscreen)
+        );
         assert_eq!(menu_action_for_id("copy"), None);
+    }
+
+    #[test]
+    fn toggle_main_window_fullscreen_requests_inverted_fullscreen_state() {
+        let app = tauri::test::mock_app();
+        let _window = tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW_LABEL, Default::default())
+            .build()
+            .expect("mock main window");
+        assert_eq!(toggle_main_window_fullscreen(app.handle()), Some(true));
     }
 
     #[test]

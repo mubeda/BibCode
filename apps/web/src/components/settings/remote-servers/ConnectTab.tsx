@@ -8,6 +8,7 @@ import {
   TerminalIcon,
   TriangleAlertIcon,
 } from "lucide-react";
+import { writeTextToClipboard } from "../../../hooks/useCopyToClipboard";
 import { useAtomValue } from "@effect/atom-react";
 import {
   type ReactNode,
@@ -847,7 +848,7 @@ function ConfiguredCloudRemoteEnvironmentRows({
         ? {
             secondaryActionProps: {
               children: "Copy trace ID",
-              onClick: () => void navigator.clipboard?.writeText(traceId),
+              onClick: () => void writeTextToClipboard(traceId, "trace ID").catch(() => undefined),
             },
           }
         : undefined,

@@ -229,7 +229,7 @@ export const PipelinesListRow = memo(function PipelinesListRow({
           ) : null}
           {row.badges.map((badge) => (
             <Badge key={badge} variant="outline" size="sm" className="text-muted-foreground">
-              {pipelineBadgeLabel(badge)}
+              {pipelineBadgeLabel(badge, provider)}
             </Badge>
           ))}
         </div>

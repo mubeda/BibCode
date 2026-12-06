@@ -11,6 +11,8 @@ const h = vi.hoisted(() => ({
   retainedTabs: [] as string[],
   reports: [] as unknown[],
   localFailures: [] as unknown[],
+  readyRejection: null as unknown,
+  navigateRejection: null as unknown,
   previewState: { sessions: {}, desktopByTabId: {} } as Record<string, unknown>,
 }));
 
@@ -39,7 +41,10 @@ vi.mock("~/state/use-atom-command", () => ({
 }));
 vi.mock("./desktopTabLifetime", () => ({
   acquireDesktopTab: () => ({
+    ready: h.readyRejection !== null ? Promise.reject(h.readyRejection) : Promise.resolve(),
     navigate: async (url: string, shouldNavigate: () => boolean) => {
+      if (h.navigateRejection !== null) throw h.navigateRejection;
+      if (h.readyRejection !== null) throw h.readyRejection;
       if (shouldNavigate()) h.navigateCalls.push(url);
     },
     release: () => undefined,
@@ -64,9 +69,9 @@ const threadRef = {
 const initialUrl = "http://localhost:5173/";
 const gatewayUrl = "http://127.0.0.1:50000/__bibcode/bootstrap?cap=C&to=%2F";
 
-function mount(): () => void {
+function mount(url: string | null = initialUrl): () => void {
   renderToStaticMarkup(
-    <NativePreviewTabHost threadRef={threadRef} tabId="tab-1" initialUrl={initialUrl} />,
+    <NativePreviewTabHost threadRef={threadRef} tabId="tab-1" initialUrl={url} />,
   );
   const cleanup = h.effects.at(-1)!();
   return typeof cleanup === "function" ? cleanup : () => undefined;
@@ -84,6 +89,8 @@ beforeEach(() => {
   h.retainedTabs.length = 0;
   h.reports.length = 0;
   h.localFailures.length = 0;
+  h.readyRejection = null;
+  h.navigateRejection = null;
   h.previewState = {
     sessions: { "tab-1": { navStatus: { _tag: "Success", url: initialUrl, title: "" } } },
     desktopByTabId: {},
@@ -178,5 +185,48 @@ describe("NativePreviewTabHost", () => {
     expect(h.localFailures).toEqual([
       [threadRef, "tab-1", { url: initialUrl, code: 0, description: "Build box isn't connected." }],
     ]);
+  });
+
+  it("surfaces a rejected desktop_preview_create_tab as a failed state and logs a warning (#485)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    h.readyRejection = new Error("failed to resolve preview profile directory: unknown path");
+    mount();
+    h.finishResolve({ kind: "ok", url: initialUrl });
+    await flush();
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(h.localFailures).toEqual([
+      [
+        threadRef,
+        "tab-1",
+        {
+          url: initialUrl,
+          code: 0,
+          description: "failed to resolve preview profile directory: unknown path",
+        },
+      ],
+    ]);
+    warnSpy.mockRestore();
+  });
+
+  it("surfaces a rejected desktop_preview_create_tab even when initialUrl is null (#485)", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    h.readyRejection = "failed to resolve preview profile directory: unknown path";
+    mount(null);
+    await flush();
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(h.localFailures).toEqual([
+      [
+        threadRef,
+        "tab-1",
+        {
+          url: "",
+          code: 0,
+          description: "failed to resolve preview profile directory: unknown path",
+        },
+      ],
+    ]);
+    warnSpy.mockRestore();
   });
 });

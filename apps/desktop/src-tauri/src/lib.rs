@@ -61,6 +61,8 @@ macro_rules! desktop_bridge_commands {
             desktop_bridge_open_external,
             desktop_bridge_open_in_file_manager,
             desktop_bridge_write_clipboard_image,
+            desktop_bridge_write_clipboard_text,
+            desktop_bridge_read_clipboard_text,
         ]
     };
 }
@@ -115,6 +117,7 @@ pub fn run() {
         .manage(server_exposure::ServerExposureCoordinator::default())
         .manage(bridge::ConnectionCatalogCoordinator::new())
         .manage(context_menu::NativeContextMenuManager::new())
+        .manage(clipboard_text::ClipboardReadGate::default())
         .manage(ssh::SshEnvironmentManager::new())
         .manage(ssh::SshPasswordPromptManager::new())
         .manage(updates::DesktopUpdateManager::new())
@@ -197,6 +200,8 @@ pub fn run() {
         bridge::desktop_bridge_open_external,
         bridge::desktop_bridge_open_in_file_manager,
         bridge::desktop_bridge_write_clipboard_image,
+        bridge::desktop_bridge_write_clipboard_text,
+        bridge::desktop_bridge_read_clipboard_text,
         preview::commands::desktop_preview_create_tab,
         preview::commands::desktop_preview_close_tab,
         preview::commands::desktop_preview_set_bounds,
@@ -462,6 +467,7 @@ mod gstreamer_environment;
 #[cfg(target_os = "linux")]
 pub use gstreamer_environment::repair_process_environment as repair_gstreamer_environment;
 mod clipboard_image;
+mod clipboard_text;
 #[cfg(target_os = "linux")]
 mod linux_text_rendering;
 #[cfg(target_os = "linux")]

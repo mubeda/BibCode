@@ -355,10 +355,14 @@ vi.mock("@pierre/diffs/react", () => ({
   useWorkerPool: () => undefined,
 }));
 
-vi.mock("@bibcode/client-runtime/state/runtime", () => ({
-  isAtomCommandInterrupted: (result: { _tag: string }) => result._tag === "Interrupted",
-  squashAtomCommandFailure: (result: { error?: unknown }) => result.error,
-}));
+vi.mock("@bibcode/client-runtime/state/runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@bibcode/client-runtime/state/runtime")>();
+  return {
+    ...actual,
+    isAtomCommandInterrupted: (result: { _tag: string }) => result._tag === "Interrupted",
+    squashAtomCommandFailure: (result: { error?: unknown }) => result.error,
+  };
+});
 
 vi.mock("~/browser/openFileInPreview", () => ({
   isBrowserPreviewFile: (path: string) => testState.isBrowserPreviewFile(path),

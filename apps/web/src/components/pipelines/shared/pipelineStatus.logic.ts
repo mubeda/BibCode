@@ -2,7 +2,9 @@ import type {
   PipelinesBadge,
   PipelinesReason,
   PullRequestsPipelineStatus,
+  PullRequestsProviderKind,
 } from "@bibcode/contracts";
+import { getChangeRequestTerminologyForKind } from "@bibcode/shared/sourceControl";
 
 const STATUS_LABELS: Record<PullRequestsPipelineStatus, string> = {
   created: "Created",
@@ -63,7 +65,13 @@ const BADGE_LABELS: Record<PipelinesBadge, string> = {
   stuck: "stuck",
 };
 
-export function pipelineBadgeLabel(badge: PipelinesBadge): string {
+export function pipelineBadgeLabel(
+  badge: PipelinesBadge,
+  provider?: PullRequestsProviderKind,
+): string {
+  if (badge === "merge_request" && provider !== undefined) {
+    return getChangeRequestTerminologyForKind(provider).singular;
+  }
   return BADGE_LABELS[badge];
 }
 

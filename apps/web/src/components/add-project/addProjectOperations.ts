@@ -165,17 +165,23 @@ export function createAddProjectOperations(dependencies: AddProjectOperationsDep
     return opened._tag === "Success" ? OPENED : opened;
   }
 
-  /** Folder and create flows report failures as toasts and close only after opening. */
+  let lastFailure: { readonly error: unknown } | null = null;
+
+  /** Folder and create flows report failures as toasts and expose them for inline display. */
   function reportOutcome(outcome: AddProjectOutcome, shouldContinue: () => boolean): boolean {
     if (outcome._tag === "Failed" && shouldContinue()) {
+      lastFailure = { error: outcome.error };
       dependencies.reportFailure(outcome.title, outcome.error);
+    } else {
+      lastFailure = null;
     }
     return outcome._tag === "Opened";
   }
 
   return {
-    addFolder: async (input: ProjectPathInput) =>
-      reportOutcome(
+    addFolder: async (input: ProjectPathInput) => {
+      lastFailure = null;
+      return reportOutcome(
         await registerOrOpen({
           ...input,
           createWorkspaceRootIfMissing: false,
@@ -183,9 +189,11 @@ export function createAddProjectOperations(dependencies: AddProjectOperationsDep
           failureTitle: "Failed to add project",
         }),
         input.shouldContinue,
-      ),
-    create: async (input: ProjectPathInput) =>
-      reportOutcome(
+      );
+    },
+    create: async (input: ProjectPathInput) => {
+      lastFailure = null;
+      return reportOutcome(
         await registerOrOpen({
           ...input,
           createWorkspaceRootIfMissing: true,
@@ -193,7 +201,13 @@ export function createAddProjectOperations(dependencies: AddProjectOperationsDep
           failureTitle: "Failed to create project",
         }),
         input.shouldContinue,
-      ),
+      );
+    },
+    consumeLastFailure: (): unknown | null => {
+      const current = lastFailure;
+      lastFailure = null;
+      return current?.error ?? null;
+    },
     /** Returns failures instead of reporting them, so the clone form can show them in place. */
     clone: async (
       input: {

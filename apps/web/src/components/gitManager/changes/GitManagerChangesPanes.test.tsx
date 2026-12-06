@@ -82,6 +82,21 @@ describe("GitManagerChangesSplit", () => {
     expect(separator("Resize changed files list").getAttribute("aria-valuenow")).toBe("320");
     expect(container.querySelector<HTMLElement>("p")!.parentElement!.style.flexBasis).toBe("320px");
   });
+
+  it("keeps a diff-aware split floor and clips overflow so the diff never overlaps the commit pane (#471)", async () => {
+    await renderSplit(true);
+
+    const paragraphs = [...container.querySelectorAll<HTMLElement>("p")];
+    const listWrapper = paragraphs[0]!.parentElement!;
+    const diffWrapper = paragraphs[1]!.parentElement!;
+    const splitRoot = listWrapper.parentElement!;
+
+    expect(splitRoot.className).toContain("overflow-hidden");
+    expect(splitRoot.className).toContain("min-h-[min(316px,68%)]");
+    expect(listWrapper.className).toContain("overflow-hidden");
+    expect(diffWrapper.className).toContain("overflow-hidden");
+    expect(diffWrapper.className).toContain("min-h-[min(244px,calc(100%-4.5rem))]");
+  });
 });
 
 describe("GitManagerCommitPane", () => {

@@ -10,6 +10,10 @@ import {
   type ReactNode,
 } from "react";
 
+import {
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "../../hooks/useCopyToClipboard";
 import { getClientSettings } from "../../hooks/useSettings";
 import {
   hasSpecificPierreIconForFileName,
@@ -115,11 +119,10 @@ export function MarkdownCodeBlockCopyAction() {
   const copyLabel = copied ? "Copied" : "Copy code";
 
   const handleCopy = useCallback(() => {
-    if (typeof navigator === "undefined" || navigator.clipboard == null) {
+    if (!isClipboardTextWriteSupported()) {
       return;
     }
-    void navigator.clipboard
-      .writeText(code)
+    void writeTextToClipboard(code, "code")
       .then(() => {
         if (copiedTimerRef.current != null) {
           clearTimeout(copiedTimerRef.current);
