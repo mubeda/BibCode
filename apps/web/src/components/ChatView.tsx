@@ -9203,6 +9203,7 @@ function ChatViewContent(props: ChatViewProps) {
                       turnDiffSummaryByAssistantMessageId={turnDiffSummaryByAssistantMessageId}
                       activeThreadEnvironmentId={activeThread.environmentId}
                       routeThreadKey={routeThreadKey}
+                      routeThreadRef={routeThreadRef}
                       onOpenTurnDiff={onOpenTurnDiff}
                       revertTurnCountByUserMessageId={revertTurnCountByUserMessageId}
                       onRevertUserMessage={onRevertUserMessage}
