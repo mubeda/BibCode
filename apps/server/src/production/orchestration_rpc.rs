@@ -1055,6 +1055,11 @@ async fn dispatch_prepared_command(
                             "message": error.to_string(),
                             "threadId": thread_id,
                         }),
+                        OrchestrationError::PendingRequestAlreadySettled { .. } => json!({
+                            "_tag": "OrchestrationDispatchCommandError",
+                            "message": error.to_string(),
+                            "pendingRequestDisposition": "staleRequestSettled",
+                        }),
                         OrchestrationError::Invariant { ref detail, .. }
                             if detail
                                 == crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING =>
@@ -1259,6 +1264,20 @@ async fn dispatch_prepared_command(
             "message": error.to_string(),
             "threadId": thread_id,
         }),
+        OrchestrationError::PendingRequestAlreadySettled { .. } => json!({
+            "_tag": "OrchestrationDispatchCommandError",
+            "message": error.to_string(),
+            "pendingRequestDisposition": "staleRequestSettled",
+        }),
+        OrchestrationError::Invariant { ref detail, .. }
+            if detail == crate::orchestration::engine::STALE_PENDING_REQUEST_OPENING =>
+        {
+            json!({
+                "_tag": "OrchestrationDispatchCommandError",
+                "message": error.to_string(),
+                "pendingRequestDisposition": "staleRequestSettled",
+            })
+        }
         error => orchestration_error("OrchestrationDispatchCommandError", error),
     })?;
     let should_route = match (&command, &result.project_id) {
