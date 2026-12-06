@@ -854,4 +854,54 @@ describe("FilePreviewPanel Find in file (#463)", () => {
     expect(container.querySelector("[data-file-find-bar]")).toBeNull();
     expect(document.activeElement).toBe(treeRow);
   });
+
+  it("excludes closed details body in editable rich Markdown and updates count when expanded/collapsed (#476)", async () => {
+    mockState.richModeResult = { editable: true };
+    mockState.fileData = {
+      contents: [
+        "First needle in prose.",
+        "",
+        "<details>",
+        "<summary>Release notes</summary>",
+        "",
+        "Hidden needle inside details.",
+        "",
+        "</details>",
+        "",
+        "Second needle in prose.",
+      ].join("\n"),
+      truncated: false,
+      byteLength: 140,
+      version: "v1",
+    };
+    renderPanel("GUIDE.md");
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+
+    act(() => {
+      expect(requestOpenFilesFind()).toBe(true);
+    });
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Find in file"]')!;
+    act(() => setInputValue(input, "needle"));
+
+    // Closed <details> body is excluded -> matches only the 2 prose occurrences.
+    expect(container.querySelector("[data-file-find-status]")?.textContent).toBe("1 of 2");
+
+    // Step to match 2 ("Second needle in prose.").
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(container.querySelector("[data-file-find-status]")?.textContent).toBe("2 of 2");
+
+    // Expand the <details> disclosure: count updates to 3 and active match stays on "Second needle" (3 of 3).
+    const toggleBtn = container.querySelector<HTMLButtonElement>('[data-type="details"] > button')!;
+    expect(toggleBtn).not.toBeNull();
+    act(() => toggleBtn.click());
+    expect(container.querySelector("[data-file-find-status]")?.textContent).toBe("3 of 3");
+
+    // Collapse it again: count returns to 2 (2 of 2).
+    act(() => toggleBtn.click());
+    expect(container.querySelector("[data-file-find-status]")?.textContent).toBe("2 of 2");
+  });
 });

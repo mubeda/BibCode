@@ -72,6 +72,12 @@ export type RichMarkdownEditor = {
   scrollToFindMatch(index: number): void;
   /** Returns the current number of find matches in the ProseMirror document. */
   getFindCount(): number;
+  /** Returns the current find query, match count, and active match index in the document. */
+  getFindState(): {
+    readonly query: string;
+    readonly count: number;
+    readonly activeIndex: number;
+  };
   serialize(): string;
   destroy(): void;
 };
@@ -346,6 +352,14 @@ export function createRichMarkdownEditor(input: {
     },
     getFindCount: () =>
       FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(editor.state)?.matches.length ?? 0,
+    getFindState: () => {
+      const state = FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(editor.state);
+      return {
+        query: state?.query ?? "",
+        count: state?.matches.length ?? 0,
+        activeIndex: state?.activeIndex ?? 0,
+      };
+    },
     serialize: () => editor.getMarkdown(),
     destroy: () => {
       listeners.clear();
