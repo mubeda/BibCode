@@ -30,6 +30,7 @@ import {
 
 import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
 import ChatMarkdown from "~/components/ChatMarkdown";
+import { isChatSurfaceFocus } from "~/components/ChatView.logic";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { useCenterPanelStore } from "~/centerPanelStore";
 import { useClientSettings } from "~/hooks/useSettings";
@@ -777,6 +778,61 @@ function RichMarkdownFormatting({
 
 const READ_ONLY_MARKDOWN_NOTICE =
   "This file uses Markdown that the editor cannot change safely. Edit it in source view.";
+function isDescendantCrossingShadow(ancestor: Element | null, candidate: Element | null): boolean {
+  if (!ancestor || !candidate) return false;
+  let current: Node | null = candidate;
+  let hops = 0;
+  while (current !== null && hops < 128) {
+    hops += 1;
+    if (current === ancestor) return true;
+    if (current.parentNode) {
+      current = current.parentNode;
+      continue;
+    }
+    const root: Node | null =
+      typeof current.getRootNode === "function" ? current.getRootNode() : null;
+    if (root && "host" in root && (root as ShadowRoot).host) {
+      current = (root as ShadowRoot).host;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+function deepActiveElementIn(doc: Document): Element | null {
+  let active: Element | null = doc.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
+function isTreeTextEntryElement(element: unknown, treeAside: HTMLElement | null): boolean {
+  if (!treeAside || !(element instanceof Element)) return false;
+  if (!isDescendantCrossingShadow(treeAside, element)) return false;
+  const tag = element.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return true;
+  if (element instanceof HTMLElement && element.isContentEditable) return true;
+  return element.closest("[contenteditable='true'], [contenteditable='']") !== null;
+}
+
+function isEventInTreeTextEntry(
+  event: KeyboardEvent,
+  treeAside: HTMLElement | null,
+  doc: Document,
+): boolean {
+  if (!treeAside) return false;
+  if (isTreeTextEntryElement(event.target, treeAside)) return true;
+  if (isTreeTextEntryElement(deepActiveElementIn(doc), treeAside)) return true;
+  if (typeof event.composedPath === "function") {
+    for (const node of event.composedPath()) {
+      if (isTreeTextEntryElement(node, treeAside)) return true;
+    }
+  }
+  return false;
+}
+
 const TOO_LARGE_MARKDOWN_NOTICE =
   "This file is too large to edit in rendered view. Edit it in source view.";
 
@@ -815,7 +871,7 @@ function RenderedMarkdownSurface({
           {notice}
         </p>
       ) : null}
-      <div ref={onContainerChange}>
+      <div ref={onContainerChange} tabIndex={-1} className="outline-none">
         <ChatMarkdown
           text={session.unsavedContents ?? contents}
           cwd={cwd}
@@ -1039,7 +1095,9 @@ export default function FilePreviewPanel({
   }, []);
   const [findHandles] = useState(() => ({
     inputRef: { current: null as HTMLInputElement | null },
+    explorerAsideRef: { current: null as HTMLElement | null },
     previousFocus: null as Element | null,
+    previousFocusOrigin: null as "editor" | "tree" | null,
     pierreContainer: null as HTMLElement | null,
     pierreInstance: null as VirtualizedFile<unknown> | null,
     lastScrolledStepSeq: -1,
@@ -1157,8 +1215,24 @@ export default function FilePreviewPanel({
         while (currentActive?.shadowRoot?.activeElement) {
           currentActive = currentActive.shadowRoot.activeElement;
         }
-        if (currentActive && !currentActive.closest?.("[data-file-find-bar]")) {
+        if (
+          currentActive &&
+          !currentActive.closest?.("[data-file-find-bar]") &&
+          isDescendantCrossingShadow(editRegionRef.current, currentActive)
+        ) {
           findHandles.previousFocus = currentActive;
+          findHandles.previousFocusOrigin = "editor";
+        } else if (
+          currentActive &&
+          isDescendantCrossingShadow(findHandles.explorerAsideRef.current, currentActive) &&
+          !isTreeTextEntryElement(currentActive, findHandles.explorerAsideRef.current) &&
+          currentActive.closest?.('[role="treeitem"]') !== null
+        ) {
+          findHandles.previousFocus = currentActive;
+          findHandles.previousFocusOrigin = "tree";
+        } else {
+          findHandles.previousFocus = null;
+          findHandles.previousFocusOrigin = null;
         }
         return { ...prev, open: true };
       }
@@ -1170,15 +1244,33 @@ export default function FilePreviewPanel({
   const closeFind = useCallback(() => {
     setFindState((prev) => (prev.open ? { ...prev, open: false } : prev));
     const previous = findHandles.previousFocus;
+    const origin = findHandles.previousFocusOrigin;
     findHandles.previousFocus = null;
+    findHandles.previousFocusOrigin = null;
     if (
       previous &&
+      origin !== null &&
       typeof HTMLElement !== "undefined" &&
       previous instanceof HTMLElement &&
       previous.isConnected &&
       typeof previous.focus === "function"
     ) {
       previous.focus();
+      return;
+    }
+    if (origin === "tree") {
+      const selectedTreeRow =
+        findHandles.explorerAsideRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (selectedTreeRow && selectedTreeRow.isConnected) {
+        selectedTreeRow.focus();
+        return;
+      }
+    }
+    const richEditableEl = editRegionRef.current?.querySelector<HTMLElement>(
+      ".ProseMirror, [contenteditable='true']",
+    );
+    if (richEditableEl && richEditableEl.isConnected) {
+      richEditableEl.focus();
       return;
     }
     const pierreEditable = findHandles.pierreContainer?.shadowRoot?.querySelector<HTMLElement>(
@@ -1188,8 +1280,12 @@ export default function FilePreviewPanel({
       pierreEditable.focus();
       return;
     }
+    if (renderedMarkdownEl && renderedMarkdownEl.isConnected) {
+      renderedMarkdownEl.focus();
+      return;
+    }
     editRegionRef.current?.focus?.();
-  }, [findHandles]);
+  }, [findHandles, renderedMarkdownEl]);
 
   const handleFindQueryChange = useCallback((nextQuery: string) => {
     setFindState((prev) => ({
@@ -1226,19 +1322,20 @@ export default function FilePreviewPanel({
     if (!isSearchableFile || typeof window === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
-      const filesEditorFocus = isFilesEditorFocus(event.target, document.activeElement, event);
+      const inTreeTextEntry = isEventInTreeTextEntry(
+        event,
+        findHandles.explorerAsideRef.current,
+        document,
+      );
+      const filesEditorFocus =
+        !inTreeTextEntry && isFilesEditorFocus(event.target, document.activeElement, event);
       const terminalFocus = isTerminalFocused();
       const terminalOpen = selectThreadHasTerminalSurface(
         useCenterPanelStore.getState().byThreadKey,
         useRightPanelStore.getState().byThreadKey,
         threadRef,
       );
-      const chatFocus =
-        document.activeElement === null ||
-        document.activeElement === document.body ||
-        (typeof (event.target as { closest?: (selector: string) => unknown } | null)?.closest ===
-          "function" &&
-          (event.target as Element).closest("[data-chat-surface]") !== null);
+      const chatFocus = isChatSurfaceFocus(event.target, document.activeElement, document.body);
       const command = resolveShortcutCommand(event, keybindings, {
         context: { terminalFocus, terminalOpen, chatFocus },
       });
@@ -1679,9 +1776,10 @@ export default function FilePreviewPanel({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={editRegionRef}
+          tabIndex={isSearchableFile ? -1 : undefined}
           {...(isSearchableFile ? { [FILES_EDITOR_SURFACE_ATTRIBUTE]: "true" } : {})}
           className={cn(
-            "min-w-0 flex-1 flex-col overflow-hidden",
+            "min-w-0 flex-1 flex-col overflow-hidden outline-none",
             relativePath ? "flex" : "hidden",
           )}
         >
@@ -1827,6 +1925,10 @@ export default function FilePreviewPanel({
         </div>
         {explorerOpen || relativePath === null ? (
           <aside
+            ref={findHandles.explorerAsideRef}
+            {...(isSearchableFile && relativePath !== null
+              ? { [FILES_EDITOR_SURFACE_ATTRIBUTE]: "true" }
+              : {})}
             className={cn(
               "flex min-h-0 shrink-0 bg-background",
               relativePath
