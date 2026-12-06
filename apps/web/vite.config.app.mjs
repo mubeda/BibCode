@@ -201,12 +201,12 @@ export default defineConfig(({ mode } = {}) => {
       // https://vitest.dev/guide/migration/#inline-projects-share-the-vite-server-by-default
       sharedViteServer: false,
       // Hosted Linux CI runners (16 GiB RAM, 4 vCPU) run `apps/web`'s unit
-      // suite (860+ files) inside the single CI Test job. Capping worker forks
-      // and per-worker V8 old-space heap on CI reduces peak memory pressure on
-      // the hosted runner.
+      // suite (860+ files) inside the CI Test job. Capping to a single worker
+      // fork and bounding its V8 old-space heap on CI avoids runner-level OOM
+      // evictions under peak Vitest memory pressure.
       ...(isCi
         ? {
-            maxWorkers: 2,
+            maxWorkers: 1,
             execArgv: ["--max-old-space-size=3072"],
           }
         : {}),
