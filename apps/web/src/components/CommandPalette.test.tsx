@@ -1036,4 +1036,52 @@ describe("root actions", () => {
       params: { environmentId: ENV_PRIMARY, threadId: ThreadId.make("thread-1") },
     });
   });
+
+  it("matches every root action by its full visible label and partial/reordered words (#477)", async () => {
+    const { registerSearchableFileFind } = await import("./files/filesFindBridge");
+    testState.deviceAvailability = { known: true, supported: true, enabled: true };
+    const unregister = registerSearchableFileFind({ open: vi.fn(), focus: vi.fn() });
+    try {
+      openPalette();
+      const rootActions =
+        resultsProps().groups.find((group) => group.value === "actions")?.items ?? [];
+      expect(rootActions.length).toBeGreaterThanOrEqual(7);
+
+      const expectedLabels: Array<{ value: string; query: string }> = [
+        { value: "action:new-thread", query: "New thread in Repo A" },
+        { value: "action:new-thread-in", query: "New thread in..." },
+        { value: "action:add-project", query: "Add project" },
+        { value: "action:find-in-thread", query: "Find in thread" },
+        { value: "action:find-in-file", query: "Find in file" },
+        { value: "action:open-device-preview", query: "Open device preview" },
+        { value: "action:settings", query: "Open settings" },
+      ];
+      // Every root action is covered by the explicit label table.
+      expect(rootActions.map((item) => item.value)).toEqual(
+        expectedLabels.map((entry) => entry.value),
+      );
+
+      for (const { value, query } of expectedLabels) {
+        lastCommand().onValueChange?.(query);
+        rerender();
+        expect(
+          allItems().map((item) => item.value),
+          `query "${query}" should include ${value}`,
+        ).toContain(value);
+      }
+
+      // Partial phrase and reordered words also match.
+      lastCommand().onValueChange?.("find in");
+      rerender();
+      expect(allItems().map((item) => item.value)).toEqual(
+        expect.arrayContaining(["action:find-in-thread", "action:find-in-file"]),
+      );
+
+      lastCommand().onValueChange?.("file find");
+      rerender();
+      expect(allItems().map((item) => item.value)).toContain("action:find-in-file");
+    } finally {
+      unregister();
+    }
+  });
 });
