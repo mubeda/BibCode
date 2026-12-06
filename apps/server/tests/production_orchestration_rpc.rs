@@ -2315,6 +2315,190 @@ async fn malformed_and_missing_orchestration_requests_return_typed_failures() {
     finish_test(harness, outcome).await;
 }
 
+#[tokio::test]
+async fn respond_to_a_request_the_session_loss_already_expired_reports_stale_settled() {
+    let harness = harness().await;
+    let outcome = AssertUnwindSafe(async {
+        let mut socket = harness.connect().await;
+        dispatch_command(
+            &mut socket,
+            "1",
+            create_project("project-1", &harness.workspace_root("project-1")),
+        )
+        .await;
+        dispatch_command(
+            &mut socket,
+            "2",
+            create_public_thread("thread-1", "project-1", "Workspace thread"),
+        )
+        .await;
+
+        // Open and expire an approval request and a user-input request.
+        for (command_id, kind, request_id) in [
+            ("open-apr-1", "approval.requested", "apr-exp-1"),
+            ("expire-apr-1", "approval.expired", "apr-exp-1"),
+            ("open-ui-1", "user-input.requested", "ui-exp-1"),
+            ("expire-ui-1", "user-input.expired", "ui-exp-1"),
+        ] {
+            harness
+                .engine
+                .dispatch(
+                    serde_json::from_value(json!({
+                        "type": "thread.activity.append",
+                        "commandId": command_id,
+                        "threadId": "thread-1",
+                        "activity": {
+                            "id": command_id,
+                            "tone": "approval",
+                            "kind": kind,
+                            "summary": kind,
+                            "payload": { "requestId": request_id },
+                            "turnId": null,
+                            "createdAt": CREATED_AT,
+                        },
+                        "createdAt": CREATED_AT,
+                    }))
+                    .expect("activity command"),
+                )
+                .await
+                .expect("append activity");
+        }
+
+        let activities_before = harness
+            .engine
+            .repositories()
+            .list_activities_by_thread("thread-1".to_owned())
+            .await
+            .expect("activities before")
+            .len();
+
+        // Approve & decline against the already-expired approval return staleRequestSettled.
+        for (req_num, cmd_id, decision) in [
+            ("3", "apr-accept-expired", "accept"),
+            ("4", "apr-decline-expired", "decline"),
+        ] {
+            rpc_request(
+                &mut socket,
+                req_num,
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "thread.approval.respond",
+                    "commandId": cmd_id,
+                    "threadId": "thread-1",
+                    "requestId": "apr-exp-1",
+                    "decision": decision,
+                    "createdAt": CREATED_AT,
+                }),
+            )
+            .await;
+            let err = expect_failure(&mut socket, req_num).await;
+            assert_eq!(err["_tag"], json!("OrchestrationDispatchCommandError"));
+            assert_eq!(
+                err["pendingRequestDisposition"],
+                json!("staleRequestSettled"),
+                "expired approval ({decision}) should report staleRequestSettled, got {err}"
+            );
+        }
+
+        // Submit & cancel/skip against the already-expired user-input return staleRequestSettled.
+        for (req_num, cmd_id, payload) in [
+            (
+                "5",
+                "ui-submit-expired",
+                json!({
+                    "type": "thread.user-input.respond",
+                    "commandId": "ui-submit-expired",
+                    "threadId": "thread-1",
+                    "requestId": "ui-exp-1",
+                    "answers": { "q": "a" },
+                    "createdAt": CREATED_AT,
+                }),
+            ),
+            (
+                "6",
+                "ui-cancel-expired",
+                json!({
+                    "type": "thread.user-input.respond",
+                    "commandId": "ui-cancel-expired",
+                    "threadId": "thread-1",
+                    "requestId": "ui-exp-1",
+                    "answers": {},
+                    "disposition": "cancelled",
+                    "createdAt": CREATED_AT,
+                }),
+            ),
+        ] {
+            let _ = cmd_id;
+            rpc_request(&mut socket, req_num, "orchestration.dispatchCommand", payload).await;
+            let err = expect_failure(&mut socket, req_num).await;
+            assert_eq!(err["_tag"], json!("OrchestrationDispatchCommandError"));
+            assert_eq!(
+                err["pendingRequestDisposition"],
+                json!("staleRequestSettled"),
+                "expired user-input ({req_num}) should report staleRequestSettled, got {err}"
+            );
+        }
+
+        // A never-existing request id must still return a plain refusal (no disposition).
+        rpc_request(
+            &mut socket,
+            "7",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.approval.respond",
+                "commandId": "apr-unknown",
+                "threadId": "thread-1",
+                "requestId": "never-existed",
+                "decision": "accept",
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let unknown_apr = expect_failure(&mut socket, "7").await;
+        assert_eq!(unknown_apr["_tag"], json!("OrchestrationDispatchCommandError"));
+        assert!(
+            unknown_apr.get("pendingRequestDisposition").is_none(),
+            "never-existing approval must not report staleRequestSettled: {unknown_apr}"
+        );
+
+        rpc_request(
+            &mut socket,
+            "8",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.user-input.respond",
+                "commandId": "ui-unknown",
+                "threadId": "thread-1",
+                "requestId": "never-existed-ui",
+                "answers": { "q": "a" },
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let unknown_ui = expect_failure(&mut socket, "8").await;
+        assert_eq!(unknown_ui["_tag"], json!("OrchestrationDispatchCommandError"));
+        assert!(
+            unknown_ui.get("pendingRequestDisposition").is_none(),
+            "never-existing user-input must not report staleRequestSettled: {unknown_ui}"
+        );
+
+        // Zero new activities were recorded by any of the stale/refused replies.
+        let activities_after = harness
+            .engine
+            .repositories()
+            .list_activities_by_thread("thread-1".to_owned())
+            .await
+            .expect("activities after")
+            .len();
+        assert_eq!(activities_after, activities_before);
+
+        socket.close(None).await.expect("close WebSocket");
+    })
+    .catch_unwind()
+    .await;
+    finish_test(harness, outcome).await;
+}
+
 fn assert_invalid_request(error: &Value, method: &str, message_fragment: &str) {
     assert_eq!(error["_tag"], json!("InvalidRequest"));
     assert_eq!(error["method"], json!(method));
