@@ -851,10 +851,12 @@ describe("verify-windows-stack-budget CLI & inventory helpers", () => {
     );
   });
 
-  it("extracts exact 32 sync and 41 async production commands from apps/desktop/src-tauri/src", () => {
+  it("extracts exact 32 sync and 43 async production commands from apps/desktop/src-tauri/src", () => {
     const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
     expect(inventory.sync.size).toBe(32);
-    expect(inventory.async.size).toBe(41);
+    expect(inventory.async.size).toBe(43);
+    expect(inventory.async.has("desktop_bridge_write_clipboard_text")).toBe(true);
+    expect(inventory.async.has("desktop_bridge_read_clipboard_text")).toBe(true);
     expect(inventory.sync.has("desktop_bridge_get_bridge_metadata")).toBe(true);
     expect(inventory.async.has("desktop_bridge_apply_server_exposure")).toBe(true);
     expect(inventory.async.has("desktop_preview_create_tab")).toBe(true);
@@ -1760,7 +1762,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       }),
     ).rejects.toThrow(/MISSING_WORKER_POLL_PAIR|desktop_bridge_|startup_/);
 
-    // Even when all 41 async commands have specific raw::poll entries, missing startup_backend_task raw::poll must still fail
+    // Even when all 43 async commands have specific raw::poll entries, missing startup_backend_task raw::poll must still fail
     const inventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
     const allCmdPollsNoStartup = buildCompliantFixture({
       workDir: NodePath.join(dir, "all-cmd-polls-no-startup"),
@@ -1807,7 +1809,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(report.asyncCommandsCovered).toBe(41);
+    expect(report.asyncCommandsCovered).toBe(43);
     expect(report.uiIpc.totalBytes).toBe(60_000);
   });
 
@@ -2359,7 +2361,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(foldedReport.asyncCommandsCovered).toBe(41);
+    expect(foldedReport.asyncCommandsCovered).toBe(43);
 
     // (b) Numbered wrapper with sibling command inline + unqualified spawn inline -> PASS
     const numberedSiblingSpawn = buildCompliantFixture({
@@ -2383,7 +2385,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(numberedReport.asyncCommandsCovered).toBe(41);
+    expect(numberedReport.asyncCommandsCovered).toBe(43);
   });
 
   it("steps x64 instructions safely so 0xe8 immediate bytes in movabs rax, imm64 are not misread as call rel32", () => {
@@ -2712,7 +2714,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(report.asyncCommandsCovered).toBe(41);
+    expect(report.asyncCommandsCovered).toBe(43);
   });
 
   it("enforces strict executing-path UI command wrapper ownership instead of generic type arguments", async () => {
@@ -5122,7 +5124,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(report.asyncCommandsCovered).toBe(41);
+    expect(report.asyncCommandsCovered).toBe(43);
   });
 
   it("maps Tauri 2.x dispatcher closure$N inlines and out-of-line closures via respond_async_serialized_inner::async_block$0 and enforces UI spawn and worker-pair budgets", async () => {
@@ -5250,7 +5252,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(okReport.asyncCommandsCovered).toBe(41);
+    expect(okReport.asyncCommandsCovered).toBe(43);
     expect(okReport.workerPair.worstBytes).toBe(40_960);
 
     const overUiSpawn = buildTauri2Case({ subDir: "over-ui-spawn", spawn53Bytes: 256_000 });
@@ -5356,7 +5358,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(dupReport.asyncCommandsCovered).toBe(41);
+    expect(dupReport.asyncCommandsCovered).toBe(43);
   });
 
   it("follows 0-byte .pdata tail dispatchers, multi-branch targets, tightens frameless leaf fallback, and rejects ARM64 SVE thunks (R1 Codex #1, Claude #2, Codex #4, Codex #7)", async () => {
@@ -5766,7 +5768,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(outOfLineReport.asyncCommandsCovered).toBe(41);
+    expect(outOfLineReport.asyncCommandsCovered).toBe(43);
   });
 
   it("resolves forward-referenced INLINE_ORIGIN lines placed at the end of a .sym file during streaming (R1 Codex #3)", async () => {
@@ -6025,7 +6027,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(okReport.asyncCommandsCovered).toBe(41);
+    expect(okReport.asyncCommandsCovered).toBe(43);
 
     const overFixture = buildPublicAliasCase("over", 256_000);
     await expect(
@@ -6605,7 +6607,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
   it("ignores #[cfg(test)] items, comments, and string literals when extracting desktop commands and rejects conflicting active declarations", () => {
     const baseInventory = extractDesktopCommandInventory(REAL_COMMANDS_DIR);
     expect(baseInventory.sync.size).toBe(32);
-    expect(baseInventory.async.size).toBe(41);
+    expect(baseInventory.async.size).toBe(43);
 
     const copyCommandsTree = (targetDir: string): void => {
       NodeFS.mkdirSync(NodePath.join(targetDir, "preview"), { recursive: true });
@@ -7173,7 +7175,7 @@ describe("CodeView .sym resolution, budgets, and fail-closed checks", () => {
       arch: "x64",
       commandsDir: REAL_COMMANDS_DIR,
     });
-    expect(erasedReport.asyncCommandsCovered).toBe(41);
+    expect(erasedReport.asyncCommandsCovered).toBe(43);
   });
 
   it("[R2 | codex #2] resolves active #[path]/#[cfg_attr(..., path = ...)] external mods and fails closed on unknown or missing mod paths", () => {

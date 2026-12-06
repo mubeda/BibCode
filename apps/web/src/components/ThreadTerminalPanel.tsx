@@ -87,6 +87,7 @@ import {
   terminalNewlineShortcutData,
 } from "../keybindings";
 import { MAX_TERMINALS_PER_GROUP, type ThreadTerminalGroup } from "../types";
+import { registerTerminalEditActions } from "./files/editMenuHistory";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { readLocalApi } from "~/localApi";
 import { useAttachedTerminalSession } from "../state/terminalSessions";
@@ -2343,6 +2344,18 @@ export function TerminalViewport({
       );
     };
 
+    const unregisterTerminalEditActions = registerTerminalEditActions(mount, {
+      copySelection: async () => {
+        const selected = terminal.getSelection();
+        if (selected.length > 0) {
+          await copySelectionText(selected, () => terminalRef.current === terminal);
+        }
+      },
+      pasteText: (text) => {
+        terminal.paste(text);
+      },
+    });
+
     const showSelectionAction = async () => {
       if (!localApi) {
         clearSelectionAction();
@@ -3312,6 +3325,7 @@ export function TerminalViewport({
       mount.removeEventListener("contextmenu", handleContextMenu, true);
       mount.removeEventListener("keydown", handleContextMenuKeyDown, true);
       mount.removeEventListener("pointerdown", handlePointerDown);
+      unregisterTerminalEditActions();
       mount.removeEventListener("wheel", handleWheel);
       mount.removeEventListener("focusin", handleFocus);
       window.removeEventListener("focus", handleWindowFocus);

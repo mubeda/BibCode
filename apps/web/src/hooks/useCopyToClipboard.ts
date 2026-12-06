@@ -70,6 +70,19 @@ export async function writeTextToClipboard(value: string, target = "text") {
   }
 }
 
+export async function readTextFromClipboard(): Promise<string> {
+  if (
+    typeof window !== "undefined" &&
+    typeof window.desktopBridge?.readClipboardText === "function"
+  ) {
+    return window.desktopBridge.readClipboardText();
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+    return navigator.clipboard.readText();
+  }
+  throw new ClipboardApiUnavailableError({ target: "clipboard" });
+}
+
 export function useCopyToClipboard<TContext = void>({
   timeout = 2000,
   target = "text",

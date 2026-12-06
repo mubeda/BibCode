@@ -57,4 +57,5 @@ commands.allow = [
   "desktop_bridge_open_in_file_manager",
   "desktop_bridge_write_clipboard_image",
   "desktop_bridge_write_clipboard_text",
+  "desktop_bridge_read_clipboard_text",
 ]

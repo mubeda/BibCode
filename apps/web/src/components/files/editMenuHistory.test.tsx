@@ -7,8 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import type { ResolvedKeybindingsConfig } from "@bibcode/contracts";
 
 import {
+  type EditMenuAction,
   type FilesEditHistory,
+  isEditMenuAction,
   registerFilesEditRegion,
+  registerTerminalEditActions,
   runEditMenuAction,
   textFieldHistoryChord,
   useEditMenuActions,
@@ -520,5 +523,242 @@ describe("Linux text-field undo chords (#408)", () => {
 
     expect(event.defaultPrevented).toBe(false);
     expect(execCommand).not.toHaveBeenCalled();
+  });
+});
+
+describe("Edit menu clipboard and selection actions (#486)", () => {
+  let execCommand: ReturnType<
+    typeof vi.fn<(command: string, ui?: boolean, value?: string) => boolean>
+  >;
+  let writeClipboardText: ReturnType<typeof vi.fn<(text: string) => Promise<void>>>;
+  let readClipboardText: ReturnType<typeof vi.fn<() => Promise<string>>>;
+
+  beforeEach(() => {
+    execCommand = vi.fn(() => true);
+    document.execCommand = execCommand as unknown as Document["execCommand"];
+    writeClipboardText = vi.fn(async () => undefined);
+    readClipboardText = vi.fn(async () => "pasted text");
+    (window as { desktopBridge?: unknown }).desktopBridge = {
+      writeClipboardText,
+      readClipboardText,
+    };
+  });
+
+  afterEach(() => {
+    document.body.replaceChildren();
+    delete (window as { desktopBridge?: unknown }).desktopBridge;
+  });
+
+  it("recognizes edit-cut, edit-copy, edit-paste, and edit-select-all menu actions", () => {
+    for (const action of ["edit-cut", "edit-copy", "edit-paste", "edit-select-all"]) {
+      expect(isEditMenuAction(action)).toBe(true);
+    }
+  });
+
+  it("handles copy, cut, paste, and select-all on input/textarea fields", async () => {
+    const input = document.createElement("input");
+    input.value = "hello world";
+    document.body.append(input);
+    input.focus();
+    input.setSelectionRange(0, 5);
+
+    await runEditMenuAction("edit-copy" as EditMenuAction, false);
+    expect(writeClipboardText).toHaveBeenCalledWith("hello");
+    expect(execCommand).not.toHaveBeenCalledWith("delete");
+
+    await runEditMenuAction("edit-cut" as EditMenuAction, false);
+    expect(writeClipboardText).toHaveBeenLastCalledWith("hello");
+    expect(execCommand).toHaveBeenCalledWith("delete");
+
+    await runEditMenuAction("edit-paste" as EditMenuAction, false);
+    expect(readClipboardText).toHaveBeenCalledTimes(1);
+    expect(execCommand).toHaveBeenCalledWith("insertText", false, "pasted text");
+
+    const selectSpy = vi.spyOn(input, "select");
+    await runEditMenuAction("edit-select-all" as EditMenuAction, false);
+    expect(selectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not delete or paste into a read-only input", async () => {
+    const input = document.createElement("input");
+    input.value = "readonly";
+    input.readOnly = true;
+    document.body.append(input);
+    input.focus();
+    input.setSelectionRange(0, 4);
+
+    await runEditMenuAction("edit-cut" as EditMenuAction, false);
+    expect(writeClipboardText).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+
+    await runEditMenuAction("edit-paste" as EditMenuAction, false);
+    expect(readClipboardText).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+  });
+
+  it("dispatches synthetic ClipboardEvent on contenteditable and falls back when uncanceled", async () => {
+    const editor = editable(document.body);
+    editor.textContent = "composer body";
+    editor.focus();
+
+    let sawPasteText: string | null = null;
+    editor.addEventListener("paste", (event) => {
+      event.preventDefault();
+      sawPasteText = (event as ClipboardEvent).clipboardData?.getData("text/plain") ?? null;
+    });
+
+    await runEditMenuAction("edit-paste" as EditMenuAction, false);
+    expect(sawPasteText).toBe("pasted text");
+    expect(execCommand).not.toHaveBeenCalledWith("insertText", false, "pasted text");
+
+    editor.addEventListener("copy", (event) => {
+      event.preventDefault();
+      (event as ClipboardEvent).clipboardData?.setData("text/plain", "editor-serialized");
+    });
+
+    await runEditMenuAction("edit-copy" as EditMenuAction, false);
+    expect(writeClipboardText).toHaveBeenCalledWith("editor-serialized");
+
+    await runEditMenuAction("edit-select-all" as EditMenuAction, false);
+    expect(execCommand).toHaveBeenCalledWith("selectAll");
+  });
+
+  it("skips DOM paste fallback when xterm holds focus without registered actions", async () => {
+    const owner = document.createElement("div");
+    owner.dataset.terminalOwner = "right-panel";
+    const xterm = document.createElement("div");
+    xterm.className = "xterm";
+    const hiddenTextarea = document.createElement("textarea");
+    xterm.append(hiddenTextarea);
+    owner.append(xterm);
+    document.body.append(owner);
+    hiddenTextarea.focus();
+
+    await runEditMenuAction("edit-paste" as EditMenuAction, false);
+    await runEditMenuAction("edit-select-all" as EditMenuAction, false);
+    expect(execCommand).not.toHaveBeenCalled();
+  });
+
+  it("delegates copy and paste to registered xterm terminal actions", async () => {
+    const owner = document.createElement("div");
+    owner.dataset.terminalOwner = "right-panel";
+    const xterm = document.createElement("div");
+    xterm.className = "xterm";
+    const hiddenTextarea = document.createElement("textarea");
+    xterm.append(hiddenTextarea);
+    owner.append(xterm);
+    document.body.append(owner);
+    hiddenTextarea.focus();
+
+    const copySelection = vi.fn();
+    const pasteText = vi.fn();
+    const unregister = registerTerminalEditActions(owner, { copySelection, pasteText });
+
+    await runEditMenuAction("edit-copy", false);
+    expect(copySelection).toHaveBeenCalledTimes(1);
+
+    await runEditMenuAction("edit-paste", false);
+    expect(pasteText).toHaveBeenCalledWith("pasted text");
+
+    await runEditMenuAction("edit-select-all", false);
+    expect(execCommand).not.toHaveBeenCalled();
+    unregister();
+  });
+
+  it("copies selected text from a read-only surface and selects only that surface on Select All", async () => {
+    const surface = document.createElement("div");
+    surface.setAttribute("data-text-surface", "true");
+    surface.tabIndex = -1;
+    surface.textContent = "read-only prose";
+    document.body.append(surface);
+    surface.focus();
+
+    const range = document.createRange();
+    range.selectNodeContents(surface);
+    const selection = document.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+
+    await runEditMenuAction("edit-copy", false);
+    expect(writeClipboardText).toHaveBeenCalledWith("read-only prose");
+
+    selection?.removeAllRanges();
+    await runEditMenuAction("edit-select-all", false);
+    expect(document.getSelection()?.toString()).toBe("read-only prose");
+  });
+
+  it("does not delete text on Cut when the clipboard write fails (#486)", async () => {
+    writeClipboardText.mockRejectedValueOnce(new Error("clipboard write denied"));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const input = document.createElement("input");
+      input.value = "keep me";
+      document.body.append(input);
+      input.focus();
+      input.setSelectionRange(0, 4);
+
+      await runEditMenuAction("edit-cut", false);
+      expect(writeClipboardText).toHaveBeenCalledWith("keep");
+      expect(execCommand).not.toHaveBeenCalledWith("delete");
+
+      const editor = editable(document.body);
+      editor.textContent = "keep editable";
+      editor.focus();
+      const range = document.createRange();
+      range.selectNodeContents(editor);
+      const sel = document.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+
+      writeClipboardText.mockRejectedValueOnce(new Error("clipboard write denied"));
+      const cutListener = vi.fn();
+      editor.addEventListener("cut", cutListener);
+
+      await runEditMenuAction("edit-cut", false);
+      expect(cutListener).not.toHaveBeenCalled();
+      expect(execCommand).not.toHaveBeenCalledWith("delete");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("aborts Paste and Cut mutation if focus moves while awaiting clipboard IPC (#486)", async () => {
+    const first = document.createElement("input");
+    first.value = "first value";
+    const second = document.createElement("input");
+    second.value = "second value";
+    document.body.append(first, second);
+
+    // 1. Focus moves during Paste
+    let resolveRead: ((value: string) => void) | undefined;
+    readClipboardText.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    first.focus();
+    first.setSelectionRange(0, 0);
+    const pastePromise = runEditMenuAction("edit-paste", false);
+    second.focus();
+    resolveRead?.("late paste");
+    await pastePromise;
+    expect(execCommand).not.toHaveBeenCalledWith("insertText", false, "late paste");
+
+    // 2. Focus moves during Cut
+    let resolveWrite: (() => void) | undefined;
+    writeClipboardText.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveWrite = resolve;
+        }),
+    );
+    first.focus();
+    first.setSelectionRange(0, 5);
+    const cutPromise = runEditMenuAction("edit-cut", false);
+    second.focus();
+    resolveWrite?.();
+    await cutPromise;
+    expect(execCommand).not.toHaveBeenCalledWith("delete");
   });
 });
