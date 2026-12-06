@@ -197,19 +197,44 @@ function rankSearchFieldMatch(field: string, normalizedQuery: string): number {
   return 1;
 }
 
+function getItemSearchFields(
+  item: CommandPaletteActionItem | CommandPaletteSubmenuItem,
+  includeTitle: boolean,
+): string[] {
+  const fields = item.searchTerms.filter((term) => term.length > 0);
+  if (includeTitle && typeof item.title === "string") {
+    const trimmedTitle = item.title.trim();
+    if (trimmedTitle.length > 0) {
+      fields.push(trimmedTitle);
+    }
+  }
+  return fields;
+}
+
 function rankCommandPaletteItemMatch(
   item: CommandPaletteActionItem | CommandPaletteSubmenuItem,
   normalizedQuery: string,
+  queryTokens: ReadonlyArray<string>,
+  allowTitleTokenMatch: boolean,
 ): number {
-  const terms = item.searchTerms.filter((term) => term.length > 0);
-  if (terms.length === 0) {
-    return 0;
-  }
-
-  for (const [index, field] of terms.entries()) {
+  const searchTerms = item.searchTerms.filter((term) => term.length > 0);
+  for (const [index, field] of searchTerms.entries()) {
     const fieldRank = rankSearchFieldMatch(field, normalizedQuery);
     if (fieldRank !== Number.NEGATIVE_INFINITY) {
-      return 1_000 - index * 100 + fieldRank;
+      return Math.max(100, 1_000 - index * 100) + fieldRank;
+    }
+  }
+
+  if (allowTitleTokenMatch && typeof item.title === "string") {
+    const titleRank = rankSearchFieldMatch(item.title, normalizedQuery);
+    if (titleRank !== Number.NEGATIVE_INFINITY) {
+      return 50 + titleRank;
+    }
+    if (queryTokens.length > 1) {
+      const normalizedTitle = normalizeSearchText(item.title);
+      if (queryTokens.every((token) => normalizedTitle.includes(token))) {
+        return 20;
+      }
     }
   }
 
@@ -268,17 +293,28 @@ export function filterCommandPaletteGroups(input: {
     }
   }
 
+  const queryTokens = normalizedQuery.split(" ");
+
   return searchableGroups.flatMap((group) => {
+    // Only action and submenu groups need title + multi-word token matching (#477);
+    // keep thread/project search matching & ranking identical to their searchTerms contract.
+    const allowTitleTokenMatch = group.value === "actions" || input.isInSubmenu;
     const items = Arr.filterMap(group.items, (item, index) => {
-      const haystack = normalizeSearchText(item.searchTerms.join(" "));
-      if (!haystack.includes(normalizedQuery)) {
+      const haystack = normalizeSearchText(
+        getItemSearchFields(item, allowTitleTokenMatch).join(" "),
+      );
+      const matches = allowTitleTokenMatch
+        ? haystack.includes(normalizedQuery) ||
+          (queryTokens.length > 1 && queryTokens.every((token) => haystack.includes(token)))
+        : haystack.includes(normalizedQuery);
+      if (!matches) {
         return Result.failVoid;
       }
 
       return Result.succeed({
         item,
         index,
-        rank: rankCommandPaletteItemMatch(item, normalizedQuery),
+        rank: rankCommandPaletteItemMatch(item, normalizedQuery, queryTokens, allowTitleTokenMatch),
       });
     })
       .toSorted((left, right) => right.rank - left.rank || left.index - right.index)

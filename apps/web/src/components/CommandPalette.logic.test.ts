@@ -9,6 +9,7 @@ import {
   olderThreadSearchLines,
   OLDER_THREAD_SEARCH_DELAY_MS,
   filterBrowseEntries,
+  type CommandPaletteActionItem,
   type CommandPaletteGroup,
 } from "./CommandPalette.logic";
 
@@ -282,6 +283,87 @@ describe("command palette defensive branches", () => {
       label: "Recent Threads",
     });
     expect(groups[0]?.items.map((item) => item.value)).toEqual(["recent"]);
+  });
+
+  it("keeps thread and project search matching and ranking unchanged for multi-word queries (#477)", () => {
+    const threadMatchByTitleAndProject: CommandPaletteActionItem = {
+      kind: "action",
+      value: "thread:release-in-main",
+      searchTerms: ["Release", "Main", ""],
+      title: "Release",
+      icon: null,
+      run: async () => undefined,
+    };
+    const threadMatchByTitleTokens: CommandPaletteActionItem = {
+      kind: "action",
+      value: "thread:main-release",
+      searchTerms: ["Main release", "Other", ""],
+      title: "Main release",
+      icon: null,
+      run: async () => undefined,
+    };
+
+    const groups = filterCommandPaletteGroups({
+      activeGroups: [],
+      query: "release main",
+      isInSubmenu: false,
+      projectSearchItems: [],
+      threadSearchItems: [threadMatchByTitleAndProject, threadMatchByTitleTokens],
+    });
+    const threadGroup = groups.find((group) => group.value === "threads-search");
+    expect(threadGroup?.items.map((item) => item.value)).toEqual(["thread:release-in-main"]);
+  });
+
+  it("matches full action labels, partial phrases, and multi-word queries in any order while preserving keyword rank (#477)", () => {
+    const actionsGroup: CommandPaletteGroup = {
+      value: "actions",
+      label: "Actions",
+      items: [
+        {
+          kind: "action",
+          value: "action:find-in-thread",
+          searchTerms: ["find", "search", "thread", "match", "text"],
+          title: "Find in thread",
+          icon: null,
+          run: async () => undefined,
+        },
+        {
+          kind: "action",
+          value: "action:find-in-file",
+          searchTerms: ["find", "search", "file", "editor", "match", "text"],
+          title: "Find in file",
+          icon: null,
+          run: async () => undefined,
+        },
+        {
+          kind: "action",
+          value: "action:settings",
+          searchTerms: ["settings", "preferences", "configuration", "keybindings"],
+          title: "Open settings",
+          icon: null,
+          run: async () => undefined,
+        },
+      ],
+    };
+
+    const queryValues = (query: string) =>
+      filterCommandPaletteGroups({
+        activeGroups: [actionsGroup],
+        query,
+        isInSubmenu: false,
+        projectSearchItems: [],
+        threadSearchItems: [],
+      })[0]?.items.map((item) => item.value) ?? [];
+
+    expect(queryValues("Find in file")).toEqual(["action:find-in-file"]);
+    expect(queryValues("Find in thread")).toEqual(["action:find-in-thread"]);
+    expect(queryValues("find in")).toEqual(["action:find-in-thread", "action:find-in-file"]);
+    expect(queryValues("Open settings")).toEqual(["action:settings"]);
+    expect(queryValues("file find")).toEqual(["action:find-in-file"]);
+    expect(queryValues("settings open")).toEqual(["action:settings"]);
+    // Existing single-keyword ranking stays unchanged.
+    expect(queryValues("find")).toEqual(["action:find-in-thread", "action:find-in-file"]);
+    expect(queryValues("settings")).toEqual(["action:settings"]);
   });
 });
 
