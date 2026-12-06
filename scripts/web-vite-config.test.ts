@@ -30,13 +30,13 @@ describe("web Vite configuration", () => {
       expect(ciConfig.test?.maxWorkers).toBe(2);
       expect(ciConfig.test?.execArgv).toEqual(["--max-old-space-size=3072"]);
 
-      delete process.env.CI;
+      Reflect.deleteProperty(process.env, "CI");
       const localConfig = webConfigFactory({ mode: "test" });
       expect(localConfig.test?.maxWorkers).toBeUndefined();
       expect(localConfig.test?.execArgv).toBeUndefined();
     } finally {
       if (previousCi === undefined) {
-        delete process.env.CI;
+        Reflect.deleteProperty(process.env, "CI");
       } else {
         process.env.CI = previousCi;
       }
