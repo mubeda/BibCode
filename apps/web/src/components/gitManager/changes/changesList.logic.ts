@@ -59,6 +59,8 @@ export interface BuildChangeRowsInput {
   readonly filterText: string;
   readonly filters?: ChangeFilters;
   readonly excludedPaths: ReadonlySet<string>;
+  /** Partially staged paths explicitly toggled by the user to include the whole file. */
+  readonly includedPartialPaths?: ReadonlySet<string>;
 }
 
 export const DEFAULT_CHANGE_FILTERS: ChangeFilters = Object.freeze({
@@ -84,26 +86,52 @@ function matchesStatusFilter(status: VcsWorkingTreeFileStatus | undefined, filte
   return !filters.deleted || status === "deleted";
 }
 
-function collapseFilesByPath(files: ReadonlyArray<ChangeFile>): ChangeFile[] {
-  const byPath = new Map<string, ChangeFile>();
+interface CollapsedChangeFile extends ChangeFile {
+  readonly partiallyStaged: boolean;
+}
+
+function collapseFilesByPath(files: ReadonlyArray<ChangeFile>): CollapsedChangeFile[] {
+  const byPath = new Map<
+    string,
+    {
+      file: ChangeFile;
+      hasStaged: boolean;
+      hasUnstaged: boolean;
+    }
+  >();
   for (const file of files) {
+    const isStaged = file.area === "staged";
+    const isUnstaged = file.area !== undefined && file.area !== "staged";
     const previous = byPath.get(file.path);
     if (previous === undefined) {
-      byPath.set(file.path, file);
+      byPath.set(file.path, {
+        file,
+        hasStaged: isStaged,
+        hasUnstaged: isUnstaged,
+      });
       continue;
     }
     const status =
-      previous.status === file.status ? previous.status : (file.status ?? previous.status);
-    const area = previous.area === file.area ? previous.area : undefined;
+      previous.file.status === file.status
+        ? previous.file.status
+        : (file.status ?? previous.file.status);
+    const area = previous.file.area === file.area ? previous.file.area : undefined;
     byPath.set(file.path, {
-      path: file.path,
-      insertions: previous.insertions + file.insertions,
-      deletions: previous.deletions + file.deletions,
-      ...(status === undefined ? {} : { status }),
-      ...(area === undefined ? {} : { area }),
+      file: {
+        path: file.path,
+        insertions: previous.file.insertions + file.insertions,
+        deletions: previous.file.deletions + file.deletions,
+        ...(status === undefined ? {} : { status }),
+        ...(area === undefined ? {} : { area }),
+      },
+      hasStaged: previous.hasStaged || isStaged,
+      hasUnstaged: previous.hasUnstaged || isUnstaged,
     });
   }
-  return [...byPath.values()];
+  return [...byPath.values()].map(({ file, hasStaged, hasUnstaged }) => ({
+    ...file,
+    partiallyStaged: hasStaged && hasUnstaged,
+  }));
 }
 
 export function changeRowsHeader(rows: ChangeRows): ChangeRowsHeader {
@@ -151,7 +179,12 @@ export function buildChangeRows(input: BuildChangeRowsInput): ChangeRows {
       deletions: file.deletions,
       inclusion: conflicted
         ? "none"
-        : (submoduleState?.inclusion ?? (input.excludedPaths.has(file.path) ? "none" : "all")),
+        : (submoduleState?.inclusion ??
+          (input.excludedPaths.has(file.path)
+            ? "none"
+            : file.partiallyStaged && !input.includedPartialPaths?.has(file.path)
+              ? "partial"
+              : "all")),
       conflicted,
       submodule: submodulePaths.has(file.path),
       disabledReason: submoduleState?.disabledReason ?? null,

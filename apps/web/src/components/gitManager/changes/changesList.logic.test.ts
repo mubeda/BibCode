@@ -170,7 +170,7 @@ describe("buildChangeRows", () => {
       insertions: 5,
       deletions: 5,
       area: undefined,
-      inclusion: "all",
+      inclusion: "partial",
     });
   });
 
@@ -191,5 +191,83 @@ describe("buildChangeRows", () => {
       inclusion: "partial",
       label: "2 of 3 changed files",
     });
+  });
+
+  it("marks a partially staged file as partial unless explicitly excluded or fully included (#488)", () => {
+    const files = [
+      {
+        path: "src/partial.ts",
+        insertions: 2,
+        deletions: 0,
+        status: "modified" as const,
+        area: "staged" as const,
+      },
+      {
+        path: "src/partial.ts",
+        insertions: 3,
+        deletions: 1,
+        status: "modified" as const,
+        area: "unstaged" as const,
+      },
+    ];
+
+    const defaultRows = buildChangeRows({
+      files,
+      conflictedPaths: [],
+      submodulePaths: [],
+      filterText: "",
+      excludedPaths: new Set(),
+    });
+    expect(defaultRows).toHaveLength(1);
+    expect(defaultRows[0]?.area).toBeUndefined();
+    expect(defaultRows[0]?.inclusion).toBe("partial");
+    expect(changeRowsHeader(defaultRows).inclusion).toBe("partial");
+
+    const fullyIncludedRows = buildChangeRows({
+      files,
+      conflictedPaths: [],
+      submodulePaths: [],
+      filterText: "",
+      excludedPaths: new Set(),
+      includedPartialPaths: new Set(["src/partial.ts"]),
+    });
+    expect(fullyIncludedRows[0]?.inclusion).toBe("all");
+    expect(changeRowsHeader(fullyIncludedRows).inclusion).toBe("all");
+
+    const excludedRows = buildChangeRows({
+      files,
+      conflictedPaths: [],
+      submodulePaths: [],
+      filterText: "",
+      excludedPaths: new Set(["src/partial.ts"]),
+    });
+    expect(excludedRows[0]?.inclusion).toBe("none");
+    expect(changeRowsHeader(excludedRows).inclusion).toBe("none");
+
+    // Staged deletion + untracked replacement at the same path is also partially staged (#488).
+    const stagedPlusUntracked = buildChangeRows({
+      files: [
+        {
+          path: "src/replaced.ts",
+          insertions: 0,
+          deletions: 4,
+          status: "deleted" as const,
+          area: "staged" as const,
+        },
+        {
+          path: "src/replaced.ts",
+          insertions: 6,
+          deletions: 0,
+          status: "untracked" as const,
+          area: "untracked" as const,
+        },
+      ],
+      conflictedPaths: [],
+      submodulePaths: [],
+      filterText: "",
+      excludedPaths: new Set(),
+    });
+    expect(stagedPlusUntracked).toHaveLength(1);
+    expect(stagedPlusUntracked[0]?.inclusion).toBe("partial");
   });
 });
