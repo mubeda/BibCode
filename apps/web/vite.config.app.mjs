@@ -95,6 +95,7 @@ function resolveDevProxyTarget(wsUrl) {
 const devProxyTarget = resolveDevProxyTarget(configuredWsUrl);
 
 export default defineConfig(({ mode } = {}) => {
+  const isCi = Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0");
   return {
     plugins: [
       ...themeBootstrapPlugins(),
@@ -199,6 +200,16 @@ export default defineConfig(({ mode } = {}) => {
       // https://viteplus.dev/guide/vitest-v5#remove-unneeded-compatibility-settings
       // https://vitest.dev/guide/migration/#inline-projects-share-the-vite-server-by-default
       sharedViteServer: false,
+      // Hosted Linux CI runners (16 GiB RAM, 4 vCPU) run `apps/web`'s unit
+      // suite (860+ files) inside the single CI Test job. Capping worker forks
+      // and per-worker V8 old-space heap on CI reduces peak memory pressure on
+      // the hosted runner.
+      ...(isCi
+        ? {
+            maxWorkers: 2,
+            execArgv: ["--max-old-space-size=3072"],
+          }
+        : {}),
       projects: [defineProject(unitTestProject)],
     },
   };
