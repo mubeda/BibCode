@@ -104,6 +104,11 @@ import {
   type ReactNode,
   useSyncExternalStore,
 } from "react";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "../hooks/useCopyToClipboard";
 import { useNavigate } from "@tanstack/react-router";
 import {
   isAtomCommandInterrupted,
@@ -4323,18 +4328,18 @@ function ChatViewContent(props: ChatViewProps) {
   const closeDisplayedRightPanelSurfacesToRight = closeRightPanelSurfacesToRight;
   const closeAllDisplayedRightPanelSurfaces = closeAllRightPanelSurfaces;
   const copyRightPanelFilePath = useCallback((relativePath: string) => {
-    if (typeof window === "undefined" || !navigator.clipboard?.writeText) {
+    if (!isClipboardTextWriteSupported()) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
           title: "Failed to copy path",
-          description: "Clipboard API unavailable.",
+          description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
         }),
       );
       return;
     }
 
-    void navigator.clipboard.writeText(relativePath).then(
+    void writeTextToClipboard(relativePath, "path").then(
       () => {
         toastManager.add({
           type: "success",
@@ -4343,11 +4348,12 @@ function ChatViewContent(props: ChatViewProps) {
         });
       },
       (error) => {
+        console.error(error);
         toastManager.add(
           stackedThreadToast({
             type: "error",
             title: "Failed to copy path",
-            description: error instanceof Error ? error.message : "An error occurred.",
+            description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
           }),
         );
       },

@@ -13,6 +13,12 @@ import {
   type KeyboardEvent,
 } from "react";
 
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "../../../hooks/useCopyToClipboard";
+import { toastManager } from "../../ui/toast";
 import { useTheme } from "../../../hooks/useTheme";
 import {
   buildFileDiffRenderKey,
@@ -297,11 +303,16 @@ export const GitManagerCommitDetail = memo(function GitManagerCommitDetail({
   );
 
   const copySha = useCallback(() => {
-    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-    if (!clipboard) return;
-    void clipboard.writeText(commit.sha).then(
+    if (!isClipboardTextWriteSupported()) return;
+    void writeTextToClipboard(commit.sha, "commit SHA").then(
       () => setCopiedSha(commit.sha),
-      () => undefined,
+      () => {
+        toastManager.add({
+          type: "error",
+          title: "Couldn't copy commit SHA",
+          description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+        });
+      },
     );
   }, [commit.sha]);
   const showLargeDiff = useCallback(() => {

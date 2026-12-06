@@ -59,6 +59,11 @@ import {
   stopBrowserRecording,
   useActiveBrowserRecordingTabId,
 } from "~/browser/browserRecording";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 
 interface Props {
@@ -401,20 +406,20 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
             let toastId: ReturnType<typeof toastManager.add>;
 
             const copyPath = () => {
-              if (!navigator.clipboard?.writeText) {
+              if (!isClipboardTextWriteSupported()) {
                 toastManager.update(
                   toastId,
                   stackedThreadToast({
                     type: "error",
                     title: "Unable to copy recording path",
-                    description: "Clipboard API unavailable.",
+                    description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
                     actionProps: revealAction,
                   }),
                 );
                 return;
               }
 
-              void navigator.clipboard.writeText(artifact.path).then(
+              void writeTextToClipboard(artifact.path, "recording path").then(
                 () => {
                   pathCopied = true;
                   updateRecordingToast();
@@ -424,12 +429,13 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
                   }, 2_000);
                 },
                 (error) => {
+                  console.error(error);
                   toastManager.update(
                     toastId,
                     stackedThreadToast({
                       type: "error",
                       title: "Unable to copy recording path",
-                      description: error instanceof Error ? error.message : "An error occurred.",
+                      description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
                       actionProps: revealAction,
                     }),
                   );
@@ -554,16 +560,16 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
           };
 
           const copyPath = () => {
-            if (!navigator.clipboard?.writeText) {
+            if (!isClipboardTextWriteSupported()) {
               updateScreenshotToast(
                 "error",
                 "Unable to copy screenshot path",
-                "Clipboard API unavailable.",
+                CLIPBOARD_COPY_FAILED_DESCRIPTION,
               );
               return;
             }
 
-            void navigator.clipboard.writeText(artifact.path).then(
+            void writeTextToClipboard(artifact.path, "screenshot path").then(
               () => {
                 pathCopied = true;
                 updateScreenshotToast();
@@ -573,10 +579,11 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
                 }, 2_000);
               },
               (error) => {
+                console.error(error);
                 updateScreenshotToast(
                   "error",
                   "Unable to copy screenshot path",
-                  error instanceof Error ? error.message : "An error occurred.",
+                  CLIPBOARD_COPY_FAILED_DESCRIPTION,
                 );
               },
             );

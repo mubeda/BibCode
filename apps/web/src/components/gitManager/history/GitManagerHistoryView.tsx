@@ -10,6 +10,7 @@ import type {
   ScopedProjectRef,
 } from "@bibcode/contracts";
 import { GitManagerOperationError } from "@bibcode/contracts";
+import { isClipboardTextWriteSupported, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
@@ -1346,12 +1347,11 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           onAction({ _tag: "create-tag", sha });
           return;
         case "copy-sha": {
-          const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-          if (clipboard?.writeText === undefined) {
+          if (!isClipboardTextWriteSupported()) {
             setActionError("Could not copy the commit SHA. Copy it from the commit details.");
             return;
           }
-          void clipboard.writeText(selection.join("\n")).catch(() => {
+          void writeTextToClipboard(selection.join("\n"), "commit SHA").catch(() => {
             setActionError("Could not copy the commit SHA. Copy it from the commit details.");
           });
         }
