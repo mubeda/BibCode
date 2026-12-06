@@ -273,6 +273,10 @@ D8. Specify and plan all 6 phases in one unified specification and plan folder (
 Alternatives considered: splitting into two sequential specs or expanding strict `ThemeFile` schema keys.
 Decided by: user + agent's call. Source: interview 2026-11-30 #445 Phase 3 confirmation.
 
+D9. Keep Pipelines and CI status pills excluded from Git Manager and Repo Overview (affirming D2, Goal 4, and Non-goals; superseding #445 Decision 4's CI status pill acceptance line). Pipelines remain strictly in BiBCode's dedicated Pipelines surface, matching `GitManagerRepoOverviewView.test.tsx`'s assertion that no CI or Pipelines pill is rendered in Repo Overview.
+Alternatives considered: amending D2/Goal 4/R9 to add a branch CI status pill in Git Manager and Repo Overview.
+Decided by: Claude Opus 5.5 architectural approval (per user delegation). Source: issue #489, 2026-12-06.
+
 ## Risks
 
 - **Accidental loss of an existing Git Manager action during shell/menu reorganization** -> Mitigated by keeping header worktree selector in Phases 1-3, placing Create tag in Tags tab/menus, preserving `Also push tags`, and running an automated action-parity test after every phase (R1).
