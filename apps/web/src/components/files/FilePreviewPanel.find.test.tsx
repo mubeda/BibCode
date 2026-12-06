@@ -182,7 +182,17 @@ vi.mock("~/components/ChatMarkdown", () => ({
 }));
 
 vi.mock("./FileBrowserPanel", () => ({
-  default: () => <div data-mock-file-browser="true" />,
+  default: () => (
+    <div data-mock-file-browser="true">
+      <button type="button" role="treeitem" aria-selected="true" data-mock-tree-row="selected">
+        sample.ts
+      </button>
+      <button type="button" role="treeitem" aria-selected="false" data-mock-tree-row="other">
+        other.ts
+      </button>
+      <input type="text" aria-label="Rename file" data-mock-tree-rename="true" />
+    </div>
+  ),
 }));
 
 vi.mock("~/components/chat/OpenInPicker", () => ({
@@ -620,5 +630,228 @@ describe("FilePreviewPanel Find in file (#463)", () => {
       await Promise.resolve();
     });
     expect(container.querySelector("[data-file-find-status]")?.textContent).toBe("1 of 1");
+  });
+
+  it("restores Esc focus to the editing or reading surface across source, TipTap, read-only Markdown, and truncated files (#475)", async () => {
+    // 1. Editable source: opening from toolbar Find button + Esc focuses edit region (never toolbar button or body).
+    mockState.fileData = {
+      contents: "alpha beta\ngamma",
+      truncated: false,
+      byteLength: 16,
+      version: "v1",
+    };
+    renderPanel("src/app.ts");
+    const editRegion = container.querySelector<HTMLElement>(
+      '[data-files-editor-surface="true"]:has([data-mock-pierre])',
+    )!;
+    expect(editRegion.getAttribute("tabindex")).toBe("-1");
+
+    const toolbarFind = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Find in file"]',
+    )!;
+    toolbarFind.focus();
+    act(() => toolbarFind.click());
+    const sourceInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Find in file"]',
+    )!;
+    act(() => {
+      sourceInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).not.toBe(toolbarFind);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(editRegion.contains(document.activeElement)).toBe(true);
+
+    // 2. Editable rendered Markdown (TipTap): opening via Command Palette + Esc focuses .ProseMirror.
+    mockState.richModeResult = { editable: true };
+    mockState.fileData = {
+      contents: "Hello **world**",
+      truncated: false,
+      byteLength: 15,
+      version: "v1",
+    };
+    renderPanel("README.md");
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    const paletteInput = document.createElement("input");
+    document.body.appendChild(paletteInput);
+    paletteInput.focus();
+    act(() => {
+      expect(requestOpenFilesFind()).toBe(true);
+    });
+    paletteInput.remove();
+    const mdInput = container.querySelector<HTMLInputElement>('input[aria-label="Find in file"]')!;
+    act(() => {
+      mdInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    const proseMirror = container.querySelector<HTMLElement>(".ProseMirror")!;
+    expect(proseMirror).not.toBeNull();
+    expect(document.activeElement).toBe(proseMirror);
+
+    // 3. Read-only rendered Markdown: focusable surface opens Find on Mod+F and regains focus on Esc.
+    mockState.richModeResult = { editable: false, reason: "unsupported" };
+    mockState.fileData = {
+      contents: "Read-only markdown content",
+      truncated: false,
+      byteLength: 26,
+      version: "v1",
+    };
+    renderPanel("READONLY.md");
+    const roContainer = container.querySelector<HTMLElement>(
+      "[data-mock-chat-markdown]",
+    )!.parentElement!;
+    expect(roContainer.getAttribute("tabindex")).toBe("-1");
+    roContainer.focus();
+    expect(document.activeElement).toBe(roContainer);
+    act(() => {
+      roContainer.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const roInput = container.querySelector<HTMLInputElement>('input[aria-label="Find in file"]')!;
+    expect(roInput).not.toBeNull();
+    act(() => {
+      roInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(roContainer);
+
+    // 4. Truncated read-only preview (> 1 MB): edit region holds focus so Mod+F opens Find in file with Partial preview.
+    mockState.fileData = {
+      contents: "truncated needle line",
+      truncated: true,
+      byteLength: 2_600_000,
+      version: "v1",
+    };
+    renderPanel("huge.log");
+    const truncatedRegion = container.querySelector<HTMLElement>(
+      '[data-files-editor-surface="true"]:has([data-mock-pierre])',
+    )!;
+    expect(truncatedRegion.getAttribute("tabindex")).toBe("-1");
+    truncatedRegion.focus();
+    expect(document.activeElement).toBe(truncatedRegion);
+    act(() => {
+      truncatedRegion.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const truncInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Find in file"]',
+    )!;
+    expect(truncInput).not.toBeNull();
+    expect(container.querySelector("[data-file-find-partial]")?.textContent).toBe(
+      "Partial preview",
+    );
+    act(() => {
+      truncInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(truncatedRegion);
+  });
+
+  it("opens Find in file on Mod+F from a Files tree row without hijacking inline rename inputs (#475)", () => {
+    mockState.fileData = {
+      contents: "tree search target",
+      truncated: false,
+      byteLength: 18,
+      version: "v1",
+    };
+    renderPanel("src/sample.ts");
+
+    // Ensure explorer sidebar is open.
+    const toggleExplorer = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show file explorer"]',
+    );
+    if (toggleExplorer) {
+      act(() => toggleExplorer.click());
+    }
+
+    // Inline rename <input> in the tree must NOT be hijacked by Mod+F.
+    const renameInput = container.querySelector<HTMLInputElement>("[data-mock-tree-rename]")!;
+    renameInput.focus();
+    act(() => {
+      renameInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(container.querySelector("[data-file-find-bar]")).toBeNull();
+
+    // Shadow-DOM search <input> inside the file tree (like Pierre's file-tree-container) must also NOT be hijacked by Mod+F.
+    const treeAside = container.querySelector<HTMLElement>("[data-mock-file-browser]")!;
+    const shadowHost = document.createElement("div");
+    const shadowRoot = shadowHost.attachShadow({ mode: "open" });
+    const shadowSearchInput = document.createElement("input");
+    shadowRoot.append(shadowSearchInput);
+    treeAside.append(shadowHost);
+    shadowSearchInput.focus();
+    act(() => {
+      shadowSearchInput.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "f",
+          ctrlKey: true,
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(container.querySelector("[data-file-find-bar]")).toBeNull();
+    shadowHost.remove();
+
+    // Explorer header buttons (non-treeitem controls) should open Find and return Esc focus to the editor surface.
+    const refreshBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh workspace files"]',
+    );
+    if (refreshBtn) {
+      refreshBtn.focus();
+      act(() => {
+        refreshBtn.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "f",
+            ctrlKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      const findFromHeader = container.querySelector<HTMLInputElement>(
+        'input[aria-label="Find in file"]',
+      )!;
+      expect(findFromHeader).not.toBeNull();
+      act(() => {
+        findFromHeader.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+      expect(container.querySelector("[data-file-find-bar]")).toBeNull();
+      expect(document.activeElement).not.toBe(refreshBtn);
+    }
+
+    // Tree row with an open searchable file opens Find in file and restores focus on Esc.
+    const treeRow = container.querySelector<HTMLButtonElement>('[data-mock-tree-row="other"]')!;
+    treeRow.focus();
+    act(() => {
+      treeRow.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const findInput = container.querySelector<HTMLInputElement>(
+      'input[aria-label="Find in file"]',
+    )!;
+    expect(findInput).not.toBeNull();
+
+    act(() => {
+      findInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(container.querySelector("[data-file-find-bar]")).toBeNull();
+    expect(document.activeElement).toBe(treeRow);
   });
 });
