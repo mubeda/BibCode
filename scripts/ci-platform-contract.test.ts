@@ -150,15 +150,73 @@ describe("cross-platform CI contract", () => {
   });
 
   it("serializes package tests directly in CI and release preflight", () => {
-    for (const [path, job] of [
-      [CI_WORKFLOW_PATH, "test"],
-      [RELEASE_WORKFLOW_PATH, "preflight"],
-    ] as const) {
-      const { workflow } = readWorkflow(path);
-      const testStep = requireJob(workflow, job).steps?.find((step) => step.name === "Test");
+    const { workflow: releaseWorkflow } = readWorkflow(RELEASE_WORKFLOW_PATH);
+    const releaseTestStep = requireJob(releaseWorkflow, "preflight").steps?.find(
+      (step) => step.name === "Test",
+    );
+    expect(releaseTestStep?.run).toBe("vp run -r --concurrency-limit 1 test");
 
-      expect(testStep?.run).toBe("vp run -r --concurrency-limit 1 test");
+    const { workflow: ciWorkflow } = readWorkflow(CI_WORKFLOW_PATH);
+    const ciSteps = requireJob(ciWorkflow, "test").steps ?? [];
+    const memoryStepIndex = ciSteps.findIndex(
+      (step) => step.name === "Log runner memory before tests",
+    );
+    expect(memoryStepIndex).toBeGreaterThan(-1);
+    expect(ciSteps[memoryStepIndex]?.run).toContain("free -m");
+
+    const expectedCiTestSteps = [
+      { name: "Test desktop Rust host", run: "vp run --filter @bibcode/desktop test" },
+      { name: "Test server Rust", run: "vp run --filter bibcode test" },
+      {
+        name: "Test workspace packages",
+        run: "vp run --concurrency-limit 1 --filter @bibcode/oxlint-plugin-bibcode --filter @bibcode/contracts --filter @bibcode/shared --filter @bibcode/client-runtime --filter bibcode-relay test",
+      },
+      { name: "Test web", run: "vp run --filter @bibcode/web test" },
+      { name: "Test scripts", run: "vp run --filter @bibcode/scripts test" },
+    ] as const;
+
+    let previousIndex = memoryStepIndex;
+    const filteredPackages = new Set<string>();
+    for (const expected of expectedCiTestSteps) {
+      const stepIndex = ciSteps.findIndex((step) => step.name === expected.name);
+      expect(stepIndex, expected.name).toBeGreaterThan(previousIndex);
+      const actualRun = ciSteps[stepIndex]?.run?.trim().replaceAll(/\s+/g, " ");
+      expect(actualRun, expected.name).toBe(expected.run);
+      previousIndex = stepIndex;
+      for (const match of (actualRun ?? "").matchAll(/--filter\s+(\S+)/g)) {
+        if (match[1]) {
+          filteredPackages.add(match[1]);
+        }
+      }
     }
+
+    // Ensure every workspace package with a `test` script is explicitly covered
+    // by the split CI test steps so a new package cannot be silently skipped.
+    const workspaceManifest = parseYaml(
+      NodeFS.readFileSync(NodePath.join(REPOSITORY_ROOT, "pnpm-workspace.yaml"), "utf8"),
+    ) as { readonly packages?: ReadonlyArray<string> };
+    const workspacePackagesWithTests = new Set<string>();
+    for (const pattern of workspaceManifest.packages ?? []) {
+      const dirs = pattern.endsWith("/*")
+        ? NodeFS.readdirSync(NodePath.join(REPOSITORY_ROOT, pattern.slice(0, -2)), {
+            withFileTypes: true,
+          })
+            .filter((entry) => entry.isDirectory())
+            .map((entry) => NodePath.join(REPOSITORY_ROOT, pattern.slice(0, -2), entry.name))
+        : [NodePath.join(REPOSITORY_ROOT, pattern)];
+      for (const dir of dirs) {
+        const pkgPath = NodePath.join(dir, "package.json");
+        if (!NodeFS.existsSync(pkgPath)) continue;
+        const pkg = JSON.parse(NodeFS.readFileSync(pkgPath, "utf8")) as {
+          readonly name?: string;
+          readonly scripts?: Record<string, string>;
+        };
+        if (pkg.name && typeof pkg.scripts?.test === "string") {
+          workspacePackagesWithTests.add(pkg.name);
+        }
+      }
+    }
+    expect([...filteredPackages].toSorted()).toEqual([...workspacePackagesWithTests].toSorted());
   });
 
   it("builds test binaries without debug info or symbols in CI and release preflight", () => {

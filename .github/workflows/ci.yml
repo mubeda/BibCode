@@ -251,17 +251,40 @@ jobs:
             xdg-utils \
             patchelf
 
+      - name: Log runner memory before tests
+        run: free -m && (swapon --show || true)
+
       # One package test task at a time so rustc never competes with running
-      # server or desktop suites; see the same step in release.yml.
-      - name: Test
-        run: vp run -r --concurrency-limit 1 test
+      # server or desktop suites, split into separate steps so each suite's
+      # duration and failure point remain visible if a hosted runner dies.
+      - name: Test desktop Rust host
+        run: vp run --filter @bibcode/desktop test
+
+      - name: Test server Rust
+        run: vp run --filter bibcode test
+
+      - name: Test workspace packages
+        run: >-
+          vp run --concurrency-limit 1
+          --filter @bibcode/oxlint-plugin-bibcode
+          --filter @bibcode/contracts
+          --filter @bibcode/shared
+          --filter @bibcode/client-runtime
+          --filter bibcode-relay
+          test
+
+      - name: Test web
+        run: vp run --filter @bibcode/web test
+
+      - name: Test scripts
+        run: vp run --filter @bibcode/scripts test
 
       # Headroom record for the next ENOSPC. Skipped if the runner itself dies.
       - name: Disk usage after Test
         if: always()
         run: df -h / && du -sh target 2>/dev/null || true
 
-      # `vp run -r test` above already runs the bibcode-server and
+      # The split package test steps above already run the bibcode-server and
       # bibcode-desktop suites. The updater verifier is the only workspace
       # member without a package test task. A full workspace cargo test
       # rebuilt and reran both suites under different features: about 21

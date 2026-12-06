@@ -94,9 +94,14 @@ the merge.
   15 at p90 over those runs) plus 26 minutes for the hosted apt mirror, which
   stretched the Tauri dependency install from 30 seconds to 20-25 minutes on
   pull request 177, with a few minutes for a cold-cache Clippy.
-- **Test** runs every workspace package `test` script one task at a time with
-  `vp run -r --concurrency-limit 1 test` on Ubuntu 24.04, then
-  `cargo test -p bibcode-updater-verifier -j 2`. The package scripts already run
+- **Test** logs available runner memory (`free -m` / `swapon --show`) and then
+  runs every workspace package `test` script serially across five explicit
+  steps on Ubuntu 24.04 (`@bibcode/desktop`, `bibcode`, workspace packages via
+  `vp run --concurrency-limit 1`, `@bibcode/web` with CI Vitest capped to 1
+  worker fork and `--max-old-space-size=3072`, and `@bibcode/scripts`), followed
+  by `cargo test -p bibcode-updater-verifier -j 2`. Splitting the workspace
+  package runs into dedicated steps preserves per-suite timings and isolates
+  which phase fails if a hosted runner dies. The package scripts already run
   the `bibcode-server` and `bibcode-desktop` suites; the updater verifier is the
   only workspace member without one. The job used to follow them with
   `cargo test --workspace -j 2`, which rebuilt and reran both suites under the
