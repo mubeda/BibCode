@@ -764,11 +764,20 @@ impl PipelineHost for GitHubHost {
             let path = format!("repos/{}/actions/jobs/{job_id}/logs", scope.repository);
             let output = self
                 .runner
-                .gh_api_raw(scope, &path, false, Budget::Log, c)
+                .gh_api_log_raw(scope, &path, Budget::Log, c)
                 .await
                 .map_err(|failure| {
                     if failure.stderr.contains("HTTP 410") {
                         return PullRequestsOperationError::new(operation, "expired");
+                    }
+                    if failure
+                        .stderr
+                        .to_ascii_lowercase()
+                        .contains("escape sequences")
+                    {
+                        let mut err = read_failure(operation, "gh", &failure);
+                        err.message = "The GitHub CLI refused terminal colour codes in this job log. Update gh or open the log on GitHub.".into();
+                        return err;
                     }
                     read_failure(operation, "gh", &failure)
                 })?;
@@ -1546,7 +1555,7 @@ esac"#,
         assert_eq!(
             calls.lines().next(),
             Some(
-                "api -H X-GitHub-Api-Version: 2022-11-28 --hostname github.com repos/team/repo/actions/jobs/502/logs"
+                "api --allow-escape-sequences -H X-GitHub-Api-Version: 2022-11-28 --hostname github.com repos/team/repo/actions/jobs/502/logs"
             )
         );
         let expired = host
@@ -1555,6 +1564,64 @@ esac"#,
             .err()
             .expect("expired");
         assert_eq!(expired.code, "expired");
+    }
+
+    /// #491: gh >= 2.97.0 refuses non-JSON job logs containing terminal escape
+    /// sequences unless `--allow-escape-sequences` is passed; older gh rejects
+    /// that flag with "unknown flag" and must succeed on fallback.
+    #[tokio::test]
+    async fn github_job_logs_allow_escape_sequences_and_fall_back_for_older_gh() {
+        let c = CancellationToken::new();
+
+        // Modern gh (>= 2.97.0): requires --allow-escape-sequences for ANSI coloured logs.
+        let modern = TestSandbox::new("github-runs-log-ansi-modern");
+        let modern_host = host(
+            &modern,
+            r#"printf '%s\n' "$*" >> calls
+case "$*" in
+  *--allow-escape-sequences*) printf '2026-12-06T10:00:00.0000000Z \033[36;1mRun tests\033[0m\n' ;;
+  *) echo 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway' >&2; exit 1 ;;
+esac"#,
+        );
+        let log = modern_host
+            .trace(&scope(&modern), 502, None, None, &c)
+            .await
+            .expect("modern gh with ANSI colour codes must succeed");
+        assert_eq!(
+            log.bytes,
+            b"2026-12-06T10:00:00.0000000Z \x1b[36;1mRun tests\x1b[0m\n"
+        );
+
+        // Older gh (< 2.97.0): rejects --allow-escape-sequences as unknown flag and succeeds without it.
+        let older = TestSandbox::new("github-runs-log-ansi-older");
+        let older_host = host(
+            &older,
+            r#"printf '%s\n' "$*" >> calls
+case "$*" in
+  *--allow-escape-sequences*) echo 'unknown flag: --allow-escape-sequences' >&2; exit 1 ;;
+  *) printf '2026-12-06T10:00:00.0000000Z \033[36;1mLegacy log\033[0m\n' ;;
+esac"#,
+        );
+        let legacy_log = older_host
+            .trace(&scope(&older), 502, None, None, &c)
+            .await
+            .expect("older gh without --allow-escape-sequences must fall back and succeed");
+        assert_eq!(
+            legacy_log.bytes,
+            b"2026-12-06T10:00:00.0000000Z \x1b[36;1mLegacy log\x1b[0m\n"
+        );
+        let calls: Vec<String> = std::fs::read_to_string(older.path("calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected initial attempt plus fallback retry: {calls:?}"
+        );
+        assert!(calls[0].contains("--allow-escape-sequences"));
+        assert!(!calls[1].contains("--allow-escape-sequences"));
     }
 
     #[test]
