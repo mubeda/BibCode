@@ -10,9 +10,19 @@ import { GitManagerOperationBanner } from "./GitManagerOperationBanner";
 let container: HTMLDivElement;
 let root: Root | null;
 
-async function emit(operation: GitManagerOperationEvent | null, onCancel = () => undefined) {
+async function emit(
+  operation: GitManagerOperationEvent | null,
+  onCancel = () => undefined,
+  onDismiss?: () => void,
+) {
   await act(async () =>
-    root?.render(<GitManagerOperationBanner operation={operation} onCancel={onCancel} />),
+    root?.render(
+      <GitManagerOperationBanner
+        operation={operation}
+        onCancel={onCancel}
+        {...(onDismiss === undefined ? {} : { onDismiss })}
+      />,
+    ),
   );
 }
 
@@ -110,5 +120,64 @@ describe("GitManagerOperationBanner", () => {
     });
 
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("lets the user dismiss a failed banner and shows the next started operation (#483)", async () => {
+    await emit({
+      _tag: "failed",
+      operation: "checkout",
+      code: "worktree-checked-out",
+      message: "Branch main is checked out in another worktree.",
+      blocked: null,
+    });
+
+    const banner = document.querySelector('[role="status"]');
+    expect(banner?.textContent).toContain("checkout failed");
+    expect(banner?.textContent).toContain("Branch main is checked out in another worktree.");
+    expect(banner?.querySelector("p")?.classList.contains("select-text")).toBe(true);
+
+    const dismiss = banner?.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]');
+    expect(dismiss).toBeInstanceOf(HTMLButtonElement);
+
+    await act(async () => dismiss?.click());
+    expect(document.querySelector('[role="status"]')).toBeNull();
+
+    await emit({ _tag: "started", operation: "fetch" });
+    const nextBanner = document.querySelector('[role="status"]');
+    expect(nextBanner?.textContent).toContain("Running fetch");
+    expect(nextBanner?.querySelector('button[aria-label="Dismiss"]')).toBeNull();
+  });
+
+  it("hides the banner when operation is cleared back to null (#483)", async () => {
+    await emit({ _tag: "started", operation: "rebase" });
+    expect(document.querySelector('[role="status"]')).not.toBeNull();
+
+    await emit(null);
+    expect(document.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it("invokes onDismiss so parent state clears and remounting does not replay the dismissed failure (#483)", async () => {
+    let parentEvent: GitManagerOperationEvent | null = {
+      _tag: "failed",
+      operation: "push",
+      code: "non-fast-forward",
+      message: "Push rejected.",
+      blocked: null,
+    };
+    const onDismiss = vi.fn(() => {
+      parentEvent = null;
+    });
+    await emit(parentEvent, () => undefined, onDismiss);
+    const dismiss = document.querySelector<HTMLButtonElement>('button[aria-label="Dismiss"]');
+    expect(dismiss).toBeInstanceOf(HTMLButtonElement);
+    await act(async () => dismiss?.click());
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(parentEvent).toBeNull();
+
+    // Unmount and remount with the cleared parent state: failure does not reappear.
+    await act(async () => root?.unmount());
+    root = createRoot(container);
+    await emit(parentEvent, () => undefined, onDismiss);
+    expect(document.querySelector('[role="status"]')).toBeNull();
   });
 });

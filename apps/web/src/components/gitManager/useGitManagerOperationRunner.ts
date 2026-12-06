@@ -27,6 +27,7 @@ export interface GitManagerOperationRunner {
   readonly setOperationError: (
     value: string | null | ((current: string | null) => string | null),
   ) => void;
+  readonly clearOperationEvent: () => void;
   readonly executeOperation: (
     input: GitManagerOperationRequest,
     onEvent?: (event: GitManagerOperationEvent) => void,
@@ -164,6 +165,10 @@ export function useGitManagerOperationRunner({
     });
   }, []);
 
+  const clearOperationEvent = useCallback(() => {
+    setOperationEvent(null);
+  }, []);
+
   const lastFailureCode = useCallback(() => lastFailureCodeRef.current, []);
   const offeredResumeTag = useCallback(() => offeredResumeTagRef.current, []);
 
@@ -176,11 +181,13 @@ export function useGitManagerOperationRunner({
       lastFailureCode,
       offeredResumeTag,
       setOperationError,
+      clearOperationEvent,
       executeOperation,
       cancelOperation,
     }),
     [
       cancelOperation,
+      clearOperationEvent,
       executeOperation,
       lastFailureCode,
       offeredResumeTag,

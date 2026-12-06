@@ -23,7 +23,11 @@ import {
   type VcsWorktreeDescriptor,
 } from "@bibcode/contracts";
 import * as Cause from "effect/Cause";
-import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
+import { toastManager } from "~/components/ui/toast";
 import * as Schema from "effect/Schema";
 import { GitBranchIcon } from "lucide-react";
 import {
@@ -1019,6 +1023,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
     lastFailureCode,
     offeredResumeTag,
     setOperationError,
+    clearOperationEvent,
     executeOperation: rawExecuteOperation,
     cancelOperation,
   } = operationRunner;
@@ -2471,7 +2476,13 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
           setHistoryBranchDialog({ kind: "rename", branch });
           return;
         case "copy-name": {
-          void writeTextToClipboard(branch.name, "branch name").catch(() => undefined);
+          void writeTextToClipboard(branch.name, "branch name").catch(() => {
+            toastManager.add({
+              type: "error",
+              title: "Couldn't copy branch name",
+              description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+            });
+          });
           return;
         }
         case "delete":
@@ -3022,7 +3033,11 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
         historyBranchDialog === null ? (
         signInPrompt
       ) : (
-        <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
+        <GitManagerOperationBanner
+          operation={operationEvent}
+          onCancel={cancelOperation}
+          onDismiss={clearOperationEvent}
+        />
       )}
       {resumableOperation === null ? null : (
         <GitManagerInProgressStrip
