@@ -966,8 +966,11 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const refreshing = refsQuery.isPending;
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col" aria-label="Changes">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-2 py-2">
+    <section
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      aria-label="Changes"
+    >
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-2 py-2">
         <div className="relative min-w-48 flex-1">
           <SearchIcon
             aria-hidden="true"
@@ -1011,7 +1014,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
           Discard All
         </GitManagerDisabledReasonButton>
       </div>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-2 py-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-2 py-1.5">
         {FILTER_NAMES.map((name) => (
           <label
             className="inline-flex items-center gap-1 text-xs capitalize text-muted-foreground"
