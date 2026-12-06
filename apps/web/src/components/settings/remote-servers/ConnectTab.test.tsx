@@ -243,6 +243,11 @@ vi.mock("@bibcode/client-runtime/state/runtime", () => ({
 }));
 
 vi.mock("../../../hooks/useCopyToClipboard", () => ({
+  isClipboardTextWriteSupported: () => true,
+  writeTextToClipboard: async (value: string) => {
+    h.copies.push({ value, context: undefined });
+    return true;
+  },
   useCopyToClipboard: (options?: {
     onCopy?: (context: unknown) => void;
     onError?: (error: Error, context: unknown) => void;

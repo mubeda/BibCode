@@ -44,8 +44,15 @@ export function collectProseMirrorMatches(
   const matches: ProseMirrorFindMatch[] = [];
   let index = 0;
 
-  doc.descendants((node, pos) => {
+  doc.descendants((node, pos, parent) => {
     if (matches.length >= MAX_FILE_FIND_MATCHES) {
+      return false;
+    }
+    if (
+      node.type.name === "detailsContent" &&
+      parent?.type.name === "details" &&
+      parent.attrs["open"] !== true
+    ) {
       return false;
     }
     if (!node.isTextblock) {
@@ -154,7 +161,27 @@ export function createFileFindProseMirrorPlugin(): Plugin<FileFindProseMirrorSta
           tr.docChanged || query !== prev.query
             ? collectProseMirrorMatches(tr.doc, query)
             : prev.matches;
-        const activeIndex = normalizeActiveIndex(requestedActive, matches.length);
+        let activeIndex: number;
+        if (meta === undefined && tr.docChanged && matches.length > 0) {
+          const prevActive = prev.matches[prev.activeIndex];
+          if (prevActive !== undefined) {
+            const mappedFrom = tr.mapping.map(prevActive.from);
+            const mappedTo = tr.mapping.map(prevActive.to);
+            const exact = matches.findIndex(
+              (match) => match.from === mappedFrom && match.to === mappedTo,
+            );
+            if (exact !== -1) {
+              activeIndex = exact;
+            } else {
+              const nextVisible = matches.findIndex((match) => match.from >= mappedFrom);
+              activeIndex = nextVisible !== -1 ? nextVisible : 0;
+            }
+          } else {
+            activeIndex = normalizeActiveIndex(requestedActive, matches.length);
+          }
+        } else {
+          activeIndex = normalizeActiveIndex(requestedActive, matches.length);
+        }
         return {
           query,
           activeIndex,

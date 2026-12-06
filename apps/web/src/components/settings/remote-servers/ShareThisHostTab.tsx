@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 
+import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { readCurrentEnvironmentPresentationPolicy } from "~/connection/currentEnvironmentPresentation";
 import {
   cancelServerPairingOffer,
@@ -74,7 +75,7 @@ function defaultOfferName(label: string | null): string {
 }
 
 function copyText(value: string): void {
-  void navigator.clipboard?.writeText(value);
+  void writeTextToClipboard(value, "pairing link").catch(() => undefined);
 }
 
 export function canResumeLegacyExposure(

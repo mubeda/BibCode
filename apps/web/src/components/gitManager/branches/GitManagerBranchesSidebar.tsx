@@ -121,10 +121,15 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
     onDeleteBranch(branch);
   }, [branch, isRemote, onDeleteBranch, onDeleteRemoteBranch]);
 
+  const hasRowActions =
+    Boolean(branchMenuContext && onBranchMenuAction) ||
+    !isRemote ||
+    onDeleteRemoteBranch !== undefined;
+
   return (
     <li
       className={cn(
-        "group/branch-row flex min-h-8 items-center gap-1 rounded-md px-1.5 py-1 text-xs",
+        "group/branch-row relative flex min-h-8 items-center rounded-md px-1.5 py-1 text-xs",
         branch.current ? "bg-selected text-selected-foreground" : "hover:bg-accent/55",
       )}
       onContextMenu={(event) => {
@@ -135,7 +140,7 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
     >
       <button
         aria-label={isRemote ? `Check out remote branch ${branch.name}` : `Branch ${branch.name}`}
-        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+        className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         disabled={selectDisabledReason !== null}
         title={
           selectDisabledReason ??
@@ -151,7 +156,7 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
         </span>
         <span
           className={cn(
-            "min-w-0 flex-1 truncate font-mono text-xs",
+            "min-w-20 flex-1 truncate font-mono text-xs",
             branch.current && "font-semibold",
           )}
           translate="no"
@@ -161,7 +166,7 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
         {branch.ahead > 0 ? (
           <span
             aria-label={`${branch.ahead} ahead`}
-            className="shrink-0 rounded bg-muted px-1 font-mono text-xs text-foreground"
+            className="shrink-0 rounded bg-success/10 px-1 font-mono text-xs tabular-nums text-success-foreground dark:bg-success/20"
           >
             ↑{branch.ahead}
           </span>
@@ -169,7 +174,7 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
         {branch.behind > 0 ? (
           <span
             aria-label={`${branch.behind} behind`}
-            className="shrink-0 rounded bg-muted px-1 font-mono text-xs text-foreground"
+            className="shrink-0 rounded bg-warning/10 px-1 font-mono text-xs tabular-nums text-warning-foreground dark:bg-warning/20"
           >
             ↓{branch.behind}
           </span>
@@ -178,44 +183,59 @@ const BranchSidebarRow = memo(function BranchSidebarRow({
           <span className="shrink-0 text-xs text-muted-foreground">{ageLabel}</span>
         )}
       </button>
-      {branchMenuContext && onBranchMenuAction ? (
-        <GitManagerBranchContextMenu
-          branch={branch}
-          context={branchMenuContext}
-          isRemote={isRemote}
-          open={menuOpen}
-          selectedWorktreeCwd={selectedWorktreeCwd}
-          onAction={(action, targetBranch) => {
-            setMenuOpen(false);
-            onBranchMenuAction(action, targetBranch, isRemote);
-          }}
-          onOpenChange={setMenuOpen}
+      {hasRowActions ? (
+        <div
+          className={cn(
+            "pointer-events-none absolute inset-y-0 right-1 flex items-center gap-0.5 rounded-r-md pl-2 opacity-0 transition-opacity group-focus-within/branch-row:pointer-events-auto group-focus-within/branch-row:opacity-100 group-hover/branch-row:pointer-events-auto group-hover/branch-row:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100",
+            branch.current
+              ? "bg-selected text-selected-foreground"
+              : "bg-background group-focus-within/branch-row:bg-accent group-hover/branch-row:bg-accent",
+            menuOpen && "pointer-events-auto opacity-100",
+          )}
+          data-branch-row-actions=""
         >
-          <Button
-            aria-label={`Branch actions for ${branch.name}`}
-            className="shrink-0 opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within/branch-row:opacity-100 group-hover/branch-row:opacity-100"
-            size="icon-xs"
-            type="button"
-            variant="ghost"
-          >
-            <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
-          </Button>
-        </GitManagerBranchContextMenu>
-      ) : null}
-      {!isRemote || onDeleteRemoteBranch !== undefined ? (
-        <GitManagerDisabledReasonButton
-          aria-label={
-            isRemote ? `Delete remote branch ${branch.name}` : `Delete branch ${branch.name}`
-          }
-          className="shrink-0 text-destructive opacity-0 transition-opacity focus-visible:opacity-100 group-focus-within/branch-row:opacity-100 group-hover/branch-row:opacity-100"
-          disabledReason={deleteDisabledReason}
-          enabledTitle={isRemote ? `Delete remote branch ${branch.name}` : `Delete ${branch.name}`}
-          size="icon-xs"
-          variant="ghost"
-          onClick={handleDelete}
-        >
-          <Trash2Icon aria-hidden="true" className="size-3.5" />
-        </GitManagerDisabledReasonButton>
+          {branchMenuContext && onBranchMenuAction ? (
+            <GitManagerBranchContextMenu
+              branch={branch}
+              context={branchMenuContext}
+              isRemote={isRemote}
+              open={menuOpen}
+              selectedWorktreeCwd={selectedWorktreeCwd}
+              onAction={(action, targetBranch) => {
+                setMenuOpen(false);
+                onBranchMenuAction(action, targetBranch, isRemote);
+              }}
+              onOpenChange={setMenuOpen}
+            >
+              <Button
+                aria-label={`Branch actions for ${branch.name}`}
+                className="shrink-0"
+                size="icon-xs"
+                type="button"
+                variant="ghost"
+              >
+                <MoreHorizontalIcon aria-hidden="true" className="size-3.5" />
+              </Button>
+            </GitManagerBranchContextMenu>
+          ) : null}
+          {!isRemote || onDeleteRemoteBranch !== undefined ? (
+            <GitManagerDisabledReasonButton
+              aria-label={
+                isRemote ? `Delete remote branch ${branch.name}` : `Delete branch ${branch.name}`
+              }
+              className="shrink-0 text-destructive"
+              disabledReason={deleteDisabledReason}
+              enabledTitle={
+                isRemote ? `Delete remote branch ${branch.name}` : `Delete ${branch.name}`
+              }
+              size="icon-xs"
+              variant="ghost"
+              onClick={handleDelete}
+            >
+              <Trash2Icon aria-hidden="true" className="size-3.5" />
+            </GitManagerDisabledReasonButton>
+          ) : null}
+        </div>
       ) : null}
     </li>
   );

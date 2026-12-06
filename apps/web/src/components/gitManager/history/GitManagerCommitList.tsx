@@ -38,7 +38,7 @@ export type GitManagerHistoryScope = "branch" | "all" | "head";
 
 const COMMIT_ROW_HEIGHT = 50;
 const LANE_COL_WIDTH = 14;
-const MAX_VISIBLE_LANE_TRACK_WIDTH = 96;
+const MAX_VISIBLE_LANE_TRACK_WIDTH = 64;
 const LANE_ROW_CENTER_Y = COMMIT_ROW_HEIGHT / 2;
 const getCommitRowSize = () => COMMIT_ROW_HEIGHT;
 const getCommitKey = (commit: GitManagerCommitEntry) => commit.sha;
@@ -246,7 +246,7 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
         </span>
       ) : (
         <span
-          className="inline-flex h-[50px] max-w-[96px] shrink-0 items-center overflow-hidden"
+          className="inline-flex h-[50px] max-w-[64px] shrink-0 items-center overflow-hidden"
           data-commit-lane-track=""
           style={{ width: Math.min(laneTrackWidth, MAX_VISIBLE_LANE_TRACK_WIDTH) }}
         >
@@ -291,7 +291,7 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
           </svg>
         </span>
       )}
-      <span className="min-w-[48px] flex-1">
+      <span className="min-w-[120px] flex-1" data-commit-subject="">
         <span className="block truncate text-xs font-medium">
           {commit.subject || "(no subject)"}
         </span>
@@ -301,21 +301,51 @@ const GitManagerCommitRow = memo(function GitManagerCommitRow({
         </span>
       </span>
       {parsedDecorations.length > 0 ? (
-        <span className="flex max-w-[40%] min-w-0 shrink items-center gap-1 overflow-x-auto">
-          {parsedDecorations.map((decoration) => (
-            <span
-              key={decoration.raw}
-              className={cn(
-                "inline-flex max-w-28 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-xs whitespace-nowrap",
-                decorationPillClasses(decoration.kind),
-              )}
-              title={decoration.raw}
-              translate="no"
-            >
-              <DecorationIcon kind={decoration.kind} />
-              <span className="truncate">{decoration.raw}</span>
-            </span>
-          ))}
+        <span
+          className="flex max-w-[38%] min-w-0 shrink items-center gap-1 overflow-hidden"
+          data-commit-ref-pills=""
+        >
+          {(() => {
+            const primary = parsedDecorations[0]!;
+            const hidden = parsedDecorations.slice(1);
+            const allRefsLabel = parsedDecorations.map((decoration) => decoration.raw).join(", ");
+            const hiddenLabel = hidden.map((decoration) => decoration.raw).join(", ");
+            return (
+              <>
+                <span
+                  className="inline-flex @[22rem]:hidden shrink-0 items-center rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs tabular-nums text-muted-foreground"
+                  data-commit-ref-compact=""
+                  title={allRefsLabel}
+                  translate="no"
+                >
+                  +{parsedDecorations.length}
+                  <span className="sr-only"> ({allRefsLabel})</span>
+                </span>
+                <span
+                  className={cn(
+                    "hidden @[22rem]:inline-flex min-w-12 max-w-28 items-center gap-1 overflow-hidden rounded-full border px-1.5 py-0.5 text-xs whitespace-nowrap",
+                    decorationPillClasses(primary.kind),
+                  )}
+                  title={primary.raw}
+                  translate="no"
+                >
+                  <DecorationIcon kind={primary.kind} />
+                  <span className="min-w-0 truncate">{primary.raw}</span>
+                </span>
+                {hidden.length > 0 ? (
+                  <span
+                    className="hidden @[22rem]:inline-flex shrink-0 rounded-full border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs tabular-nums text-muted-foreground"
+                    data-commit-ref-overflow=""
+                    title={hiddenLabel}
+                    translate="no"
+                  >
+                    +{hidden.length}
+                    <span className="sr-only"> ({hiddenLabel})</span>
+                  </span>
+                ) : null}
+              </>
+            );
+          })()}
         </span>
       ) : null}
       <span className="shrink-0 font-mono text-xs text-muted-foreground" translate="no">
@@ -522,7 +552,7 @@ export const GitManagerCommitList = memo(function GitManagerCommitList({
       ref={containerRef}
       aria-label="Commit history"
       aria-multiselectable={onMultiSelect === undefined ? undefined : true}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden border-r border-panel-separator"
+      className="@container flex min-h-0 flex-1 flex-col overflow-hidden border-r border-panel-separator"
       data-text-surface="background"
       role="listbox"
       onKeyDown={handleKeyDown}

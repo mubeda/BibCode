@@ -5,7 +5,7 @@ import { useEffect, useRef } from "react";
 
 import type { RightPanelSurface } from "~/rightPanelStore";
 import { usePreviewBridge } from "~/components/preview/usePreviewBridge";
-import { readThreadPreviewState } from "~/previewStateStore";
+import { readThreadPreviewState, setPreviewLocalFailure } from "~/previewStateStore";
 import { previewEnvironment } from "~/state/preview";
 import { useAtomCommand } from "~/state/use-atom-command";
 
@@ -61,6 +61,16 @@ function isSuperseded(
   return nativeUrl !== nativeUrlAtMount && nativeUrl !== null && nativeUrl !== initialUrl;
 }
 
+function previewHostFailureMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.trim();
+  }
+  if (typeof error === "string" && error.trim().length > 0) {
+    return error.trim();
+  }
+  return "Could not create the preview browser tab.";
+}
+
 export function NativePreviewTabHost(props: {
   readonly threadRef: ScopedThreadRef;
   readonly tabId: string;
@@ -90,6 +100,21 @@ export function NativePreviewTabHost(props: {
       gatewayOpen: openGateway,
       reportStatus: report,
     } = navigationRef.current;
+    let reportedHostFailure = false;
+    const reportHostFailure = (url: string, error: unknown) => {
+      if (disposed || reportedHostFailure) return;
+      reportedHostFailure = true;
+      const description = previewHostFailureMessage(error);
+      console.warn(`[preview] native preview tab "${tabId}" failed: ${description}`);
+      setPreviewLocalFailure(ref, tabId, { url, code: 0, description });
+    };
+
+    // Always observe `lease.ready` so a failed `desktop_preview_create_tab` is never swallowed
+    // or left as an unhandled rejection when `initialUrl` is null or still resolving (#485).
+    void lease.ready.catch((error) => {
+      reportHostFailure(initialUrl ?? "", error);
+    });
+
     if (initialUrl !== null) {
       const nativeUrlAtMount = readNativeUrl(ref, tabId);
       // The shared URL is canonical; resolve it for this client's webview.
@@ -119,7 +144,9 @@ export function NativePreviewTabHost(props: {
             reportStatus: report,
           });
         })
-        .catch(() => undefined);
+        .catch((error) => {
+          reportHostFailure(initialUrl, error);
+        });
     }
     return () => {
       disposed = true;

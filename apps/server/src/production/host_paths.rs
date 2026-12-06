@@ -50,13 +50,22 @@ pub async fn resolve_host_directory(
         }
     }
 
-    tokio::fs::canonicalize(&resolved)
+    let canonical = tokio::fs::canonicalize(&resolved)
         .await
         .map(process_compatible_path)
         .map_err(|source| HostPathError::Io {
+            path: resolved.clone(),
+            source,
+        })?;
+    // Verify the resolved directory is actually readable/accessible (#478); on Unix
+    // `metadata` + `canonicalize` can succeed on a `0o000` directory whose entries cannot be read.
+    let _ = tokio::fs::read_dir(&canonical)
+        .await
+        .map_err(|source| HostPathError::Io {
             path: resolved,
             source,
-        })
+        })?;
+    Ok(canonical)
 }
 
 pub async fn resolve_host_directory_identity(

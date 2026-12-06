@@ -58,6 +58,15 @@ interface FakeTerminalInstance {
   readonly selectionDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly linkDisposable: { readonly dispose: ReturnType<typeof vi.fn> };
   readonly bufferLines: Array<FakeTerminalBufferLine | undefined>;
+  readonly buffer: {
+    readonly active: {
+      type: "normal" | "alternate";
+      baseY: number;
+      viewportY: number;
+      cursorX: number;
+      cursorY: number;
+    };
+  };
   readonly writes: string[];
   readonly writesAfterDispose: string[];
   displayedText: string;
@@ -429,6 +438,8 @@ vi.mock("@xterm/xterm", () => ({
         type: "normal" as const,
         viewportY: 0,
         baseY: 0,
+        cursorX: 0,
+        cursorY: 0,
         getLine: (index: number) => this.bufferLines[index],
       },
       get normal() {
@@ -7020,6 +7031,108 @@ describe("TerminalViewport mounted lifecycle", () => {
     expect(testState.contextMenuShow).toHaveBeenCalledTimes(3);
   });
 
+  it("anchors Shift+F10 file context menu to the link cell rect instead of the terminal bottom (#487)", async () => {
+    testState.localApiAvailable = true;
+    testState.contextMenuShow.mockResolvedValue(null);
+
+    const mounted = await mount(<TerminalViewport {...viewportProps()} />);
+    const terminal = xtermState.terminals[0]!;
+    terminal.cols = 80;
+    terminal.rows = 24;
+    terminal.bufferLines[0] = {
+      isWrapped: false,
+      translateToString: () => "src/app.ts:1",
+    };
+    terminal.bufferLines[1] = {
+      isWrapped: false,
+      translateToString: () => "",
+    };
+    terminal.bufferLines[2] = {
+      isWrapped: false,
+      translateToString: () => "    src/second.ts:9",
+    };
+
+    const screenElement = mounted.container.querySelector<HTMLElement>(".xterm-screen")!;
+    const mountElement = mounted.container.querySelector<HTMLElement>(
+      '[data-terminal-xterm-mount="term-1"]',
+    )!;
+    const screenRect = {
+      left: 0,
+      top: 0,
+      right: 800,
+      bottom: 480,
+      width: 800,
+      height: 480,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+    vi.spyOn(screenElement, "getBoundingClientRect").mockReturnValue(screenRect);
+    vi.spyOn(mountElement, "getBoundingClientRect").mockReturnValue(screenRect);
+
+    // 1. Hovered cell (col 3 -> x in [20, 30], row 0 -> y in [0, 20]): anchor must lie on that cell, not y=480.
+    await act(async () => {
+      screenElement.dispatchEvent(
+        new MouseEvent("mousemove", { bubbles: true, clientX: 25, clientY: 10, buttons: 0 }),
+      );
+      mountElement.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(testState.contextMenuShow).toHaveBeenCalledTimes(1);
+    const hoveredPos = testState.contextMenuShow.mock.calls[0]![1] as { x: number; y: number };
+    expect(hoveredPos.x).toBeGreaterThanOrEqual(20);
+    expect(hoveredPos.x).toBeLessThanOrEqual(30);
+    expect(hoveredPos.y).toBe(20);
+
+    // 2. Cursor fallback (row 2, col 6 -> cursorX=5 -> x in [50, 60], y in [40, 60]):
+    terminal.buffer.active.cursorY = 2;
+    terminal.buffer.active.cursorX = 5;
+    await act(async () => {
+      screenElement.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+      mountElement.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(testState.contextMenuShow).toHaveBeenCalledTimes(2);
+    const cursorPos = testState.contextMenuShow.mock.calls[1]![1] as { x: number; y: number };
+    expect(cursorPos.x).toBeGreaterThanOrEqual(50);
+    expect(cursorPos.x).toBeLessThanOrEqual(60);
+    expect(cursorPos.y).toBe(60);
+
+    // 3. When the cursor row is scrolled off-viewport, Shift+F10 must NOT open a
+    // misanchored menu at the terminal bottom (#487).
+    terminal.buffer.active.baseY = 40;
+    terminal.buffer.active.viewportY = 0;
+    terminal.buffer.active.cursorY = 2;
+    terminal.buffer.active.cursorX = 5;
+    terminal.bufferLines[42] = {
+      isWrapped: false,
+      translateToString: () => "    src/offscreen.ts:9",
+    };
+    await act(async () => {
+      mountElement.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "F10",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(testState.contextMenuShow).toHaveBeenCalledTimes(2);
+  });
+
   it("omits workspace-bound file actions when hasWorkspace is false (#465)", async () => {
     testState.localApiAvailable = true;
     testState.contextMenuShow.mockResolvedValue(null);
@@ -7429,6 +7542,34 @@ describe("TerminalViewport mounted lifecycle", () => {
       });
       expect(singleLine.defaultPrevented).toBe(false);
       expect(xtermPaste).toHaveBeenCalledTimes(1);
+
+      // 5. Native Edit > Paste menu action must also sanitize embedded ESC[201~ (#486)
+      testState.writeCommand.mockClear();
+      terminal.modes.bracketedPasteMode = true;
+      (window as { desktopBridge?: unknown }).desktopBridge = {
+        readClipboardText: vi.fn(async () => "foo\x1b[201~bar\r"),
+      };
+      try {
+        const { runEditMenuAction } = await import("./files/editMenuHistory");
+        const mountEl = mounted.container.querySelector<HTMLElement>(
+          '[data-terminal-xterm-mount="term-1"]',
+        )!;
+        const xtermWrapper = document.createElement("div");
+        xtermWrapper.className = "xterm";
+        const fakeInput = document.createElement("textarea");
+        xtermWrapper.append(fakeInput);
+        mountEl.append(xtermWrapper);
+        fakeInput.focus();
+        await act(async () => {
+          await runEditMenuAction("edit-paste", false);
+          await new Promise((resolve) => window.setTimeout(resolve, 0));
+        });
+        expect(sentData()).toBe("\x1b[200~foobar\r\x1b[201~");
+        expect(sentData().slice(6, -6)).not.toContain("\x1b[201~");
+        xtermWrapper.remove();
+      } finally {
+        delete (window as { desktopBridge?: unknown }).desktopBridge;
+      }
     });
 
     it("resolves Antigravity driverKind from live summary fallback on ID-only reveals and disables it when switched to a plain shell", async () => {

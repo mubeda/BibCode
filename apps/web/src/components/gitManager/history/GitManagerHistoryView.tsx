@@ -10,6 +10,7 @@ import type {
   ScopedProjectRef,
 } from "@bibcode/contracts";
 import { GitManagerOperationError } from "@bibcode/contracts";
+import { isClipboardTextWriteSupported, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
@@ -1346,12 +1347,11 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           onAction({ _tag: "create-tag", sha });
           return;
         case "copy-sha": {
-          const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
-          if (clipboard?.writeText === undefined) {
+          if (!isClipboardTextWriteSupported()) {
             setActionError("Could not copy the commit SHA. Copy it from the commit details.");
             return;
           }
-          void clipboard.writeText(selection.join("\n")).catch(() => {
+          void writeTextToClipboard(selection.join("\n"), "commit SHA").catch(() => {
             setActionError("Could not copy the commit SHA. Copy it from the commit details.");
           });
         }
@@ -1676,7 +1676,7 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
                   commitSearchDisabledReason === null ? undefined : searchDisabledHintId
                 }
                 aria-label="Search commits"
-                className="h-7 w-48 rounded-md border border-input bg-background pr-7 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-60"
+                className="h-7 w-48 rounded-md border border-input bg-background pr-7 pl-7 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-60 [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none [&::-webkit-search-results-button]:appearance-none [&::-webkit-search-results-decoration]:appearance-none"
                 disabled={commitSearchDisabledReason !== null}
                 id={searchInputId}
                 placeholder="Search commits…"
@@ -1804,48 +1804,53 @@ export const GitManagerHistoryView = memo(function GitManagerHistoryView({
           </p>
         </RefreshRegion>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(220px,34%)_minmax(0,1fr)] overflow-hidden rounded-lg border border-border/70">
-          {/* The commit list is what the reread replaces; the detail pane has its own read. */}
-          <div className="flex min-h-0 min-w-0 flex-col">
-            <RefreshRegion
-              className="flex min-h-0 flex-1 flex-col"
-              refreshing={rereading}
-              status={isSearchActive ? "Searching commits…" : REFRESH_STATUS}
-            >
-              <GitManagerCommitList
-                commits={activeCommits}
-                dragRewriteDisabledReason={scopeDragDisabledReason}
-                historyScope={historyScope}
-                isLoadingMore={isSearchActive ? searchLoadingMore : isLoadingMore}
-                isSearchActive={isSearchActive}
-                multiCommitSelection={visibleMultiCommitSelection}
-                rewriteDisabledReason={rewriteDisabledReason}
-                selectedSha={effectiveSelectedSha}
-                {...(refsSnapshot?.remotes === undefined
-                  ? {}
-                  : { remoteNames: refsSnapshot.remotes })}
-                onCommitDrop={handleCommitDrop}
-                onContextMenu={handleContextMenu}
-                onMultiSelect={handleMultiSelect}
-                onReachEnd={handleReachEnd}
-                onSelect={handleSelectCommit}
+        <div className="@container flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border/70">
+          <div
+            className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(180px,45%)_minmax(0,1fr)] overflow-hidden @[560px]:grid-cols-[minmax(280px,42%)_minmax(240px,1fr)] @[560px]:grid-rows-1"
+            data-history-split=""
+          >
+            {/* The commit list is what the reread replaces; the detail pane has its own read. */}
+            <div className="flex min-h-0 min-w-0 flex-col">
+              <RefreshRegion
+                className="flex min-h-0 flex-1 flex-col"
+                refreshing={rereading}
+                status={isSearchActive ? "Searching commits…" : REFRESH_STATUS}
+              >
+                <GitManagerCommitList
+                  commits={activeCommits}
+                  dragRewriteDisabledReason={scopeDragDisabledReason}
+                  historyScope={historyScope}
+                  isLoadingMore={isSearchActive ? searchLoadingMore : isLoadingMore}
+                  isSearchActive={isSearchActive}
+                  multiCommitSelection={visibleMultiCommitSelection}
+                  rewriteDisabledReason={rewriteDisabledReason}
+                  selectedSha={effectiveSelectedSha}
+                  {...(refsSnapshot?.remotes === undefined
+                    ? {}
+                    : { remoteNames: refsSnapshot.remotes })}
+                  onCommitDrop={handleCommitDrop}
+                  onContextMenu={handleContextMenu}
+                  onMultiSelect={handleMultiSelect}
+                  onReachEnd={handleReachEnd}
+                  onSelect={handleSelectCommit}
+                />
+              </RefreshRegion>
+            </div>
+            {selectedCommit === null ? (
+              <p className="p-4 text-sm text-muted-foreground">Select a commit to inspect it.</p>
+            ) : (
+              <GitManagerCommitDetail
+                environmentId={environmentId}
+                cwd={cwd}
+                projectRef={projectRef}
+                commit={selectedCommit}
+                openFileDisabledReason={openCheckoutFileDisabledReason}
+                selectedFilePath={effectiveSelectedFilePath}
+                onOpenCheckoutFile={onOpenCheckoutFile}
+                onSelectFile={handleSelectFile}
               />
-            </RefreshRegion>
+            )}
           </div>
-          {selectedCommit === null ? (
-            <p className="p-4 text-sm text-muted-foreground">Select a commit to inspect it.</p>
-          ) : (
-            <GitManagerCommitDetail
-              environmentId={environmentId}
-              cwd={cwd}
-              projectRef={projectRef}
-              commit={selectedCommit}
-              openFileDisabledReason={openCheckoutFileDisabledReason}
-              selectedFilePath={effectiveSelectedFilePath}
-              onOpenCheckoutFile={onOpenCheckoutFile}
-              onSelectFile={handleSelectFile}
-            />
-          )}
         </div>
       )}
     </section>

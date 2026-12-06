@@ -35,7 +35,41 @@ export function scopedThreadKey(ref: ScopedThreadRef): string {
   return scopedRefKey(ref);
 }
 
+/**
+ * Known multi-segment environment ID prefixes (checked longest-first).
+ * Each prefix is followed by a single colon-free identifier segment (e.g. a UUID,
+ * WSL distro name, SSH target alias, or manual label) before the separator `:`
+ * that introduces the local project/thread ID (which itself may contain colons,
+ * such as `import:<instance>:<session>` or `copy:<instance>:<fork>`).
+ */
+const COLON_PREFIXED_ENVIRONMENT_ID_PREFIXES = [
+  "local:wsl:",
+  "desktop-local:",
+  "remote:",
+  "wsl:",
+  "ssh:",
+  "ws:",
+] as const;
+
 function parseScopedKey(key: string): { environmentId: EnvironmentIdType; localId: string } | null {
+  for (const prefix of COLON_PREFIXED_ENVIRONMENT_ID_PREFIXES) {
+    if (!key.startsWith(prefix)) {
+      continue;
+    }
+    const nextSeparator = key.indexOf(":", prefix.length);
+    if (nextSeparator === prefix.length || nextSeparator === key.length - 1) {
+      return null;
+    }
+    if (nextSeparator > prefix.length) {
+      return {
+        environmentId: EnvironmentId.make(key.slice(0, nextSeparator)),
+        localId: key.slice(nextSeparator + 1),
+      };
+    }
+    // Single-colon fallback when an environment is literally named e.g. `"remote"` (no second `:`).
+    break;
+  }
+
   const separatorIndex = key.indexOf(":");
   if (separatorIndex <= 0 || separatorIndex >= key.length - 1) {
     return null;

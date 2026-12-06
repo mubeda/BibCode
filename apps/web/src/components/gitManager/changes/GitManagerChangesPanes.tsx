@@ -39,10 +39,21 @@ export function GitManagerChangesSplit({
     axis: "y",
   });
   return (
-    <div className="flex min-h-0 flex-1 flex-col" onKeyDown={onKeyDown}>
+    <div
+      className={
+        diff === null
+          ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+          : "flex min-h-[min(316px,68%)] flex-1 flex-col overflow-hidden"
+      }
+      onKeyDown={onKeyDown}
+    >
       <div
         id={listId}
-        className={diff === null ? "flex min-h-0 flex-1 flex-col" : "flex min-h-16 shrink flex-col"}
+        className={
+          diff === null
+            ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+            : "flex min-h-16 shrink flex-col overflow-hidden"
+        }
         style={diff === null ? undefined : { flexBasis: width }}
       >
         {list}
@@ -60,7 +71,9 @@ export function GitManagerChangesSplit({
             onReset={() => commitWidth(LIST_DEFAULT_HEIGHT)}
             onResize={commitWidth}
           />
-          <div className="flex min-h-24 min-w-0 flex-1 flex-col">{diff}</div>
+          <div className="flex min-h-[min(244px,calc(100%-4.5rem))] min-w-0 flex-1 flex-col overflow-hidden">
+            {diff}
+          </div>
         </>
       )}
     </div>
@@ -94,7 +107,7 @@ export function GitManagerCommitPane({ children }: { readonly children: ReactNod
         onReset={() => commitWidth(COMMIT_DEFAULT_HEIGHT)}
         onResize={commitWidth}
       />
-      <div id={paneId} className="min-h-0 shrink overflow-y-auto" style={{ maxHeight: width }}>
+      <div id={paneId} className="min-h-20 shrink overflow-y-auto" style={{ maxHeight: width }}>
         {children}
       </div>
     </>

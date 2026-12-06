@@ -17,6 +17,11 @@ import { RightPanelThreadContext } from "~/components/chat/rightPanelThread";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { markKeyboardContextMenuOpened } from "~/contextMenuKeyboard";
 import { getLocalStorageItem } from "~/hooks/useLocalStorage";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 import { readLocalApi } from "~/localApi";
 import { canPreviewAnyUrlInRuntime } from "~/previewStateStore";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -79,7 +84,10 @@ export function isContextMenuKeyboardShortcut(event: {
   return event.key === "F10" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
 }
 
-export function anchorPositionForElement(element: HTMLElement): { x: number; y: number } {
+export function anchorPositionForElement(element: Pick<Element, "getBoundingClientRect">): {
+  x: number;
+  y: number;
+} {
   const rect = element.getBoundingClientRect();
   return {
     x: Math.round(rect.left + Math.min(24, rect.width / 2)),
@@ -443,10 +451,7 @@ export function useWorkspaceFileContextMenu(options: UseWorkspaceFileContextMenu
           }),
         );
       };
-      if (
-        typeof navigator === "undefined" ||
-        typeof navigator.clipboard?.writeText !== "function"
-      ) {
+      if (!isClipboardTextWriteSupported()) {
         if (copyTextViaTextareaFallback(value)) {
           reportCopied();
           return;
@@ -455,14 +460,15 @@ export function useWorkspaceFileContextMenu(options: UseWorkspaceFileContextMenu
           stackedThreadToast({
             type: "error",
             title: `Failed to copy ${label.toLowerCase()}`,
-            description: "Clipboard API unavailable.",
+            description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
           }),
         );
         return;
       }
-      void navigator.clipboard.writeText(value).then(reportCopied, (error) => {
-        // After a native OS context menu closes, WebKit transient user activation may have
-        // expired; fall back to a synchronous textarea execCommand("copy") before reporting error.
+      void writeTextToClipboard(value, label.toLowerCase()).then(reportCopied, (error) => {
+        console.error(error);
+        // After a native OS context menu closes in browser mode, transient user activation may
+        // have expired; fall back to a synchronous textarea execCommand("copy") before reporting.
         if (copyTextViaTextareaFallback(value)) {
           reportCopied();
           return;
@@ -471,7 +477,7 @@ export function useWorkspaceFileContextMenu(options: UseWorkspaceFileContextMenu
           stackedThreadToast({
             type: "error",
             title: `Failed to copy ${label.toLowerCase()}`,
-            description: error instanceof Error ? error.message : "Clipboard write failed.",
+            description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
           }),
         );
       });
@@ -711,7 +717,10 @@ export function useWorkspaceFileContextMenu(options: UseWorkspaceFileContextMenu
   );
 
   const openFromKeyboard = useCallback(
-    (element: HTMLElement, request: Omit<OpenWorkspaceFileContextMenuRequest, "position">) => {
+    (
+      element: Pick<Element, "getBoundingClientRect">,
+      request: Omit<OpenWorkspaceFileContextMenuRequest, "position">,
+    ) => {
       markKeyboardContextMenuOpened();
       return showWorkspaceFileContextMenu({
         ...request,

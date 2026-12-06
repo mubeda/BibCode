@@ -401,7 +401,7 @@ describe("packaged Pierre diff and editor interactions", () => {
       .waitForDisplayed({
         timeoutMsg: "The packaged Git Manager surface did not open in the right panel.",
       });
-    const changesTab = browser.$('//button[@role="tab" and normalize-space()="Changes"]');
+    const changesTab = browser.$('//button[@role="tab"][.//span[normalize-space()="Commit"]]');
     await changesTab.waitForDisplayed();
     await changesTab.click();
 

@@ -10,6 +10,11 @@ import type {
   ScopedProjectRef,
 } from "@bibcode/contracts";
 import { RegistryContext } from "@effect/atom-react";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
+import { toastManager } from "~/components/ui/toast";
 import * as Cause from "effect/Cause";
 import type { AtomRegistry } from "effect/reactivity";
 import {
@@ -938,9 +943,13 @@ export const GitManagerRepoOverviewView = memo(function GitManagerRepoOverviewVi
   );
 
   const handleCopyPath = useCallback((workspaceRoot: string) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
-      void navigator.clipboard.writeText(workspaceRoot);
-    }
+    void writeTextToClipboard(workspaceRoot, "workspace path").catch(() => {
+      toastManager.add({
+        type: "error",
+        title: "Couldn't copy path",
+        description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+      });
+    });
   }, []);
 
   if (repoOverviewDisabledReason !== null) {

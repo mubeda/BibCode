@@ -13,6 +13,7 @@ import {
   type VcsWorktreeRegistrationState,
   type WorktreeRemovalResult,
 } from "@bibcode/contracts";
+import { isClipboardTextWriteSupported, writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import * as Schema from "effect/Schema";
 import {
   CheckIcon,
@@ -265,11 +266,7 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
   );
 
   const handleCopyPath = useCallback(async (path: string) => {
-    const writeText =
-      typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function"
-        ? navigator.clipboard.writeText.bind(navigator.clipboard)
-        : null;
-    if (writeText === null) {
+    if (!isClipboardTextWriteSupported()) {
       setCopiedPath(null);
       setStatusNotice({
         ok: false,
@@ -278,7 +275,7 @@ export const GitManagerWorktreesView = memo(function GitManagerWorktreesView({
       return;
     }
     try {
-      await writeText(path);
+      await writeTextToClipboard(path, "worktree path");
       setCopiedPath(path);
       setStatusNotice({
         ok: true,

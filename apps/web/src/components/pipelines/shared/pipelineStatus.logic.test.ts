@@ -32,6 +32,8 @@ describe("formatPipelineDuration", () => {
 describe("pipelineBadgeLabel", () => {
   it("uses the host's words", () => {
     expect(pipelineBadgeLabel("merge_request")).toBe("merge request");
+    expect(pipelineBadgeLabel("merge_request", "gitlab")).toBe("merge request");
+    expect(pipelineBadgeLabel("merge_request", "github")).toBe("pull request");
     expect(pipelineBadgeLabel("api")).toBe("API");
     expect(pipelineBadgeLabel("yaml_invalid")).toBe("YAML invalid");
   });

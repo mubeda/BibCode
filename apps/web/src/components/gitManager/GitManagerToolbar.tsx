@@ -390,6 +390,7 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
     lastFailureCode,
     offeredResumeTag,
     setOperationError,
+    clearOperationEvent,
     executeOperation,
     cancelOperation,
   } = runner;
@@ -1074,7 +1075,11 @@ export const GitManagerToolbar = memo(function GitManagerToolbar({
         signInPrompt !== null && branchDialog === null ? (
           signInPrompt
         ) : (
-          <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
+          <GitManagerOperationBanner
+            operation={operationEvent}
+            onCancel={cancelOperation}
+            onDismiss={clearOperationEvent}
+          />
         )
       ) : null}
       <GitManagerBranchDialogs

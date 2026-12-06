@@ -5945,6 +5945,69 @@ pub(crate) fn user_input_request_is_open_on(
     )
 }
 
+fn stale_pending_request_failure_sql() -> String {
+    STALE_PENDING_REQUEST_FAILURE_PHRASES
+        .iter()
+        .map(|phrase| {
+            format!("lower(COALESCE(json_extract(payload_json, '$.detail'), '')) LIKE '%{phrase}%'")
+        })
+        .collect::<Vec<_>>()
+        .join("\n               OR ")
+}
+
+/// True when `request_id` has already been settled on `thread_id` (resolved, expired, or
+/// closed by a stale provider respond failure) rather than never having existed on that thread.
+pub(crate) fn pending_approval_was_settled_on(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<bool> {
+    let stale_any = stale_pending_request_failure_sql();
+    connection.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM projection_pending_approvals
+                WHERE thread_id = ?1 AND request_id = ?2 AND status != 'pending'
+             ) OR EXISTS(
+                SELECT 1 FROM projection_thread_activities
+                WHERE thread_id = ?1
+                  AND json_extract(payload_json, '$.requestId') = ?2
+                  AND (
+                    kind IN ('approval.resolved', 'approval.expired')
+                    OR (kind = 'provider.approval.respond.failed' AND ({stale_any}))
+                  )
+             )"
+        ),
+        params![thread_id, request_id],
+        |row| row.get(0),
+    )
+}
+
+/// True when `request_id` has already been settled on `thread_id` (resolved, expired, or
+/// closed by a stale provider respond failure) rather than never having existed on that thread.
+pub(crate) fn user_input_request_was_settled_on(
+    connection: &Connection,
+    thread_id: &str,
+    request_id: &str,
+) -> rusqlite::Result<bool> {
+    let stale_any = stale_pending_request_failure_sql();
+    connection.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM projection_thread_activities
+                WHERE thread_id = ?1
+                  AND json_extract(payload_json, '$.requestId') = ?2
+                  AND (
+                    kind IN ('user-input.resolved', 'user-input.expired')
+                    OR (kind = 'provider.user-input.respond.failed' AND ({stale_any}))
+                  )
+             )"
+        ),
+        params![thread_id, request_id],
+        |row| row.get(0),
+    )
+}
+
 /// Canonical lowercase substring phrases identifying stale/lost-session pending-request
 /// failures across SQLite queries, migrations, projectors, and web client reducers (#451, #456).
 /// Keep in exact parity with `STALE_PENDING_REQUEST_FAILURE_PHRASES` in `apps/web/src/session-logic.ts`.

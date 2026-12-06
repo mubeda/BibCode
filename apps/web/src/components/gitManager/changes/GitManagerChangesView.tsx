@@ -42,6 +42,11 @@ import {
   diffChangeCommandForEvent,
   resolveShortcutCommand,
 } from "~/keybindings";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
+import { toastManager } from "~/components/ui/toast";
 import { readLocalApi } from "~/localApi";
 
 import {
@@ -293,7 +298,9 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const setFilterText = useGitManagerStore((state) => state.setFilterText);
   const setSelectedFile = useGitManagerStore((state) => state.setSelectedFile);
   const [filters, setFilters] = useState<ChangeFilters>(() => DEFAULT_CHANGE_FILTERS);
-  const [excludedPaths, setExcludedPaths] = useState<ReadonlySet<string>>(() => new Set());
+  const [inclusionOverrides, setInclusionOverrides] = useState<ReadonlyMap<string, "all" | "none">>(
+    () => new Map(),
+  );
   const [mutationBusy, setMutationBusy] = useState(false);
   const [mutationError, setMutationError] = useState<string | null>(null);
   // Where discarded files were kept. Held in a store, apart from `mutationError` (which every
@@ -380,6 +387,52 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
 
   const files = statusQuery.data?.workingTree.files ?? EMPTY_FILES;
   const conflictedPaths = refsQuery.data?.conflictedPaths ?? EMPTY_PATHS;
+  const partiallyStagedPaths = useMemo(() => {
+    const staged = new Set<string>();
+    const unstaged = new Set<string>();
+    for (const file of files) {
+      if (file.area === "staged") staged.add(file.path);
+      else if (file.area !== undefined) unstaged.add(file.path);
+    }
+    const partial = new Set<string>();
+    for (const path of staged) {
+      if (unstaged.has(path)) partial.add(path);
+    }
+    return partial;
+  }, [files]);
+  const partiallyStagedKey = useMemo(
+    () => [...partiallyStagedPaths].toSorted().join("\0"),
+    [partiallyStagedPaths],
+  );
+  const [observedPartialKey, setObservedPartialKey] = useState(partiallyStagedKey);
+  if (observedPartialKey !== partiallyStagedKey) {
+    setObservedPartialKey(partiallyStagedKey);
+    if (inclusionOverrides.size > 0) {
+      let changed = false;
+      const next = new Map(inclusionOverrides);
+      for (const [path, override] of inclusionOverrides) {
+        if (override === "all" && !partiallyStagedPaths.has(path)) {
+          next.delete(path);
+          changed = true;
+        }
+      }
+      if (changed) setInclusionOverrides(next);
+    }
+  }
+  const excludedPaths = useMemo(() => {
+    const excluded = new Set<string>();
+    for (const [path, override] of inclusionOverrides) {
+      if (override === "none") excluded.add(path);
+    }
+    return excluded;
+  }, [inclusionOverrides]);
+  const activeIncludedPartialPaths = useMemo(() => {
+    const active = new Set<string>();
+    for (const [path, override] of inclusionOverrides) {
+      if (override === "all" && partiallyStagedPaths.has(path)) active.add(path);
+    }
+    return active;
+  }, [inclusionOverrides, partiallyStagedPaths]);
   const rows = useMemo(
     () =>
       buildChangeRows({
@@ -389,8 +442,16 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
         filterText: deferredFilterText,
         filters,
         excludedPaths,
+        includedPartialPaths: activeIncludedPartialPaths,
       }),
-    [conflictedPaths, deferredFilterText, excludedPaths, files, filters],
+    [
+      activeIncludedPartialPaths,
+      conflictedPaths,
+      deferredFilterText,
+      excludedPaths,
+      files,
+      filters,
+    ],
   );
   const rowsRef = useRef(rows);
   useLayoutEffect(() => {
@@ -486,25 +547,39 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
     setSelectedFile(stableProjectRef, start.path);
   };
   const handleToggle = useCallback((path: string) => {
-    setExcludedPaths((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
+    setInclusionOverrides((current) => {
+      const next = new Map(current);
+      if (current.get(path) === "none") next.set(path, "all");
+      else next.set(path, "none");
       return next;
     });
   }, []);
+  const hasExcludedVisible = useMemo(
+    () =>
+      rows.some(
+        (row) => !row.conflicted && row.disabledReason === null && row.inclusion === "none",
+      ),
+    [rows],
+  );
   const handleToggleAll = useCallback(() => {
-    setExcludedPaths((current) => {
-      const next = new Set(current);
-      const includeVisible = header.inclusion !== "all";
+    setInclusionOverrides((current) => {
+      const next = new Map(current);
       for (const row of rows) {
         if (row.conflicted || row.disabledReason !== null) continue;
-        if (includeVisible) next.delete(row.path);
-        else next.add(row.path);
+        if (hasExcludedVisible) {
+          if (partiallyStagedPaths.has(row.path)) {
+            // Preserve partial staging on bulk Select All (#488); only toggling the row opts into whole-file staging.
+            next.delete(row.path);
+          } else {
+            next.set(row.path, "all");
+          }
+        } else {
+          next.set(row.path, "none");
+        }
       }
       return next;
     });
-  }, [header.inclusion, rows]);
+  }, [hasExcludedVisible, partiallyStagedPaths, rows]);
   const toggleFilter = useCallback((name: keyof ChangeFilters) => {
     setFilters((current) => ({ ...current, [name]: !current[name] }));
   }, []);
@@ -515,6 +590,12 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const handleCommit = useCallback(
     (input: GitManagerCommitSubmission) => {
       const selectedAtInvocation = new Set(includedPaths);
+      const includeWholePartialAtInvocation = new Set(activeIncludedPartialPaths);
+      const partialAtInvocation = new Set(
+        includedPaths.filter(
+          (path) => partiallyStagedPaths.has(path) && !includeWholePartialAtInvocation.has(path),
+        ),
+      );
       return runWhileBusy(setMutationBusy, async () => {
         setMutationError(null);
         onWorkingTreeMutationStarted?.();
@@ -525,17 +606,33 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
           throw new Error(message);
         }
 
+        const freshPaths = new Set(freshStatus.value.workingTree.files.map((file) => file.path));
+        const freshStagedPaths = new Set<string>();
+        for (const file of freshStatus.value.workingTree.files) {
+          if (file.area === "staged") freshStagedPaths.add(file.path);
+        }
+        // If a partially staged path lost its staged changes externally before Commit ran,
+        // abort instead of silently staging the whole working-tree file (#488).
+        for (const path of partialAtInvocation) {
+          if (freshPaths.has(path) && !freshStagedPaths.has(path)) {
+            const message =
+              "Staged changes changed before commit. Review the refreshed status before committing.";
+            setMutationError(message);
+            throw new Error(message);
+          }
+        }
         const pathsToStage = new Set<string>();
         const pathsToUnstage = new Set<string>();
         for (const file of freshStatus.value.workingTree.files) {
           if (selectedAtInvocation.has(file.path)) {
-            if (file.area !== "staged") pathsToStage.add(file.path);
+            const keepPartialStaging =
+              freshStagedPaths.has(file.path) && !includeWholePartialAtInvocation.has(file.path);
+            if (file.area !== "staged" && !keepPartialStaging) pathsToStage.add(file.path);
           } else if (file.area === "staged") {
             pathsToUnstage.add(file.path);
           }
         }
         if (selectedAtInvocation.size > 0 && pathsToStage.size === 0) {
-          const freshPaths = new Set(freshStatus.value.workingTree.files.map((file) => file.path));
           if (![...selectedAtInvocation].some((path) => freshPaths.has(path))) {
             const message =
               "The selected changes are no longer present. Review the refreshed status before committing.";
@@ -583,16 +680,26 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
           setMutationError(message);
           throw new Error(message);
         }
+        setInclusionOverrides((current) => {
+          if (current.size === 0) return current;
+          const next = new Map(current);
+          for (const [path, override] of current) {
+            if (override === "all") next.delete(path);
+          }
+          return next;
+        });
         revalidateRefs();
         revalidateLatestCommit();
       });
     },
     [
+      activeIncludedPartialPaths,
       commit,
       cwd,
       environmentId,
       includedPaths,
       onWorkingTreeMutationStarted,
+      partiallyStagedPaths,
       revalidateLatestCommit,
       revalidateRefs,
       refreshStatus,
@@ -763,10 +870,22 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
               setPendingDiscard({ paths: [path], disposition: "trash" });
               return;
             case "copy-path":
-              await navigator.clipboard?.writeText(joinWorkspacePath(cwd, path));
+              await writeTextToClipboard(joinWorkspacePath(cwd, path), "path").catch(() => {
+                toastManager.add({
+                  type: "error",
+                  title: "Couldn't copy path",
+                  description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+                });
+              });
               return;
             case "copy-relative-path":
-              await navigator.clipboard?.writeText(path);
+              await writeTextToClipboard(path, "relative path").catch(() => {
+                toastManager.add({
+                  type: "error",
+                  title: "Couldn't copy relative path",
+                  description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
+                });
+              });
               return;
             case "open-editor":
               handleOpenExternal(path);
@@ -847,8 +966,11 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
   const refreshing = refsQuery.isPending;
 
   return (
-    <section className="flex h-full min-h-0 min-w-0 flex-1 flex-col" aria-label="Changes">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-2 py-2">
+    <section
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+      aria-label="Changes"
+    >
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-2 py-2">
         <div className="relative min-w-48 flex-1">
           <SearchIcon
             aria-hidden="true"
@@ -892,7 +1014,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
           Discard All
         </GitManagerDisabledReasonButton>
       </div>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-2 py-1.5">
+      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border/70 px-2 py-1.5">
         {FILTER_NAMES.map((name) => (
           <label
             className="inline-flex items-center gap-1 text-xs capitalize text-muted-foreground"
@@ -931,9 +1053,7 @@ export const GitManagerChangesView = memo(function GitManagerChangesView({
           <div className="flex h-8 shrink-0 items-center gap-2 border-b border-border px-2 text-xs">
             <Checkbox
               aria-label={
-                header.inclusion === "all"
-                  ? "Exclude all visible changes"
-                  : "Include all visible changes"
+                hasExcludedVisible ? "Include all visible changes" : "Exclude all visible changes"
               }
               checked={header.inclusion === "all"}
               indeterminate={header.inclusion === "partial"}

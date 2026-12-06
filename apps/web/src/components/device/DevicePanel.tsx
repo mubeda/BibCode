@@ -700,7 +700,7 @@ function DeviceSession({
     const target = shownDeviceId;
     let text: string;
     try {
-      // Absent outside secure contexts; browsers may also ask, or refuse.
+      // Direct click gesture: use browser clipboard API rather than desktop menu-only bridge.
       text = await navigator.clipboard.readText();
     } catch {
       if (mountedRef.current && target !== null) {

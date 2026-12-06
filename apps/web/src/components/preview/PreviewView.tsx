@@ -15,6 +15,7 @@ import { ensureLocalApi } from "~/localApi";
 import { supportsPreviewRuntimeCapability } from "~/previewRuntimeCapabilities";
 import {
   rememberPreviewUrl,
+  setPreviewLocalFailure,
   updatePreviewServerSnapshot,
   useThreadPreviewState,
 } from "~/previewStateStore";
@@ -22,7 +23,7 @@ import { openPendingTab } from "~/browser/browserTab";
 import { resolvePreviewTarget } from "~/browser/browserTargetResolver";
 import { enqueueOpenPrompt } from "~/browser/openPromptQueue";
 import { showPreviewUnreachableMessage, showPreviewUnreachableNotice } from "~/browser/linkNotices";
-import { navigateDesktopTab } from "~/browser/desktopTabLifetime";
+import { acquireDesktopTab, navigateDesktopTab } from "~/browser/desktopTabLifetime";
 import { previewPartitionFor } from "~/browser/previewPartition";
 import { canonicalizePreviewUrl, resolveForNavigation } from "~/browser/previewGateway";
 import { failPreviewTabNavigation } from "~/browser/previewTabFailure";
@@ -59,6 +60,11 @@ import {
   stopBrowserRecording,
   useActiveBrowserRecordingTabId,
 } from "~/browser/browserRecording";
+import {
+  CLIPBOARD_COPY_FAILED_DESCRIPTION,
+  isClipboardTextWriteSupported,
+  writeTextToClipboard,
+} from "~/hooks/useCopyToClipboard";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 
 interface Props {
@@ -122,12 +128,13 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
   const navStatus = snapshot?.navStatus ?? { _tag: "Idle" as const };
   const snapshotUrl = navStatus._tag === "Idle" ? "" : navStatus.url;
   const url = desktopOverlay?.url ?? snapshotUrl;
-  const loading = desktopOverlay?.loading ?? navStatus._tag === "Loading";
-  const canGoBack = desktopOverlay?.canGoBack ?? snapshot?.canGoBack ?? false;
-  const canGoForward = desktopOverlay?.canGoForward ?? snapshot?.canGoForward ?? false;
-  const refreshDisabled = navStatus._tag === "Idle";
   // This client's own failure wins: the shared tab may be fine for others.
   const localFailure = tabId ? previewState.localFailures[tabId] : undefined;
+  const loading =
+    localFailure === undefined && (desktopOverlay?.loading ?? navStatus._tag === "Loading");
+  const canGoBack = desktopOverlay?.canGoBack ?? snapshot?.canGoBack ?? false;
+  const canGoForward = desktopOverlay?.canGoForward ?? snapshot?.canGoForward ?? false;
+  const refreshDisabled = navStatus._tag === "Idle" && localFailure === undefined;
   const failure = localFailure ?? (navStatus._tag === "LoadFailed" ? navStatus : null);
   const isUnreachable = failure !== null;
   const showEmptyState = shouldShowPreviewEmptyState(snapshot);
@@ -198,6 +205,7 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
     async (next: string) => {
       const submission = ++submissionRef.current;
       const superseded = () => submission !== submissionRef.current || !isMountedRef.current;
+      let failedUrl = next;
       try {
         const resolution = resolvePreviewTarget(threadRef.environmentId, next);
         if (resolution.kind === "unreachable") {
@@ -207,6 +215,7 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
         // Shared state carries the canonical URL; only this client's webview
         // gets the address it can actually load.
         const canonicalUrl = resolution.url;
+        failedUrl = canonicalUrl;
         if (tabId && previewBridge) {
           // Resolve first so a refused gateway leaves the shared tab untouched.
           const resolvedUrl = await resolveForThisClient(canonicalUrl, tabId, () => !superseded());
@@ -239,8 +248,17 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
             url: canonicalUrl,
           });
         }
-      } catch {
-        // Server-side `failed` event renders the unreachable view.
+      } catch (error) {
+        if (tabId && !superseded()) {
+          const description =
+            error instanceof Error && error.message.trim().length > 0
+              ? error.message.trim()
+              : typeof error === "string" && error.trim().length > 0
+                ? error.trim()
+                : "Could not load the preview tab.";
+          console.warn(`[preview] navigation failed for tab "${tabId}": ${description}`);
+          setPreviewLocalFailure(threadRef, tabId, { url: failedUrl, code: 0, description });
+        }
       }
     },
     [navigate, open, resolveForThisClient, tabId, threadRef],
@@ -252,12 +270,40 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
     // re-bootstraps it (and re-establishes any SSH forward). A tab this
     // client failed resolves its failed URL again whatever the target: the
     // native view may still hold the previous page, or nothing at all.
-    const reloadUrl = localFailure?.url ?? url;
+    const reloadUrl = (localFailure?.url || url).trim();
+    if (!reloadUrl) {
+      if (localFailure) {
+        const submission = ++submissionRef.current;
+        const isCurrent = () => submission === submissionRef.current && isMountedRef.current;
+        const lease = acquireDesktopTab(tabId, previewPartitionFor(threadRef.environmentId));
+        void lease.ready
+          .then(() => {
+            if (isCurrent()) setPreviewLocalFailure(threadRef, tabId, null);
+          })
+          .catch((error) => {
+            if (!isCurrent()) return;
+            const description =
+              error instanceof Error && error.message.trim().length > 0
+                ? error.message.trim()
+                : typeof error === "string" && error.trim().length > 0
+                  ? error.trim()
+                  : "Could not reload the preview tab.";
+            console.warn(`[preview] reload failed for tab "${tabId}": ${description}`);
+            setPreviewLocalFailure(threadRef, tabId, { url: "", code: 0, description });
+          })
+          .finally(() => {
+            lease.release();
+          });
+        return;
+      }
+      void previewBridge.refresh(tabId).catch(() => undefined);
+      return;
+    }
     if (
-      !reloadUrl ||
-      (!localFailure && resolvePreviewTarget(threadRef.environmentId, reloadUrl).kind !== "gateway")
+      !localFailure &&
+      resolvePreviewTarget(threadRef.environmentId, reloadUrl).kind !== "gateway"
     ) {
-      void previewBridge.refresh(tabId);
+      void previewBridge.refresh(tabId).catch(() => undefined);
       return;
     }
     // A reload is a navigation too: a newer submission or unmount cancels it.
@@ -288,7 +334,17 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
           reportStatus,
         });
       })
-      .catch(() => undefined);
+      .catch((error) => {
+        if (!isCurrent()) return;
+        const description =
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message.trim()
+            : typeof error === "string" && error.trim().length > 0
+              ? error.trim()
+              : "Could not reload the preview tab.";
+        console.warn(`[preview] reload failed for tab "${tabId}": ${description}`);
+        setPreviewLocalFailure(threadRef, tabId, { url: reloadUrl, code: 0, description });
+      });
   }, [gatewayOpen, localFailure, reportStatus, tabId, threadRef, url]);
 
   const handleZoomIn = useCallback(() => {
@@ -401,20 +457,20 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
             let toastId: ReturnType<typeof toastManager.add>;
 
             const copyPath = () => {
-              if (!navigator.clipboard?.writeText) {
+              if (!isClipboardTextWriteSupported()) {
                 toastManager.update(
                   toastId,
                   stackedThreadToast({
                     type: "error",
                     title: "Unable to copy recording path",
-                    description: "Clipboard API unavailable.",
+                    description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
                     actionProps: revealAction,
                   }),
                 );
                 return;
               }
 
-              void navigator.clipboard.writeText(artifact.path).then(
+              void writeTextToClipboard(artifact.path, "recording path").then(
                 () => {
                   pathCopied = true;
                   updateRecordingToast();
@@ -424,12 +480,13 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
                   }, 2_000);
                 },
                 (error) => {
+                  console.error(error);
                   toastManager.update(
                     toastId,
                     stackedThreadToast({
                       type: "error",
                       title: "Unable to copy recording path",
-                      description: error instanceof Error ? error.message : "An error occurred.",
+                      description: CLIPBOARD_COPY_FAILED_DESCRIPTION,
                       actionProps: revealAction,
                     }),
                   );
@@ -554,16 +611,16 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
           };
 
           const copyPath = () => {
-            if (!navigator.clipboard?.writeText) {
+            if (!isClipboardTextWriteSupported()) {
               updateScreenshotToast(
                 "error",
                 "Unable to copy screenshot path",
-                "Clipboard API unavailable.",
+                CLIPBOARD_COPY_FAILED_DESCRIPTION,
               );
               return;
             }
 
-            void navigator.clipboard.writeText(artifact.path).then(
+            void writeTextToClipboard(artifact.path, "screenshot path").then(
               () => {
                 pathCopied = true;
                 updateScreenshotToast();
@@ -573,10 +630,11 @@ export function PreviewView({ threadRef, tabId: requestedTabId, configuredUrls, 
                 }, 2_000);
               },
               (error) => {
+                console.error(error);
                 updateScreenshotToast(
                   "error",
                   "Unable to copy screenshot path",
-                  error instanceof Error ? error.message : "An error occurred.",
+                  CLIPBOARD_COPY_FAILED_DESCRIPTION,
                 );
               },
             );

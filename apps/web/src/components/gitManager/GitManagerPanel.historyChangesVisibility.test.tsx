@@ -359,18 +359,21 @@ it("returns from real History PNG selection to exactly one visible working-tree 
       retainedCommit.querySelector<HTMLInputElement>('input[name="git-manager-summary"]')?.value,
     ).toBe("Owned layout draft");
     // Declared allocation contract only: Happy DOM does not resolve native flex heights.
-    for (const flexible of [split, retainedImage]) {
-      expect(flexible.classList.contains("flex-1")).toBe(true);
-      expect(flexible.classList.contains("min-h-0")).toBe(true);
-      expect(
-        [...flexible.classList].some(
-          (token) =>
-            token === "shrink-0" ||
-            token.startsWith("h-") ||
-            (token.startsWith("min-h-") && token !== "min-h-0"),
-        ),
-      ).toBe(false);
-    }
+    expect(split.classList.contains("flex-1")).toBe(true);
+    expect(split.classList.contains("min-h-[min(316px,68%)]")).toBe(true);
+    expect(
+      [...split.classList].some((token) => token === "shrink-0" || token.startsWith("h-")),
+    ).toBe(false);
+    expect(retainedImage.classList.contains("flex-1")).toBe(true);
+    expect(retainedImage.classList.contains("min-h-0")).toBe(true);
+    expect(
+      [...retainedImage.classList].some(
+        (token) =>
+          token === "shrink-0" ||
+          token.startsWith("h-") ||
+          (token.startsWith("min-h-") && token !== "min-h-0"),
+      ),
+    ).toBe(false);
     // The diff takes what the list (a set height that yields first) and the form leave.
     expect(diffSlot.classList.contains("flex-1")).toBe(true);
     expect(

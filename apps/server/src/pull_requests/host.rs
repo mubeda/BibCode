@@ -337,8 +337,31 @@ impl HostCommandRunner {
         budget: Budget,
         c: &CancellationToken,
     ) -> Result<RawOutput, ProcessFailure> {
-        self.gh_api_request(scope, None, path, include_headers, budget, c)
+        self.gh_api_request(scope, None, path, include_headers, false, budget, c)
             .await
+    }
+
+    /// `gh api` GET for raw job logs (#491). Passes `--allow-escape-sequences`
+    /// so `gh >= 2.97.0` outputs logs containing ANSI colour codes, and retries
+    /// once without the flag if an older `gh < 2.97.0` rejects it as an unknown flag.
+    pub(super) async fn gh_api_log_raw(
+        &self,
+        scope: &HostScope,
+        path: &str,
+        budget: Budget,
+        c: &CancellationToken,
+    ) -> Result<RawOutput, ProcessFailure> {
+        match self
+            .gh_api_request(scope, None, path, false, true, budget, c)
+            .await
+        {
+            Ok(output) => Ok(output),
+            Err(failure) if is_unknown_allow_escape_sequences_flag(&failure.stderr) => {
+                self.gh_api_request(scope, None, path, false, false, budget, c)
+                    .await
+            }
+            Err(failure) => Err(failure),
+        }
     }
 
     /// `gh api --method POST` with no body, as `gh_api_raw` otherwise, with
@@ -351,22 +374,30 @@ impl HostCommandRunner {
         budget: Budget,
         c: &CancellationToken,
     ) -> Result<RawOutput, ProcessFailure> {
-        self.gh_api_request(scope, Some("POST"), path, true, budget, c)
+        self.gh_api_request(scope, Some("POST"), path, true, false, budget, c)
             .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared internal gh api builder keeping flag ordering in one place."
+    )]
     async fn gh_api_request(
         &self,
         scope: &HostScope,
         method: Option<&str>,
         path: &str,
         include_headers: bool,
+        allow_escape_sequences: bool,
         budget: Budget,
         c: &CancellationToken,
     ) -> Result<RawOutput, ProcessFailure> {
         let mut args: Vec<OsString> = vec!["api".into()];
         if include_headers {
             args.push("-i".into());
+        }
+        if allow_escape_sequences {
+            args.push("--allow-escape-sequences".into());
         }
         if let Some(method) = method {
             args.extend(["--method".into(), method.into()]);
@@ -545,6 +576,11 @@ impl HostCommandRunner {
 
 /// `gh api` and `glab api` reject `--hostname host:port` as an invalid hostname, so a
 /// host with a web port reaches them only through the pinned `GH_HOST`/`GITLAB_HOST`.
+fn is_unknown_allow_escape_sequences_flag(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unknown flag") && lower.contains("allow-escape-sequences")
+}
+
 fn api_hostname(scope: &HostScope) -> Option<&str> {
     crate::source_control::split_host(&scope.host)
         .1

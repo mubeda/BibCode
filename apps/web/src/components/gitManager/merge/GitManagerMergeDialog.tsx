@@ -658,7 +658,15 @@ export const GitManagerMergeDialog = memo(function GitManagerMergeDialog({
               {failureMessage} <code className="font-mono">({failureCode})</code>
             </p>
           )}
-          <GitManagerOperationBanner operation={operationEvent} onCancel={cancelOperation} />
+          <GitManagerOperationBanner
+            operation={operationEvent}
+            onCancel={cancelOperation}
+            onDismiss={() => {
+              setOperationEvent(null);
+              setFailureCode(null);
+              setFailureMessage(null);
+            }}
+          />
         </div>
         <DialogFooter>
           <Button disabled={operationRunning} variant="outline" onClick={close}>

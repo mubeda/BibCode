@@ -532,12 +532,11 @@ impl Drop for CreationLease {
 
         let state = self.app.state::<PreviewHostState>();
         if let Ok(mut registry) = state.0.lock() {
-            let cancelled = host_coordinator()
+            let finished = host_coordinator()
                 .finish_creation_cleanup(&self.tab_id, &self.label, self.incarnation)
                 .ok()
-                .flatten()
-                .unwrap_or(false);
-            if cancelled
+                .flatten();
+            if finished.is_some()
                 && registry
                     .get(&self.tab_id)
                     .is_some_and(|entry| entry.label == self.label && !entry.created)

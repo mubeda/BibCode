@@ -1828,7 +1828,10 @@ describe("copy path", () => {
     await flushPromises();
     expect(consoleError).toHaveBeenCalled();
     expect(testState.toastAdd).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "Unable to copy to clipboard", description: "denied" }),
+      expect.objectContaining({
+        title: "Unable to copy to clipboard",
+        description: "Couldn't copy to the clipboard. Select the text and press Ctrl+C.",
+      }),
     );
     consoleError.mockRestore();
   });

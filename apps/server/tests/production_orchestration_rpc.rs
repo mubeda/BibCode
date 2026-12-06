@@ -222,11 +222,7 @@ async fn workspace_unavailable_rejects_turn_and_generic_owner_delete_without_ret
     )
     .await;
     let delete_error = expect_failure(&mut socket, "2").await;
-    assert_invalid_request(
-        &delete_error,
-        "orchestration.dispatchCommand",
-        "dedicated server-resolved",
-    );
+    assert_dispatch_command_error(&delete_error, "dedicated server-resolved");
     assert!(
         engine
             .repositories()
@@ -715,11 +711,7 @@ async fn public_dispatch_rejects_every_generic_worktree_authority_bypass() {
             )
             .await;
             let error = expect_failure(&mut socket, request_id).await;
-            assert_invalid_request(
-                &error,
-                "orchestration.dispatchCommand",
-                expected_message,
-            );
+            assert_dispatch_command_error(&error, expected_message);
             assert!(
                 harness
                     .engine
@@ -1135,7 +1127,7 @@ async fn failed_git_initialization_does_not_register_project() {
         .await;
         let error =
             expect_failure_with_deadline(&mut socket, "1", REAL_GIT_RPC_RESPONSE_DEADLINE).await;
-        assert_eq!(error["_tag"], json!("InvalidRequest"));
+        assert_eq!(error["_tag"], json!("OrchestrationDispatchCommandError"));
 
         let snapshot = load_snapshot(&harness.engine.repositories())
             .await
@@ -1512,11 +1504,7 @@ async fn orchestration_lifecycle_and_query_rpcs_round_trip_real_state() {
         )
         .await;
         let turn_without_delivery = expect_failure(&mut socket, "4").await;
-        assert_invalid_request(
-            &turn_without_delivery,
-            "orchestration.dispatchCommand",
-            "requires durable provider delivery",
-        );
+        assert_dispatch_command_error(&turn_without_delivery, "requires durable provider delivery");
         harness
             .engine
             .dispatch(
@@ -2222,11 +2210,7 @@ async fn malformed_and_missing_orchestration_requests_return_typed_failures() {
         )
         .await;
         let dispatch_error = expect_failure(&mut socket, "1").await;
-        assert_invalid_request(
-            &dispatch_error,
-            "orchestration.dispatchCommand",
-            "missing field",
-        );
+        assert_dispatch_command_error(&dispatch_error, "missing field");
 
         rpc_request(
             &mut socket,
@@ -2313,6 +2297,434 @@ async fn malformed_and_missing_orchestration_requests_return_typed_failures() {
     .catch_unwind()
     .await;
     finish_test(harness, outcome).await;
+}
+
+#[tokio::test]
+async fn respond_to_a_request_the_session_loss_already_expired_reports_stale_settled() {
+    let harness = harness().await;
+    let outcome = AssertUnwindSafe(async {
+        let mut socket = harness.connect().await;
+        dispatch_command(
+            &mut socket,
+            "1",
+            create_project("project-1", &harness.workspace_root("project-1")),
+        )
+        .await;
+        dispatch_command(
+            &mut socket,
+            "2",
+            create_public_thread("thread-1", "project-1", "Workspace thread"),
+        )
+        .await;
+
+        // Open and expire an approval request and a user-input request.
+        for (command_id, kind, request_id) in [
+            ("open-apr-1", "approval.requested", "apr-exp-1"),
+            ("expire-apr-1", "approval.expired", "apr-exp-1"),
+            ("open-ui-1", "user-input.requested", "ui-exp-1"),
+            ("expire-ui-1", "user-input.expired", "ui-exp-1"),
+        ] {
+            harness
+                .engine
+                .dispatch(
+                    serde_json::from_value(json!({
+                        "type": "thread.activity.append",
+                        "commandId": command_id,
+                        "threadId": "thread-1",
+                        "activity": {
+                            "id": command_id,
+                            "tone": "approval",
+                            "kind": kind,
+                            "summary": kind,
+                            "payload": { "requestId": request_id },
+                            "turnId": null,
+                            "createdAt": CREATED_AT,
+                        },
+                        "createdAt": CREATED_AT,
+                    }))
+                    .expect("activity command"),
+                )
+                .await
+                .expect("append activity");
+        }
+
+        let activities_before = harness
+            .engine
+            .repositories()
+            .list_activities_by_thread("thread-1".to_owned())
+            .await
+            .expect("activities before")
+            .len();
+
+        // Approve & decline against the already-expired approval return staleRequestSettled.
+        for (req_num, cmd_id, decision) in [
+            ("3", "apr-accept-expired", "accept"),
+            ("4", "apr-decline-expired", "decline"),
+        ] {
+            rpc_request(
+                &mut socket,
+                req_num,
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "thread.approval.respond",
+                    "commandId": cmd_id,
+                    "threadId": "thread-1",
+                    "requestId": "apr-exp-1",
+                    "decision": decision,
+                    "createdAt": CREATED_AT,
+                }),
+            )
+            .await;
+            let err = expect_failure(&mut socket, req_num).await;
+            assert_eq!(err["_tag"], json!("OrchestrationDispatchCommandError"));
+            assert_eq!(
+                err["pendingRequestDisposition"],
+                json!("staleRequestSettled"),
+                "expired approval ({decision}) should report staleRequestSettled, got {err}"
+            );
+        }
+
+        // Submit & cancel/skip against the already-expired user-input return staleRequestSettled.
+        for (req_num, cmd_id, payload) in [
+            (
+                "5",
+                "ui-submit-expired",
+                json!({
+                    "type": "thread.user-input.respond",
+                    "commandId": "ui-submit-expired",
+                    "threadId": "thread-1",
+                    "requestId": "ui-exp-1",
+                    "answers": { "q": "a" },
+                    "createdAt": CREATED_AT,
+                }),
+            ),
+            (
+                "6",
+                "ui-cancel-expired",
+                json!({
+                    "type": "thread.user-input.respond",
+                    "commandId": "ui-cancel-expired",
+                    "threadId": "thread-1",
+                    "requestId": "ui-exp-1",
+                    "answers": {},
+                    "disposition": "cancelled",
+                    "createdAt": CREATED_AT,
+                }),
+            ),
+        ] {
+            let _ = cmd_id;
+            rpc_request(
+                &mut socket,
+                req_num,
+                "orchestration.dispatchCommand",
+                payload,
+            )
+            .await;
+            let err = expect_failure(&mut socket, req_num).await;
+            assert_eq!(err["_tag"], json!("OrchestrationDispatchCommandError"));
+            assert_eq!(
+                err["pendingRequestDisposition"],
+                json!("staleRequestSettled"),
+                "expired user-input ({req_num}) should report staleRequestSettled, got {err}"
+            );
+        }
+
+        // Replaying the same commandId for an already-settled pending request must
+        // preserve staleRequestSettled instead of degrading to a plain refusal (#473).
+        rpc_request(
+            &mut socket,
+            "9",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.approval.respond",
+                "commandId": "apr-accept-expired",
+                "threadId": "thread-1",
+                "requestId": "apr-exp-1",
+                "decision": "accept",
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let replay_apr = expect_failure(&mut socket, "9").await;
+        assert_eq!(
+            replay_apr["_tag"],
+            json!("OrchestrationDispatchCommandError")
+        );
+        assert_eq!(
+            replay_apr["pendingRequestDisposition"],
+            json!("staleRequestSettled"),
+            "replayed expired approval must still report staleRequestSettled, got {replay_apr}"
+        );
+
+        rpc_request(
+            &mut socket,
+            "10",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.user-input.respond",
+                "commandId": "ui-submit-expired",
+                "threadId": "thread-1",
+                "requestId": "ui-exp-1",
+                "answers": { "q": "a" },
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let replay_ui = expect_failure(&mut socket, "10").await;
+        assert_eq!(replay_ui["_tag"], json!("OrchestrationDispatchCommandError"));
+        assert_eq!(
+            replay_ui["pendingRequestDisposition"],
+            json!("staleRequestSettled"),
+            "replayed expired user-input must still report staleRequestSettled, got {replay_ui}"
+        );
+
+        // A never-existing request id must still return a plain refusal (no disposition),
+        // including when replayed with the same commandId.
+        rpc_request(
+            &mut socket,
+            "7",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.approval.respond",
+                "commandId": "apr-unknown",
+                "threadId": "thread-1",
+                "requestId": "never-existed",
+                "decision": "accept",
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let unknown_apr = expect_failure(&mut socket, "7").await;
+        assert_eq!(
+            unknown_apr["_tag"],
+            json!("OrchestrationDispatchCommandError")
+        );
+        assert!(
+            unknown_apr.get("pendingRequestDisposition").is_none(),
+            "never-existing approval must not report staleRequestSettled: {unknown_apr}"
+        );
+
+        rpc_request(
+            &mut socket,
+            "11",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.approval.respond",
+                "commandId": "apr-unknown",
+                "threadId": "thread-1",
+                "requestId": "never-existed",
+                "decision": "accept",
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let replay_unknown_apr = expect_failure(&mut socket, "11").await;
+        assert_eq!(
+            replay_unknown_apr["_tag"],
+            json!("OrchestrationDispatchCommandError")
+        );
+        assert!(
+            replay_unknown_apr.get("pendingRequestDisposition").is_none(),
+            "replayed never-existing approval must not report staleRequestSettled: {replay_unknown_apr}"
+        );
+
+        rpc_request(
+            &mut socket,
+            "8",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "thread.user-input.respond",
+                "commandId": "ui-unknown",
+                "threadId": "thread-1",
+                "requestId": "never-existed-ui",
+                "answers": { "q": "a" },
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let unknown_ui = expect_failure(&mut socket, "8").await;
+        assert_eq!(
+            unknown_ui["_tag"],
+            json!("OrchestrationDispatchCommandError")
+        );
+        assert!(
+            unknown_ui.get("pendingRequestDisposition").is_none(),
+            "never-existing user-input must not report staleRequestSettled: {unknown_ui}"
+        );
+
+        // Zero new activities were recorded by any of the stale/refused replies.
+        let activities_after = harness
+            .engine
+            .repositories()
+            .list_activities_by_thread("thread-1".to_owned())
+            .await
+            .expect("activities after")
+            .len();
+        assert_eq!(activities_after, activities_before);
+
+        socket.close(None).await.expect("close WebSocket");
+    })
+    .catch_unwind()
+    .await;
+    finish_test(harness, outcome).await;
+}
+
+#[tokio::test]
+async fn project_create_and_meta_update_preparation_failures_emit_declared_dispatch_error_tag() {
+    let harness = harness().await;
+    let outcome = AssertUnwindSafe(async {
+        let mut socket = harness.connect().await;
+
+        let parent_dir = PathBuf::from(harness.workspace_root("prep-parent"));
+        let missing_str = parent_dir
+            .join("does-not-exist-anywhere")
+            .to_string_lossy()
+            .into_owned();
+        let regular_file = parent_dir.join("regular-file.txt");
+        std::fs::write(&regular_file, "not a directory").expect("write regular file");
+        let file_str = regular_file.to_string_lossy().into_owned();
+
+        // 1. project.create with a missing path (createWorkspaceRootIfMissing: false)
+        rpc_request(
+            &mut socket,
+            "1",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "project.create",
+                "commandId": "create-missing-path",
+                "projectId": "proj-missing",
+                "title": "Missing",
+                "workspaceRoot": missing_str,
+                "createWorkspaceRootIfMissing": false,
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let missing_err = expect_failure(&mut socket, "1").await;
+        assert_eq!(
+            missing_err["_tag"],
+            json!("OrchestrationDispatchCommandError"),
+            "missing workspace root must emit OrchestrationDispatchCommandError, got {missing_err}"
+        );
+        assert!(
+            missing_err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("does not exist"),
+            "expected actionable missing-path message, got {missing_err}"
+        );
+
+        // 2. project.create with a regular file path
+        rpc_request(
+            &mut socket,
+            "2",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "project.create",
+                "commandId": "create-file-path",
+                "projectId": "proj-file",
+                "title": "File",
+                "workspaceRoot": file_str,
+                "createWorkspaceRootIfMissing": false,
+                "createdAt": CREATED_AT,
+            }),
+        )
+        .await;
+        let file_err = expect_failure(&mut socket, "2").await;
+        assert_eq!(
+            file_err["_tag"],
+            json!("OrchestrationDispatchCommandError"),
+            "file workspace root must emit OrchestrationDispatchCommandError, got {file_err}"
+        );
+        assert!(
+            file_err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not a directory"),
+            "expected actionable not-a-directory message, got {file_err}"
+        );
+
+        // 3. Create a valid project, then project.meta.update with a missing path
+        let valid_root = harness.workspace_root("valid-project");
+        dispatch_command(
+            &mut socket,
+            "3",
+            create_project("project-valid", &valid_root),
+        )
+        .await;
+        rpc_request(
+            &mut socket,
+            "4",
+            "orchestration.dispatchCommand",
+            json!({
+                "type": "project.meta.update",
+                "commandId": "update-missing-path",
+                "projectId": "project-valid",
+                "workspaceRoot": missing_str,
+            }),
+        )
+        .await;
+        let update_err = expect_failure(&mut socket, "4").await;
+        assert_eq!(
+            update_err["_tag"],
+            json!("OrchestrationDispatchCommandError"),
+            "project.meta.update missing path must emit OrchestrationDispatchCommandError, got {update_err}"
+        );
+
+        // 4. On Unix (non-root), an unreadable directory (0o000) must also fail with
+        // OrchestrationDispatchCommandError instead of passing canonicalize (#478).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let unreadable_dir = parent_dir.join("unreadable-dir");
+            std::fs::create_dir_all(&unreadable_dir).expect("create unreadable dir");
+            std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+
+            rpc_request(
+                &mut socket,
+                "5",
+                "orchestration.dispatchCommand",
+                json!({
+                    "type": "project.create",
+                    "commandId": "create-unreadable-dir",
+                    "projectId": "proj-unreadable",
+                    "title": "Unreadable",
+                    "workspaceRoot": unreadable_dir.to_string_lossy().into_owned(),
+                    "createWorkspaceRootIfMissing": false,
+                    "createdAt": CREATED_AT,
+                }),
+            )
+            .await;
+            let unreadable_err = expect_failure(&mut socket, "5").await;
+            let _ =
+                std::fs::set_permissions(&unreadable_dir, std::fs::Permissions::from_mode(0o755));
+            assert_eq!(
+                unreadable_err["_tag"],
+                json!("OrchestrationDispatchCommandError"),
+                "unreadable workspace root must emit OrchestrationDispatchCommandError, got {unreadable_err}"
+            );
+        }
+
+        socket.close(None).await.expect("close WebSocket");
+    })
+    .catch_unwind()
+    .await;
+    finish_test(harness, outcome).await;
+}
+
+fn assert_dispatch_command_error(error: &Value, message_fragment: &str) {
+    assert_eq!(error["_tag"], json!("OrchestrationDispatchCommandError"));
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(message_fragment),
+        "expected {:?} to contain {:?}",
+        error["message"],
+        message_fragment
+    );
 }
 
 fn assert_invalid_request(error: &Value, method: &str, message_fragment: &str) {

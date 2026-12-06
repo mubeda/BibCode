@@ -493,7 +493,13 @@ function OpenCommandPaletteDialog(props: {
       actionItems.push({
         kind: "action",
         value: "action:new-thread",
-        searchTerms: ["new thread", "chat", "create", "draft"],
+        searchTerms: [
+          "new thread",
+          "chat",
+          "create",
+          "draft",
+          `New thread in ${activeProjectTitle}`,
+        ],
         title: (
           <>
             New thread in <span className="font-semibold">{activeProjectTitle}</span>

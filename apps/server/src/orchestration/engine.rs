@@ -1361,10 +1361,22 @@ impl TestHooks {
 /// Why a retired-model clear changes nothing: the thread no longer names that model.
 pub const RETIRED_MODEL_ALREADY_REPLACED: &str = "the thread no longer names the retired model";
 
+/// Display prefix persisted on rejected command receipts for
+/// [`OrchestrationError::PendingRequestAlreadySettled`] so same-`commandId` replays
+/// still preserve `pendingRequestDisposition: "staleRequestSettled"` (#473).
+pub const PENDING_REQUEST_ALREADY_SETTLED_PREFIX: &str = "pending request already settled (";
+
 #[derive(Debug, Error, Clone)]
 pub enum OrchestrationError {
     #[error("orchestration command invariant failed ({command_type}): {detail}")]
     Invariant {
+        command_type: String,
+        detail: String,
+    },
+    /// A respond command targeted a pending approval or user-input request on the thread that
+    /// already closed (resolved, expired, or settled after session loss) before this reply arrived.
+    #[error("pending request already settled ({command_type}): {detail}")]
+    PendingRequestAlreadySettled {
         command_type: String,
         detail: String,
     },
@@ -6236,8 +6248,12 @@ async fn plan_command(
                     let is_open =
                         crate::persistence::pending_approval_is_open_on(connection, &tid, &rid)?;
                     if !is_open {
-                        return Ok(Err(format!(
-                            "Pending approval request {rid} is not open on thread {tid}."
+                        let settled = crate::persistence::pending_approval_was_settled_on(
+                            connection, &tid, &rid,
+                        )?;
+                        return Ok(Err((
+                            settled,
+                            format!("Pending approval request {rid} is not open on thread {tid}."),
                         )));
                     }
                     if let Some(expected_id) = expected_opening {
@@ -6247,14 +6263,20 @@ async fn plan_command(
                             .as_ref()
                             .is_some_and(|fence| fence.matches_expected(&expected_id))
                         {
-                            return Ok(Err(STALE_PENDING_REQUEST_OPENING.to_owned()));
+                            return Ok(Err((false, STALE_PENDING_REQUEST_OPENING.to_owned())));
                         }
                     }
                     Ok(Ok(()))
                 })
                 .await
                 .map_err(wrap_persistence)?;
-            if let Err(detail) = open_state {
+            if let Err((already_settled, detail)) = open_state {
+                if already_settled {
+                    return Err(OrchestrationError::PendingRequestAlreadySettled {
+                        command_type: command.command_type().to_owned(),
+                        detail,
+                    });
+                }
                 return invariant(command, detail);
             }
             Ok(vec![make_event(
@@ -6292,8 +6314,14 @@ async fn plan_command(
                     let is_open =
                         crate::persistence::user_input_request_is_open_on(connection, &tid, &rid)?;
                     if !is_open {
-                        return Ok(Err(format!(
-                            "Pending user-input request {rid} is not open on thread {tid}."
+                        let settled = crate::persistence::user_input_request_was_settled_on(
+                            connection, &tid, &rid,
+                        )?;
+                        return Ok(Err((
+                            settled,
+                            format!(
+                                "Pending user-input request {rid} is not open on thread {tid}."
+                            ),
                         )));
                     }
                     if let Some(expected_id) = expected_opening {
@@ -6303,14 +6331,20 @@ async fn plan_command(
                             .as_ref()
                             .is_some_and(|fence| fence.matches_expected(&expected_id))
                         {
-                            return Ok(Err(STALE_PENDING_REQUEST_OPENING.to_owned()));
+                            return Ok(Err((false, STALE_PENDING_REQUEST_OPENING.to_owned())));
                         }
                     }
                     Ok(Ok(()))
                 })
                 .await
                 .map_err(wrap_persistence)?;
-            if let Err(detail) = open_state {
+            if let Err((already_settled, detail)) = open_state {
+                if already_settled {
+                    return Err(OrchestrationError::PendingRequestAlreadySettled {
+                        command_type: command.command_type().to_owned(),
+                        detail,
+                    });
+                }
                 return invariant(command, detail);
             }
             let persisted_answers = match disposition {

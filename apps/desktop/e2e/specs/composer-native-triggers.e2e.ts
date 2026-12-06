@@ -787,7 +787,10 @@ async function selectAndSendClaudeDocsSkill(): Promise<void> {
   await setComposerValue("/doc");
   await waitForComposerItem("provider-skill:claudeAgent:slash:docs");
   await clickVisibleComposerItem("provider-skill:claudeAgent:slash:docs");
-  await waitForComposerValue("/docs ");
+  await browser.waitUntil(
+    async () => (await visibleComposerChipTexts("data-composer-skill-chip")).includes("Docs"),
+    { timeoutMsg: "The Claude slash skill did not render as a Docs skill chip." },
+  );
   await sendCurrentComposerPrompt("claudeAgent", "/docs", initialLogLength);
 }
 

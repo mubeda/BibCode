@@ -1693,7 +1693,7 @@ esac"#,
       */actions/jobs/600) printf 'HTTP/2 200 OK\r\n\r\n'; cat running-job.json ;;
       *) exit 64 ;;
     esac ;;
-  'api -H') printf '%s\n' "$6" >> calls; printf 'log line\n' ;;
+  'api --allow-escape-sequences') printf '%s\n' "$7" >> calls; printf 'log line\n' ;;
   *) exit 64 ;;
 esac"#,
             "",

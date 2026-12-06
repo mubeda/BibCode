@@ -360,4 +360,63 @@ describe("FileEditorToolbar", () => {
     findButton!.click();
     expect(onFind).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps leading controls, view toggle, and Find pinned while formatting scrolls on narrow panels (#474)", () => {
+    act(() => {
+      root.render(
+        <FileEditorToolbar
+          savePhase="clean"
+          confirmedRevision={0}
+          canSave={false}
+          canUndo={false}
+          canRedo={false}
+          cleanStatus={null}
+          formatting={
+            <div role="group" aria-label="Formatting">
+              <button type="button" aria-label="Bold" />
+            </div>
+          }
+          markdownView={{ rendered: true, onRenderedChange: vi.fn() }}
+          onSave={vi.fn()}
+          onUndo={vi.fn()}
+          onRedo={vi.fn()}
+          onFind={vi.fn()}
+        />,
+      );
+    });
+
+    const toolbar = container.querySelector<HTMLElement>("[data-file-editor-toolbar]")!;
+    expect(toolbar.className).toContain("min-w-0");
+    expect(toolbar.className).toContain("overflow-hidden");
+
+    const formattingScroll = toolbar.querySelector<HTMLElement>(
+      "[data-file-editor-formatting-scroll]",
+    );
+    expect(formattingScroll).not.toBeNull();
+    expect(formattingScroll!.className).toContain("min-w-0");
+    expect(formattingScroll!.className).toContain("shrink");
+    expect(formattingScroll!.className).toContain("overflow-x-auto");
+    expect(formattingScroll!.className).toContain("[scrollbar-width:thin]");
+    expect(formattingScroll!.className).not.toContain("[scrollbar-width:none]");
+    expect(
+      formattingScroll!.querySelector('[role="group"][aria-label="Formatting"]'),
+    ).not.toBeNull();
+
+    // Vertical mouse wheel scrolls overflowed formatting controls horizontally.
+    Object.defineProperty(formattingScroll!, "scrollWidth", { value: 420, configurable: true });
+    Object.defineProperty(formattingScroll!, "clientWidth", { value: 180, configurable: true });
+    formattingScroll!.scrollLeft = 0;
+    const wheelEvent = new WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true });
+    act(() => {
+      formattingScroll!.dispatchEvent(wheelEvent);
+    });
+    expect(wheelEvent.defaultPrevented).toBe(true);
+    expect(formattingScroll!.scrollLeft).toBe(40);
+
+    const trailing = toolbar.querySelector<HTMLElement>("[data-file-editor-trailing]");
+    expect(trailing).not.toBeNull();
+    expect(trailing!.className).toContain("shrink-0");
+    expect(trailing!.querySelector('button[aria-label="Show markdown source"]')).not.toBeNull();
+    expect(trailing!.querySelector('button[aria-label="Find in file"]')).not.toBeNull();
+  });
 });
