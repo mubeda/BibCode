@@ -84,7 +84,10 @@ export function isContextMenuKeyboardShortcut(event: {
   return event.key === "F10" && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
 }
 
-export function anchorPositionForElement(element: HTMLElement): { x: number; y: number } {
+export function anchorPositionForElement(element: Pick<Element, "getBoundingClientRect">): {
+  x: number;
+  y: number;
+} {
   const rect = element.getBoundingClientRect();
   return {
     x: Math.round(rect.left + Math.min(24, rect.width / 2)),
@@ -714,7 +717,10 @@ export function useWorkspaceFileContextMenu(options: UseWorkspaceFileContextMenu
   );
 
   const openFromKeyboard = useCallback(
-    (element: HTMLElement, request: Omit<OpenWorkspaceFileContextMenuRequest, "position">) => {
+    (
+      element: Pick<Element, "getBoundingClientRect">,
+      request: Omit<OpenWorkspaceFileContextMenuRequest, "position">,
+    ) => {
       markKeyboardContextMenuOpened();
       return showWorkspaceFileContextMenu({
         ...request,

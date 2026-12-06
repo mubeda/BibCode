@@ -2344,18 +2344,6 @@ export function TerminalViewport({
       );
     };
 
-    const unregisterTerminalEditActions = registerTerminalEditActions(mount, {
-      copySelection: async () => {
-        const selected = terminal.getSelection();
-        if (selected.length > 0) {
-          await copySelectionText(selected, () => terminalRef.current === terminal);
-        }
-      },
-      pasteText: (text) => {
-        terminal.paste(text);
-      },
-    });
-
     const showSelectionAction = async () => {
       if (!localApi) {
         clearSelectionAction();
@@ -2603,9 +2591,11 @@ export function TerminalViewport({
     const hoverScrollDisposable =
       typeof terminal.onScroll === "function" ? terminal.onScroll(clearHoveredViewportCell) : null;
 
-    const pointerToViewportCell = (
-      event: MouseEvent,
-    ): { col: number; viewportRow: number } | null => {
+    const readTerminalScreenCellMetrics = (): {
+      readonly rect: DOMRect;
+      readonly cellWidth: number;
+      readonly cellHeight: number;
+    } | null => {
       const screen =
         mount.querySelector<HTMLElement>(".xterm-screen") ??
         (terminal.element as HTMLElement | null) ??
@@ -2640,6 +2630,15 @@ export function TerminalViewport({
         xtermCore._renderService.dimensions.css.cell.height > 0
           ? xtermCore._renderService.dimensions.css.cell.height
           : rect.height / terminal.rows;
+      return { rect, cellWidth, cellHeight };
+    };
+
+    const pointerToViewportCell = (
+      event: MouseEvent,
+    ): { col: number; viewportRow: number } | null => {
+      const metrics = readTerminalScreenCellMetrics();
+      if (!metrics) return null;
+      const { rect, cellWidth, cellHeight } = metrics;
       const relX = event.clientX - rect.left;
       const relY = event.clientY - rect.top;
       if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) {
@@ -2648,6 +2647,36 @@ export function TerminalViewport({
       const col = Math.max(1, Math.min(terminal.cols, Math.floor(relX / cellWidth) + 1));
       const viewportRow = Math.max(0, Math.min(terminal.rows - 1, Math.floor(relY / cellHeight)));
       return { col, viewportRow };
+    };
+
+    const viewportCellToAnchor = (
+      col: number,
+      viewportRow: number,
+    ): Pick<Element, "getBoundingClientRect"> | null => {
+      if (viewportRow < 0 || viewportRow >= terminal.rows) return null;
+      const metrics = readTerminalScreenCellMetrics();
+      if (!metrics) return null;
+      const { rect, cellWidth, cellHeight } = metrics;
+      const clampedCol = Math.max(1, Math.min(terminal.cols, col));
+      const left = Math.min(
+        rect.right,
+        Math.max(rect.left, rect.left + (clampedCol - 1) * cellWidth),
+      );
+      const top = Math.min(rect.bottom, Math.max(rect.top, rect.top + viewportRow * cellHeight));
+      const width = Math.min(cellWidth, Math.max(0, rect.right - left));
+      const height = Math.min(cellHeight, Math.max(0, rect.bottom - top));
+      const cellRect = {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+      return { getBoundingClientRect: () => cellRect };
     };
 
     const viewportCellToBufferRow = (viewportRow: number): number =>
@@ -2752,19 +2781,37 @@ export function TerminalViewport({
       if (!localApi || !isContextMenuKeyboardShortcut(event)) return;
       const cursorRow = terminal.buffer.active.baseY + terminal.buffer.active.cursorY + 1;
       const cursorCol = terminal.buffer.active.cursorX + 1;
+      const cursorViewportRow =
+        terminal.buffer.active.baseY +
+        terminal.buffer.active.cursorY -
+        terminal.buffer.active.viewportY;
+      const cursorInViewport = cursorViewportRow >= 0 && cursorViewportRow < terminal.rows;
       const hovered = lastHoveredViewportCellRef.current;
-      // Only fall back to the text cursor in the normal buffer without active mouse tracking so
-      // full-screen TUIs (vim, tmux, etc.) keep receiving Shift+F10 unobstructed.
+      // Only fall back to the text cursor in the normal buffer without active mouse tracking
+      // and only when the cursor row is visible in the viewport (#487), so full-screen TUIs
+      // (vim, tmux, etc.) and scrolled-back history do not open a misanchored menu.
       const allowCursorFallback =
         terminal.buffer.active.type !== "alternate" && terminal.modes.mouseTrackingMode === "none";
-      const hitLink =
-        (hovered
-          ? findPathLinkAtCell(hovered.col, viewportCellToBufferRow(hovered.viewportRow))
-          : null) ?? (allowCursorFallback ? findPathLinkAtCell(cursorCol, cursorRow) : null);
+      const hoveredHit = hovered
+        ? findPathLinkAtCell(hovered.col, viewportCellToBufferRow(hovered.viewportRow))
+        : null;
+      const cursorHit =
+        hoveredHit === null && allowCursorFallback && cursorInViewport
+          ? findPathLinkAtCell(cursorCol, cursorRow)
+          : null;
+      const hitLink = hoveredHit ?? cursorHit;
       if (!hitLink) return;
+      const anchorCell =
+        hoveredHit !== null && hovered !== null
+          ? { col: hovered.col, viewportRow: hovered.viewportRow }
+          : {
+              col: cursorCol,
+              viewportRow: cursorViewportRow,
+            };
+      const anchor = viewportCellToAnchor(anchorCell.col, anchorCell.viewportRow) ?? mount;
       event.preventDefault();
       event.stopPropagation();
-      void runTerminalFileContextMenuFromKeyboard(mount, buildTerminalPathMenuRequest(hitLink));
+      void runTerminalFileContextMenuFromKeyboard(anchor, buildTerminalPathMenuRequest(hitLink));
     };
     const handlePointerDown = () => {
       handleSizeTrigger("pointer");
@@ -3068,120 +3115,146 @@ export function TerminalViewport({
       for (const timer of pendingIdentityPasteTimers) window.clearTimeout(timer);
       pendingIdentityPasteTimers.clear();
     };
+    const pasteTerminalText = (text: string, fromDomPasteEvent: boolean): boolean => {
+      if (text === "") return false;
+      const driver = readDriverKind();
+      if (driver === "antigravity") {
+        const prepared = prepareAntigravityTextPaste(text, terminal.modes.bracketedPasteMode);
+        if (prepared !== null) {
+          if (inputBlocked()) return true;
+          terminal.clearSelection();
+          terminal.scrollToBottom();
+          if (prepared.length > 0) {
+            sendTerminalInput(prepared, "Failed to paste into terminal");
+          }
+          return true;
+        }
+        if (!fromDomPasteEvent && !inputBlocked()) {
+          terminal.paste(text);
+        }
+        return !fromDomPasteEvent;
+      }
+      // On an ID-only reveal whose live summary has not arrived yet, reserve the paste's
+      // queue slot until summary metadata confirms whether this is an Antigravity terminal
+      // so an immediate multiline paste (or one containing `\x1b[201~`) cannot bypass
+      // bracketed-paste protection or delimiter sanitization (#431).
+      if (
+        readDriverKindPending() &&
+        (text.includes("\n") || text.includes("\r") || text.includes(BRACKETED_PASTE_END))
+      ) {
+        if (!replyGuard.acceptInput() || inputBlocked()) return true;
+        terminal.clearSelection();
+        terminal.scrollToBottom();
+        const generation = readTerminalGeneration();
+        const fallback = { remaining: 0, message: "Failed to paste into terminal" };
+        inputBinding.pendingFallbacks.push(fallback);
+        const removeFallback = () => {
+          const index = inputBinding.pendingFallbacks.indexOf(fallback);
+          if (index !== -1) {
+            inputBinding.pendingFallbacks.splice(index, 1);
+          }
+        };
+        const fill = inputScheduler.reserve(inputOrigin(text));
+        let settled = false;
+        let pendingEntry: {
+          resolve: (kind: ProviderDriverKind | null) => void;
+          cancel: () => void;
+        } | null = null;
+        const removePendingEntry = () => {
+          if (!pendingEntry) return;
+          const index = pendingDriverKindPastesRef.current.indexOf(pendingEntry);
+          if (index !== -1) {
+            pendingDriverKindPastesRef.current.splice(index, 1);
+          }
+          pendingEntry = null;
+        };
+        const finish = (resolved: ProviderDriverKind | null) => {
+          if (settled) return;
+          settled = true;
+          removePendingEntry();
+          window.clearTimeout(timer);
+          pendingIdentityPasteTimers.delete(timer);
+          if (disposed || inputBlocked() || readTerminalGeneration() !== generation) {
+            removeFallback();
+            fill(null);
+            return;
+          }
+          const bracketed = terminal.modes.bracketedPasteMode;
+          let payload: string;
+          if (resolved === "antigravity") {
+            payload =
+              prepareAntigravityTextPaste(text, bracketed) ??
+              (bracketed
+                ? `${BRACKETED_PASTE_START}${text.replace(/\r\n|\n/g, "\r")}${BRACKETED_PASTE_END}`
+                : text.replace(/\r\n|\n/g, "\r"));
+          } else {
+            const normalized = text.replace(/\r\n|\n/g, "\r");
+            payload = bracketed
+              ? `${BRACKETED_PASTE_START}${normalized}${BRACKETED_PASTE_END}`
+              : normalized;
+          }
+          if (payload.length > 0) {
+            fallback.remaining = payload.length;
+            fill(payload);
+          } else {
+            removeFallback();
+            fill(null);
+          }
+        };
+        const cancel = () => {
+          if (settled) return;
+          settled = true;
+          removePendingEntry();
+          removeFallback();
+          window.clearTimeout(timer);
+          pendingIdentityPasteTimers.delete(timer);
+          fill(null);
+        };
+        const timer = window.setTimeout(() => {
+          if (readDriverKindPending()) {
+            cancel();
+            if (!disposed) {
+              writeSystemMessage(
+                terminal,
+                "Paste cancelled because terminal identity did not arrive in time. Retry pasting.",
+              );
+            }
+            return;
+          }
+          finish(readDriverKind());
+        }, 1500);
+        pendingIdentityPasteTimers.add(timer);
+        pendingEntry = { resolve: finish, cancel };
+        pendingDriverKindPastesRef.current.push(pendingEntry);
+        return true;
+      }
+      if (!fromDomPasteEvent && !inputBlocked()) {
+        terminal.paste(text);
+        return true;
+      }
+      return false;
+    };
+
+    const unregisterTerminalEditActions = registerTerminalEditActions(mount, {
+      copySelection: async () => {
+        const selected = terminal.getSelection();
+        if (selected.length > 0) {
+          await copySelectionText(selected, () => terminalRef.current === terminal);
+        }
+      },
+      pasteText: (text) => {
+        pasteTerminalText(text, false);
+      },
+    });
+
     const handlePaste = (event: ClipboardEvent) => {
       const data = event.clipboardData;
       if (!data) return;
       const text = data.getData("text/plain");
       if (text !== "") {
-        const driver = readDriverKind();
-        if (driver === "antigravity") {
-          const prepared = prepareAntigravityTextPaste(text, terminal.modes.bracketedPasteMode);
-          if (prepared !== null) {
-            event.preventDefault();
-            event.stopPropagation();
-            if (inputBlocked()) return;
-            terminal.clearSelection();
-            terminal.scrollToBottom();
-            if (prepared.length > 0) {
-              sendTerminalInput(prepared, "Failed to paste into terminal");
-            }
-          }
-          return;
-        }
-        // On an ID-only reveal whose live summary has not arrived yet, reserve the paste's
-        // queue slot until summary metadata confirms whether this is an Antigravity terminal
-        // so an immediate multiline paste (or one containing `\x1b[201~`) cannot bypass
-        // bracketed-paste protection or delimiter sanitization (#431).
-        if (
-          readDriverKindPending() &&
-          (text.includes("\n") || text.includes("\r") || text.includes(BRACKETED_PASTE_END))
-        ) {
+        if (pasteTerminalText(text, true)) {
           event.preventDefault();
           event.stopPropagation();
-          if (!replyGuard.acceptInput() || inputBlocked()) return;
-          terminal.clearSelection();
-          terminal.scrollToBottom();
-          const generation = readTerminalGeneration();
-          const fallback = { remaining: 0, message: "Failed to paste into terminal" };
-          inputBinding.pendingFallbacks.push(fallback);
-          const removeFallback = () => {
-            const index = inputBinding.pendingFallbacks.indexOf(fallback);
-            if (index !== -1) {
-              inputBinding.pendingFallbacks.splice(index, 1);
-            }
-          };
-          const fill = inputScheduler.reserve(inputOrigin(text));
-          let settled = false;
-          let pendingEntry: {
-            resolve: (kind: ProviderDriverKind | null) => void;
-            cancel: () => void;
-          } | null = null;
-          const removePendingEntry = () => {
-            if (!pendingEntry) return;
-            const index = pendingDriverKindPastesRef.current.indexOf(pendingEntry);
-            if (index !== -1) {
-              pendingDriverKindPastesRef.current.splice(index, 1);
-            }
-            pendingEntry = null;
-          };
-          const finish = (resolved: ProviderDriverKind | null) => {
-            if (settled) return;
-            settled = true;
-            removePendingEntry();
-            window.clearTimeout(timer);
-            pendingIdentityPasteTimers.delete(timer);
-            if (disposed || inputBlocked() || readTerminalGeneration() !== generation) {
-              removeFallback();
-              fill(null);
-              return;
-            }
-            const bracketed = terminal.modes.bracketedPasteMode;
-            let payload: string;
-            if (resolved === "antigravity") {
-              payload =
-                prepareAntigravityTextPaste(text, bracketed) ??
-                (bracketed
-                  ? `${BRACKETED_PASTE_START}${text.replace(/\r\n|\n/g, "\r")}${BRACKETED_PASTE_END}`
-                  : text.replace(/\r\n|\n/g, "\r"));
-            } else {
-              const normalized = text.replace(/\r\n|\n/g, "\r");
-              payload = bracketed
-                ? `${BRACKETED_PASTE_START}${normalized}${BRACKETED_PASTE_END}`
-                : normalized;
-            }
-            if (payload.length > 0) {
-              fallback.remaining = payload.length;
-              fill(payload);
-            } else {
-              removeFallback();
-              fill(null);
-            }
-          };
-          const cancel = () => {
-            if (settled) return;
-            settled = true;
-            removePendingEntry();
-            removeFallback();
-            window.clearTimeout(timer);
-            pendingIdentityPasteTimers.delete(timer);
-            fill(null);
-          };
-          const timer = window.setTimeout(() => {
-            if (readDriverKindPending()) {
-              cancel();
-              if (!disposed) {
-                writeSystemMessage(
-                  terminal,
-                  "Paste cancelled because terminal identity did not arrive in time. Retry pasting.",
-                );
-              }
-              return;
-            }
-            finish(readDriverKind());
-          }, 1500);
-          pendingIdentityPasteTimers.add(timer);
-          pendingEntry = { resolve: finish, cancel };
-          pendingDriverKindPastesRef.current.push(pendingEntry);
         }
         return;
       }
