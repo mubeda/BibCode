@@ -8,7 +8,7 @@ import * as Arbitrary from "effect/Arbitrary";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as SchemaAST from "effect/SchemaAST";
+import * as SchemaAST from "effect/SchemaAST";
 
 import {
   OrchestrationDispatchCommandError,
@@ -16,12 +16,21 @@ import {
   OrchestrationReadModel,
   ORCHESTRATION_WS_METHODS,
 } from "./orchestration.ts";
-import { WS_METHODS, WsRpcGroup } from "./rpc.ts";
+import {
+  WS_METHODS,
+  WsOrchestrationDispatchCommandRpc,
+  WsOrchestrationGenerateThreadTitleRpc,
+  WsRpcGroup,
+} from "./rpc.ts";
 import {
   ServerProcessDiagnosticsResult,
   ServerProcessResourceHistoryResult,
   ServerSignalProcessInput,
 } from "./server.ts";
+
+const decodeDispatchErrorUnion = Schema.decodeUnknownSync(
+  WsOrchestrationDispatchCommandRpc.errorSchema,
+);
 
 const StreamSchemaTypeId = "~effect/rpc/RpcSchema/StreamSchema";
 const decodeProcessDiagnostics = Schema.decodeUnknownSync(ServerProcessDiagnosticsResult);
@@ -486,5 +495,53 @@ describe("Rust RPC fixture parity", () => {
       message: "Transient transport error",
     });
     expect(plain.pendingRequestDisposition).toBeUndefined();
+  });
+
+  it("keeps orchestration.dispatchCommand and generateThreadTitle error tags in parity with orchestrationErrorTags.json (#478)", () => {
+    const extractTags = (ast: SchemaAST.AST): ReadonlyArray<string> => {
+      const encoded = SchemaAST.toEncoded(ast);
+      if (encoded._tag === "Union") {
+        return encoded.types.flatMap(extractTags);
+      }
+      if (encoded._tag === "Objects") {
+        const tagProp = encoded.propertySignatures.find((prop) => prop.name === "_tag");
+        if (tagProp?.type._tag === "Literal" && typeof tagProp.type.literal === "string") {
+          return [tagProp.type.literal];
+        }
+      }
+      return [];
+    };
+
+    const contractTags = JSON.parse(
+      NodeFS.readFileSync(
+        NodePath.resolve(import.meta.dirname, "./orchestrationErrorTags.json"),
+        "utf8",
+      ),
+    ) as Record<string, ReadonlyArray<string>>;
+
+    expect(
+      Array.from(
+        new Set(extractTags(WsOrchestrationDispatchCommandRpc.errorSchema.ast)),
+      ).toSorted(),
+    ).toEqual(contractTags["orchestration.dispatchCommand"]);
+    expect(
+      Array.from(
+        new Set(extractTags(WsOrchestrationGenerateThreadTitleRpc.errorSchema.ast)),
+      ).toSorted(),
+    ).toEqual(contractTags["orchestration.generateThreadTitle"]);
+
+    expect(() =>
+      decodeDispatchErrorUnion({
+        _tag: "InvalidRequest",
+        method: "orchestration.dispatchCommand",
+        message: "workspace root does not exist: /missing",
+      }),
+    ).toThrow();
+    const decoded = decodeDispatchErrorUnion({
+      _tag: "OrchestrationDispatchCommandError",
+      message: "workspace root does not exist: /missing",
+    });
+    expect(decoded._tag).toBe("OrchestrationDispatchCommandError");
+    expect(decoded.message).toBe("workspace root does not exist: /missing");
   });
 });
