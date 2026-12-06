@@ -2308,6 +2308,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       mergeBlockedReason,
       rebaseBlockedReason: rebaseBlockedReason?.message ?? null,
       branchCreateBlockedReason,
+      sourceControlProvider,
     }),
     [
       branchCompareDisabledReason,
@@ -2324,6 +2325,7 @@ const GitManagerRepositorySurfaces = memo(function GitManagerRepositorySurfaces(
       rewriteDisabledReason,
       setUpstreamDisabledReason,
       snapshot?.defaultBranch,
+      sourceControlProvider,
       stashMergeDisabledReason,
     ],
   );

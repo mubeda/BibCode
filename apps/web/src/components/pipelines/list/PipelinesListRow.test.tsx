@@ -245,4 +245,37 @@ describe("PipelinesListRow columns", () => {
       expect(row.querySelector('li[aria-hidden="true"]')).toBeNull();
     });
   });
+
+  it("renders provider-aware change-request badge copy for GitHub and GitLab (#482)", () => {
+    const renderWithProvider = (provider: "github" | "gitlab") => {
+      act(() =>
+        root.render(
+          <PipelineActions.Provider
+            scope={scope}
+            provider={provider}
+            revision={1}
+            onSettled={vi.fn()}
+          >
+            <PipelinesListRow
+              row={{ ...pipelineRow, badges: ["merge_request"] }}
+              provider={provider}
+              scope={scope}
+              projectRef={projectRef}
+              mutationsDisabledReason={null}
+              repositoryPermission="write"
+            />
+          </PipelineActions.Provider>,
+        ),
+      );
+      return node.querySelector<HTMLElement>('[role="row"]')!;
+    };
+
+    const githubRow = renderWithProvider("github");
+    expect(githubRow.textContent).toContain("pull request");
+    expect(githubRow.textContent).not.toContain("merge request");
+
+    const gitlabRow = renderWithProvider("gitlab");
+    expect(gitlabRow.textContent).toContain("merge request");
+    expect(gitlabRow.textContent).not.toContain("pull request");
+  });
 });
