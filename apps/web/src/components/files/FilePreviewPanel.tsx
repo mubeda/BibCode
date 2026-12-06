@@ -1358,20 +1358,55 @@ export default function FilePreviewPanel({
       setNonSourceMatchCount(0);
       return;
     }
-    const result = activeRichEditor.setFind?.(findQuery, findActiveIndex);
-    const count = result?.count ?? 0;
-    setNonSourceMatchCount(count);
-    if (result && result.count > 0) {
-      activeRichEditor.scrollToFindMatch?.(result.activeIndex);
+    const existing = activeRichEditor.getFindState?.();
+    const needsSync =
+      !existing ||
+      existing.query !== findQuery ||
+      existing.activeIndex !== findActiveIndex ||
+      findHandles.lastScrolledStepSeq !== findStepSeq;
+    if (needsSync) {
+      const result = activeRichEditor.setFind?.(findQuery, findActiveIndex);
+      const count = result?.count ?? 0;
+      const nextActive = result?.activeIndex ?? 0;
+      setFindState((prev) =>
+        prev.nonSourceMatchCount === count && prev.activeIndex === nextActive
+          ? prev
+          : { ...prev, nonSourceMatchCount: count, activeIndex: nextActive },
+      );
+      if (result && result.count > 0 && findHandles.lastScrolledStepSeq !== findStepSeq) {
+        findHandles.lastScrolledStepSeq = findStepSeq;
+        activeRichEditor.scrollToFindMatch?.(result.activeIndex);
+      }
     }
     const unsubscribe = activeRichEditor.subscribe(() => {
-      const latestCount = activeRichEditor.getFindCount?.() ?? 0;
-      setNonSourceMatchCount(latestCount);
+      const latest = activeRichEditor.getFindState?.() ?? {
+        query: findQuery,
+        count: activeRichEditor.getFindCount?.() ?? 0,
+        activeIndex: findActiveIndex,
+      };
+      setFindState((prev) =>
+        prev.nonSourceMatchCount === latest.count && prev.activeIndex === latest.activeIndex
+          ? prev
+          : {
+              ...prev,
+              nonSourceMatchCount: latest.count,
+              activeIndex: latest.activeIndex,
+            },
+      );
     });
     return () => {
       unsubscribe();
     };
-  }, [activeFindSurface, activeRichEditor, findActiveIndex, findQuery, findStepSeq, showFindBar]);
+  }, [
+    activeFindSurface,
+    activeRichEditor,
+    findActiveIndex,
+    findHandles,
+    findQuery,
+    findStepSeq,
+    setNonSourceMatchCount,
+    showFindBar,
+  ]);
 
   useEffect(() => {
     if (!activeRichEditor) return;

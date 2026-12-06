@@ -12,6 +12,13 @@ const testSchema = new Schema({
   nodes: {
     doc: { content: "block+" },
     paragraph: { group: "block", content: "inline*" },
+    details: {
+      group: "block",
+      content: "detailsSummary detailsContent",
+      attrs: { open: { default: false } },
+    },
+    detailsSummary: { content: "inline*" },
+    detailsContent: { content: "block+" },
     hardBreak: { group: "inline", inline: true, selectable: false },
     text: { group: "inline" },
   },
@@ -95,5 +102,62 @@ describe("fileFindProseMirror", () => {
     const matches = collectProseMirrorMatches(doc, "foo");
     expect(matches).toHaveLength(1);
     expect(doc.textBetween(matches[0]!.from, matches[0]!.to)).toBe("foo");
+  });
+
+  it("skips closed detailsContent while searching detailsSummary, and preserves the active match when toggling details (#476)", () => {
+    const detailsPos = 10; // paragraph "needle 1" is size 10 (1 + 8 + 1)
+    const doc = testSchema.node("doc", null, [
+      testSchema.node("paragraph", null, [testSchema.text("needle 1")]),
+      testSchema.node("details", { open: false }, [
+        testSchema.node("detailsSummary", null, [testSchema.text("Summary needle")]),
+        testSchema.node("detailsContent", null, [
+          testSchema.node("paragraph", null, [testSchema.text("Hidden needle body")]),
+        ]),
+      ]),
+      testSchema.node("paragraph", null, [testSchema.text("needle 3")]),
+    ]);
+
+    // Closed details: matches paragraph 1, summary, and paragraph 3 — NOT hidden detailsContent.
+    const closedMatches = collectProseMirrorMatches(doc, "needle");
+    expect(closedMatches).toHaveLength(3);
+    expect(closedMatches.map((m) => doc.textBetween(m.from, m.to))).toEqual([
+      "needle",
+      "needle",
+      "needle",
+    ]);
+
+    const plugin = createFileFindProseMirrorPlugin();
+    let state = EditorState.create({ doc, plugins: [plugin] });
+    // Focus match index 2 ("needle 3", after the closed details block).
+    state = state.apply(
+      state.tr.setMeta(FILE_FIND_PROSEMIRROR_PLUGIN_KEY, {
+        query: "needle",
+        activeIndex: 2,
+      }),
+    );
+    const beforeOpen = FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(state)!;
+    expect(beforeOpen.matches).toHaveLength(3);
+    expect(beforeOpen.activeIndex).toBe(2);
+    const activeBeforePos = beforeOpen.matches[2]!.from;
+
+    // Open details: now 4 visible matches, and activeIndex shifts from 2 -> 3 to stay on "needle 3".
+    state = state.apply(state.tr.setNodeMarkup(detailsPos, undefined, { open: true }));
+    const afterOpen = FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(state)!;
+    expect(afterOpen.matches).toHaveLength(4);
+    expect(afterOpen.activeIndex).toBe(3);
+    expect(afterOpen.matches[afterOpen.activeIndex]!.from).toBe(activeBeforePos);
+
+    // Move active match onto the body match inside details (index 2), then close details.
+    state = state.apply(
+      state.tr.setMeta(FILE_FIND_PROSEMIRROR_PLUGIN_KEY, {
+        query: "needle",
+        activeIndex: 2,
+      }),
+    );
+    state = state.apply(state.tr.setNodeMarkup(detailsPos, undefined, { open: false }));
+    const afterClose = FILE_FIND_PROSEMIRROR_PLUGIN_KEY.getState(state)!;
+    expect(afterClose.matches).toHaveLength(3);
+    expect(afterClose.activeIndex).toBe(2);
+    expect(afterClose.matches[afterClose.activeIndex]!.from).toBe(activeBeforePos);
   });
 });
