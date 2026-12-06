@@ -76,8 +76,19 @@ pub async fn desktop_preview_create_tab(
 ) -> Result<bool, String> {
     crate::box_desktop_command(async move {
         let tunnel = tunnel.unwrap_or(false);
-        run_on_worker(move || host::create_tab(&app, &tab_id, environment_id.as_deref(), tunnel))
-            .await
+        let tab_id_for_log = tab_id.clone();
+        let result = run_on_worker(move || {
+            host::create_tab(&app, &tab_id, environment_id.as_deref(), tunnel)
+        })
+        .await;
+        if let Err(ref error) = result {
+            tracing::warn!(
+                tab_id = %tab_id_for_log,
+                error = %error,
+                "desktop preview tab creation failed"
+            );
+        }
+        result
     })
     .await
 }
