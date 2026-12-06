@@ -8,6 +8,7 @@
  * data-testid / aria-label) and invoke them directly with fake events, which
  * exercises the component's callback bodies without a DOM.
  */
+import { fileManagerLabel } from "./preview/fileExplorerLabel";
 import {
   ENV_MAIN,
   ENV_REMOTE,
@@ -2631,6 +2632,83 @@ staticDescribe("thread context menu", () => {
   });
 
   it.each([
+    ["MacIntel", "Finder"],
+    ["Win32", "File Explorer"],
+    ["Linux x86_64", "File Manager"],
+  ])(
+    "uses the platform file manager name (%s -> %s) in thread/project Open in menus and error toasts (#480)",
+    async (platform, expectedLabel) => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(globalThis.navigator, "platform");
+      Object.defineProperty(globalThis.navigator, "platform", {
+        configurable: true,
+        value: platform,
+      });
+      try {
+        baseScenario();
+        h.state.serverConfigs.set(ENV_MAIN, {
+          availableEditors: ["vscode"],
+          environment: { capabilities: { worktreeCatalog: true } },
+        });
+        const openInFileManager = vi.fn(async () => Promise.reject(new Error("launch failed")));
+        (globalThis.window as unknown as Record<string, unknown>)["desktopBridge"] = {
+          openInFileManager,
+        };
+        render(<Sidebar />);
+        fakeLocalApi();
+
+        let threadOpenInLabel: string | undefined;
+        h.spies.contextMenuShow.mockImplementationOnce(
+          async (
+            items: Array<{ id: string; children?: Array<{ id: string; label?: string }> }>,
+          ) => {
+            threadOpenInLabel = items
+              .find((item) => item.id === "open-in")
+              ?.children?.find((child) => child.id === "open-in:file-explorer")?.label;
+            return "open-in:file-explorer";
+          },
+        );
+        const threadRow = mustFindProps(
+          byTestId("thread-row-thread-active"),
+          "active worktree row",
+        );
+        invoke(threadRow, "onContextMenu", mouseEvent());
+        await flush();
+
+        expect(threadOpenInLabel).toBe(expectedLabel);
+        expect(h.spies.toastAdd).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "error",
+            title: `Unable to open ${expectedLabel}`,
+          }),
+        );
+
+        let projectOpenInLabel: string | undefined;
+        h.spies.contextMenuShow.mockImplementationOnce(
+          async (
+            items: Array<{ id: string; children?: Array<{ id: string; label?: string }> }>,
+          ) => {
+            projectOpenInLabel = items
+              .find((item) => item.id === "open-in")
+              ?.children?.find((child) => child.id === "open-in:file-explorer")?.label;
+            return null;
+          },
+        );
+        const primaryRow = mustFindProps(byTestId("primary-card-project-a"), "primary card");
+        invoke(primaryRow, "onContextMenu", mouseEvent());
+        await flush();
+        expect(projectOpenInLabel).toBe(expectedLabel);
+      } finally {
+        h.spies.contextMenuShow.mockReset();
+        if (originalPlatform) {
+          Object.defineProperty(globalThis.navigator, "platform", originalPlatform);
+        } else {
+          delete (globalThis.navigator as { platform?: string }).platform;
+        }
+      }
+    },
+  );
+
+  it.each([
     [new Error("finder unavailable"), "finder unavailable"],
     ["opaque failure", "An unexpected error occurred."],
   ])("reports File Explorer launch failures", async (rejection, description) => {
@@ -2650,7 +2728,7 @@ staticDescribe("thread context menu", () => {
     expect(h.spies.toastAdd).toHaveBeenCalledWith(
       expect.objectContaining({
         type: "error",
-        title: "Unable to open File Explorer",
+        title: `Unable to open ${fileManagerLabel(typeof navigator === "undefined" ? "" : navigator.platform)}`,
         description,
       }),
     );

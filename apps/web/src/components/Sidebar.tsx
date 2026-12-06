@@ -27,6 +27,7 @@ import { selectHostThreadForProjectSurface } from "./pullRequests/openBesideThre
 import { useRightPanelStore } from "../rightPanelStore";
 import { ProjectFavicon } from "./ProjectFavicon";
 import { CreateWorktreeDialog } from "./CreateWorktreeDialog";
+import { fileManagerLabel } from "./preview/fileExplorerLabel";
 import { useAtomValue } from "@effect/atom-react";
 import { autoAnimate } from "@formkit/auto-animate";
 import React, {
@@ -2052,9 +2053,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     try {
       await bridge(path, true);
     } catch (error) {
+      const label = fileManagerLabel(typeof navigator === "undefined" ? "" : navigator.platform);
       toastManager.add({
         type: "error",
-        title: "Unable to open File Explorer",
+        title: `Unable to open ${label}`,
         description: error instanceof Error ? error.message : "An unexpected error occurred.",
       });
     }
@@ -3201,7 +3203,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       const openInChildren = workspaceActionsAvailable
         ? [
             ...(canOpenInFileExplorer
-              ? [{ id: "open-in:file-explorer", label: "File Explorer" }]
+              ? [
+                  {
+                    id: "open-in:file-explorer",
+                    label: fileManagerLabel(
+                      typeof navigator === "undefined" ? "" : navigator.platform,
+                    ),
+                  },
+                ]
               : []),
             ...openInEditorOptions.map((editor) => ({
               id: `open-in:${editor.id}`,
@@ -3450,7 +3459,14 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
             : false;
         const openInChildren = [
           ...(canOpenInFileExplorer
-            ? [{ id: "open-in:file-explorer", label: "File Explorer" }]
+            ? [
+                {
+                  id: "open-in:file-explorer",
+                  label: fileManagerLabel(
+                    typeof navigator === "undefined" ? "" : navigator.platform,
+                  ),
+                },
+              ]
             : []),
           ...openInEditorOptions.map((editor) => ({
             id: `open-in:${editor.id}`,
