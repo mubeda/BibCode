@@ -282,6 +282,10 @@ describe("cross-platform CI contract", () => {
         names.indexOf("Install Tauri Linux dependencies"),
       );
       expect(guardStep?.run).toContain("/swapfile-ci");
+      expect(guardStep?.run).toContain("/sys/module/zswap/parameters");
+      expect(guardStep?.run).toContain("max_pool_percent");
+      expect(guardStep?.run).toContain("shrinker_enabled");
+      expect(guardStep?.run).toContain("::warning::zswap unavailable");
       expect(guardStep?.run).toContain("earlyoom -m 5 -s 50");
       expect(guardStep?.run).toContain("Runner\\.Listener");
       expect(guardStep?.run).toContain("Runner\\.Worker");
@@ -302,10 +306,15 @@ describe("cross-platform CI contract", () => {
     const ciSteps = ciTestJob.steps ?? [];
     const ciNames = ciSteps.map((step) => step.name);
     const ciGuardStep = ciSteps.find((step) => step.name === "Configure CI swap and OOM guard");
+    const ciMemLogStep = ciSteps.find((step) => step.name === "Log runner memory before tests");
     expect(ciGuardStep?.env?.RUST_CACHE_HIT).toContain("steps.rust_cache.outputs.cache-hit");
     expect(ciGuardStep?.run).toContain("ci/test-telemetry");
     expect(ciGuardStep?.run).toContain("state=success");
     expect(ciGuardStep?.run).toContain("TARGET_INIT_MB");
+    expect(ciGuardStep?.run).toContain("CLOUD_VENDOR");
+    expect(ciGuardStep?.run).toContain("Zswapped:");
+    expect(ciMemLogStep?.run).toContain("lsblk");
+    expect(ciMemLogStep?.run).toContain("df -h");
 
     const expectedCiServerBuilds = [
       {

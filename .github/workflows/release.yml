@@ -134,6 +134,15 @@ jobs:
             sudo mkswap /swapfile-ci
             sudo swapon /swapfile-ci
           fi
+          z=/sys/module/zswap/parameters
+          if [[ -e $z/enabled ]]; then
+            for c in zstd lz4 lzo; do echo "$c" | sudo tee "$z/compressor" >/dev/null 2>&1 && break; done
+            echo zsmalloc | sudo tee "$z/zpool" >/dev/null 2>&1 || true
+            echo 35 | sudo tee "$z/max_pool_percent" >/dev/null
+            [[ -e $z/shrinker_enabled ]] && echo N | sudo tee "$z/shrinker_enabled" >/dev/null
+            echo Y | sudo tee "$z/enabled" >/dev/null
+          fi
+          [[ "$(cat "$z/enabled" 2>/dev/null)" == Y ]] || echo "::warning::zswap unavailable; rustc swap spill goes to disk"
           sudo systemctl stop earlyoom 2>/dev/null || true
           sudo sh -c "nohup earlyoom -m 5 -s 50 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
@@ -143,6 +152,7 @@ jobs:
               {
                 date -u +"=== %Y-%m-%dT%H:%M:%SZ ==="
                 free -m
+                grep -E "^(Zswap|Zswapped):" /proc/meminfo 2>/dev/null || true
                 ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
               } >> /tmp/ci-memory.log 2>&1
               sleep 15
