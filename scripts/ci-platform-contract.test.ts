@@ -263,6 +263,39 @@ describe("cross-platform CI contract", () => {
     }
   });
 
+  it("configures swap headroom, earlyoom containment, and memory reporting in CI and release preflight", () => {
+    for (const [path, job] of [
+      [CI_WORKFLOW_PATH, "test"],
+      [RELEASE_WORKFLOW_PATH, "preflight"],
+    ] as const) {
+      const { workflow } = readWorkflow(path);
+      const steps = requireJob(workflow, job).steps ?? [];
+      const names = steps.map((step) => step.name);
+      const aptStep = steps.find((step) => step.name === "Install Tauri Linux dependencies");
+      const guardStep = steps.find((step) => step.name === "Configure CI swap and OOM guard");
+      const reportStep = steps.find((step) => step.name === "Memory and OOM guard report");
+
+      expect(aptStep?.run, `${path}:${job}`).toContain("earlyoom");
+      expect(names.indexOf("Configure CI swap and OOM guard")).toBeGreaterThan(
+        names.indexOf("Install Tauri Linux dependencies"),
+      );
+      expect(guardStep?.run).toContain("/swapfile-ci");
+      expect(guardStep?.run).toContain("earlyoom");
+      expect(guardStep?.run).toContain("Runner\\.Listener");
+      expect(guardStep?.run).toContain("Runner\\.Worker");
+      expect(guardStep?.run).toContain("/tmp/ci-memory.log");
+      expect(reportStep?.if).toBe("always()");
+      expect(reportStep?.run).toContain("/tmp/earlyoom.log");
+      expect(reportStep?.run).toContain("/tmp/ci-memory.log");
+    }
+
+    const { workflow: ciWorkflow } = readWorkflow(CI_WORKFLOW_PATH);
+    const serverTestStep = requireJob(ciWorkflow, "test").steps?.find(
+      (step) => step.name === "Test server Rust",
+    );
+    expect(serverTestStep?.["timeout-minutes"]).toBe(45);
+  });
+
   it("uses default Rust harness threads in standard package and CI commands", () => {
     const serverPackage = JSON.parse(NodeFS.readFileSync(SERVER_PACKAGE_JSON_PATH, "utf8")) as {
       readonly scripts: Record<string, string>;

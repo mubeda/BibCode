@@ -810,7 +810,11 @@ test binary fills the hosted runner's disk, which shows as
 fix the workflow instead of retrying. Right after Checkout, both jobs also
 remove unused preinstalled toolchains and prune Docker images, then fail if
 `/` has less than 30 GiB free: a 72 GB cow-root left about 12 GB free before
-the Rust test build (CI run 41968272427), while a 145 GB root was enough.
+the Rust test build (CI run 41968272427), while a 145 GB root was enough. Both
+jobs also configure an 8 GiB `/swapfile-ci` swapfile, run `earlyoom` protecting
+the GitHub Actions runner processes (`Runner.Listener` / `Runner.Worker`) so
+peak Rust link or test memory pressure fails the step cleanly with logs intact,
+and emit an always-run memory and `earlyoom` report after `Test`.
 
 After publication, check latest through the REST endpoint. `isLatest` is not a
 supported `gh release view --json` field:

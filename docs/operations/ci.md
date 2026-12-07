@@ -94,12 +94,17 @@ the merge.
   15 at p90 over those runs) plus 26 minutes for the hosted apt mirror, which
   stretched the Tauri dependency install from 30 seconds to 20-25 minutes on
   pull request 177, with a few minutes for a cold-cache Clippy.
-- **Test** logs available runner memory (`free -m` / `swapon --show`) and then
+- **Test** installs `earlyoom`, enables an 8 GiB `/swapfile-ci` swapfile,
+  starts `earlyoom` (configured to avoid `Runner.Listener` / `Runner.Worker` and
+  prefer build/test processes so OOM spikes fail the step with logs intact
+  rather than dropping the hosted runner) alongside a 60-second memory/top-RSS
+  sampler, logs available runner memory (`free -m` / `swapon --show`), and then
   runs every workspace package `test` script serially across five explicit
-  steps on Ubuntu 24.04 (`@bibcode/desktop`, `bibcode`, workspace packages via
-  `vp run --concurrency-limit 1`, `@bibcode/web` with CI Vitest capped to 1
-  worker fork and `--max-old-space-size=3072`, and `@bibcode/scripts`), followed
-  by `cargo test -p bibcode-updater-verifier -j 2`. Splitting the workspace
+  steps on Ubuntu 24.04 (`@bibcode/desktop`, `bibcode` with a 45-minute step
+  timeout, workspace packages via `vp run --concurrency-limit 1`, `@bibcode/web`
+  with CI Vitest capped to 1 worker fork and `--max-old-space-size=3072`, and
+  `@bibcode/scripts`), followed by an always-run disk and memory/OOM report and
+  `cargo test -p bibcode-updater-verifier -j 2`. Splitting the workspace
   package runs into dedicated steps preserves per-suite timings and isolates
   which phase fails if a hosted runner dies. The package scripts already run
   the `bibcode-server` and `bibcode-desktop` suites; the updater verifier is the

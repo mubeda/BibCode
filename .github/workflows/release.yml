@@ -120,7 +120,35 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             xdg-utils \
-            patchelf
+            patchelf \
+            earlyoom
+
+      # Add 8 GiB of swap headroom and run earlyoom protecting the Actions
+      # runner processes so peak Rust link/test memory spikes kill build
+      # processes cleanly (preserving step logs) instead of losing the runner.
+      - name: Configure CI swap and OOM guard
+        run: |
+          if [[ ! -f /swapfile-ci ]]; then
+            sudo fallocate -l 8G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=8192 status=none
+            sudo chmod 600 /swapfile-ci
+            sudo mkswap /swapfile-ci
+            sudo swapon /swapfile-ci
+          fi
+          sudo systemctl stop earlyoom 2>/dev/null || true
+          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sleep 1
+          sudo kill -0 "$(cat /tmp/earlyoom.pid)"
+          nohup bash -c '
+            while true; do
+              {
+                date -u +"=== %Y-%m-%dT%H:%M:%SZ ==="
+                free -m
+                ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
+              } >> /tmp/ci-memory.log 2>&1
+              sleep 60
+            done
+          ' </dev/null >/dev/null 2>&1 &
+          echo $! > /tmp/ci-memory.pid
 
       - id: release_meta
         name: Resolve release version
@@ -254,6 +282,27 @@ jobs:
       - name: Test
         if: steps.release_meta.outputs.validate_only != 'true' && steps.ci_tests.outputs.green != 'true'
         run: vp run -r --concurrency-limit 1 test
+
+      - name: Memory and OOM guard report
+        if: always()
+        run: |
+          if [[ -f /tmp/ci-memory.pid ]]; then
+            kill "$(cat /tmp/ci-memory.pid)" 2>/dev/null || true
+          fi
+          if [[ -f /tmp/earlyoom.pid ]]; then
+            sudo kill "$(cat /tmp/earlyoom.pid)" 2>/dev/null || true
+          fi
+          echo "=== Final memory and swap ==="
+          free -m
+          swapon --show || true
+          echo "=== earlyoom log ==="
+          if [[ -f /tmp/earlyoom.log ]]; then
+            tail -n 80 /tmp/earlyoom.log
+          fi
+          echo "=== Memory and top-RSS samples (tail) ==="
+          if [[ -f /tmp/ci-memory.log ]]; then
+            tail -n 120 /tmp/ci-memory.log
+          fi
 
       - id: previous_tag
         name: Resolve previous release tag
