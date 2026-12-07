@@ -135,7 +135,7 @@ jobs:
             sudo swapon /swapfile-ci
           fi
           sudo systemctl stop earlyoom 2>/dev/null || true
-          sudo sh -c "nohup earlyoom -m 5 -s 100 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sudo sh -c "nohup earlyoom -m 5 -s 50 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
           nohup bash -c '

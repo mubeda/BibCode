@@ -282,7 +282,7 @@ describe("cross-platform CI contract", () => {
         names.indexOf("Install Tauri Linux dependencies"),
       );
       expect(guardStep?.run).toContain("/swapfile-ci");
-      expect(guardStep?.run).toContain("earlyoom -m 5 -s 100");
+      expect(guardStep?.run).toContain("earlyoom -m 5 -s 50");
       expect(guardStep?.run).toContain("Runner\\.Listener");
       expect(guardStep?.run).toContain("Runner\\.Worker");
       expect(guardStep?.run).toContain("provjobd.*");
@@ -302,8 +302,10 @@ describe("cross-platform CI contract", () => {
     const ciSteps = ciTestJob.steps ?? [];
     const ciNames = ciSteps.map((step) => step.name);
     const ciGuardStep = ciSteps.find((step) => step.name === "Configure CI swap and OOM guard");
+    expect(ciGuardStep?.env?.RUST_CACHE_HIT).toContain("steps.rust_cache.outputs.cache-hit");
     expect(ciGuardStep?.run).toContain("ci/test-telemetry");
     expect(ciGuardStep?.run).toContain("state=success");
+    expect(ciGuardStep?.run).toContain("TARGET_INIT_MB");
 
     const expectedCiServerBuilds = [
       {

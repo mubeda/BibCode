@@ -95,13 +95,15 @@ the merge.
   stretched the Tauri dependency install from 30 seconds to 20-25 minutes on
   pull request 177, with a few minutes for a cold-cache Clippy.
 - **Test** installs `earlyoom`, enables an 8 GiB `/swapfile-ci` swapfile,
-  starts `earlyoom` (`-m 5 -s 100`, triggering purely on available RAM while
-  avoiding `Runner.Listener`, `Runner.Worker`, and `provjobd.*` and preferring
-  build/test processes so OOM spikes fail the step with logs intact rather than
-  dropping the hosted runner) alongside a 15-second memory/top-RSS sampler that
-  also publishes a non-blocking `ci/test-telemetry` commit status every 30
-  seconds, logs available runner memory (`free -m` / `swapon --show`), and then
-  runs every workspace package `test` script serially across explicit steps on
+  starts `earlyoom` (`-m 5 -s 50`, triggering when available RAM drops to 5%
+  and free swap drops to 50% while avoiding `Runner.Listener`, `Runner.Worker`,
+  and `provjobd.*` and preferring build/test processes so OOM spikes fail the
+  step with logs intact rather than dropping the hosted runner) alongside a
+  15-second memory/top-RSS sampler that also publishes a non-blocking
+  `ci/test-telemetry` commit status (including Rust cache hit and initial
+  `target/` size) every 30 seconds, logs available runner memory (`free -m` /
+  `swapon --show`), and then runs every workspace package `test` script serially
+  across explicit steps on
   Ubuntu 24.04 (`@bibcode/desktop`, pre-building `bibcode-server` `--lib`,
   `--bins`, and `--tests` at `-j 1` followed by an always-run
   `Server build memory report`, `bibcode` with a 30-minute step timeout,

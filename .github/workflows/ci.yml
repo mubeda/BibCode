@@ -228,7 +228,8 @@ jobs:
       # 10 GB Actions budget and evicted the Check and Test entries.
       # cache-on-failure publishes a compile that already ran when a later
       # step fails. A timeout cancellation still skips the post step.
-      - name: Cache Rust build output
+      - id: rust_cache
+        name: Cache Rust build output
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -263,6 +264,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEMETRY_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit || 'unknown' }}
         run: |
           if [[ ! -f /swapfile-ci ]]; then
             sudo fallocate -l 8G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=8192 status=none
@@ -271,9 +273,10 @@ jobs:
             sudo swapon /swapfile-ci
           fi
           sudo systemctl stop earlyoom 2>/dev/null || true
-          sudo sh -c "nohup earlyoom -m 5 -s 100 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sudo sh -c "nohup earlyoom -m 5 -s 50 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
+          export TARGET_INIT_MB=$(du -sm target 2>/dev/null | awk '{print $1}' || echo 0)
           nohup bash -c '
             tick=0
             while true; do
@@ -288,7 +291,7 @@ jobs:
                 read -r _ swap_total _ swap_free < <(free -m | grep "^Swap:") || true
                 read -r load1 _ < /proc/loadavg 2>/dev/null || true
                 read -r top_rss top_comm < <(ps -eo rss=,comm= --sort=-rss | head -n 1) || true
-                desc="t=$(date -u +%H:%M:%S) mem=${mem_avail}/${mem_total}M swap=${swap_free}/${swap_total}M load=${load1} top=${top_comm}:$(( ${top_rss:-0} / 1024 ))M"
+                desc="t=$(date -u +%H:%M:%S) c=${RUST_CACHE_HIT:-?} tgt=${TARGET_INIT_MB:-0}M mem=${mem_avail}/${mem_total}M swap=${swap_free}/${swap_total}M l=${load1} top=${top_comm}:$(( ${top_rss:-0} / 1024 ))M"
                 gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${TELEMETRY_SHA}" \
                   -f state=success \
                   -f context=ci/test-telemetry \
