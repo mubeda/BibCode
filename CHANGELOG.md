@@ -1,5 +1,41 @@
 # Changelog
 
+## [v0.20.0] - 2026-12-07
+
+BiBCode v0.20.0 introduces a redesigned Git Manager with multi-lane commit graphs, branch compare, Worktrees/Stash/Reflog tabs, Repo Overview, and Undo; adds in-file Find (`Mod+F`) across all Files editor modes, native desktop context menus and clipboard bridges (including Linux Wayland Edit actions), Windows UI-thread stack-overflow protection with PE stack-budget verification, Antigravity ACP HTTP MCP forwarding and isolated text generation, remote pairing diagnostics and provider usage consent controls, and fixes across orchestration, terminals, preview, command palette, and pipelines. This release includes PRs #457, #458, #467, #493, #494, #495, #496, #498, and #499 since v0.19.0.
+
+### Git Manager and Source Control
+
+- Redesigned Git Manager with a deterministic `--date-order` multi-lane commit graph, all ref pills, scope-keyed tips (`This branch` / `All branches` / `HEAD`), commit search, bounded three-dot branch comparison and range diffs, unified branch actions, Unified/Split/Wrap diff toolbars, Worktrees/Stash/Reflog tabs (with audited unadopted worktree removal), Repo Overview with batch Fetch/Pull/Push, confirmation-bound multi-step Undo, and keyboard-accessible command search. (#445)
+- Preserved partial file staging when committing from the Git Manager Commit tab, surfaced partial-stage row state, fixed Commit tab diff height and form overlap, kept Graph rows/ref pills/search usable at default panel widths, kept branch names readable alongside tinted ahead/behind badges, allowed dismissing failed operation banners, and used provider-aware Pull request / Merge request wording across Git Manager and Pipelines. (#471, #472, #482, #483, #488, #489, #490)
+- Source Control **Create/View MR** now opens inside the Pull Request tab with preserved draft state and distinct provider icons. (#450)
+
+### Files editor, Command Palette, and Preview
+
+- Added Find in file (`Mod+F` and toolbar button) across editable rich Markdown (TipTap), read-only rendered Markdown, and virtualized source views with rendered-to-source query continuity and a `Partial preview` indicator on >1 MB truncated files. (#463)
+- Kept the Files view toggle and Find button pinned while formatting controls scroll on narrow panels, preserved find focus across read-only/TipTap/truncated/tree surfaces, and synchronized closed `<details>` match counts between rich and read-only Markdown views. (#474, #475, #476)
+- Command Palette search now matches full action titles and multi-word queries while preserving keyword ranking. (#477)
+- Surfaced rejected desktop preview tab creation as a visible failed state with warning and Reload retry instead of an endless loading bar. (#485)
+
+### Desktop, Clipboard, and Windows Reliability
+
+- Eliminated Windows x64 and ARM64 `0xc00000fd` (`STATUS_STACK_OVERFLOW`) UI-thread IPC crashes by raising the Windows PE stack reserve to 8 MiB, boxing all async desktop commands and heavy startup seams, enforcing fail-closed PE stack-budget verification on Windows `--symbols` builds, and adding an isolated shipped-release Windows smoke harness. (#457)
+- Added a release-safe native WebView context-menu policy across main and preview windows on macOS, Windows, and Linux, plus native desktop clipboard text and image bridges (`desktop_bridge_write_clipboard_text`, `desktop_bridge_write_clipboard_image`) with user-visible error toasts on copy failure. (#464, #465, #466, #470)
+- Wired Linux Wayland desktop **Edit** menu actions (`Cut`, `Copy`, `Paste`, `Select All`) through `DesktopBridge` with a one-shot paste read gate, wired **Toggle Full Screen** in the **View** menu on Linux and Windows, and used platform-accurate file manager labels (`Finder` on macOS) in the Sidebar **Open in** menu. (#479, #480, #486)
+
+### Providers, Orchestration, Terminals, and Remote
+
+- Added remote pairing startup diagnostics, explicit per-provider usage consent controls, streaming bounded ACP oversized stdout handling, and hardened client connection storage and timeouts. (#444, #446, #447, #448)
+- Added Antigravity ACP HTTP MCP server forwarding, opt-in status-bar usage meter with consent persistence, and isolated server-side `agy` text generation for commit messages, PR descriptions, and thread titles. (#452, #453, #454, #455)
+- Recovered stuck approval and clarifying-question cards with wire-level `pendingRequestDisposition` (`staleRequestSettled`), emitted declared orchestration dispatch error tags so Add Project displays inline errors instead of raw schema errors, fixed colon-prefixed remote environment IDs (`wsl:`, `ssh:`) in scoped keys, and handled macOS mid-exit `EPERM` during supervised process stop. (#451, #456, #469, #473, #478, #481)
+- Added Chat and Terminal file context menus with keyboard menu anchoring to the link cell rect, fixed scaled terminal mirror wheel routing and binary PTY input, added Inbox unknown-row accounting, and passed `--allow-escape-sequences` (with fallback) when fetching GitHub Actions job logs. (#449, #461, #464, #465, #487, #491)
+- Claude AI Terminals keep status hooks on Claude Code up to 2.1.337 (verified with the live `PreToolUse` guard proof on build 2.1.337).
+
+### CI, Packaging, and Tests
+
+- Updated five stale packaged desktop UI E2E specs and provisioned Windows E2E fixture `AppData/Roaming` and `AppData/Local` directories. (#484, #492)
+- Hardened `CI / Test` and `Release / Preflight` on hosted `ubuntu-24.04` runners by splitting CI test and server build steps (`--lib`, `--bins`, `--tests` at `-j 1`), capping CI web Vitest to 1 worker fork, adding an 8 GiB swapfile backed by in-RAM compressed `zswap` and `earlyoom` runner-protection containment, and publishing live `ci/test-telemetry` plus runner memory and OOM diagnostics. (#494, #495, #496, #498, #499)
+
 ## [v0.19.0] - 2026-11-28
 
 BiBCode v0.19.0 adds interactive clarifying-questions cards across Claude, Codex, Cursor, and Antigravity chats, a fixed right-panel icon bar with lazy singletons and embedded project views, inline slash-skill chips and a workspace context strip in the composer, non-cancelling Antigravity turn steering and in-chat quota notices, atomic bracketed terminal pastes, pinned Settings navigation, and cleaner PR lookup and deleted-thread recovery. This release includes PR #436 since v0.18.1.
