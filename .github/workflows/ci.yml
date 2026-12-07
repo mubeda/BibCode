@@ -272,17 +272,34 @@ jobs:
             sudo mkswap /swapfile-ci
             sudo swapon /swapfile-ci
           fi
+          z=/sys/module/zswap/parameters
+          if [[ -e $z/enabled ]]; then
+            for c in zstd lz4 lzo; do echo "$c" | sudo tee "$z/compressor" >/dev/null 2>&1 && break; done
+            echo zsmalloc | sudo tee "$z/zpool" >/dev/null 2>&1 || true
+            echo 35 | sudo tee "$z/max_pool_percent" >/dev/null
+            [[ -e $z/shrinker_enabled ]] && echo N | sudo tee "$z/shrinker_enabled" >/dev/null
+            echo Y | sudo tee "$z/enabled" >/dev/null
+          fi
+          [[ "$(cat "$z/enabled" 2>/dev/null)" == Y ]] || echo "::warning::zswap unavailable; rustc swap spill goes to disk"
           sudo systemctl stop earlyoom 2>/dev/null || true
           sudo sh -c "nohup earlyoom -m 5 -s 50 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
           export TARGET_INIT_MB=$(du -sm target 2>/dev/null | awk '{print $1}' || echo 0)
+          raw_vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
+          case "$raw_vendor" in
+            *Amazon*) CLOUD_VENDOR="aws" ;;
+            *Microsoft*) CLOUD_VENDOR="azure" ;;
+            *) CLOUD_VENDOR="${raw_vendor//[^a-zA-Z0-9._-]/}"; CLOUD_VENDOR="${CLOUD_VENDOR:0:12}"; CLOUD_VENDOR="${CLOUD_VENDOR:-unknown}" ;;
+          esac
+          export CLOUD_VENDOR
           nohup bash -c '
             tick=0
             while true; do
               {
                 date -u +"=== %Y-%m-%dT%H:%M:%SZ ==="
                 free -m
+                grep -E "^(Zswap|Zswapped):" /proc/meminfo 2>/dev/null || true
                 ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
               } >> /tmp/ci-memory.log 2>&1
               if (( tick % 2 == 0 )) && [[ -n "${GH_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${TELEMETRY_SHA:-}" ]]; then
@@ -291,7 +308,11 @@ jobs:
                 read -r _ swap_total _ swap_free < <(free -m | grep "^Swap:") || true
                 read -r load1 _ < /proc/loadavg 2>/dev/null || true
                 read -r top_rss top_comm < <(ps -eo rss=,comm= --sort=-rss | head -n 1) || true
-                desc="t=$(date -u +%H:%M:%S) c=${RUST_CACHE_HIT:-?} tgt=${TARGET_INIT_MB:-0}M mem=${mem_avail}/${mem_total}M swap=${swap_free}/${swap_total}M l=${load1} top=${top_comm}:$(( ${top_rss:-0} / 1024 ))M"
+                zswap_kb=$(awk "/^Zswap:/ {print \$2}" /proc/meminfo 2>/dev/null || true)
+                zswapped_kb=$(awk "/^Zswapped:/ {print \$2}" /proc/meminfo 2>/dev/null || true)
+                zswap_mb=$(( ${zswap_kb:-0} / 1024 ))
+                zswapped_mb=$(( ${zswapped_kb:-0} / 1024 ))
+                desc="t=$(date -u +%H:%M:%S) v=${CLOUD_VENDOR:-?} c=${RUST_CACHE_HIT:-?} tgt=${TARGET_INIT_MB:-0}M mem=${mem_avail}/${mem_total}M swap=${swap_free}/${swap_total}M z=${zswap_mb}/${zswapped_mb}M l=${load1} top=${top_comm}:$(( ${top_rss:-0} / 1024 ))M"
                 gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${TELEMETRY_SHA}" \
                   -f state=success \
                   -f context=ci/test-telemetry \
@@ -304,7 +325,13 @@ jobs:
           echo $! > /tmp/ci-memory.pid
 
       - name: Log runner memory before tests
-        run: free -m && (swapon --show || true)
+        run: |
+          echo "vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || echo unknown)"
+          grep -H . /sys/module/zswap/parameters/{enabled,compressor,zpool,max_pool_percent,shrinker_enabled} 2>/dev/null || true
+          free -m
+          swapon --show || true
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS || true
+          df -h
 
       # One package test task at a time so rustc never competes with running
       # server or desktop suites, split into separate steps so each suite's
