@@ -95,16 +95,18 @@ the merge.
   stretched the Tauri dependency install from 30 seconds to 20-25 minutes on
   pull request 177, with a few minutes for a cold-cache Clippy.
 - **Test** installs `earlyoom`, enables an 8 GiB `/swapfile-ci` swapfile,
-  starts `earlyoom` (configured to avoid `Runner.Listener`, `Runner.Worker`, and
-  `provjobd.*` and prefer build/test processes so OOM spikes fail the step with
-  logs intact rather than dropping the hosted runner) alongside a 15-second
-  memory/top-RSS sampler, logs available runner memory (`free -m` /
-  `swapon --show`), and then runs every workspace package `test` script serially
-  across explicit steps on Ubuntu 24.04 (`@bibcode/desktop`, pre-building
-  `bibcode-server` test binaries at `-j 1` with a 35-minute step timeout and an
-  always-run `Server build memory report`, `bibcode` with a 30-minute step
-  timeout, workspace packages via `vp run --concurrency-limit 1`, `@bibcode/web`
-  with CI Vitest capped to 1 worker fork and `--max-old-space-size=3072`, and
+  starts `earlyoom` (`-m 5 -s 100`, triggering purely on available RAM while
+  avoiding `Runner.Listener`, `Runner.Worker`, and `provjobd.*` and preferring
+  build/test processes so OOM spikes fail the step with logs intact rather than
+  dropping the hosted runner) alongside a 15-second memory/top-RSS sampler that
+  also publishes a non-blocking `ci/test-telemetry` commit status every 30
+  seconds, logs available runner memory (`free -m` / `swapon --show`), and then
+  runs every workspace package `test` script serially across explicit steps on
+  Ubuntu 24.04 (`@bibcode/desktop`, pre-building `bibcode-server` `--lib`,
+  `--bins`, and `--tests` at `-j 1` followed by an always-run
+  `Server build memory report`, `bibcode` with a 30-minute step timeout,
+  workspace packages via `vp run --concurrency-limit 1`, `@bibcode/web` with CI
+  Vitest capped to 1 worker fork and `--max-old-space-size=3072`, and
   `@bibcode/scripts`), followed by an always-run disk and memory/OOM report and
   `cargo test -p bibcode-updater-verifier -j 2`. Splitting the workspace
   package runs into dedicated steps preserves per-suite timings and isolates
