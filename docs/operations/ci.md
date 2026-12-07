@@ -95,12 +95,14 @@ the merge.
   stretched the Tauri dependency install from 30 seconds to 20-25 minutes on
   pull request 177, with a few minutes for a cold-cache Clippy.
 - **Test** installs `earlyoom`, enables an 8 GiB `/swapfile-ci` swapfile,
-  starts `earlyoom` (configured to avoid `Runner.Listener` / `Runner.Worker` and
-  prefer build/test processes so OOM spikes fail the step with logs intact
-  rather than dropping the hosted runner) alongside a 60-second memory/top-RSS
-  sampler, logs available runner memory (`free -m` / `swapon --show`), and then
-  runs every workspace package `test` script serially across five explicit
-  steps on Ubuntu 24.04 (`@bibcode/desktop`, `bibcode` with a 45-minute step
+  starts `earlyoom` (configured to avoid `Runner.Listener`, `Runner.Worker`, and
+  `provjobd.*` and prefer build/test processes so OOM spikes fail the step with
+  logs intact rather than dropping the hosted runner) alongside a 15-second
+  memory/top-RSS sampler, logs available runner memory (`free -m` /
+  `swapon --show`), and then runs every workspace package `test` script serially
+  across explicit steps on Ubuntu 24.04 (`@bibcode/desktop`, pre-building
+  `bibcode-server` test binaries at `-j 1` with a 35-minute step timeout and an
+  always-run `Server build memory report`, `bibcode` with a 30-minute step
   timeout, workspace packages via `vp run --concurrency-limit 1`, `@bibcode/web`
   with CI Vitest capped to 1 worker fork and `--max-old-space-size=3072`, and
   `@bibcode/scripts`), followed by an always-run disk and memory/OOM report and
@@ -117,10 +119,10 @@ the merge.
   preinstalled toolchains (Android, .NET, GHC, Boost, CodeQL) and prunes Docker
   images, then fails if `/` has less than 30 GiB free: hosted runners vary from
   about 72 GB to 145 GB cow-roots, and a 12 GB `target` still needs that
-  headroom even with `CARGO_PROFILE_TEST_STRIP: symbols`. Its 70-minute job
-  budget is the package suites' 42 minutes at p90 over 27 green runs, about 3
-  minutes for setup, the verifier and SSH, and the 21-minute apt stall seen on
-  pull request 65.
+  headroom even with `CARGO_PROFILE_TEST_STRIP: symbols`. Its 90-minute job
+  budget covers the `-j 1` server test pre-build, the serialized package suites
+  (about 59 minutes with 1-worker CI web tests), setup/verifier/SSH, and hosted
+  apt mirror stalls.
   Test-owned deadlines stay unchanged. The `-j 2` bound limits concurrent Cargo compilation jobs; Rust
   test binaries use the default parallel harness threads. Exact subprocess
   tests may still select `--test-threads=1` inside an isolated child process

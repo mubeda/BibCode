@@ -39,11 +39,11 @@ jobs:
     name: Preflight
     runs-on: ubuntu-24.04
     # A cold publication preflight compiles the full Rust workspace through
-    # `vp run test`; v0.5.9 approval runs reached both the old 30-minute and
-    # 45-minute watchdogs with no failing test. Keep every gate and allow the
-    # measured hosted-runner variance; the serialized test graph below trades
-    # some wall-clock for tests that no longer share the CPU with rustc.
-    timeout-minutes: 60
+    # `vp run test` (with bibcode-server test binaries pre-built at `-j 1`);
+    # v0.5.9 approval runs reached both the old 30-minute and 45-minute
+    # watchdogs with no failing test. Keep every gate and allow the measured
+    # hosted-runner variance.
+    timeout-minutes: 90
     # checks and actions: read let "Find CI Test result" read CI's Test check
     # for this commit. The job keeps the workflow's read-only contents scope.
     permissions:
@@ -135,7 +135,7 @@ jobs:
             sudo swapon /swapfile-ci
           fi
           sudo systemctl stop earlyoom 2>/dev/null || true
-          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
           nohup bash -c '
@@ -145,7 +145,7 @@ jobs:
                 free -m
                 ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
               } >> /tmp/ci-memory.log 2>&1
-              sleep 60
+              sleep 15
             done
           ' </dev/null >/dev/null 2>&1 &
           echo $! > /tmp/ci-memory.pid
@@ -274,6 +274,30 @@ jobs:
             fi
           done
           echo "No passing CI Test for $sha; running Test here."
+
+      # Pre-build bibcode-server test binaries at `-j 1` from the exact same
+      # directory and wrapper as `apps/server`'s test script before the
+      # serialized test graph runs.
+      - name: Build server Rust tests
+        if: steps.release_meta.outputs.validate_only != 'true' && steps.ci_tests.outputs.green != 'true'
+        working-directory: apps/server
+        timeout-minutes: 35
+        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1
+
+      - name: Server build memory report
+        if: always() && steps.release_meta.outputs.validate_only != 'true' && steps.ci_tests.outputs.green != 'true'
+        run: |
+          echo "=== Memory and swap after server Rust build ==="
+          free -m
+          swapon --show || true
+          echo "=== earlyoom log (through server build) ==="
+          if [[ -f /tmp/earlyoom.log ]]; then
+            cat /tmp/earlyoom.log
+          fi
+          echo "=== Memory and top-RSS samples (through server build) ==="
+          if [[ -f /tmp/ci-memory.log ]]; then
+            cat /tmp/ci-memory.log
+          fi
 
       # One package test task at a time: each Cargo invocation finishes
       # compiling before its test binaries run, so rustc never competes with
