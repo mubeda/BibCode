@@ -274,7 +274,6 @@ describe("cross-platform CI contract", () => {
       const names = steps.map((step) => step.name);
       const aptStep = steps.find((step) => step.name === "Install Tauri Linux dependencies");
       const guardStep = steps.find((step) => step.name === "Configure CI swap and OOM guard");
-      const buildServerStep = steps.find((step) => step.name === "Build server Rust tests");
       const buildReportStep = steps.find((step) => step.name === "Server build memory report");
       const reportStep = steps.find((step) => step.name === "Memory and OOM guard report");
 
@@ -283,20 +282,12 @@ describe("cross-platform CI contract", () => {
         names.indexOf("Install Tauri Linux dependencies"),
       );
       expect(guardStep?.run).toContain("/swapfile-ci");
-      expect(guardStep?.run).toContain("earlyoom");
+      expect(guardStep?.run).toContain("earlyoom -m 5 -s 50");
       expect(guardStep?.run).toContain("Runner\\.Listener");
       expect(guardStep?.run).toContain("Runner\\.Worker");
       expect(guardStep?.run).toContain("provjobd.*");
       expect(guardStep?.run).toContain("/tmp/ci-memory.log");
       expect(guardStep?.run).toContain("sleep 15");
-      expect(buildServerStep?.["working-directory"], `${path}:${job}`).toBe("apps/server");
-      expect(buildServerStep?.["timeout-minutes"], `${path}:${job}`).toBe(35);
-      expect(buildServerStep?.run, `${path}:${job}`).toBe(
-        "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1",
-      );
-      expect(names.indexOf("Server build memory report")).toBeGreaterThan(
-        names.indexOf("Build server Rust tests"),
-      );
       expect(buildReportStep?.if, `${path}:${job}`).toContain("always()");
       expect(buildReportStep?.run, `${path}:${job}`).toContain("/tmp/earlyoom.log");
       expect(buildReportStep?.run, `${path}:${job}`).toContain("/tmp/ci-memory.log");
@@ -306,11 +297,45 @@ describe("cross-platform CI contract", () => {
     }
 
     const { workflow: ciWorkflow } = readWorkflow(CI_WORKFLOW_PATH);
-    const ciSteps = requireJob(ciWorkflow, "test").steps ?? [];
+    const ciTestJob = requireJob(ciWorkflow, "test");
+    expect(ciTestJob.permissions).toEqual({ contents: "read", statuses: "write" });
+    const ciSteps = ciTestJob.steps ?? [];
     const ciNames = ciSteps.map((step) => step.name);
-    expect(ciNames.indexOf("Build server Rust tests")).toBeGreaterThan(
-      ciNames.indexOf("Test desktop Rust host"),
-    );
+    const ciGuardStep = ciSteps.find((step) => step.name === "Configure CI swap and OOM guard");
+    expect(ciGuardStep?.env?.RUST_CACHE_HIT).toContain("steps.rust_cache.outputs.cache-hit");
+    expect(ciGuardStep?.run).toContain("ci/test-telemetry");
+    expect(ciGuardStep?.run).toContain("state=success");
+    expect(ciGuardStep?.run).toContain("TARGET_INIT_MB");
+
+    const expectedCiServerBuilds = [
+      {
+        name: "Build server Rust library",
+        timeout: 25,
+        run: "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --lib --no-run -j 1",
+      },
+      {
+        name: "Build server Rust binaries",
+        timeout: 15,
+        run: "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --bins --no-run -j 1",
+      },
+      {
+        name: "Build server Rust integration tests",
+        timeout: 20,
+        run: "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --tests --no-run -j 1",
+      },
+    ] as const;
+
+    let previousIndex = ciNames.indexOf("Test desktop Rust host");
+    for (const expected of expectedCiServerBuilds) {
+      const stepIndex = ciNames.indexOf(expected.name);
+      expect(stepIndex, expected.name).toBeGreaterThan(previousIndex);
+      const step = ciSteps[stepIndex];
+      expect(step?.["working-directory"], expected.name).toBe("apps/server");
+      expect(step?.["timeout-minutes"], expected.name).toBe(expected.timeout);
+      expect(step?.run, expected.name).toBe(expected.run);
+      previousIndex = stepIndex;
+    }
+    expect(ciNames.indexOf("Server build memory report")).toBeGreaterThan(previousIndex);
     expect(ciNames.indexOf("Test server Rust")).toBeGreaterThan(
       ciNames.indexOf("Server build memory report"),
     );
@@ -318,8 +343,16 @@ describe("cross-platform CI contract", () => {
     expect(serverTestStep?.["timeout-minutes"]).toBe(30);
 
     const { workflow: releaseWorkflow } = readWorkflow(RELEASE_WORKFLOW_PATH);
-    const releaseNames = (requireJob(releaseWorkflow, "preflight").steps ?? []).map(
-      (step) => step.name,
+    const releaseSteps = requireJob(releaseWorkflow, "preflight").steps ?? [];
+    const releaseNames = releaseSteps.map((step) => step.name);
+    const releaseBuildStep = releaseSteps.find((step) => step.name === "Build server Rust tests");
+    expect(releaseBuildStep?.["working-directory"]).toBe("apps/server");
+    expect(releaseBuildStep?.["timeout-minutes"]).toBe(35);
+    expect(releaseBuildStep?.run).toBe(
+      "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1",
+    );
+    expect(releaseNames.indexOf("Server build memory report")).toBeGreaterThan(
+      releaseNames.indexOf("Build server Rust tests"),
     );
     expect(releaseNames.indexOf("Test")).toBeGreaterThan(
       releaseNames.indexOf("Server build memory report"),

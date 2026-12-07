@@ -812,10 +812,10 @@ fix the workflow instead of retrying. Right after Checkout, both jobs also
 remove unused preinstalled toolchains and prune Docker images, then fail if
 `/` has less than 30 GiB free: a 72 GB cow-root left about 12 GB free before
 the Rust test build (CI run 41968272427), while a 145 GB root was enough. Both
-jobs also configure an 8 GiB `/swapfile-ci` swapfile, run `earlyoom` protecting
-the GitHub Actions runner processes (`Runner.Listener`, `Runner.Worker`, and
-`provjobd.*`) alongside a 15-second memory/top-RSS sampler, pre-build
-`bibcode-server` test binaries at `-j 1` (with an always-run
+jobs also configure an 8 GiB `/swapfile-ci` swapfile, run `earlyoom` (`-m 5 -s
+50`) protecting the GitHub Actions runner processes (`Runner.Listener`,
+`Runner.Worker`, and `provjobd.*`) alongside a 15-second memory/top-RSS
+sampler, pre-build `bibcode-server` test binaries at `-j 1` (with an always-run
 `Server build memory report`) so peak Rust compile memory stays within the
 hosted runner's 16 GiB RAM, and emit an always-run memory and `earlyoom` report
 after `Test`.

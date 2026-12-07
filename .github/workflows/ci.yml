@@ -176,6 +176,9 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      statuses: write
     # Over 27 green runs the package suites took 42 minutes at p90, PR #495
     # ran in 58.6 minutes with 1-worker CI web tests, and compiling the server
     # test binaries at `-j 1` adds compile headroom plus apt/setup variance.
@@ -225,7 +228,8 @@ jobs:
       # 10 GB Actions budget and evicted the Check and Test entries.
       # cache-on-failure publishes a compile that already ran when a later
       # step fails. A timeout cancellation still skips the post step.
-      - name: Cache Rust build output
+      - id: rust_cache
+        name: Cache Rust build output
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -254,7 +258,13 @@ jobs:
       # Add 8 GiB of swap headroom and run earlyoom protecting the Actions
       # runner processes so peak Rust link/test memory spikes kill build
       # processes cleanly (preserving step logs) instead of losing the runner.
+      # The background sampler also posts a 30-second ci/test-telemetry commit
+      # status (always state=success) that survives even if the runner is lost.
       - name: Configure CI swap and OOM guard
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TELEMETRY_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUST_CACHE_HIT: ${{ steps.rust_cache.outputs.cache-hit || 'unknown' }}
         run: |
           if [[ ! -f /swapfile-ci ]]; then
             sudo fallocate -l 8G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=8192 status=none
@@ -263,16 +273,31 @@ jobs:
             sudo swapon /swapfile-ci
           fi
           sudo systemctl stop earlyoom 2>/dev/null || true
-          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sudo sh -c "nohup earlyoom -m 5 -s 50 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
+          export TARGET_INIT_MB=$(du -sm target 2>/dev/null | awk '{print $1}' || echo 0)
           nohup bash -c '
+            tick=0
             while true; do
               {
                 date -u +"=== %Y-%m-%dT%H:%M:%SZ ==="
                 free -m
                 ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
               } >> /tmp/ci-memory.log 2>&1
+              if (( tick % 2 == 0 )) && [[ -n "${GH_TOKEN:-}" && -n "${GITHUB_REPOSITORY:-}" && -n "${TELEMETRY_SHA:-}" ]]; then
+                mem_total=0; mem_avail=0; swap_total=0; swap_free=0; load1="?"; top_rss=0; top_comm="?"
+                read -r _ mem_total _ _ _ _ mem_avail < <(free -m | grep "^Mem:") || true
+                read -r _ swap_total _ swap_free < <(free -m | grep "^Swap:") || true
+                read -r load1 _ < /proc/loadavg 2>/dev/null || true
+                read -r top_rss top_comm < <(ps -eo rss=,comm= --sort=-rss | head -n 1) || true
+                desc="t=$(date -u +%H:%M:%S) c=${RUST_CACHE_HIT:-?} tgt=${TARGET_INIT_MB:-0}M mem=${mem_avail}/${mem_total}M swap=${swap_free}/${swap_total}M l=${load1} top=${top_comm}:$(( ${top_rss:-0} / 1024 ))M"
+                gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${TELEMETRY_SHA}" \
+                  -f state=success \
+                  -f context=ci/test-telemetry \
+                  -f "description=${desc:0:140}" >/dev/null 2>&1 || true
+              fi
+              tick=$((tick + 1))
               sleep 15
             done
           ' </dev/null >/dev/null 2>&1 &
@@ -287,13 +312,24 @@ jobs:
       - name: Test desktop Rust host
         run: vp run --filter @bibcode/desktop test
 
-      # Pre-build bibcode-server test binaries with `-j 1` from the exact same
-      # directory and wrapper as `apps/server`'s test script so peak compile
-      # memory stays well below the hosted runner's 16 GiB RAM ceiling.
-      - name: Build server Rust tests
+      # Pre-build bibcode-server test targets with `-j 1` in three explicit
+      # steps (`--lib`, `--bins`, `--tests`) from the exact same directory and
+      # wrapper as `apps/server`'s test script so peak compile memory stays
+      # bounded and step boundaries survive if a hosted runner is lost.
+      - name: Build server Rust library
         working-directory: apps/server
-        timeout-minutes: 35
-        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1
+        timeout-minutes: 25
+        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --lib --no-run -j 1
+
+      - name: Build server Rust binaries
+        working-directory: apps/server
+        timeout-minutes: 15
+        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --bins --no-run -j 1
+
+      - name: Build server Rust integration tests
+        working-directory: apps/server
+        timeout-minutes: 20
+        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --tests --no-run -j 1
 
       - name: Server build memory report
         if: always()
