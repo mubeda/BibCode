@@ -176,11 +176,10 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-24.04
-    # Over 27 green runs the package suites took 42 minutes at p90 and the
-    # duplicate workspace-wide cargo test pass removed below another 21-23.
-    # Setup, SSH, and the updater verifier add about 3. PR 65's apt stall
-    # added 21 minutes. 42 + 3 + 21 is 66, so 70.
-    timeout-minutes: 70
+    # Over 27 green runs the package suites took 42 minutes at p90, PR #495
+    # ran in 58.6 minutes with 1-worker CI web tests, and compiling the server
+    # test binaries at `-j 1` adds compile headroom plus apt/setup variance.
+    timeout-minutes: 90
     # The two Rust suites link about 40 test binaries of 250 MB each, 17 GB of
     # target with debug info already off. Half of each binary is its symbol
     # table, so stripping it saves about 5 GB; PR 301's Test still hit ENOSPC
@@ -264,7 +263,7 @@ jobs:
             sudo swapon /swapfile-ci
           fi
           sudo systemctl stop earlyoom 2>/dev/null || true
-          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
+          sudo sh -c "nohup earlyoom -m 5 -s 10 -r 60 --avoid '^(Runner\.Listener|Runner\.Worker|provjobd.*|systemd|sshd|dockerd|containerd)$' --prefer '^(ld|ld\.bfd|collect2|rustc|cargo|node|bibcode)' </dev/null >/tmp/earlyoom.log 2>&1 & echo \$! > /tmp/earlyoom.pid"
           sleep 1
           sudo kill -0 "$(cat /tmp/earlyoom.pid)"
           nohup bash -c '
@@ -274,7 +273,7 @@ jobs:
                 free -m
                 ps -eo pid,ppid,rss,vsz,comm --sort=-rss | head -n 11
               } >> /tmp/ci-memory.log 2>&1
-              sleep 60
+              sleep 15
             done
           ' </dev/null >/dev/null 2>&1 &
           echo $! > /tmp/ci-memory.pid
@@ -288,8 +287,31 @@ jobs:
       - name: Test desktop Rust host
         run: vp run --filter @bibcode/desktop test
 
+      # Pre-build bibcode-server test binaries with `-j 1` from the exact same
+      # directory and wrapper as `apps/server`'s test script so peak compile
+      # memory stays well below the hosted runner's 16 GiB RAM ceiling.
+      - name: Build server Rust tests
+        working-directory: apps/server
+        timeout-minutes: 35
+        run: node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1
+
+      - name: Server build memory report
+        if: always()
+        run: |
+          echo "=== Memory and swap after server Rust build ==="
+          free -m
+          swapon --show || true
+          echo "=== earlyoom log (through server build) ==="
+          if [[ -f /tmp/earlyoom.log ]]; then
+            cat /tmp/earlyoom.log
+          fi
+          echo "=== Memory and top-RSS samples (through server build) ==="
+          if [[ -f /tmp/ci-memory.log ]]; then
+            cat /tmp/ci-memory.log
+          fi
+
       - name: Test server Rust
-        timeout-minutes: 45
+        timeout-minutes: 30
         run: vp run --filter bibcode test
 
       - name: Test workspace packages

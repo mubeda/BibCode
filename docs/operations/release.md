@@ -40,9 +40,10 @@ test binaries run: with the default concurrency the server suites ran while
 deadlines (hook body reads, port-release probes) failed on starved hosted
 runners. The direct recursive `-r` invocation applies the limit to package
 tasks; a limit on the root `test` wrapper does not constrain its nested graph.
-The publication preflight has a 60-minute budget because a cold
-runner compiles the full Rust workspace through the package graph; measured
-hosted runs exceeded both 30 and 45 minutes without a failing test. The build
+The publication preflight has a 90-minute budget because a cold
+runner pre-builds `bibcode-server` test binaries at `-j 1` and compiles the
+rest of the Rust workspace through the package graph; measured hosted runs
+exceeded both 30 and 45 minutes without a failing test. The build
 matrix then creates native Tauri installers on the matching operating system:
 
 | Platform | Runner                  | Architecture | Installer       |
@@ -793,7 +794,7 @@ gh workflow run release.yml --ref main -f channel=stable -f version="$version" -
 Both runs perform preflight and the native build matrices. The current job
 budgets are timeouts, not expected completion durations:
 
-- preflight: 60 minutes;
+- preflight: 90 minutes;
 - each desktop build: 90 minutes, except macOS arm64 and Intel, which get 150
   because a cold Rust cache can take them past 90. Desktop builds restore CI's
   `native-desktop` Rust cache from `main` (same key and symbol profile) and
@@ -812,9 +813,12 @@ remove unused preinstalled toolchains and prune Docker images, then fail if
 `/` has less than 30 GiB free: a 72 GB cow-root left about 12 GB free before
 the Rust test build (CI run 41968272427), while a 145 GB root was enough. Both
 jobs also configure an 8 GiB `/swapfile-ci` swapfile, run `earlyoom` protecting
-the GitHub Actions runner processes (`Runner.Listener` / `Runner.Worker`) so
-peak Rust link or test memory pressure fails the step cleanly with logs intact,
-and emit an always-run memory and `earlyoom` report after `Test`.
+the GitHub Actions runner processes (`Runner.Listener`, `Runner.Worker`, and
+`provjobd.*`) alongside a 15-second memory/top-RSS sampler, pre-build
+`bibcode-server` test binaries at `-j 1` (with an always-run
+`Server build memory report`) so peak Rust compile memory stays within the
+hosted runner's 16 GiB RAM, and emit an always-run memory and `earlyoom` report
+after `Test`.
 
 After publication, check latest through the REST endpoint. `isLatest` is not a
 supported `gh release view --json` field:

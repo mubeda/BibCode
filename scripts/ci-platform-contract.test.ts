@@ -37,6 +37,7 @@ interface WorkflowStep {
   readonly shell?: string;
   readonly uses?: string;
   readonly with?: Record<string, unknown>;
+  readonly "working-directory"?: string;
 }
 
 interface WorkflowJob {
@@ -273,6 +274,8 @@ describe("cross-platform CI contract", () => {
       const names = steps.map((step) => step.name);
       const aptStep = steps.find((step) => step.name === "Install Tauri Linux dependencies");
       const guardStep = steps.find((step) => step.name === "Configure CI swap and OOM guard");
+      const buildServerStep = steps.find((step) => step.name === "Build server Rust tests");
+      const buildReportStep = steps.find((step) => step.name === "Server build memory report");
       const reportStep = steps.find((step) => step.name === "Memory and OOM guard report");
 
       expect(aptStep?.run, `${path}:${job}`).toContain("earlyoom");
@@ -283,17 +286,44 @@ describe("cross-platform CI contract", () => {
       expect(guardStep?.run).toContain("earlyoom");
       expect(guardStep?.run).toContain("Runner\\.Listener");
       expect(guardStep?.run).toContain("Runner\\.Worker");
+      expect(guardStep?.run).toContain("provjobd.*");
       expect(guardStep?.run).toContain("/tmp/ci-memory.log");
+      expect(guardStep?.run).toContain("sleep 15");
+      expect(buildServerStep?.["working-directory"], `${path}:${job}`).toBe("apps/server");
+      expect(buildServerStep?.["timeout-minutes"], `${path}:${job}`).toBe(35);
+      expect(buildServerStep?.run, `${path}:${job}`).toBe(
+        "node ../../scripts/run-msvc.mjs cargo test -p bibcode-server --no-run -j 1",
+      );
+      expect(names.indexOf("Server build memory report")).toBeGreaterThan(
+        names.indexOf("Build server Rust tests"),
+      );
+      expect(buildReportStep?.if, `${path}:${job}`).toContain("always()");
+      expect(buildReportStep?.run, `${path}:${job}`).toContain("/tmp/earlyoom.log");
+      expect(buildReportStep?.run, `${path}:${job}`).toContain("/tmp/ci-memory.log");
       expect(reportStep?.if).toBe("always()");
       expect(reportStep?.run).toContain("/tmp/earlyoom.log");
       expect(reportStep?.run).toContain("/tmp/ci-memory.log");
     }
 
     const { workflow: ciWorkflow } = readWorkflow(CI_WORKFLOW_PATH);
-    const serverTestStep = requireJob(ciWorkflow, "test").steps?.find(
-      (step) => step.name === "Test server Rust",
+    const ciSteps = requireJob(ciWorkflow, "test").steps ?? [];
+    const ciNames = ciSteps.map((step) => step.name);
+    expect(ciNames.indexOf("Build server Rust tests")).toBeGreaterThan(
+      ciNames.indexOf("Test desktop Rust host"),
     );
-    expect(serverTestStep?.["timeout-minutes"]).toBe(45);
+    expect(ciNames.indexOf("Test server Rust")).toBeGreaterThan(
+      ciNames.indexOf("Server build memory report"),
+    );
+    const serverTestStep = ciSteps.find((step) => step.name === "Test server Rust");
+    expect(serverTestStep?.["timeout-minutes"]).toBe(30);
+
+    const { workflow: releaseWorkflow } = readWorkflow(RELEASE_WORKFLOW_PATH);
+    const releaseNames = (requireJob(releaseWorkflow, "preflight").steps ?? []).map(
+      (step) => step.name,
+    );
+    expect(releaseNames.indexOf("Test")).toBeGreaterThan(
+      releaseNames.indexOf("Server build memory report"),
+    );
   });
 
   it("uses default Rust harness threads in standard package and CI commands", () => {
@@ -354,9 +384,10 @@ describe("cross-platform CI contract", () => {
     // the hosted apt mirror has added up to 26.
     expect(requireJob(workflow, "check")["timeout-minutes"]).toBe(45);
     expect(allStepCommands(requireJob(workflow, "check"))).not.toContain("build:desktop");
-    // The package suites took 42 minutes at p90, setup, SSH, and the updater
-    // verifier about 3, and a 21-minute apt stall is 66.
-    expect(requireJob(workflow, "test")["timeout-minutes"]).toBe(70);
+    // PR #495 ran in 58.6 minutes with 1-worker CI web tests; pre-building
+    // bibcode-server tests at `-j 1` plus apt/setup variance uses a 90-minute
+    // budget.
+    expect(requireJob(workflow, "test")["timeout-minutes"]).toBe(90);
   });
 
   it("saves CI Rust build caches from main so pull requests restore them", () => {
