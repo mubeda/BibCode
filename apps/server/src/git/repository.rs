@@ -7900,6 +7900,10 @@ impl GitRepository {
             "-c",
             "diff.autoRefreshIndex=false",
             "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
             "--patch",
             "--stat",
         ]));
@@ -17462,6 +17466,62 @@ mod index_lock_free_status_tests {
             !context.contains("stable.txt"),
             "a timestamp-only change is not a change: {context}"
         );
+    }
+
+    /// An unstaged commit-message read must not run a repository `diff.external` program or a
+    /// textconv driver. Those commands execute as the server user and replace the patch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_context_working_tree_does_not_run_repo_diff_drivers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = stat_dirty_worktree(false);
+        let marker = fixture.worktree.with_file_name("external-diff-marker");
+        let script = fixture.worktree.with_file_name("external-diff.sh");
+        let marker_arg = marker.to_str().expect("marker path is utf-8");
+        let script_arg = script.to_str().expect("script path is utf-8");
+        assert!(
+            !marker_arg.contains('\'') && !script_arg.contains('\''),
+            "fixture paths must be safe to embed in the driver script"
+        );
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{marker_arg}'\nexit 0\n"),
+        )
+        .expect("write diff driver");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("mark driver executable");
+
+        let assert_patch_without_driver = |context: &str| {
+            assert!(
+                !marker.exists(),
+                "a commit-message diff ran a repository diff driver: {}",
+                fs::read_to_string(&marker).unwrap_or_default()
+            );
+            assert!(
+                context.contains("edited.txt") && context.contains("+three"),
+                "the internal patch was replaced: {context}"
+            );
+        };
+
+        fixture.checked_git(&["config", "diff.external", script_arg]);
+        let context = fixture
+            .repository()
+            .commit_context(&fixture.worktree, &CancellationToken::new())
+            .await
+            .expect("commit context with diff.external");
+        assert_patch_without_driver(&context);
+
+        fixture.checked_git(&["config", "--unset", "diff.external"]);
+        fs::write(fixture.worktree.join(".gitattributes"), "* diff=evil\n")
+            .expect("write attributes");
+        fixture.checked_git(&["config", "diff.evil.textconv", script_arg]);
+        let context = fixture
+            .repository()
+            .commit_context(&fixture.worktree, &CancellationToken::new())
+            .await
+            .expect("commit context with textconv");
+        assert_patch_without_driver(&context);
     }
 
     #[tokio::test]
