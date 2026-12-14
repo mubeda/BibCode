@@ -1047,7 +1047,10 @@ Git Manager, review-preview, and commit-context diff reads share command-local
 Git settings that always emit `a/` and `b/` path prefixes. User or repository
 settings such as `diff.mnemonicPrefix` and `diff.noprefix` cannot alter the
 patch format consumed by partial selection, the Diff panel's file parser,
-and generated commit subjects.
+and generated commit subjects. Commit-context diffs also pass `--no-ext-diff`
+and `--no-textconv`, including the unstaged fallback used when the index is
+clean, so a repository `diff.external` program or textconv driver cannot run
+or replace that patch.
 
 History paging is pinned to repository tips. The first page resolves at most
 512 unique head, remote, and tag tips and returns their SHAs; later pages echo
